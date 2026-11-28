@@ -436,6 +436,11 @@ test('device and ingredient follow-ups use affirmative evidence for this clinic,
   const ask=(question,subject,analyze,history=h)=>generateAnswer({fields,offer:subject,userText:question,
     clinicName:'Ficticia',readHistory:async()=>history,analyze});
   const never=()=>assert.fail('An undocumented or unrelated device must not require generation');
+  const definition=await ask('qué son los drenajes',offer,never,[]);
+  assert.match(definition.reply,/drenajes linfáticos.*personal sanitario.*cómo se realizan/i);
+  assert.doesNotMatch(definition.reply,/maniobras|manual/i);
+  const documented={...offer,guide:'Los drenajes consisten en aplicar el equipo Nube LX.'};
+  assert.equal((await ask('qué son los drenajes',documented,never,[])).reply,documented.guide);
   const missing=await ask('qué tecnología',offer,never);
   assert.match(missing.reply,/qué tecnología.*drenajes.*personal sanitario.*valoración/i);
   assert.doesNotMatch(missing.reply,/maniobras|solar|horarios|cita/i);

@@ -2,7 +2,6 @@
 
 const {normalize} = require('./leadAssistantCalendar.service');
 const {namedClinicTreatment} = require('./leadAssistantOfferDiscovery.service');
-const {guideSentences,benefitHeading} = require('./leadAssistantTreatmentExplanation.service');
 
 const device = /\b(?:tecnolog[ií]as?|tecnicas?|aparatos?|maquinas?|dispositivos?|aparatologia|(?:que|cual|tipo de|nombre del) equipo|equipo (?:usa\w*|utiliza\w*|concreto|exacto))\b/;
 const brand = /\b(?:(?:que|la|de|alguna|su) marca|marca (?:del?|concreta|exacta)|fabricante|modelo|como se llama el (?:aparato|equipo))\b/;
@@ -61,6 +60,7 @@ async function answerTechnicalDetail({fields,offer,userText,history,ask}) {
   const recent=history.filter(m=>m.role==='user').slice(-2).reverse();
   const previous=normalize(recent[0]?.text || '');
   const lastReply=history.filter(m=>m.role==='assistant').at(-1)?.text || '';
+  if (/\bequipo (?:de (?:la clinica|recepcion|personas|profesionales)|(?:me |nos )?(?:atiende|atendera|atenderia|atendeis|atenderan|llama|llamara|ver[aá]))\b/.test(text)) return null;
   const explicit=kind(text);
   const follows=!!kind(previous) || lastReply.includes(assessment) || /tecnología médica/i.test(lastReply);
   const proposed=follows && /^(?:(?:y|pero|entonces|o sea|no) )?(?:es |son |cual |cuales |como se llama|con cual|con que (?:lo |los )?(?:haceis|hacen)|me refiero|pero cual|eso ya me lo has dicho|no me has dicho cual)|\bo\b.*\b(?:aparato|presoterapia)\b/.test(text);
@@ -80,8 +80,9 @@ async function answerTechnicalDetail({fields,offer,userText,history,ask}) {
   const machineDrainage=/\bdrenajes? linfáticos? con tecnología médica\b/iu.test(content);
   if (!category) {
     if (!machineDrainage) return null;
-    const goal=guideSentences(offer,benefitHeading)[0];
-    return 'Este programa incluye drenajes linfáticos con tecnología médica.'+(goal ? ' '+goal : ' '+assessment);
+    const description = factsFrom(offer,scoped).find(line =>
+      /^(?:los |el )?drenajes?(?: linfaticos?)? (?:consisten? en|se (?:realiza[n]?|hace[n]?) (?:mediante|aplicando|con)) /.test(normalize(line)));
+    return description || 'El programa incluye drenajes linfáticos con tecnología médica. El personal sanitario puede explicarte en la valoración cómo se realizan.';
   }
   let unknown=fallback[category]+(drainage && ['brand','device'].includes(category) ? ' para los drenajes' : '')+'. '+assessment;
   if (machineDrainage && drainage && /\bmanual(?:es)?\b/.test(text))
