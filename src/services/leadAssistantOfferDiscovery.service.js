@@ -127,11 +127,11 @@ function namedTreatmentRequest(fields, message) {
 
 function namedBookingTreatment(fields, message) {
   const text = ' '+words(message)+' ';
-  const tokens = text.trim().split(' ').filter(word => word.length >= 6 &&
+  const tokens = [...new Set(text.trim().split(' '))].filter(word => word.length >= 6 &&
     !/^(?:valoracion|evaluacion|tratamiento|consulta|quisiera|quiero|gustaria|primera|visita|reservar|agendar|horario|disponibl)\w*$/.test(word));
   const matching = configuredTreatments(fields).filter(({name}) => {
     const title = ' '+words(name)+' ';
-    return text.includes(title) || (tokens.length >= 2 && tokens.every(word => title.includes(' '+word+' ')));
+    return text.includes(title) || tokens.filter(word => title.includes(' '+word+' ')).length >= 2;
   });
   return matching.length === 1 ? matching[0] : null;
 }
