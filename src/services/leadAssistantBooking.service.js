@@ -28,6 +28,7 @@ function readContact(text) {
   const name =
     raw &&
     !/^(?:ok(?:ay|ey)?|vale|si|que si(?: cone)?|de acuerdo|so|la que hemos dicho)$/.test(cal.normalize(raw)) &&
+    !/^(?:(?:y|pero|entonces) )?(?:(?:de|con|para|a|en) )?(?:que|cuales?|cual|como|cuando|donde)\b/.test(cal.normalize(raw)) &&
     !/\b(?:confirmo|prefiero|gracias|quiero|tengo|tarde|manana|ninguno|no|dolor|equipo|recepcion|cuanto|precio|gratis|valoracion|tratamiento|cita)\b/.test(
       cal.normalize(raw)
     ) &&

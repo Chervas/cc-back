@@ -36,6 +36,8 @@ test('needs unambiguous consent to one offered option', () => {
   for (const q of ['Sí', 'No confirmo la segunda', 'La primera si hay', 'La primera o la tercera'])
     assert.equal(selection(q, slots), null);
   assert.equal(readContact('no me contactes'), null);
+  assert.equal(readContact('qué tecnología'),null);
+  assert.equal(readContact('de qué marca'),null);
 });
 
 test('only explicit booking instructions allow two first visits for leads', () => {

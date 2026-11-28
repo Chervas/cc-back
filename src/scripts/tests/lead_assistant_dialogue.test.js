@@ -426,3 +426,41 @@ test('addresses the treatment being discussed, a repair, a question about the as
   assert.match(ask('Hola ¿para qué sirves?',[],null),/Puedo explicarte/);
   assert.equal(ask('sí',[{role:'assistant',text:'¿Qué hora prefieres?'}]),null);
 });
+
+test('device and ingredient follow-ups use affirmative evidence for this clinic, offer and component', async()=>{
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={context:'| Tratamiento | Descripción |\n| --- | --- |\n| Drenaje manual | Se realizan maniobras manuales. |',booking:'',tone:'Breve',guardrails:'',promotions:''};
+  const offer={title:'Bono de prueba',description:'Programa de cuatro visitas.',terms:['Incluye drenajes linfáticos con tecnología médica.'],
+    guide:'Qué se hace. Para el cuidado facial se utiliza el equipo Solar F.',images:[]};
+  const h=[{role:'user',text:'¿Qué son los drenajes?'},{role:'assistant',text:'Incluye drenajes linfáticos con tecnología médica.'}];
+  const ask=(question,subject,analyze,history=h)=>generateAnswer({fields,offer:subject,userText:question,
+    clinicName:'Ficticia',readHistory:async()=>history,analyze});
+  const never=()=>assert.fail('An undocumented or unrelated device must not require generation');
+  const missing=await ask('qué tecnología',offer,never);
+  assert.match(missing.reply,/qué tecnología.*drenajes.*personal sanitario.*valoración/i);
+  assert.doesNotMatch(missing.reply,/maniobras|solar|horarios|cita/i);
+  const named={...offer,guide:'Para los drenajes se utiliza el equipo Nube LX. Para el cuidado facial se utiliza Solar F.'};
+  const extract=value=>async request=>{
+    const data=JSON.parse(request.inputText);
+    assert(!data.facts.some(f=>f.includes('Solar')));
+    assert(!request.inputText.includes('maniobras manuales'));
+    const index=data.facts.findIndex(f=>f.includes('Nube LX'))+1;
+    return {sentence:index,detail:value};
+  };
+  assert.match((await ask('¿Qué equipo usáis para los drenajes?',named,extract('Nube LX'))).reply,/Se utiliza Nube LX/);
+  assert.match((await ask('¿Qué equipo usáis para los drenajes?',named,extract('Solar F'))).reply,/personal sanitario/);
+  const denied={...offer,guide:'En los drenajes no se utiliza Nube LX.'};
+  assert.match((await ask('¿Qué aparato usáis?',denied,extract('Nube LX'))).reply,/personal sanitario/);
+  const generic={...offer,terms:['Se usa tecnología médica en los drenajes.'],guide:''};
+  assert.match((await ask('¿Qué tecnología?',generic,async()=>({sentence:1,detail:'tecnología médica'}))).reply,/personal sanitario/);
+  const partial={...offer,terms:[],guide:'Para la exfoliación se emplea Ámbar. La mesoterapia se realiza en la sesión.'};
+  const noSubstance=await ask('¿Qué sustancia se usa en la mesoterapia?',partial,async request=>{
+    const {facts}=JSON.parse(request.inputText);
+    assert.deepEqual(facts,['La mesoterapia se realiza en la sesión.']);
+    return {sentence:1,detail:'mesoterapia'};
+  });
+  assert.match(noSubstance.reply,/qué producto.*personal sanitario/);
+  const unspecified=await ask('¿Cuándo se empezaría a notar algo?',offer,async()=>({reply:'¿Quieres mirar horarios?',missingClinicalDetail:true}),[]);
+  assert.match(unspecified.reply,/personal sanitario.*valoración/);
+  assert.doesNotMatch(unspecified.reply,/horarios/);
+});
