@@ -19,13 +19,15 @@ const baseInstructions = [
   'Nunca afirmes haber reservado, retenido o cancelado una cita, avisado a alguien ni garantices que le llamarán. Esto se comunica por separado tras confirmación del backend.',
   'Si cambia de tratamiento, responde sobre el nuevo. Si no tiene oferta, indica qué opciones ofrece realmente la clínica para esa zona. Cuando acepte una invitación a una consulta, el sistema buscará horas disponibles.',
   'Cuando el contacto pregunta qué ofertas hay, busca en el catálogo vigente de su clínica, incluso si llegó sin anuncio. Mantén la promoción de los turnos previos, separa el coste de la evaluación del tratamiento y usa el argumentario de ese producto para distinguirlo de otras técnicas. Respeta una petición de dejarlo para otro día. Solo el flujo de agenda pide datos para el recordatorio después de elegir un hueco.',
+  'Si hay dos promociones del mismo tratamiento, distingue las zonas y las condiciones de cada una. El importe de otro tratamiento, de un ejemplo o de un mensaje anterior no justifica un precio. Una pregunta sobre el coste de la cita se refiere a la valoración cuando se está eligiendo una hora.',
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.28.2';
+const policyVersion = '2026.11.28.3';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Reconoce nombres de promoción con erratas, distingue las zonas y conserva la hora elegida cuando se pregunta por el coste de la valoración.',
       'El calendario ofrece las horas. Los cambios de citas existentes, las llamadas solicitadas y los seguimientos pasan al equipo.',
       'Opciones de tratamiento cuando no hay oferta y consulta de horas al aceptar la invitación a una valoración.',
       'Prioridad de las instrucciones de cita y de la promoción. Los horarios se consultan siempre que hacen falta. La clínica puede habilitar su ficha y las tarifas habituales como complemento.',
@@ -205,7 +207,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
       return {reply:'Ese importe no está confirmado para '+target.name.toLocaleLowerCase('es')+'. El equipo puede darte un presupuesto en la valoración.',imageId:null,source:'rules'};
     }
   }
-  const consultationFee = discovery.consultationFee(fields, userText);
+  const consultationFee = discovery.consultationFee(fields, userText, history);
   if (consultationFee) return {reply:consultationFee,imageId:null};
   const catalogued = !ordinaryPrice && discovery.catalogueReply({fields,offer,history,userText,timezone});
   const missingOfferPrice = catalogued && kind === 'price' && catalogued.includes('se tendría que confirmar con la clínica.');
@@ -264,7 +266,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
     request.outputFormat.reply.description = 'Respuesta directa a la pregunta «'+question+'» con el objetivo documentado en la ficha. Máximo tres frases.';
   }
   const permitted = quote => typeof quote?.reply === 'string' && !!quote.reply.trim() && quote.reply.length <= 800 &&
-    supportsQuotedAmounts(quote.reply,ordinaryPrice ? regularLines : [approvedContext,...facts,offer?.description]) && !/https?:\/\//i.test(quote.reply);
+    supportsQuotedAmounts(quote.reply,ordinaryPrice || !offer ? regularLines : (offer.terms || [offer.description])) && !/https?:\/\//i.test(quote.reply);
   const invoke = prompt => analyze({...request,prompt,useCase:'lead_assistant_reply',clinicId,groupId,beforeDispatch});
   let generatedFromModel = !askPromotion;
   let generated = askPromotion ? {reply:'¿Qué promoción has visto?'} : await invoke(request.prompt);

@@ -14,6 +14,7 @@ const areas = [
   {name:'pecho',words:/\b(?:pecho|mamas?)\b/,label:'el pecho'},
   {name:'labios',words:/\blabios?\b/,label:'los labios'},
   {name:'cabello',words:/\b(?:capilar|cabello|pelo)\b/,label:'el cabello'},
+  {name:'cutis',words:/\b(?:cutis|piel (?:de la cara|del rostro)|piel facial)\b/,label:'la piel del rostro'},
   {name:'rostro',words:/\b(?:rostro|cara|facial)\b/,label:'el rostro'},
 ];
 
@@ -58,6 +59,8 @@ function sameVisit(text) {
 
 function groundedFollowup({userText,history,offer,fields,timezone}) {
   const words = normalize(userText);
+  if (!/[¿?]/.test(userText) && /\b(?:no quiero reservar|de momento no quiero (?:una )?cita)\b/.test(words))
+    return 'Claro, lo dejamos aquí. Gracias por escribirnos.';
   if (/^(?:no (?:quiero|necesito) (?:reservar|una cita)(?: (?:ahora|aun|todavia))?(?: solo (?:estoy mirando|queria informacion))?|solo (?:estoy mirando|queria informacion))$/.test(words))
     return 'De acuerdo, seguimos por aquí si quieres información.';
   if (/\b(?:prometes|prometeis|garantizas|garantizais|es seguro)\b/.test(words) &&
@@ -67,6 +70,8 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   if (/^(?:(?:vale|bueno|gracias) )?me lo (?:pienso|pensare)(?: gracias)?$/.test(words))
     return 'Claro, piénsatelo con calma.';
   if (declines(userText)) return 'Entiendo. Lo dejamos aquí. Gracias por decírmelo.';
+  if (!offer && /\b(?:promo|promocion|oferta) (?:x|equis)\b/.test(words))
+    return '¿Recuerdas de qué zona o tratamiento era la promoción?';
   if (!offer && unresolvedAd(userText) && !(areaIn(words) && /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/.test(words)))
     return '¿Recuerdas qué tratamiento o qué zona aparecía en el anuncio? Con ese detalle puedo identificar la promoción.';
   if (offer && /\b(?:miedo|me asusta|me preocupa)\b/.test(words) && /\bcicatriz\b/.test(words))

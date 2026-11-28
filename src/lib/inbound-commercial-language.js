@@ -31,6 +31,9 @@ function appointmentIntent(text) {
 function postTreatmentFollowUp(text) {
   const value = normalize(text);
   // First-person reports about a result that has already occurred. Prospective questions about efficacy stay eligible.
+  const receivedTreatment = /\b(?:me hice|me hicieron|me habeis hecho|me pusieron|me aplicaron|tras mi|desde (?:mi|la ultima))\b/.test(value);
+  const reportsDiscomfort = /\b(?:me duele|sigo con|(?:sigue[n]?|tengo|noto) (?:la |las |una |unas )?(?:molestias?|dolor|hinchazon))\b/.test(value);
+  if (receivedTreatment && reportsDiscomfort) return true;
   return /\b(?:no|apenas)\s+me\s+(?:ha\s+hecho|hizo|hace)\s+(?:ningun\s+|mucho\s+|apenas\s+)?efecto\b/.test(value)
     || /\b(?:no he notado|no noto|no he visto|sigo sin (?:notar|ver))\s+(?:(?:ningun(?:a)?|el|los|la)\s+)?(?:efecto|resultados?|mejoria|cambios?)\b/.test(value)
     || /\b(?:despues de|tras|desde)\s+(?:mi |el |la |la ultima |mi ultima )(?:tratamiento|sesion|inyeccion|intervencion)\b.{0,90}\b(?:me duele|me ha salido|tengo dolor|sigo con|me ha quedado)\b/.test(value);

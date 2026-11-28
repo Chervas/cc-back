@@ -28,7 +28,7 @@ function readContact(text) {
   const name =
     raw &&
     !/^(?:ok(?:ay|ey)?|vale|si|que si(?: cone)?|de acuerdo|so|la que hemos dicho)$/.test(cal.normalize(raw)) &&
-    !/\b(?:confirmo|prefiero|gracias|quiero|tengo|tarde|manana|ninguno|no|dolor|equipo|recepcion)\b/.test(
+    !/\b(?:confirmo|prefiero|gracias|quiero|tengo|tarde|manana|ninguno|no|dolor|equipo|recepcion|cuanto|precio|gratis|valoracion|tratamiento|cita)\b/.test(
       cal.normalize(raw)
     ) &&
     /^[\p{L}][\p{L}'’-]{1,35}(?: [\p{L}][\p{L}'’-]{0,35}){0,4}$/u.test(raw) &&
@@ -137,6 +137,14 @@ async function processTurn({
     : findSlots || cal.available;
   const pending = preview ? preview.booking : await previous(db, scope);
   const replyWords = cal.normalize(raw);
+  const discovery = require('./leadAssistantOfferDiscovery.service');
+  const assessment = ['contact','confirm','offered'].includes(pending?.stage) &&
+    /\b(?:valoracion|primera (?:visita|consulta)|evaluacion)\b/.test(cal.normalize(pending.treatment?.name));
+  const comparesFees = assessment && discovery.visitComparedToTreatment.test(replyWords);
+  const followupFee = pending?.answeredConsultationFee && /\bsi no (?:me (?:hago|lo hago)|contrato|hago|reserv[oae]) (?:el |ningun |ninguna )?(?:tratamiento|sesion)\b/.test(replyWords);
+  const feeQuestion = assessment && !cal.bookingRequest(raw) &&
+    (followupFee || discovery.asksConsultationFee(raw,[],true) || (comparesFees && /precio|cuesta|coste/.test(replyWords)));
+
   const postponed = pending && !['booked','deferred'].includes(pending.stage) &&
     (cal.defersBooking(raw) || /^(?:(?:p+f+|bueno|gracias) )?(?:mejor (?:para )?otro dia|lo dejamos para otro dia|ahora no|lo pensare|me lo (?:pienso|pensare)|prefiero pensarlo)(?: gracias)?$/.test(replyWords));
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
@@ -165,7 +173,7 @@ async function processTurn({
   const unspecifiedYes =
     pending?.stage === 'offered' && (unclear || replyWords === 'confirmo');
   if (
-    !postponed && !statusRequest && !requestBooking &&
+    !postponed && !feeQuestion && !statusRequest && !requestBooking &&
     !choice &&
     !contactTurn &&
     !revisesDate &&
@@ -265,6 +273,16 @@ async function processTurn({
       ? price + ' No hemos reservado ninguna hora.'
       : 'Claro, lo dejamos para otro día. No hemos reservado ninguna hora.'}));
   }
+  if (feeQuestion) {
+    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
+    const clarifying = /\b(?:digo|decia|me refiero)\b/.test(replyWords);
+    const reply = followupFee && fee.startsWith('La valoración es gratuita.')
+      ? 'Sí, la cita de valoración es gratuita aunque después decidas no hacerte el tratamiento.'
+      : clarifying && pending.slots?.[pending.selected]
+      ? fee.replace(/^La valoración/, 'La cita de valoración')+' Aún no hemos confirmado la hora que elegiste.'
+      : fee;
+    return materialize(async () => ({...pending,answeredConsultationFee:true,reply}));
+  }
   if (statusRequest) {
     if (pending?.stage === 'booked' && pending.slots?.[pending.selected])
       return {reply:'La cita que confirmamos en esta conversación era para el '+cal.display(pending.slots[pending.selected],timezone)+'.'};
@@ -281,9 +299,16 @@ async function processTurn({
   // A named non-promotional service may have its own booking instructions.
   // If the clinic has several agendas but no route for that known service, the
   // team can resolve it without asking the contact to repeat the treatment.
-  const discovery = require('./leadAssistantOfferDiscovery.service');
-  const lastRequest = !offer && [...historical].reverse().filter(m=>m.role === 'user')
-    .map(m=>discovery.namedTreatmentRequest(fields,m.text)).find(Boolean);
+  if (!offer && requestBooking && (!pending || pending.stage === 'service')) {
+    const sections = require('./leadAssistantPromotionImages.service').offerSections(fields.promotions);
+    const lastSubject = [...historical].reverse().find(m => m.role === 'user')?.text || '';
+    const namedOptions = discovery.treatmentFamily(sections,raw,{timezone});
+    const options = namedOptions.length ? namedOptions : discovery.treatmentFamily(sections,lastSubject,{timezone});
+    if (options.length > 1) return materialize(async () => ({stage:'service',
+      reply:'¿Quieres la valoración para '+discovery.treatmentAlternatives(options.map(([,section])=>section),false)+'?'}));
+  }
+  const lastRequest = !offer && ((!subject.area && requestBooking && discovery.namedBookingTreatment(fields,raw)) ||
+    [...historical].reverse().filter(m=>m.role === 'user').map(m=>discovery.namedTreatmentRequest(fields,m.text)).find(Boolean));
   if (!mapping && lastRequest) {
     const matches = mappings.filter(([title])=>cal.normalize(title) === cal.normalize(lastRequest.name));
     if (matches.length > 1) return {review:true};

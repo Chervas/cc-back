@@ -8,6 +8,7 @@ const promotion = /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/;
 const browsing = /\b(?:que (?:tienes|teneis|hay|ofreceis)|cuales (?:hay|teneis)|que opciones|ver (?:las |el )?(?:opciones|catalogo)|ensename (?:las|los)|que me podeis ofrecer)\b/;
 const reference = /^(?:(?:pues|pero|si) )?(?:de lo que (?:hemos dicho|hablabamos)|l[oa] de (?:antes|la que hablamos)|la que (?:hemos dicho|te dije)|te pregunto|esa misma|eso mismo)$/;
 const tariff = /\b(?:precios?|tarifas?|cuanto (?:vale|cuesta|es|sale)|(?:cuesta|vale) (?:algo|dinero)|tiene (?:un )?coste|es gratis|es gratuita)\b/;
+const visitComparedToTreatment = /\b(?:cita|valoracion|consulta) (?:o|y) (?:por |para |del? |de )?(?:la |el )?(?:sesion|tratamiento)\b/;
 const filler = /\b(?:rellenos?|hialuronico)\b/;
 const facial = /\b(?:rostro|facial|cara|labios?|ojos?|ojeras?|periocular|cejas?|nariz|pomulos?)\b/;
 const appointmentInvitation = ' ¿Quieres que mire horarios para una valoración?';
@@ -19,12 +20,14 @@ function words(value) {
 function matchesArea(section, area) {
   if (!area) return true;
   const title = normalize(section.title);
+  if (area.name === 'cutis') return /\b(?:cutis|facial|rostro|piel de la cara)\b/.test(title);
   return area.name === 'rostro' ? facial.test(title) : area.words.test(title);
 }
 
 function browsesWholeArea(message, area) {
   const text = words(message);
-  return area?.name === 'rostro' && (promotion.test(text) || browsing.test(text)) &&
+  const skinRequest = area?.name === 'cutis' && text.split(' ').length <= 6;
+  return (area?.name === 'rostro' || area?.name === 'cutis') && (skinRequest || promotion.test(text) || browsing.test(text)) &&
     !/\b(?:polinucleotid\w*|higiene|relleno|indiba|neuromodulador\w*)\b/.test(text);
 }
 
@@ -32,11 +35,55 @@ function activeInArea(sections, area, options) {
   return [...sections].filter(([, section]) => matchesArea(section, area) && isOfferActive(section, options));
 }
 
+// Compare a short product enquiry with distinctive treatment names from this clinic.
+function sameCatalogueWord(typed, word) {
+  if (typed === word) return true;
+  if (Math.abs(typed.length - word.length) > 1 || typed.slice(0,3) !== word.slice(0,3)) return false;
+  let i = 0;
+  while (i < typed.length && typed[i] === word[i]) i++;
+  if (typed.length !== word.length) {
+    const [longer, shorter] = typed.length > word.length ? [typed,word] : [word,typed];
+    return longer.slice(i+1) === shorter.slice(i);
+  }
+  return typed.slice(i+1) === word.slice(i+1) ||
+    (typed[i] === word[i+1] && typed[i+1] === word[i] && typed.slice(i+2) === word.slice(i+2));
+}
+
+function treatmentFamily(sections, message, options) {
+  const tokens = words(message).split(' ');
+  if (tokens.length > 9) return [];
+  const area = areaIn(message);
+  return [...sections].filter(([,section]) => {
+    const first = words(section.title).split(' ')[0];
+    if (first.length < 7 || /^(?:tratamiento|programa|promocion|valoracion|consulta|diagnostico|servicio|oferta)s?$/.test(first)) return false;
+    return tokens.some(token => token.length >= 6 && sameCatalogueWord(token,first)) &&
+      (!area || matchesArea(section,area)) && isOfferActive(section,options);
+  });
+}
+
+function treatmentAlternatives(sections, includePrice = true) {
+  if (!includePrice) {
+    const labels = sections.map(section => section.title.split(' · ')[0]);
+    const qualified = labels.map(title => title.match(/^(.+?) para (.+)$/iu));
+    const sameTreatment = qualified.every(match => match && match[1] === qualified[0][1]);
+    return new Intl.ListFormat('es',{type:'disjunction'}).format(sameTreatment ? qualified.map(match => match[2]) : labels);
+  }
+  return new Intl.ListFormat('es',{type:'disjunction'}).format(sections.map(section => {
+    const price = currentPrice(section.lines)?.match(/(?:desde\s+)?\d+(?:[.,]\d+)?\s*(?:€|euros?)/i)?.[0];
+    return '«'+section.title.split(' · ')[0]+'»'+(price ? ' ('+price+')' : '');
+  }));
+}
+
+function asksIfPriceApplies(userText) {
+  const text = words(userText);
+  return /[€$£]|\beuros?\b/i.test(userText) && /\b(?:me lo dejas|me lo dejais|me lo igualas|me cobrais|me valen? (?:tambien|para)|(?:vale|valen|sirve|sirven|se aplica|se aplican) tambien para|tambien (?:vale|valen|sirve|sirven) para|pag[oó] mi|mi amiga pago)\b/.test(text);
+}
+
 function areaSelection(sections, entry, options) {
   const text = words(entry.text);
   const area = areaIn(text);
-  if (!area || area.name === 'rostro' || /\b(?:reducir|papada|volumen|grasa|alerg\w*|dolor|despues|no quiero|no me interesa)\b/.test(text)) return null;
-  if (!(promotion.test(text) || text.split(' ').length <= 4 || /\b(?:que entra|que incluye|algo para|me interesan?|opciones para|sobre todo|(?:info|informacion) (?:de|sobre|para)|para (?:la zona|debajo|el contorno))\b/.test(text))) return null;
+  if (!area || ['rostro','cutis'].includes(area.name) || /\b(?:reducir|papada|volumen|grasa|alerg\w*|dolor|despues|no quiero|no me interesa)\b/.test(text)) return null;
+  if (!(promotion.test(text) || asksIfPriceApplies(entry.text) || text.split(' ').length <= 4 || /\b(?:que entra|que incluye|algo para|me interesan?|opciones para|sobre todo|(?:info|informacion) (?:de|sobre|para)|para (?:la zona|debajo|el contorno))\b/.test(text))) return null;
   const matches = activeInArea(sections, area, options).filter(([, section]) =>
     !filler.test(text) || filler.test(words(section.title)));
   return matches.length === 1 ? matches[0][0] : null;
@@ -76,6 +123,17 @@ function namedTreatmentRequest(fields, message) {
   const text = words(message);
   if (!promotion.test(text)) return null;
   return configuredTreatments(fields).find(({name}) => (' '+text+' ').includes(' '+words(name)+' '));
+}
+
+function namedBookingTreatment(fields, message) {
+  const text = ' '+words(message)+' ';
+  const tokens = text.trim().split(' ').filter(word => word.length >= 6 &&
+    !/^(?:valoracion|evaluacion|tratamiento|consulta|quisiera|quiero|gustaria|primera|visita|reservar|agendar|horario|disponibl)\w*$/.test(word));
+  const matching = configuredTreatments(fields).filter(({name}) => {
+    const title = ' '+words(name)+' ';
+    return text.includes(title) || (tokens.length >= 2 && tokens.every(word => title.includes(' '+word+' ')));
+  });
+  return matching.length === 1 ? matching[0] : null;
 }
 
 function fillerArea(message) {
@@ -166,9 +224,21 @@ function priceWhenDeferring(offer, message) {
   return price ? 'El precio de «' + offer.title + '» es ' + price + '.' : '';
 }
 
-function consultationFee(fields, userText) {
-  const text = words(userText);
-  if (!(tariff.test(text) || /\b(?:cuesta|vale|cobrais) (?:eso|lo mismo)\b/.test(text)) || !/\b(?:valoracion|consulta|primera visita)\b/.test(text)) return null;
+function asksConsultationFee(message, history = [], assessmentBooking = false) {
+  const text = words(message);
+  const visit = /\b(?:cita|valoracion|consulta|primera visita)\b/;
+  const price = /\b(?:precio|cuesta|coste|cuanto (?:vale|sale)|vale dinero|gratis|gratuit[ao]|se (?:paga|cobra)|cobrais)\b/;
+  // In a discussion of a treatment session, "cuánto vale y cuánto dura la cita"
+  // describes that session unless a first assessment has actually been offered.
+  if (!assessmentBooking && /\b(?:duracion|dura)\b/.test(text) && !/\b(?:consulta|valoracion|primera visita)\b/.test(text)) return false;
+  if (visit.test(text) && price.test(text) && !/\b(?:tratamiento|producto|sesion)\b/.test(text)) return true;
+  const clarification = /^(?:(?:no|pero|si) )?(?:(?:me refiero a|pregunto por|decia) )?(?:el precio de )?(?:la|esa) (?:cita|valoracion|consulta|primera visita)(?: (?:digo|decia|me refiero))?$/.test(text);
+  if (clarification && (assessmentBooking || history.slice(-2).some(m => price.test(words(m.text)) || /€/.test(m.text)))) return true;
+  return assessmentBooking && /^(?:y )?(?:tiene (?:algun )?(?:precio|coste)|cuanto (?:es|vale|cuesta|sale)|(?:vale|cuesta) (?:algo|dinero)|(?:es |sale )?(?:gratis|gratuita)|se (?:paga|cobra))$/.test(text);
+}
+
+function consultationFee(fields, userText, history = [], assessmentBooking = false) {
+  if (!asksConsultationFee(userText,history,assessmentBooking)) return null;
   const free = (fields.booking || '').split('\n').some(line => {
     const fee = words(line.replace(/^\s*si te preguntan[^,]*,\s*/iu, '').split(/,\s*los tratamientos/iu)[0]);
     return /\b(?:valoracion|consulta)\b/.test(fee) &&
@@ -178,11 +248,23 @@ function consultationFee(fields, userText) {
   return free ? 'La valoración es gratuita. El tratamiento se paga aparte.' : null;
 }
 
+function bookingPriceAnswer(fields, offer, message) {
+  const text = words(message);
+  const fee = consultationFee(fields,message);
+  if (fee) return fee;
+  const price = offer && currentPrice(offer.terms);
+  if (!price || !tariff.test(text) || /\b(?:habitual|antes|sin descuento|plazos?|financia\w*|otras?)\b/.test(text)) return '';
+  if (!/\b(?:tratamiento|sesion|programa|bono|oferta|promo(?:cion)?)\b/.test(text)) return '';
+  const comparingVisit = visitComparedToTreatment.test(text);
+  const assessment = comparingVisit ? consultationFee(fields,'¿Cuánto cuesta la valoración?') : null;
+  return 'El precio de «'+offer.title+'» es '+price+'.'+(assessment ? ' '+assessment : '');
+}
+
 function catalogueReply({ fields, offer, history, userText, timezone }) {
   const text = words(userText);
   const area = fillerArea(text);
   const contextArea = area || history.filter(m => m.role === 'user').map(m => areaIn(m.text)).filter(Boolean).at(-1);
-  const quotedDeal = /[€$£]|\beuros?\b/i.test(userText) && /\b(?:me lo dejas|me lo dejais|me lo igualas|me cobrais|me valen? (?:tambien|para)|(?:vale|valen|sirve|sirven|se aplica|se aplican) tambien para|tambien (?:vale|valen|sirve|sirven) para|pag[oó] mi|mi amiga pago)\b/.test(text);
+  const quotedDeal = asksIfPriceApplies(userText);
   const pricing = tariff.test(text) || quotedDeal;
   if (offer && /\b(?:se me va de presupuesto|(?:mas|algo) (?:barat\w*|economic\w*)|no me lo puedo permitir|me parece car[oa])\b/.test(text)) {
     const title = offer.title.split(' · ')[0];
@@ -206,10 +288,19 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   if (pricing && /\b(?:valoracion|consulta|primera visita)\b/.test(text)) return null;
   const followup=fillerFollowup(fields,history,userText);
   if (followup) return followup;
+  if (!offer && pricing && contextArea && /^(?:y )?(?:cuanto (?:cuesta|vale|sale)|(?:el )?precio de) (?:el |la )?(?:tratamiento|sesion)$/.test(text)) {
+    const options = activeInArea(offerSections(fields.promotions),contextArea,{timezone}).map(([,s])=>s);
+    if (options.length) return 'Para '+contextArea.label+' tenemos '+treatmentAlternatives(options.slice(0,4))+'. ¿Te referías a '+(options.length === 1 ? 'ese tratamiento' : 'alguno de ellos')+'?';
+  }
   const asksOffer = promotion.test(text);
   const asksFiller = filler.test(text);
+  if (!offer) {
+    const family = treatmentFamily(offerSections(fields.promotions), userText, {timezone});
+    if (family.length > 1)
+      return 'Puedes elegir entre '+treatmentAlternatives(family.map(([,section])=>section))+'. ¿Quieres que mire horarios para una valoración?';
+  }
   const previous = history.filter(m => m.role === 'assistant').at(-1)?.text || '';
-  if ((asksOffer || browsing.test(text) || (asksFiller && pricing)) &&
+  if ((asksOffer || browsing.test(text) || browsesWholeArea(userText,area) || (asksFiller && pricing)) &&
       (!offer || (asksFiller && !filler.test(words(offer.title)))) && (!/\b(?:anuncio|publicacion|reel)\b/.test(text) || (area && asksOffer))) {
     const entries = activeInArea(offerSections(fields.promotions), contextArea, { timezone }).map(([, section]) => section);
     if (asksFiller) return fillerOptions(fields,contextArea,entries,pricing && !asksOffer);
@@ -222,6 +313,9 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
       const terms = currentPrice(entries[0].lines);
       return 'Para ' + (contextArea?.label || 'esa consulta') + ' tenemos «' + names[0] + '».' +
         (terms ? ' ' + terms + '.' : '') + ' ¿Qué te gustaría saber?';
+    }
+    if (area?.name === 'cutis' && names.length > 1 && previous.includes(names[0])) {
+      return 'Para el cutis puedes elegir entre '+treatmentAlternatives(entries.slice(0,5))+'. ¿Cuál te interesa?';
     }
     if (names.length > 1 && previous.includes(names[0]) && browsing.test(text))
       return 'Puedes elegir por zona. Tenemos ' + new Intl.ListFormat('es').format(names) + '. ¿Qué parte te interesa?';
@@ -262,4 +356,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { namedBookingTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };

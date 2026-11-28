@@ -333,3 +333,36 @@ test('ordinary callback and staff requests are real handoffs even after a commer
   assert.deepEqual(requestedHumanHandoff('Quería información. ¿Me puede llamar una persona?'), {requestedCallback:true});
   assert.deepEqual(requestedHumanHandoff('Prefiero que conteste alguien de la clínica.'), {requestedCallback:false});
 });
+
+test('skin, misspelled product families and consultation prices stay grounded in the active catalogue',async()=>{
+  const discover = require('../../services/leadAssistantOfferDiscovery.service');
+  const {commercialOffer}=require('../../services/leadAssistantConversation.service');
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={tone:'Cercano',booking:'La valoración es gratuita.',guardrails:'Otro ejemplo cuesta 350 €.',context:'Otro tratamiento por 350 €.',
+    promotions:['## Higiene facial','95 €','## Polinucleótidos para rostro y cuello','260 €',
+      '## Polinucleótidos para el contorno de ojos','170 €','## Programa BS 28 · Tratamiento para reducir volumen','129 €'].join('\n')};
+  const forText=text=>commercialOffer(fields,{type:'dm',text});
+  const reply=(userText,history=[])=>discover.catalogueReply({fields,userText,history,offer:null});
+  const skin=reply('algo par ael cutis');
+  assert.match(skin,/Higiene facial.*rostro y cuello/);
+  assert.match(forText('¿Y la limpieza facial cuánto cuesta?').title,/Higiene facial/);
+  assert.doesNotMatch(skin,/Programa|ojos/);
+  const followup=reply('qué tenés en oferta para el cutis',[{role:'assistant',text:skin}]);
+  assert.match(followup,/95 €.*260 €/);
+  const options=reply('poliñnucleotidos');
+  assert.match(options,/rostro y cuello.*260 €.*ojos.*170 €/);
+  assert.equal(forText('poliñnucleotidos'),null);
+  assert.match(forText('polinucloetidos para los ojos').title,/contorno de ojos/);
+  assert.equal(forText('para reducir volumen y menos invasiva cual va mejor'),null);
+  assert.equal(discover.consultationFee(fields,'tiene precio?',[],false),null);
+  assert.equal(discover.consultationFee(fields,'¿Cuánto vale y cuánto dura la cita?'),null);
+  const clinic = {context:'| Tratamiento | Descripción |\n| --- | --- |\n| Valoración de arrugas con neuromoduladores | Consulta inicial. |'};
+  assert.match(discover.namedBookingTreatment(clinic,'Quería una valoración para arrugas con neuromoduladores').name,/neuromoduladores/);
+  assert.equal(discover.namedBookingTreatment(clinic,'Quería una primera valoración'),null);
+  assert.match(discover.consultationFee(fields,'tiene precio?',[],true),/gratuita/);
+  assert.equal(discover.consultationFee(fields,'¿Cuánto cuesta el tratamiento?',[],true),null);
+  assert.match(discover.consultationFee(fields,'no, la cita digo',[{role:'assistant',text:'Son 170 €.'}]),/gratuita/);
+  const offer=forText('Polinucleótidos para el contorno de ojos');
+  assert.equal(await generateAnswer({fields,offer,clinicName:'Pruebas',userText:'¿Hay algo más que deba saber?',
+    readHistory:async()=>[],analyze:async()=>({reply:'La oferta cuesta 350 €.'})}),null);
+});

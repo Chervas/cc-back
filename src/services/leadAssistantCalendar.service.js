@@ -18,7 +18,7 @@ const contains = (phrase, name) => !!name && (' ' + phrase + ' ').includes(' ' +
 function defersBooking(text) {
   const words = normalize(text);
   if (/^(?:que pasa |y )?si no confirmo/.test(words)) return false;
-  return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no quiero (?:una )?cita|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
+  return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no quiero (?:reservar|agendar|(?:una )?cita)|(?:lo dejamos|dejemoslo|prefiero dejarlo) para (?:otro dia|mas adelante)|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
 }
 
 function bookingRequest(text) {
@@ -30,7 +30,7 @@ function bookingRequest(text) {
     !/\b(?:no (?:quiero|necesito|puedo)|cancelar|anular|cambiar mi cita|ya tengo (?:una )?cita|no (?:me |nos )?(?:des|deis|desearia|agendes|reserv(?:es|eis))|no me reserves)\b/.test(
       value
     ) &&
-    /\b(?:(?:quiero|quisiera|prefiero|me gustaria) que me (?:vea|vean|valore|valoren) (?:alguien|(?:un|una|el|la) (?:doctor[a]?|medic[oa]|profesional))|(?:darme|dame|pedir|reservar|coger) (?:una )?hora|(?:quiero|necesito) hora|dame (?:una )?cita|dadme (?:una )?cita|(?:queria|quiero|necesito|deseo|quisiera) (?:pedir |coger |una )?cita|me ibas a dar (?:una )?cita|(?:las |los )?(?:opciones|horarios|huecos) (?:de|para) (?:la )?cita|reservar|agendar|concertar|pedir (?:una )?cita|darme (?:una )?cita|(?:puedes|pueden|podeis) (?:darme|dar) (?:una )?cita|me (?:puedes|pueden|podeis) dar (?:una )?cita|(?:teneis|hay) (?:citas?|sitio)|me gustaria (?:una )?(?:cita|primera visita)|quiero (?:una )?cita|quisiera (?:una )?cita|me (?:das|dais) (?:una )?cita|huecos?|primeras (?:horas|citas) (?:libres|disponibles|de verdad)|disponibilidad|(?:que |consultar |ver )(?:horarios?|horas?)(?: hay| teneis| tienes| disponibles?)?|(?:quins horaris hi ha|what appointment times are available)|horas? (?:libres?|disponibles?)|cuando (?:puedo ir|pueden atenderme|teneis cita))\b/.test(
+    /\b(?:(?:quiero|quisiera|prefiero|me gustaria) que me (?:vea|vean|valore|valoren) (?:alguien|(?:un|una|el|la) (?:doctor[a]?|medic[oa]|profesional))|(?:darme|dame|pedir|reservar|coger) (?:una )?hora|(?:quiero|necesito) hora|(?:quiero|queria|quisiera|me gustaria) (?:una |la |mi )?(?:primera )?valoracion|dame (?:una )?cita|dadme (?:una )?cita|(?:queria|quiero|necesito|deseo|quisiera) (?:pedir |coger |una )?cita|me ibas a dar (?:una )?cita|(?:las |los )?(?:opciones|horarios|huecos) (?:de|para) (?:la )?cita|reservar|agendar|concertar|pedir (?:una )?cita|darme (?:una )?cita|(?:puedes|pueden|podeis) (?:darme|dar) (?:una )?cita|me (?:puedes|pueden|podeis) dar (?:una )?cita|(?:tienes|teneis|hay) (?:(?:alguna?|unas?) )?(?:citas?|horas? (?:para|por|libres?|disponibles?)|sitio)|me gustaria (?:una )?(?:cita|primera visita)|quiero (?:una )?cita|quisiera (?:una )?cita|me (?:das|dais) (?:una )?cita|huecos?|primeras (?:horas|citas) (?:libres|disponibles|de verdad)|disponibilidad|(?:que |consultar |ver )(?:horarios?|horas?)(?: hay| teneis| tienes| disponibles?)?|(?:quins horaris hi ha|what appointment times are available)|horas? (?:libres?|disponibles?)|cuando (?:puedo ir|pueden atenderme|teneis cita))\b/.test(
       value
     )
   );

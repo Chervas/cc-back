@@ -48,6 +48,7 @@ function commercialOffer(fields, entry, priorKey, options) {
         .normalize('NFKD')
         .replace(/\p{M}/gu, '')
         .toLowerCase()
+        .replace(/\blimpieza facial\b/g, 'higiene facial')
         .match(/[a-z0-9]+/g) || [];
     const meaningful = (value) =>
       words(value).filter(
@@ -71,7 +72,9 @@ function commercialOffer(fields, entry, priorKey, options) {
     const requested = meaningful(explicit + ' ' + origin);
     matches = [...sections]
       .filter(([code, lines]) => {
-        const aliases = [lines.title.split('.')[0], ...(images.get(code) || []).map((image) => image.label)];
+        // A generic goal in a subtitle (e.g. reducing volume) cannot identify the ad.
+        const aliases = [lines.title.split(' · ')[0].split('.')[0]];
+        if (origin) aliases.push(...(images.get(code) || []).map(image => image.label));
         return aliases.some((alias) => {
           const names = meaningful(alias);
           return (
@@ -106,6 +109,11 @@ function commercialOffer(fields, entry, priorKey, options) {
     const titled = [...sections].filter(([,section]) => (' '+normalize(section.title)+' ').includes(name));
     if (!titled.length) return null;
     if (titled.length===1) matches=[titled[0][0]];
+  }
+  if (!matches.length && !postReference(entry)) {
+    const family = discovery.treatmentFamily(sections,entry.text,options);
+    if (family.length === 1) matches = [family[0][0]];
+    if (family.length > 1 && !family.some(([key]) => key === priorKey)) return null;
   }
   const carry = priorSection && (!area || discovery.matchesArea(priorSection,area)) &&
     !clinicFacts.switchesPricedService(entry.text,priorSection.title);
@@ -211,7 +219,11 @@ async function respondToLead({
       appointment = {review:true};
     }
     if (appointment?.stop) return { kind:'silent', reason:appointment.stop };
-    if (appointment?.reply) return { kind:'booking', text:format(appointment.reply), reason:'assistant_booking' };
+    if (appointment?.reply) {
+      const price = require('./leadAssistantCalendar.service').bookingRequest(raw) && !appointment.reply.includes('€')
+        ? discovery.bookingPriceAnswer(fields, offer, raw) : '';
+      return {kind:'booking', text:format([price,appointment.reply].filter(Boolean).join(' ')), reason:'assistant_booking'};
+    }
     if (appointment?.review) return handoff('assistant_handoff_recorded',appointment.routeFor);
   }
   if (human || !userText || decisionKind === 'review') return handoff('assistant_handoff_recorded');

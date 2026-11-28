@@ -50,7 +50,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       tone: 'Cercano',
       context: 'Información comercial',
       guardrails: 'Derivación al equipo',
-      booking: 'Servicio de agenda: VAL',
+      booking: 'Servicio de agenda: VAL\nLa valoración es gratuita.',
       promotions: '',
     },
   });
@@ -189,6 +189,14 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal((await same.booking()).slots[0].start, start.slots[0].start);
   const pick = await enter(a, 'La primera');
   assert.equal((await pick.booking()).stage, 'confirm');
+  assert.equal(await db.CitaPaciente.count(), 0);
+  const fee = await enter(a, 'tiene precio?');
+  const waiting = await fee.booking();
+  assert.equal(waiting.stage, 'confirm');
+  assert.equal(waiting.selected, (await pick.booking()).selected);
+  assert.match(waiting.reply, /valoración es gratuita/);
+  const clarified = await enter(a, 'no, la cita digo');
+  assert.match((await clarified.booking()).reply, /cita de valoración es gratuita/);
   assert.equal(await db.CitaPaciente.count(), 0);
   const yes = await enter(a, 'Sí, confirmo');
   const confirmed = await yes.booking();
