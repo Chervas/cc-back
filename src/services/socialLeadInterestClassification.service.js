@@ -40,7 +40,9 @@ function scrub(value, preserveZones = false) {
     .replace(/(?:https?:\/\/|www\.)\S+|[\p{L}\d._%+-]+@[\p{L}\d.-]+\.[\p{L}]{2,}|@[\p{L}\p{N}_.-]+/giu, ' ')
     .replace(/\b(?:[\p{L}\d_-]+\.)+[\p{L}]{2,63}(?::\d+)?(?:[/?#]\S*)?/giu, ' ')
     .replace(/\b[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\b|\b(?:\d{8}[A-Z]|[XYZ]\d{7}[A-Z])\b/gi, ' ')
-    .replace(/\b(?:id|dni|nie|nif|historial|expediente|ref(?:erencia)?)\s*[:#-]?\s*[\w.-]+/gi, ' ')
+    // Preserve the complete conversational verb. The reference prefix also
+    // matches the start of "me refiero" and used to erase the correction.
+    .replace(/(\bme\s+(?:refiero|refer[ií]a)\b)|\b(?:id|dni|nie|nif|historial|expediente|ref(?:erencia)?)\s*[:#-]?\s*[\w.-]+/gi, (_,verb) => verb || ' ')
     .replace(/\+?\d(?:[\s().-]*\d){6,}|[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, (token, offset, input) => {
       if (!preserveZones || !/^[1-9]$/.test(token) ||
           !/^\s+(?:(?:o|y)\s+[1-9]\s+)?zonas?\b/iu.test(input.slice(offset+token.length))) return ' ';

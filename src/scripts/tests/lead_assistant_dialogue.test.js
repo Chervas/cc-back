@@ -418,7 +418,10 @@ test('addresses the treatment being discussed, a repair, a question about the as
   assert.match(corrected,/Cuidado de ejemplo/);
   assert.match(ask('si',[{role:'assistant',text:corrected}]),/aplica el producto/);
   assert.match(ask('Y tú, ¿para qué sirves?'),/Puedo explicarte/);
-  assert.match(ask('Perdona, me refería al tratamiento',[{role:'user',text:'¿Tú para qué sirves?'}]),/hidratar la piel/i);
+  const {assistantCommercialText}=require('../../services/socialLeadInterestClassification.service');
+  const correctedText=assistantCommercialText('Perdona, me refería al tratamiento. Ref: PRIVADO1234');
+  assert.doesNotMatch(correctedText,/PRIVADO/i);
+  assert.match(ask(correctedText,[{role:'user',text:'¿Tú para qué sirves?'}]),/hidratar la piel/i);
   assert.match(ask('¿Para qué sirve el tratamiento?',[],null),/Qué tratamiento/);
   assert.equal(ask('sí',[{role:'assistant',text:'¿Qué hora prefieres?'}]),null);
 });
