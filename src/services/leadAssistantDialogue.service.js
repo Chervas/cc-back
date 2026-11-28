@@ -328,11 +328,12 @@ function requestedHumanHandoff(message, previous) {
   return { requestedCallback: asksForCall };
 }
 
-function formatHandoffReceipt({ firstTurn, clinicName, tone, recorded, requestedCallback, destination }) {
+function formatHandoffReceipt({ firstTurn, clinicName, tone, recorded, requestedCallback, destination, bookingSubject }) {
   if (recorded !== true) throw new Error('assistant_handoff_not_recorded');
   const intro = firstTurn ? introduction(clinicName, tone) : '';
   const team = { patient_director: 'la directora de pacientes', reception: 'recepción', designated_staff: 'la persona responsable del equipo' }[destination];
   if (!team) throw new Error('assistant_handoff_destination_missing');
+  if (bookingSubject) return intro+'He pasado a '+team+' tu petición de cita para «'+bookingSubject+'». Puedes seguir hablando por aquí.';
   return intro + (requestedCallback
     ? 'He pasado tu solicitud de llamada a ' + team + '. No tengo un plazo confirmado.'
     : 'He pasado tu mensaje a ' + team + '. Podéis seguir hablando por aquí.');

@@ -297,7 +297,7 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   if (!offer && !asksOffer && !pricing && !/[¿?]/.test(userText) &&
       /^(?:(?:hola|buenas) )?(?:estoy mirando|me interesa|queria informacion sobre)\b/.test(text)) {
     const treatment = namedClinicTreatment(fields,userText);
-    if (treatment) return treatment.description.replace(/^Consulta para /u,'En la consulta se puede ')+' ¿Qué te gustaría saber?';
+    if (treatment) return treatment.description.replace(/^Consulta para /u,'En la consulta el equipo puede ')+' ¿Qué te gustaría saber?';
   }
   if (!offer) {
     const family = treatmentFamily(offerSections(fields.promotions), userText, {timezone});

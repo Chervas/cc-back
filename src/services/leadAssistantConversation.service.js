@@ -169,7 +169,7 @@ async function respondToLead({
     kind:'handoff',
     prepare: route => route.recorded ? {
       text:dialogue.formatHandoffReceipt({ ...identity, recorded:true, destination:route.destination,
-        requestedCallback:!!human?.requestedCallback }) + (routeFor ? ' El equipo te confirmará qué agenda corresponde a '+routeFor.toLocaleLowerCase('es')+'.' : '') + (human?.requestedCallback &&
+        requestedCallback:!!human?.requestedCallback, bookingSubject:routeFor }) + (human?.requestedCallback &&
           require('./leadAssistantConversationPolicy.service').sameVisit(raw)
           ? ' El equipo te podrá confirmar si es posible hacer el tratamiento en la misma visita.' : ''), reason, attention:false,
     } : {
