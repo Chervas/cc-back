@@ -368,3 +368,26 @@ test('skin, misspelled product families and consultation prices stay grounded in
   assert.equal(await generateAnswer({fields,offer,clinicName:'Pruebas',userText:'¿Hay algo más que deba saber?',
     readHistory:async()=>[],analyze:async()=>({reply:'La oferta cuesta 350 €.'})}),null);
 });
+
+test('the same follow-up uses each clinic’s written tariffs and never extrapolates a missing zone', async () => {
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const {assistantCommercialText}=require('../../services/socialLeadInterestClassification.service');
+  const one='| Tratamiento | Precio e inclusiones |\n| --- | --- |\n| Tratamiento luminosidad | ';
+  const history=[{role:'user',text:'Me interesa el tratamiento luminosidad.'}];
+  const ask=(context,booking,message,prior=history)=>generateAnswer({clinicName:'Ficticia',offer:null,
+    fields:{tone:'Breve',promotions:'',guardrails:'',context,booking},userText:assistantCommercialText(message),
+    readHistory:async()=>prior,analyze:()=>assert.fail('A documented tariff must not need generation')});
+  const message='Antes de pedir cita, ¿qué precio hay para 1 o 2 zonas?';
+  const first=await ask(one+'40–45 € para 1 zona y 90 € para 3 zonas. |','La valoración es gratuita.',message);
+  const second=await ask(one+'19 € para 1 zona y 33 € para 2 zonas. |','La primera consulta cuesta 22 €.',message);
+  assert.match(first.reply,/40–45 €.*dos zonas.*confirmarte/);
+  assert.doesNotMatch(first.reply,/90|gratuita|hueco/);
+  assert.match(second.reply,/19 €.*dos zonas.*33 €/);
+  assert.doesNotMatch(second.reply,/40|45|90/);
+  assert.match((await ask('','La primera consulta cuesta 22 €.','Antes de pedir cita, ¿cuánto cuesta la valoración?')).reply,/22 €/);
+  assert.match((await ask('','La valoración es gratuita.','Antes de pedir cita, ¿la valoración es gratis?')).reply,/gratuita/);
+  const blank=await ask(one+'45 € para 1 zona. |','','¿Y el precio?',[]);
+  assert.match(blank.reply,/qué tratamiento/i);
+  assert.doesNotMatch(blank.reply,/luminosidad|45|€/);
+  assert.doesNotMatch(assistantCommercialText('Me interesa 1 zona. Mi móvil es 600 111 222.'),/\d/);
+});

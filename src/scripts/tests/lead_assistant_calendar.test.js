@@ -83,3 +83,9 @@ test('commercial results, ambiguous acceptances and opening hours are distinct f
   for(const q of ['No quiero cita hasta saberlo','No confirmo. Me lo pienso.','La segunda, no, espera: mejor no reserves todavía']) assert(calendar.defersBooking(q));
   for(const q of ['Si abrís a las nueve, ¿ya tengo cita a las nueve?','¿Entonces ya tengo una cita confirmada?','¿Llegaste a reservarla?']) assert(calendar.asksSessionAppointment(q));
 });
+
+test('a hypothetical visit is separate from an independent request for actual availability', () => {
+  for (const message of ['Antes de pedir cita, ¿cuánto cuesta tratar dos zonas?', 'Si no voy a reservar hoy, ¿cuánto cuesta la sesión?', 'Quiero ver el precio para decidir si pido una cita'])
+    assert.equal(bookingRequest(message),false,message);
+  assert(bookingRequest('Antes de pedir cita, ¿qué huecos hay el viernes?'));
+});

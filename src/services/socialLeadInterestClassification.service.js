@@ -35,13 +35,15 @@ const COMMENT_CTA = /\b(?:comenta\w*|coment\w* con|deja\w*|escrib\w*|responde\w*
 const INFO = /^(?:(?:mas|more) )?(?:info(?:rmacion)?|information)(?: por favor| please)?$/;
 const PRAISE = /^(?:gracias|muchas gracias|me encanta|genial|excelente|precioso|felicidades|enhorabuena|thanks|love it)[\s!.❤♥😍👏🙌]*$/u;
 
-function scrub(value) {
+function scrub(value, preserveZones = false) {
   return value.normalize('NFKC')
     .replace(/(?:https?:\/\/|www\.)\S+|[\p{L}\d._%+-]+@[\p{L}\d.-]+\.[\p{L}]{2,}|@[\p{L}\p{N}_.-]+/giu, ' ')
     .replace(/\b(?:[\p{L}\d_-]+\.)+[\p{L}]{2,63}(?::\d+)?(?:[/?#]\S*)?/giu, ' ')
     .replace(/\b[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\b|\b(?:\d{8}[A-Z]|[XYZ]\d{7}[A-Z])\b/gi, ' ')
     .replace(/\b(?:id|dni|nie|nif|historial|expediente|ref(?:erencia)?)\s*[:#-]?\s*[\w.-]+/gi, ' ')
-    .replace(/\+?\d(?:[\s().-]*\d){6,}|[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, ' ')
+    .replace(/\+?\d(?:[\s().-]*\d){6,}/gu, ' ')
+    .replace(/\b([1-9])(?=\s+(?:(?:o|y)\s+[1-9]\s+)?zonas?\b)/giu, (n) => preserveZones ? ['','una','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'][Number(n)] : ' ')
+    .replace(/[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, ' ')
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 
@@ -149,6 +151,6 @@ function assistantCommercialText(raw) {
   if (typeof raw !== 'string' || !raw.trim() || raw.length > 1000) return null;
   const normalized = normalize(raw);
   if (explicitOptOut(raw) || campaignCopy(raw).quoted || appointmentIntent(raw) || postTreatmentFollowUp(raw) || sensitive(normalized) || INSTRUCTIONS.test(normalized) || EMBEDDED_COMMAND.test(normalized)) return null;
-  return scrub(raw) || null;
+  return scrub(raw, true) || null;
 }
 module.exports = { classifyInterest, explicitOptOut, assistantCommercialText, genericInfoRequest, asksForCommercialInformation };

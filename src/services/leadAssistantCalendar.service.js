@@ -18,11 +18,16 @@ const contains = (phrase, name) => !!name && (' ' + phrase + ' ').includes(' ' +
 function defersBooking(text) {
   const words = normalize(text);
   if (/^(?:que pasa |y )?si no confirmo/.test(words)) return false;
-  return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no quiero (?:reservar|agendar|(?:una )?cita)|(?:lo dejamos|dejemoslo|prefiero dejarlo) para (?:otro dia|mas adelante)|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
+  return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no (?:quiero|voy a|pienso) (?:reservar|agendar|pedir (?:una )?cita)|no quiero (?:una )?cita|(?:lo dejamos|dejemoslo|prefiero dejarlo) para (?:otro dia|mas adelante)|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
+}
+
+// A visit mentioned as a future decision is separate from the actual question.
+function withoutBookingAside(text) {
+  return normalize(text).replace(/\b(?:(?:antes de|sin) (?:decidir si )?(?:pedir|reservar|agendar|coger|confirmar)(?: (?:una|la|mi))? (?:cita|hora|consulta|valoracion)|(?:para|antes de) (?:decidir|ver|saber) si (?:pido|reservo|cojo) (?:una )?(?:cita|hora))\b/g,' ').replace(/\s+/g,' ').trim();
 }
 
 function bookingRequest(text) {
-  const value = normalize(text);
+  const value = withoutBookingAside(text);
   if (defersBooking(text)) return false;
   if (/\bhuecos? (?:muy |bastante )?(?:oscur|hundid|marcad|que hace sombra|debajo|en la ojera|bajo (?:el|los) ojo)/.test(value) &&
       !/\b(?:cita|horarios?|agenda|hora disponible|valoracion|hueco (?:libre|para una valoracion))\b/.test(value)) return false;
@@ -335,6 +340,7 @@ async function available({
 
 module.exports = {
   defersBooking,
+  withoutBookingAside,
   normalize,
   bookingRequest,
   asksSessionAppointment,

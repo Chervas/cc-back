@@ -23,10 +23,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.28.3';
+const policyVersion = '2026.11.28.4';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Si falta el tratamiento, pregunta antes de dar un precio. Distingue las tarifas indicadas por zona y las preguntas previas a decidir una cita.',
       'Reconoce nombres de promoción con erratas, distingue las zonas y conserva la hora elegida cuando se pregunta por el coste de la valoración.',
       'El calendario ofrece las horas. Los cambios de citas existentes, las llamadas solicitadas y los seguimientos pasan al equipo.',
       'Opciones de tratamiento cuando no hay oferta y consulta de horas al aceptar la invitación a una valoración.',

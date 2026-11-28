@@ -70,7 +70,7 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   if (/^(?:(?:vale|bueno|gracias) )?me lo (?:pienso|pensare)(?: gracias)?$/.test(words))
     return 'Claro, piénsatelo con calma.';
   if (declines(userText)) return 'Entiendo. Lo dejamos aquí. Gracias por decírmelo.';
-  if (!offer && /\b(?:promo|promocion|oferta) (?:x|equis)\b/.test(words))
+  if (!offer && (/\b(?:promo|promocion|oferta) (?:x|equis)\b/.test(words) || /^(?:hola )?(?:queria|quiero|me interesa) (?:mas )?info(?:rmacion)? (?:de|sobre) una (?:oferta|promocion)$/.test(words)))
     return '¿Recuerdas de qué zona o tratamiento era la promoción?';
   if (!offer && unresolvedAd(userText) && !(areaIn(words) && /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/.test(words)))
     return '¿Recuerdas qué tratamiento o qué zona aparecía en el anuncio? Con ese detalle puedo identificar la promoción.';
