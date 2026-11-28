@@ -101,7 +101,7 @@ function afterHoursChoice(selected) {
 }
 
 async function afterHoursLead(db, thread, entry, flow, version, transaction) {
-  if (!assistantCommercialText(entry.text) && !require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text)) return false;
+  if (!assistantCommercialText(entry.text) && !require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text) && !require('./leadAssistantBookingInvitation.service').isAssessmentEnquiry(entry.text) && !require('./leadAssistantTreatmentOptions.service').requestsAlternative(entry.text)) return false;
   if (await require('./leadAssistantBooking.service').excludedPatient(db, {audience:'leads', version}, thread, entry.messageId, transaction)) return false;
   if (thread.lead_id) {
     const lead = await db.LeadIntake.findOne({where:{id:thread.lead_id, clinica_id:thread.clinic_id, archived_at:null},attributes:['id'],raw:true,transaction});
@@ -265,6 +265,12 @@ async function authorizeDelivery(db, { message, conversation, intent, selectedBi
       !message.metadata.promotionImage && message.content === configured.rule.text && !['human','unassigned'].includes(session?.state);
   }
   if (!session || Number(session.template_id) !== Number(marker.templateId) || session.publication_version !== marker.version) return false;
+  if (marker.bookingInvitation) {
+    const invitation = original.metadata.leadAssistantTurn?.reminder;
+    return session.state === 'active' && invitation?.state === 'dispatching' &&
+      message.automation_delivery_key === 'assistant-wa:'+invitation.attemptId &&
+      payload.type === 'text' && invitation.text === message.content && !marker.selection;
+  }
   if (payload.type === 'text') return !marker.selection && !message.metadata.promotionImage;
   const image = await resolveForTurn(db, conversation, marker.selection);
   return (
@@ -439,6 +445,7 @@ function create({
                 ...(configured.campaignId ? {campaignId:configured.campaignId} : {}),
                 ...(rule.version ? {version: rule.version} : {}),
                 expiresAt: entry.expiresAt,
+                ...(command.bookingInvitation ? {bookingInvitation:true} : {}),
                 ...(image ? { selection: command.selection } : {}),
               },
               ...(image

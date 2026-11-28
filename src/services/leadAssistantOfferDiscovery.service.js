@@ -371,6 +371,40 @@ function linesOffer(fields, entries, text) {
   return [topic,service,options.length && service && fine ? '¿Te preocupan más las que se marcan al gesticular o las líneas finas de la piel?' : '¿Qué te gustaría saber?'].filter(Boolean).join(' ');
 }
 
+function offerClarification(fields,offer,question,history,timezone) {
+  if (!offer) return null;
+  const text = words(question);
+  const previous = words(history.filter(m => m.role === 'user').at(-1)?.text);
+  const others = /\b(?:que mas (?:tienes|teneis|hay)|que otras (?:promos|ofertas)|otras (?:promos|promociones|ofertas))\b/;
+  if (others.test(text) || (others.test(previous) && /^(?:promos?|promociones|ofertas?)$/.test(text))) {
+    const alternatives = [...offerSections(fields.promotions).values()].filter(s =>
+      isOfferActive(s,{timezone}) && s.title !== offer.title);
+    if (!alternatives.length) return 'Ahora mismo esta es la única promoción vigente que tengo confirmada.';
+    if (!others.test(text) && alternatives.length > 1) return 'Por ejemplo, están '+treatmentAlternatives(alternatives.slice(0,2))+'. ¿Te interesa alguna de esas dos?';
+    return 'También tenemos '+new Intl.ListFormat('es').format(alternatives.slice(0,4).map(s=>'«'+s.title.split(' · ')[0]+'»'))+'. ¿Cuál te interesa?';
+  }
+  const content = [...(offer.terms || []),offer.guide || ''].join('\n').replace(/\*\*/g,'');
+  const limit = content.match(/\bhasta (?:\d+|dos|tres|cuatro) zonas?\b/i)?.[0];
+  const asksAreas = /\b(?:que zonas|cuales (?:son las zonas|lo puedo aplicar)|(?:en|para) (?:que|cuales) (?:zonas|se puede)|donde (?:se puede|puedo) (?:hacer|aplicar))\b/.test(text);
+  const suggested = /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(text);
+  if (limit && (asksAreas || (suggested && /\b(?:zonas?|aplicar|cuales)\b/.test(previous)) || /\b(?:ojete|ano|perianal|genitales)\b/.test(text))) {
+    const zones = content.match(/^(?:[-*]\s*)?zonas (?:incluidas|permitidas|aplicables|de aplicaci[oó]n)\s*[:.]\s*([^\n!?]{2,180})$/imu)?.[1]?.trim();
+    if (zones) return 'Las zonas indicadas para la promoción son '+zones.replace(/[.]+$/,'')+'.';
+    if (asksAreas && /(?:no especifica|no tengo una lista|no aparece el listado)/i.test(history.filter(m=>m.role==='assistant').at(-1)?.text || '')) return 'No tengo una lista confirmada de zonas. ¿Quieres que mire horarios para que puedas consultarlo en una primera valoración?';
+    if (suggested) return 'Esa zona tendría que confirmártela el equipo en la valoración. ¿Quieres que mire horarios para una primera valoración?';
+    return 'El programa permite tratar '+limit+', pero la clínica no especifica cuáles. En la valoración pueden confirmarte si incluye la zona que te interesa.';
+  }
+  if (/\bpauta\b/.test(text) && /\bpauta nutricional escrita\b/i.test(content) && /consulta individual de nutrici[oó]n se distinguen|incluye nutricionista/i.test(content)) {
+    return 'El programa incluye una pauta nutricional escrita. '+(/\bestricta\b/.test(text) ? 'La clínica no indica que tengas que seguir una dieta estricta. ' : '')+'Una consulta individual de nutrición se valora aparte.';
+  }
+  if (/^(?:y )?(?:los )?controles$/.test(text)) {
+    const timing = content.match(/controles (al inicio[^.\n]{3,110})\./iu);
+    const reason = content.match(/Los controles sirven para [^.\n]{3,130}\./iu);
+    if (timing && reason) return 'Se hacen '+timing[1]+'. '+reason[0].replace(/^Los controles sirven/u,'Sirven');
+  }
+  return null;
+}
+
 function catalogueReply({ fields, offer, history, userText, timezone }) {
   const text = words(userText);
   const area = fillerArea(text);
@@ -486,4 +520,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };

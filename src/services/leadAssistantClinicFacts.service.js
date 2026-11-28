@@ -15,7 +15,7 @@ const regular = /\b(?:habitual|normal|ordinari[oa]|sin (?:la )?(?:promo\w*|ofert
 const currency = /(?:[€$£]|\b(?:euros?|gratis|gratuit[oa]|sin coste)\b)/iu;
 
 function intent(text) {
-  const q = normalize(text);
+  const q = normalize(text).replace(/\bdonde desta\b/g,'donde esta');
   if (/\b(?:horarios?|horas?)\b/.test(q) && /\b(?:para (?:una |la )?(?:cita|valoracion|consulta)|tienes disponible|teneis disponible|puedo ir|me puedes dar)\b/.test(q)) return null;
   if (opening.test(q) || /^(?:(?:hola|buenas) )?(?:que|cual es (?:el|vuestro)) horarios?(?: teneis)?$/.test(q)) return 'hours';
   if (address.test(q)) return 'address';
@@ -55,6 +55,10 @@ function writtenAnswer(kind, fields, offer) {
   for (const section of [fields.booking, offer?.description, fields.context]) {
     for (const raw of (section || '').split('\n')) {
       const line = raw.replace(/\*\*/g, '').replace(/^\s*(?:[-*]|#{1,6})\s+/, '').trim();
+      if (kind === 'address') {
+        const addressLine = line.replace(/^>\s*/, '').match(/^(?:estamos en|nos encontramos en|la (?:clínica|sede) está en) ([^!?\n]{4,180}?)(?:[.]\s+(?=(?:puedes|llama|escribe|tel[eé]fono|whatsapp))|[.]?$)/iu);
+        if (addressLine && !/https?:|pendiente|por definir/i.test(addressLine[1])) return 'Estamos en '+addressLine[1].replace(/[.]$/,'')+'.';
+      }
       const match = line.match(/^([^:]{3,65}):\s*(.{2,350})$/u);
       if (match && label[kind]?.test(normalize(match[1])) &&
           !/https?:|\b(?:pendiente|configura|pregunta al equipo|por definir|sin definir)\b/i.test(match[2])) {

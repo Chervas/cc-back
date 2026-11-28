@@ -496,3 +496,19 @@ test('a treatment definition and a brief yes stay grounded in the same clinic an
   const variants = fields.promotions.replace('Polinucleótidos para ojos','PolinucleótidosX para ojos');
   assert.doesNotMatch(await ask('Qué son los polinucleótidos',[],{...fields,promotions:variants}),/piel fina/);
 });
+
+test('A clinic without an eyebrow service asks before handing off, and an approved mapping remains available', () => {
+  const {commercialOption, teamQuestion} = require('../../services/leadAssistantTreatmentOptions.service');
+  const entry = {raw:'Hola, quiero cita para cejas', history:[], fields:{booking:'', context:'', promotions:''}, timezone:'Europe/Madrid'};
+  assert.ok(commercialOption(entry).endsWith(teamQuestion));
+  const booking = '| Promoción | Servicio | Profesional |\n| --- | --- | --- |\n| Cejas | Valoración de cejas | Equipo |';
+  assert.equal(commercialOption({...entry, fields:{...entry.fields,booking}}), null);
+});
+
+test('Time alone selects only a unique offered slot and never confirms a booking', () => {
+  const {selection} = require('../../services/leadAssistantCalendar.service');
+  const slots = ['2030-01-07T10:00','2030-01-07T11:30'].map(local=>({local}));
+  assert.deepEqual(selection('10',slots),{index:0,confirmed:false});
+  assert.equal(selection('10', [...slots,{local:'2030-01-08T10:00'}]),null);
+  assert.equal(selection('11',slots),null);
+});

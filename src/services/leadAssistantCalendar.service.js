@@ -27,6 +27,7 @@ function withoutBookingAside(text) {
 }
 
 function bookingRequest(text) {
+  if (/^(?:cita|una cita|las alternativas de cita)$/.test(normalize(text))) return true;
   const value = withoutBookingAside(text);
   if (defersBooking(text)) return false;
   if (/\bhuecos? (?:muy |bastante )?(?:oscur|hundid|marcad|que hace sombra|debajo|en la ojera|bajo (?:el|los) ojo)/.test(value) &&
@@ -97,10 +98,10 @@ function selection(text, slots, selected) {
     return { index: selected, confirmed: true };
   }
   // A clock time can identify an option but never grants consent on its own.
-  const time = value.match(/^(?:la de |a las |a la |me va bien a las )?(\d{1,2}):(\d{2})$/);
+  const time = value.match(/^(?:la de |a las |a la |me va bien a las )?(\d{1,2})(?::(\d{2}))?$/);
   if (!time) return null;
   const matches = slots
-    .map((s, i) => (s.local.slice(11, 16) === time[1].padStart(2, '0') + ':' + time[2] ? i : -1))
+    .map((s, i) => (s.local.slice(11, 16) === time[1].padStart(2, '0') + ':' + (time[2] || '00') ? i : -1))
     .filter((i) => i >= 0);
   return matches.length === 1 ? { index: matches[0], confirmed: false } : null;
 }

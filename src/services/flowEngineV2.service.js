@@ -6738,6 +6738,10 @@ async function processNode(node, context, runtime = {}) {
         return {kind:'success',output:{reason:'whatsapp_entry_unavailable'},next_node_id:readOutputTarget(node,'on_success')};
       const result = whatsappAssistant ? await require('./leadAssistantWhatsapp.service').current().run(runtime.execution)
         : await require('./socialLeadAutomation.service').run(runtime.execution, nodeType === 'action/attend_with_lead_assistant');
+      if (result.remindAt && nodeType === 'action/attend_with_lead_assistant') return {
+        kind:'waiting',output:result,wait_until:new Date(result.remindAt),
+        waiting_meta:{type:'delay',resume_mode:'retry_current_node',runtime_namespace:CURRENT_RUNTIME_NAMESPACE},
+      };
       return {
         kind: 'success', output: result,
         context_patch: result.lead_id ? {lead: {id: result.lead_id, lead_intake_id: result.lead_id}} : {},

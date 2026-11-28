@@ -7,6 +7,7 @@ const { offerSections } = require('./leadAssistantPromotionImages.service');
 const { processTurn } = require('./leadAssistantBooking.service');
 const { resolveClinicTimezone } = require('../lib/availability-calendar');
 
+const invitations = require('./leadAssistantBookingInvitation.service');
 const dialogue = require('./leadAssistantDialogue.service');
 const ttl = 30 * 60 * 1000;
 const fail = (status, error) => Object.assign(new Error(error), { status, code:error });
@@ -46,6 +47,18 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
   }
 
   async function respond(s, fields, message, promotion, index) {
+    if (message === '/simular 1h') {
+      const reply = s.reminder;
+      s.reminder = null;
+      if (reply) {
+        s.reminded = true;
+        s.lastReply = reply;
+        s.history = [...s.history,[{role:'assistant',text:reply}]].slice(-6);
+      }
+      return {event:'reply',reply:reply || 'Cleo no enviaría un seguimiento en este punto.',
+        trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'rules',calls:[]}};
+    }
+    s.reminder = null;
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
@@ -96,13 +109,16 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       const { destination } = await recipients(db, s.clinicId);
       return {trace,reply:plan.prepare({destination,recorded:destination !== 'unassigned'}).text,event:'handoff'};
     }
+    s.reminder = s.reminded || ['contact','confirm','booked','deferred'].includes(s.booking?.stage) ? null :
+      invitations.eligibleReminder({entry,plan,offer});
+    const reminder = s.reminder ? {reminderDelayMs:invitations.delayMs} : {};
     if (plan.kind === 'booking') {
       const options = s.booking?.stage === 'offered' ? s.booking.slots.map((slot,i)=>({
         label:display(slot,s.timezone), message:['La primera','La segunda','La tercera'][i],
       })) : [];
-      return {trace,reply:plan.text,event:s.booking?.stage==='booked' ? 'booked' : 'reply', ...(options.length ? {slots:options} : {})};
+      return {trace,...reminder,reply:plan.text,event:s.booking?.stage==='booked' ? 'booked' : 'reply', ...(options.length ? {slots:options} : {})};
     }
-    return {trace,reply:plan.text,event:'reply', ...(plan.image ? {image:{label:plan.image.label,url:plan.image.url}} : {})};
+    return {trace,...reminder,reply:plan.text,event:'reply', ...(plan.image ? {image:{label:plan.image.label,url:plan.image.url}} : {})};
   }
 
   async function turn(clinicId, actorId, sessionId, input) {
@@ -131,7 +147,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       const next = {...s,calendar,channel};
       const result = await respond(next, draft.fields, message.trim(), promotion, s.count+1);
       Object.assign(s, {history:next.history,lastReply:next.lastReply,booking:next.booking,context:next.context,contextStartId:next.contextStartId,origin:promotion,calendar,channel,
-        count:s.count+1,closed:result.event!=='reply',until:now()+ttl});
+        count:s.count+1,reminder:next.reminder,reminded:next.reminded,closed:result.event!=='reply',until:now()+ttl+(next.reminder ? invitations.delayMs : 0)});
       s.receipts.set(id,{fingerprint,result});
       return result;
     } finally { s.busy = false; }

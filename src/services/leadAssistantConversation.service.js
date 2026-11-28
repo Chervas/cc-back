@@ -2,6 +2,8 @@
 
 const dialogue = require('./leadAssistantDialogue.service');
 const discovery = require('./leadAssistantOfferDiscovery.service');
+const options = require('./leadAssistantTreatmentOptions.service');
+const invitations = require('./leadAssistantBookingInvitation.service');
 const clinicFacts = require('./leadAssistantClinicFacts.service');
 const { areaIn } = require('./leadAssistantConversationPolicy.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
@@ -156,7 +158,11 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const currentPost = postReference(entry);
   const samePublication = !!currentPost && currentPost === previous?.postReference;
   const chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
-  const offer = commercialOffer(fields, chosen ? {...entry,text:chosen} : entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
+  const areaFollowup = !currentPost && previous?.promotionKey &&
+    /(?:dos|tres|cuatro|\d+) zonas|lista (?:confirmada )?de zonas|esa zona tendría/i.test(previousAnswer || '') &&
+    /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(require('./leadAssistantCalendar.service').normalize(entry.text));
+  const identifier = chosen || (areaFollowup ? previous.promotionKey : null);
+  const offer = commercialOffer(fields, identifier ? {...entry,text:identifier} : entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const changed = !!((currentPost && !samePublication) ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey));
@@ -171,8 +177,9 @@ async function respondToLead({
 }) {
   const raw = String(entry.text || '').trim();
   if (explicitOptOut(raw)) return { kind:'silent', reason:'opt_out' };
-  const human = raw.length <= 1000 && raw ? dialogue.requestedHumanHandoff(raw,previousAnswer) : null;
-  const userText = assistantCommercialText(raw);
+  const teamAccepted = previousAnswer?.endsWith(options.teamQuestion) && options.simpleYes.test(require('./leadAssistantCalendar.service').normalize(raw));
+  const human = teamAccepted ? {requestedCallback:false} : raw.length <= 1000 && raw ? dialogue.requestedHumanHandoff(raw,previousAnswer) : null;
+  const userText = assistantCommercialText(raw) || (options.requestsAlternative(raw) ? 'Busco otra opción sin operar' : null);
   const identity = { firstTurn, clinicName, tone:fields.tone };
   const format = draft => dialogue.formatCommercialReply({ ...identity, draft });
   const handoff = (reason,routeFor) => ({
@@ -208,6 +215,13 @@ async function respondToLead({
   if (billingRequest) return handoff('assistant_handoff_recorded');
   if (existingChange || patientRequest.postTreatmentFollowUp(raw)) return handoff('assistant_handoff_recorded');
 
+  if (!human && entry.type === 'dm' && !offer?.restriction && invitations.isAssessmentEnquiry(raw)) {
+    if (await checkWindow()) return {kind:'silent',reason:'dm_window_closed'};
+    const answer = cachedAnswer || await saveAnswer({reply:invitations.assessmentInvitation,imageId:null,source:'rules'}, 'Consulta sobre una primera valoración');
+    return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_assessment_invitation'};
+  }
+  if (invitations.pregnancy.test(requestWords)) return handoff('assistant_handoff_recorded');
+
   let recent;
   const history = () => recent ||= readHistory();
   const question = require('./leadAssistantCalendar.service').normalize(raw);
@@ -216,12 +230,27 @@ async function respondToLead({
   if (!human && /\b(?:nombre|telefono|datos|iniciales|quien)\b/.test(question) &&
       /\b(?:quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
     return {kind:'reply',text:format('Los datos de otras personas son privados. Puedo consultar las horas disponibles para tu propia cita.'),source:'rules',reason:'assistant_reply'};
+  if (!human && userText && entry.type === 'dm' && !offer?.restriction && /cejas?|\b(?:brazos?|cirug[ií]a|operar\w*|quir[oó]fano|quir[uú]rgic\w*|hablar|preguntar|escribir)\b/iu.test(raw+' '+(previousAnswer || ''))) {
+    const alternative = options.commercialOption({raw,fields,history:await history(),previousAnswer,timezone});
+    if (alternative) {
+      const blocked = await checkWindow();
+      if (blocked) return {kind:'silent',reason:blocked};
+      const saved = cachedAnswer || await saveAnswer({reply:alternative,imageId:null,source:'rules'},userText);
+      return {kind:'reply',text:format(saved.reply),source:'rules',reason:'assistant_treatment_options'};
+    }
+  }
   if (entry.type === 'dm' && !human && !offer?.restriction && !offer?.selectedFromList &&
       (require('./leadAssistantCalendar.service').asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
-      const bookingEntry = dialogue.acceptsOfferedTimes(raw, previousAnswer)
-        ? { ...entry, text:'Quiero consultar horarios' } : entry;
+      let bookingEntry = entry;
+      if (dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
+        const suggestedRoute = options.catalogueRoutes(fields).find(row => previousAnswer.includes(row.name) &&
+          (previousAnswer.includes('La clínica ofrece '+row.name+' para ') || previousAnswer.includes(row.name+' es la opción que figura en la ficha')));
+        bookingEntry = {...entry, text:'Quiero consultar horarios', suggestedRoute,
+          assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
+            previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
+      }
       appointment = await book(bookingEntry,history);
     } catch (error) {
       if (![400,404,409,422].includes(error.status || error.statusCode) ||

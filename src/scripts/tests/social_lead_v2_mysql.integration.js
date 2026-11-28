@@ -31,6 +31,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     { id_clinica: 42, nombre_clinica: 'Demo B' },
   ]);
   const models = [
+    'CitaPaciente',
     'LeadIntake',
     'LeadAttributionAudit',
     'Conversation',
@@ -417,6 +418,48 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     const event = await social.readEntry(key,41);
     return { message:await db.Message.findByPk(event.messageId), execution, result };
   }
+  // Exercise the actual V2 wait and transport. Only the clock on the isolated
+  // fixture is advanced; no channel credentials or real recipients are involved.
+  const assistantNode = activeAssistant.nodes.find(n => n.type === 'action/attend_with_lead_assistant');
+  async function newReminder(sender,suffix) {
+    await answerAd(dm('instagram','501','start-'+suffix,'INFO',sender));
+    const turn = await answerAd(dm('instagram','501','reminder-'+suffix,'¿Cuánto cuesta C02-03?',sender));
+    const node = () => engine._processNode(assistantNode,turn.execution.context,{execution:turn.execution});
+    const waiting = await node();
+    assert.equal(waiting.kind,'waiting');
+    assert.equal(waiting.waiting_meta.resume_mode,'retry_current_node');
+    assert(Math.abs(+waiting.wait_until-Date.now()-3600000)<10000);
+    const meta = turn.message.metadata;
+    const reminder = meta.leadAssistantTurn.reminder;
+    await turn.message.update({metadata:{...meta,leadAssistantTurn:{...meta.leadAssistantTurn,
+      reminder:{...reminder,dueAt:new Date(Date.now()-1000).toISOString()}}}});
+    return {node,turn};
+  }
+  const idle = await newReminder('812','once');
+  const beforeReminder = posts.length;
+  const sentReminder = await idle.node();
+  assert.equal(sentReminder.kind,'success');
+  assert.equal(sentReminder.output.outcome,'sent');
+  assert.match(posts.at(-1).text,/mire horarios.*valoración/);
+  await idle.node();
+  assert.equal(posts.length,beforeReminder+1);
+  const noSecond = await answerAd(dm('instagram','501','after-nudge','¿Cuánto cuesta C02-03?','812'));
+  assert.equal(noSecond.result.remindAt,undefined);
+  const superseded = await newReminder('813','interrupted');
+  await answerAd(dm('instagram','501','new-question','Tengo otra pregunta','813'));
+  const atNew = posts.length;
+  assert.equal((await superseded.node()).kind,'success');
+  assert.equal(posts.length,atNew);
+  const human = await newReminder('814','takeover');
+  await db.LeadAssistantSession.update({state:'operator'},{where:{conversation_id:human.turn.message.conversation_id}});
+  const atHuman = posts.length;
+  await human.node();
+  assert.equal(posts.length,atHuman);
+  const shut = await newReminder('815','closed');
+  await db.Conversation.update({last_inbound_at:new Date(Date.now()-25*3600000)},{where:{id:shut.turn.message.conversation_id}});
+  const atClosed = posts.length;
+  assert.equal((await shut.node()).output.reason,'dm_window_closed');
+  assert.equal(posts.length,atClosed);
   const earlierLead = await db.LeadIntake.create({clinica_id:41,source:'web',status_lead:'nuevo'});
   const returningThread = await db.Conversation.create({clinic_id:41,channel:'instagram',social_account_id:'501',contact_id:'780',lead_id:earlierLead.id});
   const fromKnown = await answerAd(adComment('9951','980','88101','C02-03'));

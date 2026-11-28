@@ -2,6 +2,8 @@
 
 const { randomUUID } = require('node:crypto');
 const { commercialOffer, exchangeContext, postReference, respondToLead } = require('./leadAssistantConversation.service');
+const idleReminder = require('./leadAssistantIdleReminder.service');
+const {eligibleReminder} = require('./leadAssistantBookingInvitation.service');
 const { handoff, refreshAfterCommit } = require('./leadAssistantHandoff.service');
 
 async function attend({
@@ -134,7 +136,7 @@ async function attend({
     });
     const timezone = require('../lib/availability-calendar').resolveClinicTimezone(clinic);
     const priorTurn = previous?.metadata?.leadAssistantTurn;
-    const previousReply = priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
+    const previousReply = priorTurn?.reminder?.state === 'sent' ? priorTurn.reminder.text : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
     const { offer, changed, post } = exchangeContext(publication.fields, entry, {
       promotionKey:priorTurn?.promotionKey,
       postReference:priorTurn?.postReference || postReference(previous?.metadata?.social),
@@ -156,7 +158,7 @@ async function attend({
       await message.update({ metadata: { ...message.metadata, leadAssistantTurn: turn } }, { transaction });
     }
     if (turn.executionId !== execution.id || turn.promotionKey !== (offer?.key || null)) return null;
-    return { turn, offer, previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
+    return { turn, offer, sessionStartId:session.origin_message_id, previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
   if (lockTurn.receipt) return deliverReceipt(lockTurn.receipt);
@@ -202,6 +204,9 @@ async function attend({
     });
     return active ? null : 'assistant_turn_unavailable';
   }
+  const reminderScope = {...scope,executionId:execution.id,originMessageId:lockTurn.sessionStartId};
+  if (turn.reminder) return idleReminder.resume({db,thread,scope:reminderScope,marker:turn.reminder,
+    actorId:execution.created_by,social,blockReason:stillOwnsTurn});
   const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
@@ -281,17 +286,23 @@ async function attend({
         id: image.id,
       }
     : null;
+  async function followUp(result) {
+    if (result.outcome !== 'sent') return result;
+    const invitation = eligibleReminder({entry,plan,offer});
+    if (!invitation) return result;
+    return {...result,...await idleReminder.plan(db,thread,reminderScope,invitation)};
+  }
   if (selection && entry.channel === 'whatsapp') {
     const delivered = await social.replyWithPromotionImage(
       thread,
       { actorId: execution.created_by, attemptId: turn.imageAttemptId, text, selection },
       { executionId: execution.id, blockReason: stillOwnsTurn }
     );
-    return {
+    return followUp({
       outcome: delivered.outcome,
       reason: delivered.reason || 'assistant_promotion_image',
       attention: delivered.outcome !== 'sent',
-    };
+    });
   }
   const result = await social.reply(
     thread,
@@ -299,22 +310,22 @@ async function attend({
     { executionId: execution.id, blockReason: stillOwnsTurn }
   );
   if (result.outcome !== 'sent' || !image || entry.type !== 'dm')
-    return {
+    return followUp({
       outcome: result.outcome,
       reason: result.reason || plan.reason,
       attention: result.outcome !== 'sent',
-    };
+    });
   const attachment = await social.replyWithPromotionImage(
     thread,
     { actorId: execution.created_by, attemptId: turn.imageAttemptId, selection },
     { executionId: execution.id, blockReason: stillOwnsTurn }
   );
-  return {
+  return followUp({
     outcome: result.outcome,
     image: attachment.outcome || 'blocked',
     reason: attachment.reason || 'assistant_promotion_image',
     attention: attachment.outcome !== 'sent',
-  };
+  });
 }
 
 module.exports = { attend, commercialOffer };
