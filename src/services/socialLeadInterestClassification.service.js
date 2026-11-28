@@ -41,9 +41,11 @@ function scrub(value, preserveZones = false) {
     .replace(/\b(?:[\p{L}\d_-]+\.)+[\p{L}]{2,63}(?::\d+)?(?:[/?#]\S*)?/giu, ' ')
     .replace(/\b[a-f\d]{8}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{4}-[a-f\d]{12}\b|\b(?:\d{8}[A-Z]|[XYZ]\d{7}[A-Z])\b/gi, ' ')
     .replace(/\b(?:id|dni|nie|nif|historial|expediente|ref(?:erencia)?)\s*[:#-]?\s*[\w.-]+/gi, ' ')
-    .replace(/\+?\d(?:[\s().-]*\d){6,}/gu, ' ')
-    .replace(/\b([1-9])(?=\s+(?:(?:o|y)\s+[1-9]\s+)?zonas?\b)/giu, (n) => preserveZones ? ['','una','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'][Number(n)] : ' ')
-    .replace(/[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, ' ')
+    .replace(/\+?\d(?:[\s().-]*\d){6,}|[\p{L}\p{N}_-]*\p{N}[\p{L}\p{N}_-]*/gu, (token, offset, input) => {
+      if (!preserveZones || !/^[1-9]$/.test(token) ||
+          !/^\s+(?:(?:o|y)\s+[1-9]\s+)?zonas?\b/iu.test(input.slice(offset+token.length))) return ' ';
+      return ['','una','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'][Number(token)];
+    })
     .replace(/[\p{Cc}\p{Cf}]/gu, ' ').replace(/\s+/g, ' ').trim();
 }
 

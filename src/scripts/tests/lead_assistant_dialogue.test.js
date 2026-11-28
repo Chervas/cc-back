@@ -389,6 +389,7 @@ test('the same follow-up uses each clinic’s written tariffs and never extrapol
   const blank=await ask(one+'45 € para 1 zona. |','','¿Y el precio?',[]);
   assert.match(blank.reply,/qué tratamiento/i);
   assert.doesNotMatch(blank.reply,/luminosidad|45|€/);
+  assert.doesNotMatch(assistantCommercialText('Quiero 2 zonas. CODIGOPRIVADO1234567.'),/CODIGOPRIVADO|1234567/);
   assert.doesNotMatch(assistantCommercialText('Me interesa 1 zona. Mi móvil es 600 111 222.'),/\d/);
 });
 
