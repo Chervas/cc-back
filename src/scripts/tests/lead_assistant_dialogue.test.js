@@ -391,3 +391,17 @@ test('the same follow-up uses each clinic’s written tariffs and never extrapol
   assert.doesNotMatch(blank.reply,/luminosidad|45|€/);
   assert.doesNotMatch(assistantCommercialText('Me interesa 1 zona. Mi móvil es 600 111 222.'),/\d/);
 });
+
+test('unsupported refunds, sharing and partial purchases are not invented, and offer rules take precedence', async () => {
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const ask=(message, context='', terms=[])=>generateAnswer({fields:{tone:'Breve',context,booking:'',guardrails:'',promotions:''},
+    offer:{title:'Bono prueba',description:'Un bono para cuatro sesiones.',terms:['100 € por cuatro sesiones.',...terms]},
+    clinicName:'Prueba',userText:message,readHistory:async()=>[],analyze:()=>assert.fail('Unsupported contract terms cannot be inferred')});
+  assert.match((await ask('Si no noto nada ¿me devolvéis el dinero o me regaláis otra sesión?')).reply,/confirmarte.*devolución.*sesión adicional/);
+  assert.match((await ask('¿Puedo repartir las sesiones con mi pareja?')).reply,/confirmarte.*repartir/);
+  assert.equal((await ask('¿Puedo repartir las sesiones con mi pareja?','',['El bono es personal e intransferible.'])).reply,'El bono es personal e intransferible.');
+  assert.match((await ask('¿Puedo pagar solo la mitad por dos sesiones?')).reply,/sesiones sueltas/);
+  assert.match((await ask('Si llego tarde ¿pierdo ese precio?')).reply,/llegar tarde afecta al precio/);
+  assert.equal((await ask('Si llego tarde ¿pierdo el precio?','Retrasos: Llámanos antes de salir.',['Retrasos: Conservas el precio si cambias de hora.'])).reply,'Conservas el precio si cambias de hora.');
+  assert.equal((await ask('¿Hay reembolso?','Reembolsos: Consulta las condiciones del presupuesto firmado.')).reply,'Consulta las condiciones del presupuesto firmado.');
+});
