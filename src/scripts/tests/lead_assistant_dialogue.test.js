@@ -423,5 +423,6 @@ test('addresses the treatment being discussed, a repair, a question about the as
   assert.doesNotMatch(correctedText,/PRIVADO/i);
   assert.match(ask(correctedText,[{role:'user',text:'¿Tú para qué sirves?'}]),/hidratar la piel/i);
   assert.match(ask('¿Para qué sirve el tratamiento?',[],null),/Qué tratamiento/);
+  assert.match(ask('Hola ¿para qué sirves?',[],null),/Puedo explicarte/);
   assert.equal(ask('sí',[{role:'assistant',text:'¿Qué hora prefieres?'}]),null);
 });

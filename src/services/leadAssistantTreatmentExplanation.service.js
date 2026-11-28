@@ -4,8 +4,9 @@ const {normalize} = require('./leadAssistantCalendar.service');
 const {namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
 
 const purpose = /\b(?:para (?:que|q) (?:me )?(?:sir[vb]es?|sirven|sirbe|sirben|es (?:el|este|ese) tratamiento)|(?:esto|eso|ese tratamiento|el tratamiento) que hace|que (?:hace|beneficios tiene)(?: el| este| ese)? tratamiento|cual es (?:su|el) objetivo)\b/;
-const treatmentCorrection = /^(?:(?:perdon|perdona|no|yo no|tu no|eso no) )*(?:(?:me (?:refiero|referia)|pregunto|decia|digo)(?: (?:a|por))? )?(?:el|al|del) tratamiento(?: digo| decia| me refiero)?$/;
+const treatmentCorrection = /^(?:(?:perdon|perdona|no|yo no|tu no|eso no) )*(?:(?:me (?:refiero|referia)|pregunto|decia|digo)(?: (?:a|por))? )?(?:el|al|del) tratamiento(?: digo| decia| me refiero| no tu| no yo)?$/;
 const acceptance = /^(?:si|vale|ok|claro|cuentame|explicame)(?: (?:por favor|gracias|cuentame|explicame))?$/;
+const capabilities = 'Puedo explicarte los tratamientos y promociones de la clínica y consultar horas para una cita.';
 const roleQuestion = /\b(?:como (?:asistente|bot|ia)|tu (?:como (?:asistente|bot|ia) |para (?:que|q) sirves|que (?:haces|puedes hacer))|(?:que haces|para (?:que|q) sirves) tu)\b/;
 const benefitHeading = /^(?:en que lo puedes notar|objetivos?(?: del tratamiento)?|beneficios?|para que sirve)$/;
 const procedureHeading = /^(?:que se hace\b.*|en que consiste(?: el tratamiento)?|procedimiento)$/;
@@ -36,7 +37,7 @@ function explanation({fields,offer,userText,history,timezone}) {
     return 'La de «'+offer.title.split(' · ')[0]+'».'+(amount ? ' '+amount+'.' : '')+' ¿Qué te gustaría saber?';
   }
   if (roleQuestion.test(text) && !repair && !/\b(?:me refiero|me referia)\b/.test(text))
-    return 'Puedo explicarte los tratamientos y promociones de la clínica y consultar horas para una cita.';
+    return capabilities;
   if (!purpose.test(text) && !repair && !wantsSteps && !wantsInfo) return null;
   // More specific questions (e.g. suitability for a goal or a second question
   // about a price) need the full commercial reasoning and its own safeguards.
@@ -50,6 +51,7 @@ function explanation({fields,offer,userText,history,timezone}) {
   if (!subject) {
     const named=namedClinicTreatment(fields,userText) || namedClinicTreatment(fields,previousQuestion);
     if (named) return named.description;
+    if (!repair && /\bpara (?:que|q) sirves\b/.test(text)) return capabilities;
     return '¿Qué tratamiento te interesa? Con el nombre o la zona puedo explicarte para qué sirve.';
   }
   const benefits=guideSentences(subject,benefitHeading);
