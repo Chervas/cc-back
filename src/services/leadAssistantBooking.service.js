@@ -174,7 +174,7 @@ async function processTurn({
     !!pending &&
     ['service', 'offered', 'confirm'].includes(pending.stage) &&
     !!assistantCommercialText(raw) &&
-    (cal.bookingRequest(raw) || (lastBooking && /^(?:(?:y|si|pues|mejor|prefiero|puedo|solo puedo|me va bien|me viene bien|podria ser|podria ir|seria posible|que tal|hay algo|tienes algo|tienes algun hueco|puede ser) )*(?:el |por la |para el |para |los |la |a partir del )?(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|manana|tarde|hoy|\d{1,4})\b/.test(replyWords))) &&
+    (requestBooking || (lastBooking && !/\b(?:efectos?|resultados?|notar\w*|sirv\w*|cuesta|precio|dura|incluye|venc\w*|caduc\w*)\b/.test(replyWords))) &&
     /\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[ñn]ana|tarde|hoy|\d{1,4}[/-]\d{1,2})\b/i.test(
       raw
     );

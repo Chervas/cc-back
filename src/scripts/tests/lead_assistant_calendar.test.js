@@ -11,6 +11,7 @@ test('understands booking requests, a preferred local date and morning versus to
   for (const q of [
     '¿Me puedes dar una cita?',
     '¿Tenéis cita?',
+    '¿Tienes otra hora? Preferiría por la tarde',
     'Me gustaría una primera visita',
     'Quiero reservar',
     '¿Hay sitio?',
