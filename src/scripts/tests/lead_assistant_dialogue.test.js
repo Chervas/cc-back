@@ -406,3 +406,19 @@ test('unsupported refunds, sharing and partial purchases are not invented, and o
   assert.equal((await ask('Si llego tarde ¿pierdo el precio?','Retrasos: Llámanos antes de salir.',['Retrasos: Conservas el precio si cambias de hora.'])).reply,'Conservas el precio si cambias de hora.');
   assert.equal((await ask('¿Hay reembolso?','Reembolsos: Consulta las condiciones del presupuesto firmado.')).reply,'Consulta las condiciones del presupuesto firmado.');
 });
+
+test('addresses the treatment being discussed, a repair, a question about the assistant, and a scoped yes', async()=>{
+  const {explanation}=require('../../services/leadAssistantTreatmentExplanation.service');
+  const fields={context:'',promotions:''};
+  const offer={title:'Cuidado de ejemplo',terms:['Beneficios: Hidratar la piel.','Qué se hace: Se limpia la zona. Después se aplica el producto.']};
+  const ask=(userText,history=[],scope=offer)=>explanation({fields,offer:scope,userText,history});
+  const benefit=ask('y para que´sirves?');
+  assert.match(benefit,/hidratar la piel/i);
+  const corrected=ask('no, yo no, el tratamiento',[{role:'user',text:'y para que´sirves?'},{role:'assistant',text:benefit}]);
+  assert.match(corrected,/Cuidado de ejemplo/);
+  assert.match(ask('si',[{role:'assistant',text:corrected}]),/aplica el producto/);
+  assert.match(ask('Y tú, ¿para qué sirves?'),/Puedo explicarte/);
+  assert.match(ask('Perdona, me refería al tratamiento',[{role:'user',text:'¿Tú para qué sirves?'}]),/hidratar la piel/i);
+  assert.match(ask('¿Para qué sirve el tratamiento?',[],null),/Qué tratamiento/);
+  assert.equal(ask('sí',[{role:'assistant',text:'¿Qué hora prefieres?'}]),null);
+});

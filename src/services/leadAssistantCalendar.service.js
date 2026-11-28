@@ -52,7 +52,7 @@ function asksSessionAppointment(text) {
 
 function selection(text, slots, selected) {
   // An explicit correction selects an offered slot. It never confirms the booking.
-  const value = normalize(text).replace(/^(?:(?:no )?espera |no )?(?:mejor|cambio a) (la (?:primera|segunda|tercera))$/, '$1');
+  const value = normalize(text).replace(/^(?:(?:volviendo|volvamos) a la cita|(?:para|sobre) la cita|de (?:las horas|los horarios|los huecos)(?: que me (?:diste|ofreciste))?) /,'').replace(/^(?:(?:no )?espera |no )?(?:mejor|cambio a) (la (?:primera|segunda|tercera))$/, '$1');
   if (
     !value ||
     /\b(?:no|ni|quizas|tal vez|espera|luego|otro|otra|mejor|cancelar|cambiar|pero|aunque|si hay|si fuera)\b/.test(
@@ -66,14 +66,14 @@ function selection(text, slots, selected) {
   const ending = '(?: por favor| gracias)?';
   const accepted = value.match(
     new RegExp(
-      '^(?:si |vale )?(?:te )?(?:confirmo|reserva(?:me)?|agendame|me quedo con) ' + ord + ending + '$'
+      '^(?:si |vale )?(?:te )?(?:confirmo|reserva(?:me)?|agendame) ' + ord + ending + '$'
     )
   );
   const choice =
     accepted ||
     value.match(
       new RegExp(
-        '^(?:si |vale )?(?:me (?:va|viene) bien |prefiero |quiero |elijo )?' +
+        '^(?:si |vale )?(?:me (?:va|viene) bien |me quedo con |prefiero |quiero |elijo )?' +
           ord +
           '(?: me (?:va|viene) bien)?' +
           ending +

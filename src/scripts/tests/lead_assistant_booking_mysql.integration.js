@@ -168,7 +168,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   async function previewBooking(text, messageId) {
     return require('../../services/leadAssistantBooking.service').processTurn({
       db,thread:{clinic_id:100,channel:'instagram'},scope:{originMessageId:1,messageId,version:3},entry:{type:'dm',text,messageId},
-      fields:previewFields,offer:null,execution:{created_by:1},preview:previewState,availability:async()=>true,
+      fields:previewFields,offer:null,previousAnswer:previewState.booking?.reply,execution:{created_by:1},preview:previewState,availability:async()=>true,
       mayBook:async()=>true,blockReason:async()=>null,capabilities:f.capabilities,now:new Date('2030-01-06T12:00:00Z'),
       book:()=>assert.fail('preview must not enter reservation'),
     });
@@ -450,7 +450,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   // Exercise the public simulation service and the actual QuickChat worker entry point.
   // They see the same configuration, appointment catalogue, free slots and contact facts.
   const fields = {...originalPub.fields, booking:'Servicio de agenda: VAL\nOfrece dos alternativas. Pide correo electrónico para el recordatorio.',
-    promotions:'C01-01 · Cuidado de rostro y cuello\nPrecio: 35 €.\nImagen: https://media.example.com/rostro.jpg'};
+    promotions:'C01-01 · Cuidado de rostro y cuello\nPrecio: 35 €.\nObjetivo del tratamiento: Cuidar el aspecto de la piel.\nQué se hace: Se limpia la zona.\nImagen: https://media.example.com/rostro.jpg'};
   await db.LeadAssistantPublication.create({clinic_id:100,version:7,approved_by:1,approved_at:new Date(),fields});
   await db.LeadAssistantDraft.create({clinic_id:100,version:7,updated_by:1,updated_at:new Date(),fields});
   const liveInputs = [], trialInputs = [];
@@ -472,7 +472,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(sample.approved,true);
   const promotion = sample.promotions[0].key;
   const steps = ['INFO','me va bien para reducir cuello?','no me estás contestando','ok','ok','La segunda','ok','ok','ok',
-    'Ana Prueba, +34600223996, ana@example.invalid','Confirmo'];
+    'Ana Prueba, +34600223996, ana@example.invalid','Antes de confirmar, ¿para qué sirve?','Sí','Confirmo la cita'];
   const inspect = () => Promise.all([db.CitaPaciente,db.Paciente,db.LeadIntake,db.Conversation,db.Message,
     db.JobRequest,db.LeadAssistantSession].map(m=>m.count()));
   const beforeTrial = await inspect();
@@ -481,6 +481,9 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     id:randomUUID(),channel:'instagram',calendar:'clinic',message,promotion,
   }));
   assert.equal(trial.at(-1).event,'booked');
+  assert.match(trial.at(-3).reply,/aspecto de la piel/);
+  assert.match(trial.at(-2).reply,/limpia la zona/);
+  assert.equal(trial.at(-2).event,'reply');
   assert.equal(trial[0].trace.source,'model');
   assert.equal(trial[0].trace.calls[0].prompt,trialInputs[0].prompt);
   assert.equal(trial[3].trace.source,'calendar');
@@ -495,6 +498,10 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   for (const [index, message] of steps.entries()) {
     const delivered = await enter(liveThread,message,{version:7,analyze:parityModel,ad:index === 0 ? {title:promotion} : null,
       imageDelivery:async (_,command) => {photos.push(command.selection);return {outcome:'sent'};}});
+    if (index === steps.length-2) {
+      assert.equal(await db.CitaPaciente.count(),beforeTrial[0],'a yes about the treatment must not book the selected slot');
+      assert.equal(await delivered.booking(),undefined);
+    }
     if (index === 8) {
       assert.notEqual(delivered.result.outcome,'sent');
       assert.equal(trial[index].reply,'');

@@ -134,10 +134,11 @@ async function attend({
     });
     const timezone = require('../lib/availability-calendar').resolveClinicTimezone(clinic);
     const priorTurn = previous?.metadata?.leadAssistantTurn;
+    const previousReply = priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
     const { offer, changed, post } = exchangeContext(publication.fields, entry, {
       promotionKey:priorTurn?.promotionKey,
       postReference:priorTurn?.postReference || postReference(previous?.metadata?.social),
-    }, timezone);
+    }, timezone, previousReply);
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
     let turn = message.metadata.leadAssistantTurn;
     if (!turn) {
@@ -155,7 +156,7 @@ async function attend({
       await message.update({ metadata: { ...message.metadata, leadAssistantTurn: turn } }, { transaction });
     }
     if (turn.executionId !== execution.id || turn.promotionKey !== (offer?.key || null)) return null;
-    return { turn, offer, previousAnswer: changed ? null : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply, originMessageId: turn.contextStartId || contextStartId };
+    return { turn, offer, previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
   if (lockTurn.receipt) return deliverReceipt(lockTurn.receipt);
@@ -218,6 +219,7 @@ async function attend({
       if (previous?.executionId === execution.id) return {reply:previous.reply};
       return require('./leadAssistantBooking.service').processTurn({
         db, thread, entry:bookingEntry, readHistory, execution, fields:publication.fields, offer,
+        previousAnswer:lockTurn.previousAnswer,
         scope:{ ...scope, audience:rule.audience, originMessageId:lockTurn.originMessageId, promotionKey:offer?.key },
         blockReason:stillOwnsTurn, availability:async () => !!(await social.availability(thread, [])).dm?.available,
         ...bookingOptions,

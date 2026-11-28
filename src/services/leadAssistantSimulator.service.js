@@ -49,7 +49,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
-    const { offer, changed, post } = exchangeContext(fields, entry, s.context, s.timezone);
+    const { offer, changed, post } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
     if (changed) {
       s.history = [];
       s.booking = null;
@@ -78,7 +78,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
         db, thread:{clinic_id:s.clinicId,channel:s.channel,patient_id:null,
           contact_id:s.channel === 'whatsapp' ? '+447700900123' : null}, entry:bookingEntry, readHistory,
         scope:{originMessageId:s.contextStartId,messageId:index,version:s.version,promotionKey:offer?.key},
-        execution:{created_by:s.actorId}, fields, offer, preview:s,
+        execution:{created_by:s.actorId}, fields, offer, preview:s, previousAnswer:changed ? null : s.lastReply,
         blockReason:async () => null, availability:async () => true,
       }),
     });

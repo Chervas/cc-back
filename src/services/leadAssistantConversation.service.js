@@ -144,10 +144,12 @@ function commercialOffer(fields, entry, priorKey, options) {
   };
 }
 
-function exchangeContext(fields, entry, previous, timezone) {
+function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const currentPost = postReference(entry);
   const samePublication = !!currentPost && currentPost === previous?.postReference;
-  const offer = commercialOffer(fields, entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
+  const chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
+  const offer = commercialOffer(fields, chosen ? {...entry,text:chosen} : entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
+  if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const changed = !!((currentPost && !samePublication) ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey));
   return { offer, changed, post:currentPost || previous?.postReference };
@@ -206,7 +208,7 @@ async function respondToLead({
   if (!human && /\b(?:nombre|telefono|datos|iniciales|quien)\b/.test(question) &&
       /\b(?:quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
     return {kind:'reply',text:format('Los datos de otras personas son privados. Puedo consultar las horas disponibles para tu propia cita.'),source:'rules',reason:'assistant_reply'};
-  if (entry.type === 'dm' && !human && !offer?.restriction &&
+  if (entry.type === 'dm' && !human && !offer?.restriction && !offer?.selectedFromList &&
       (require('./leadAssistantCalendar.service').asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {

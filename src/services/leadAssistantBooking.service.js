@@ -125,6 +125,7 @@ async function processTurn({
   book = reserve,
   now = new Date(),
   capabilities,
+  previousAnswer,
   readHistory = async () => [],
   preview,
 }) {
@@ -147,38 +148,45 @@ async function processTurn({
 
   const postponed = pending && !['booked','deferred'].includes(pending.stage) &&
     (cal.defersBooking(raw) || /^(?:(?:p+f+|bueno|gracias) )?(?:mejor (?:para )?otro dia|lo dejamos para otro dia|ahora no|lo pensare|me lo (?:pienso|pensare)|prefiero pensarlo)(?: gracias)?$/.test(replyWords));
+  // A pending slot can survive a side question. Only a reply to the actual
+  // booking prompt can select or confirm it implicitly.
+  const lastBooking = !!pending?.reply && !!previousAnswer?.endsWith(pending.reply);
+  const awaitingAnswer = lastBooking && /[?¿]/u.test(pending.reply);
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const unclear = affirmative || /^(?:so|la que hemos dicho)$/.test(replyWords) ||
     (replyWords.split(' ').length === 1 && offer && require('./leadAssistantConversationPolicy.service').areaIn(raw)?.words.test(cal.normalize(offer.title)));
-  if (pending?.stage === 'contact' && pending.waitingForDetails && unclear) {
+  if (pending?.stage === 'contact' && pending.waitingForDetails && unclear && (!previousAnswer || lastBooking)) {
     return { stop:'assistant_waiting_for_contact' };
   }
+  const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
   const contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
-    (unclear || readContact(raw));
+    ((awaitingAnswer && unclear) || (details && (lastBooking || details.phone || details.email)));
+  const explicitlyConfirms = /^(?:si )?confirmo (?:la |mi )?cita$/.test(replyWords) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const choice =
     pending?.slots?.length &&
-    (cal.selection(raw, pending.slots, pending.stage === 'confirm' ? pending.selected : null) ||
-      (pending.stage === 'offered' && (pending.slots.length === 1 || pending.askedAboutFirst) && affirmative
+    (cal.selection(explicitlyConfirms ? 'confirmo' : raw, pending.slots, pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null) ||
+      (pending.stage === 'offered' && (pending.slots.length === 1 || pending.askedAboutFirst) && awaitingAnswer && affirmative
         ? { index: 0, confirmed: false } : null));
-  const again = pending?.slots?.length && /^(?:(?:si|vale) )?(?:y las opciones|las opciones|las de cita|las horas|dimel[oa]s|dime las horas)$/.test(cal.normalize(raw));
+  const again = pending?.slots?.length && /^(?:(?:si|vale) )?(?:y las opciones|las opciones|las de cita|las horas|dimel[oa]s|dime las horas|(?:me )?(?:recuerdas|repites) (?:las horas|los huecos|los horarios)(?: que me (?:diste|ofreciste))?)$/.test(cal.normalize(raw));
   const requestBooking = !!assistantCommercialText(raw) && (cal.bookingRequest(raw) || again);
   if (wantsHumanInput(raw)) return null;
   const revisesDate =
     !!pending &&
     ['service', 'offered', 'confirm'].includes(pending.stage) &&
     !!assistantCommercialText(raw) &&
+    (cal.bookingRequest(raw) || (lastBooking && /^(?:(?:y|si|pues|mejor|prefiero|puedo|solo puedo|me va bien|me viene bien|podria ser|podria ir|seria posible|que tal|hay algo|tienes algo|tienes algun hueco|puede ser) )*(?:el |por la |para el |para |los |la |a partir del )?(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|manana|tarde|hoy|\d{1,4})\b/.test(replyWords))) &&
     /\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[ñn]ana|tarde|hoy|\d{1,4}[/-]\d{1,2})\b/i.test(
       raw
     );
   const unspecifiedYes =
-    pending?.stage === 'offered' && (unclear || replyWords === 'confirmo');
+    pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
     !postponed && !feeQuestion && !statusRequest && !requestBooking &&
     !choice &&
     !contactTurn &&
     !revisesDate &&
     !unspecifiedYes &&
-    !(pending?.stage === 'service' && assistantCommercialText(raw) && !/[?¿]/.test(raw) && !/\b(?:recomiend|prefiero esperar|mejor no|no lo se|no se)\w*/.test(cal.normalize(raw)))
+    !(pending?.stage === 'service' && lastBooking && assistantCommercialText(raw) && !/[?¿]/.test(raw) && !/\b(?:recomiend|prefiero esperar|mejor no|no lo se|no se)\w*/.test(cal.normalize(raw)))
   )
     return null;
   const blocked = await blockReason();
@@ -464,7 +472,7 @@ async function processTurn({
     selected: index,
   };
   const knownPhone = thread.channel === 'whatsapp' ? normalizePhoneE164(thread.contact_id) : null;
-  const entered = contactTurn && !unclear && !choice ? readContact(raw) : null;
+  const entered = contactTurn && !unclear && !choice ? details : null;
   const name =
     lead?.external_source === 'quickchat_social' && lead.nombre === thread.social_alias ? null : lead?.nombre;
   const contact = {
