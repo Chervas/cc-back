@@ -115,6 +115,14 @@ function commercialOffer(fields, entry, priorKey, options) {
     if (family.length === 1) matches = [family[0][0]];
     if (family.length > 1 && !family.some(([key]) => key === priorKey)) return null;
   }
+  const subject = discovery.definitionSubject(entry.text);
+  if (subject) {
+    const topics = discovery.definitionOffers(sections,subject,options);
+    if (topics.length) {
+      const scoped = topics.filter(([key]) => matches.includes(key) || key === priorKey);
+      matches = (scoped.length ? scoped : topics).map(([key]) => key);
+    }
+  }
   const carry = priorSection && (!area || discovery.matchesArea(priorSection,area)) &&
     !clinicFacts.switchesPricedService(entry.text,priorSection.title);
   if (!matches.length && (!postReference(entry) || options?.samePublication)) {

@@ -1,7 +1,8 @@
 'use strict';
 
 const {normalize} = require('./leadAssistantCalendar.service');
-const {namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
+const {offerSections} = require('./leadAssistantPromotionImages.service');
+const {namedDefinition,definitionSubject,definitionOffers,fillerComparison,namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
 
 const purpose = /\b(?:para (?:que|q) (?:me )?(?:sir[vb]es?|sirven|sirbe|sirben|es (?:el|este|ese) tratamiento)|(?:esto|eso|ese tratamiento|el tratamiento) que hace|que (?:hace|beneficios tiene)(?: el| este| ese)? tratamiento|cual es (?:su|el) objetivo)\b/;
 const treatmentCorrection = /^(?:(?:perdon|perdona|no|yo no|tu no|eso no) )*(?:(?:me (?:refiero|referia)|pregunto|decia|digo)(?: (?:a|por))? )?(?:el|al|del) tratamiento(?: digo| decia| me refiero| no tu| no yo)?$/;
@@ -23,6 +24,79 @@ function guideSentences(offer, heading) {
   return [];
 }
 
+// Resolve definitions against this clinic's own entries. A previous answer can
+// identify the topic, but it never supplies medical facts for the next answer.
+function explainNamedTreatment({fields,offer,userText,history,prior,timezone,continuing}) {
+  const text = normalize(userText);
+  const mechanism = /\b(?:como (?:funciona[n]?|actua[n]?)|(?:de que|con que) (?:esta[n]? hech[oa]s?|se compone[n]?)|(?:cual es|que tiene[n]?) (?:su |la )?composicion)\b/.test(text);
+  const comparison = /\b(?:rellenos?|volumen)\b/.test(normalize(userText)) &&
+    /\b(?:es|son|como|aportan?|dan?|rellena[n]?)\b/.test(normalize(userText));
+  const current = definitionSubject(userText);
+  if (!current && !continuing && !comparison && !mechanism) return null;
+  const previous = history.filter(m => m.role === 'user' && !acceptance.test(normalize(m.text))).at(-1);
+  const subject = current || definitionSubject(previous?.text);
+  if (!subject) return null;
+  const sections = offerSections(fields.promotions);
+  if (/\s[yo] (?:el|la|los|las) /.test(subject) && !subject.includes(' para ')) {
+    return '¿Cuál de los dos tratamientos quieres que te explique primero?';
+  }
+  let items = definitionOffers(sections,subject,{timezone}).map(([,s]) => s);
+  const selected = items.find(s => s.title === offer?.title);
+  if (selected) items = [selected];
+  if (!items.length) {
+    const named = namedDefinition(fields,subject);
+    if (named) return named.description;
+    return 'No identifico ese nombre en los tratamientos que me ha indicado la clínica. ¿Puedes decirme cómo aparece escrito o para qué zona preguntas?';
+  }
+  const titles = items.map(s => s.title.split(' · ')[0]);
+  const variants = titles.map(t => t.match(/^(.+?) para (.+)$/iu));
+  const family = items.length > 1 && variants.every(v => v && v[1] === variants[0][1]);
+  if (items.length > 1 && (!family || items.length > 3)) {
+    return '¿De cuál quieres saber más? '+new Intl.ListFormat('es',{type:'disjunction'}).format(titles.slice(0,4).map(t=>'«'+t+'»'))+'.';
+  }
+  const contrasts = items.map(fillerComparison).filter(Boolean);
+  const oldFillerClaim = continuing && /\b(?:son|es) (?:un tipo de |un |unos )?relleno/i.test(prior);
+  if (((comparison && !current) || oldFillerClaim) && contrasts.length) {
+    const correction = oldFillerClaim ? 'Corrijo lo que te dije sobre el relleno. ' : '';
+    return correction+contrasts[0];
+  }
+  if (mechanism && !current) {
+    const heading = /\b(?:hech[oa]s?|composicion|compone[n]?)\b/.test(text)
+      ? /^(?:composicion|ingredientes?|principios? activos?)$/ : /^(?:mecanismo de accion|como funciona[n]?|como actua[n]?)$/;
+    const answers = items.map(s => guideSentences(s,heading)[0]);
+    if (answers[0] && answers.every(a => a === answers[0])) return answers[0];
+    return 'Ese detalle no figura en la descripción del tratamiento. El personal sanitario te lo puede explicar mejor en la valoración.';
+  }
+  const details = items.map(section => {
+    const steps = guideSentences(section,procedureHeading);
+    const benefit = guideSentences(section,benefitHeading)[0];
+    const definition = guideSentences(section,/^(?:que es|que son|descripcion|definicion)(?: del tratamiento)?$/)[0];
+    const step = steps.find(sentence => /\b(?:sesión|sesiones)\b/iu.test(sentence)) || steps[0];
+    return {fact:continuing ? step : definition || benefit || step, step, benefit};
+  });
+  const lower = text => text.charAt(0).toLocaleLowerCase('es')+text.slice(1);
+  // A clinic may explicitly state the purpose in its procedure rather than
+  // provide a separate definition. Keep that statement scoped to its variant.
+  if (!continuing && family && items.length === 2) {
+    const [first,other] = variants;
+    const procedure = guideSentences(items[0],procedureHeading)[0];
+    const stated = procedure?.match(/\btratamiento m[eé]dico con ([\p{L} -]+?) para ([^.!?]+)[.!]?$/iu);
+    if (stated && normalize(stated[1]) === normalize(first[1])) {
+      return 'En la clínica usamos '+lower(first[1])+' como tratamiento médico para '+stated[2]+' en '+first[2]+'. También tenemos una opción para '+other[2]+'.'+
+        (details.every(d => d.step) ? ' ¿Quieres que te cuente cómo es la sesión en cada caso?' : '');
+    }
+  }
+  const statements = details.map(({fact},i) => {
+    if (!fact) return 'El personal sanitario puede explicarte «'+titles[i]+'» con más detalle en la valoración.';
+    const label = family ? 'Para '+variants[i][2] : 'En el tratamiento de '+titles[i];
+    const prose = fact.replace(/la ficha incluye/iu,'se incluye').replace(/^Valoración de /u,'Se hace una valoración de ');
+    return label+', '+(prose.startsWith('Si se indica el tratamiento, ') ? 'si el equipo lo indica, '+prose.slice('Si se indica el tratamiento, '.length) : lower(prose));
+  });
+  const intro = family && !continuing ? 'Ofrecemos '+lower(variants[0][1])+' en varias modalidades. ' : '';
+  const invite = !continuing && details.every(d => d.step && d.benefit && d.step !== d.benefit);
+  return intro+statements.join(' ')+(invite ? ' ¿Quieres que te cuente cómo es la sesión?' : '');
+}
+
 function explanation({fields,offer,userText,history,timezone}) {
   const text=normalize(userText);
   const prior = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
@@ -38,6 +112,8 @@ function explanation({fields,offer,userText,history,timezone}) {
   }
   if (roleQuestion.test(text) && !repair && !/\b(?:me refiero|me referia)\b/.test(text))
     return capabilities;
+  const defined = explainNamedTreatment({fields,offer,userText,history,prior,timezone,continuing:wantsSteps || wantsInfo});
+  if (defined) return defined;
   if (!purpose.test(text) && !repair && !wantsSteps && !wantsInfo) return null;
   // More specific questions (e.g. suitability for a goal or a second question
   // about a price) need the full commercial reasoning and its own safeguards.

@@ -37,28 +37,51 @@ function activeInArea(sections, area, options) {
 
 // Compare a short product enquiry with distinctive treatment names from this clinic.
 function sameCatalogueWord(typed, word) {
-  if (typed === word) return true;
-  if (Math.abs(typed.length - word.length) > 1 || typed.slice(0,3) !== word.slice(0,3)) return false;
-  let i = 0;
-  while (i < typed.length && typed[i] === word[i]) i++;
-  if (typed.length !== word.length) {
-    const [longer, shorter] = typed.length > word.length ? [typed,word] : [word,typed];
-    return longer.slice(i+1) === shorter.slice(i);
+  const allowance = word.length >= 11 && typed.slice(0,5) === word.slice(0,5) ? 2 : 1;
+  if (typed.slice(0,3) !== word.slice(0,3) || Math.abs(typed.length-word.length) > allowance) return false;
+  // A bounded spelling check, including adjacent transpositions. Only catalogue
+  // words are candidates; the longer names can tolerate two typing errors.
+  function matches(i,j,left) {
+    while (i < typed.length && j < word.length && typed[i] === word[j]) { i++; j++; }
+    if (i === typed.length || j === word.length) return typed.length-i + word.length-j <= left;
+    if (!left) return false;
+    return matches(i+1,j,left-1) || matches(i,j+1,left-1) || matches(i+1,j+1,left-1) ||
+      (typed[i] === word[j+1] && typed[i+1] === word[j] && matches(i+2,j+2,left-1));
   }
-  return typed.slice(i+1) === word.slice(i+1) ||
-    (typed[i] === word[i+1] && typed[i+1] === word[i] && typed.slice(i+2) === word.slice(i+2));
+  return matches(0,0,allowance);
 }
 
 function treatmentFamily(sections, message, options) {
   const tokens = words(message).split(' ');
   if (tokens.length > 9) return [];
   const area = areaIn(message);
-  return [...sections].filter(([,section]) => {
+  const candidates = [...sections].filter(([,section]) => {
     const first = words(section.title).split(' ')[0];
     if (first.length < 7 || /^(?:tratamiento|programa|promocion|valoracion|consulta|diagnostico|servicio|oferta)s?$/.test(first)) return false;
     return tokens.some(token => token.length >= 6 && sameCatalogueWord(token,first)) &&
       (!area || matchesArea(section,area)) && isOfferActive(section,options);
   });
+  const exact = candidates.filter(([,section]) => tokens.includes(words(section.title).split(' ')[0]));
+  return exact.length ? exact : candidates;
+}
+
+function definitionSubject(message) {
+  const text = words(message);
+  const enquiry = text.replace(/^(?:(?:hola|buenas|oye|y|entonces|una pregunta) )+/, '');
+  const match = enquiry.match(/^(?:(?:me puedes explicar|me podrias explicar|queria saber|me explicas) )?(?:(?:que|q) (?:es|son)|en que consisten?) (.+)$/) ||
+    enquiry.match(/^(.+?) (?:que|q) (?:es|son)(?: exactamente)?$/) ||
+    enquiry.match(/^(?:me (?:puedes |podrias )?explica[rs]|cuentame (?:un poco )?sobre) (.+)$/);
+  if (!match) return null;
+  const subject = match[1].replace(/^(?:exactamente |realmente )?(?:(?:el|la|los|las|un|una) )?(?:tratamiento (?:de|con) )?/, '');
+  if (subject.length > 100 || /\b(?:promo|promocion|oferta|programa|proceso|cita|valoracion|consulta|sesion|tratamiento|precio|eso|esto|lo que|mejor|diferencia|drenajes?)\b/.test(subject)) return null;
+  if (/\b(?:cuanto|cuesta|me sirve|para mi|quien|disponibilidad|que pasa)\b/.test(subject)) return null;
+  return subject;
+}
+
+function definitionOffers(sections,subject,options) {
+  const exact = [...sections].filter(([,section]) =>
+    words(section.title.split(' · ')[0]) === subject && isOfferActive(section,options));
+  return exact.length ? exact : treatmentFamily(sections,subject,options);
 }
 
 function listedOffers(fields, reply, options) {
@@ -149,6 +172,17 @@ function namedClinicTreatment(fields, message) {
     return text.includes(title) || tokens.filter(word => title.includes(' '+word+' ')).length >= 2;
   });
   return matching.length === 1 ? matching[0] : null;
+}
+
+function namedDefinition(fields,subject) {
+  const named = namedClinicTreatment(fields,subject);
+  if (named) return named;
+  const tokens = words(subject).split(' ');
+  const rows = configuredTreatments(fields).filter(row => {
+    const name = words(row.name);
+    return !name.includes(' ') && name.length >= 7 && tokens.some(t => sameCatalogueWord(t,name));
+  });
+  return rows.length === 1 ? rows[0] : null;
 }
 
 function fillerArea(message) {
@@ -452,4 +486,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };

@@ -469,3 +469,30 @@ test('device and ingredient follow-ups use affirmative evidence for this clinic,
   assert.match(unspecified.reply,/personal sanitario.*valoración/);
   assert.doesNotMatch(unspecified.reply,/horarios/);
 });
+
+test('a treatment definition and a brief yes stay grounded in the same clinic and the same subject', async () => {
+  const {generateAnswer} = require('../../services/leadAssistantDialogue.service');
+  const {exchangeContext} = require('../../services/leadAssistantConversation.service');
+  const fields = {context:'',promotions:[
+    '# Polinucleótidos para rostro', 'Beneficios. Se busca cuidar la textura.', 'Qué se hace. La sesión incluye 2 ml para rostro.',
+    '# Polinucleótidos para ojos', 'Beneficios. Se busca cuidar la piel fina.', 'Qué se hace. La sesión incluye 1 ml para ojos.',
+    '# Otro equipo', 'Beneficios. Se trabaja otra zona.',
+  ].join('\n'), booking:'',tone:'',guardrails:''};
+  const ask = async (message,history=[],scope=fields) => (await generateAnswer({fields:scope,userText:message,clinicName:'Ejemplo',
+    readHistory:async()=>history,analyze:()=>assert.fail('A definition should be sourced from this clinic') })).reply;
+  const message = 'hola! que son los polinucleoteidios';
+  const reply = await ask(message);
+  assert.match(reply,/polinucleótidos.*textura.*piel fina/i);
+  assert.doesNotMatch(reply,/relleno|volumen|€|cita/i);
+  const history = [{role:'user',text:message},{role:'assistant',text:reply}];
+  assert.match(await ask('sí',history),/rostro.*2 ml.*ojos.*1 ml/i);
+  assert.match(await ask('¿Cómo actúan?',history),/personal sanitario/);
+  assert.match(await ask('¿Qué son los pirulontidos?'),/cómo aparece escrito/);
+  assert.match(await ask('los polinucleoteidios qué son'),/textura.*piel fina/);
+  const ad = {type:'dm',text:message,ad:{title:'Otro equipo'}};
+  assert.equal(exchangeContext(fields,ad,null,'Europe/Madrid').offer,null);
+  const other = {...fields,promotions:'',context:'| Tratamiento | Descripción |\n| --- | --- |\n| Polinucleótidos | Descripción aprobada exclusivamente por la segunda clínica. |'};
+  assert.equal(await ask(message,[],other),'Descripción aprobada exclusivamente por la segunda clínica.');
+  const variants = fields.promotions.replace('Polinucleótidos para ojos','PolinucleótidosX para ojos');
+  assert.doesNotMatch(await ask('Qué son los polinucleótidos',[],{...fields,promotions:variants}),/piel fina/);
+});
