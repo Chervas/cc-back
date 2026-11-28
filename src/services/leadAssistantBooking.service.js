@@ -416,7 +416,7 @@ async function processTurn({
       capabilities,
     });
     let available = await search(range);
-    if (!available.length && (afterConflict || range.days === 1)) {
+    if (!available.length && (afterConflict || (range.days === 1 && !range.hourMinute))) {
       const next = { ...range, date: addDays(range.date, range.days), days: 7 };
       available = await search(next);
       if (available.length) {
