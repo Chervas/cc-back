@@ -125,7 +125,7 @@ function namedTreatmentRequest(fields, message) {
   return configuredTreatments(fields).find(({name}) => (' '+text+' ').includes(' '+words(name)+' '));
 }
 
-function namedBookingTreatment(fields, message) {
+function namedClinicTreatment(fields, message) {
   const text = ' '+words(message)+' ';
   const tokens = [...new Set(text.trim().split(' '))].filter(word => word.length >= 6 &&
     !/^(?:valoracion|evaluacion|tratamiento|consulta|quisiera|quiero|gustaria|primera|visita|reservar|agendar|horario|disponibl)\w*$/.test(word));
@@ -294,6 +294,11 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   }
   const asksOffer = promotion.test(text);
   const asksFiller = filler.test(text);
+  if (!offer && !asksOffer && !pricing && !/[¿?]/.test(userText) &&
+      /^(?:(?:hola|buenas) )?(?:estoy mirando|me interesa|queria informacion sobre)\b/.test(text)) {
+    const treatment = namedClinicTreatment(fields,userText);
+    if (treatment) return treatment.description.replace(/^Consulta para /u,'En la consulta se puede ')+' ¿Qué te gustaría saber?';
+  }
   if (!offer) {
     const family = treatmentFamily(offerSections(fields.promotions), userText, {timezone});
     if (family.length > 1)
@@ -356,4 +361,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { namedBookingTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };

@@ -307,7 +307,7 @@ async function processTurn({
     if (options.length > 1) return materialize(async () => ({stage:'service',
       reply:'¿Quieres la valoración para '+discovery.treatmentAlternatives(options.map(([,section])=>section),false)+'?'}));
   }
-  const lastRequest = !offer && ((!subject.area && requestBooking && discovery.namedBookingTreatment(fields,raw)) ||
+  const lastRequest = !offer && ((!subject.area && requestBooking && discovery.namedClinicTreatment(fields,raw)) ||
     [...historical].reverse().filter(m=>m.role === 'user').map(m=>discovery.namedTreatmentRequest(fields,m.text)).find(Boolean));
   if (!mapping && lastRequest) {
     const matches = mappings.filter(([title])=>cal.normalize(title) === cal.normalize(lastRequest.name));

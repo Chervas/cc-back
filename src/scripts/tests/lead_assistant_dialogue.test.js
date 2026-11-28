@@ -357,8 +357,10 @@ test('skin, misspelled product families and consultation prices stay grounded in
   assert.equal(discover.consultationFee(fields,'tiene precio?',[],false),null);
   assert.equal(discover.consultationFee(fields,'¿Cuánto vale y cuánto dura la cita?'),null);
   const clinic = {context:'| Tratamiento | Descripción |\n| --- | --- |\n| Valoración de arrugas con neuromoduladores | Consulta inicial. |'};
-  assert.match(discover.namedBookingTreatment(clinic,'Quería una valoración para arrugas con neuromoduladores').name,/neuromoduladores/);
-  assert.equal(discover.namedBookingTreatment(clinic,'Quería una primera valoración'),null);
+  assert.match(discover.namedClinicTreatment(clinic,'Quería una valoración para arrugas con neuromoduladores').name,/neuromoduladores/);
+  assert.equal(discover.namedClinicTreatment(clinic,'Quería una primera valoración'),null);
+  assert.match(discover.catalogueReply({fields:clinic,offer:null,history:[],
+    userText:'Estoy mirando las arrugas con neuromoduladores'}),/Consulta inicial/);
   assert.match(discover.consultationFee(fields,'tiene precio?',[],true),/gratuita/);
   assert.equal(discover.consultationFee(fields,'¿Cuánto cuesta el tratamiento?',[],true),null);
   assert.match(discover.consultationFee(fields,'no, la cita digo',[{role:'assistant',text:'Son 170 €.'}]),/gratuita/);
