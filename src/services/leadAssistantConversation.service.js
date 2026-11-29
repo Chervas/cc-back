@@ -270,7 +270,7 @@ async function respondToLead({
           (previousAnswer.includes('La clínica ofrece '+row.name+' para ') || previousAnswer.includes(row.name+' es la opción que figura en la ficha')));
         const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
-        bookingEntry = {...entry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', suggestedRoute, offeredTreatment:offeredTreatment?.name,
+        bookingEntry = {...entry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       }

@@ -433,7 +433,7 @@ async function processTurn({
         prefix += afterConflict ? 'Si te encaja otro día, tengo estas alternativas. ' : 'Ese día no quedan huecos. ';
       }
     }
-    if (!available.length && range.hourMinute?.kind === 'at') {
+    if (!available.length && (statedTime || entry.answersScheduleInvitation) && range.hourMinute?.kind === 'at') {
       const nearby = {...range, hourMinute:null};
       available = await search(nearby);
       if (available.length) {
