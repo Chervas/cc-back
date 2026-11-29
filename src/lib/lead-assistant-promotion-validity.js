@@ -61,11 +61,22 @@ function saleTerms(preamble, group, title, description) {
     if (!/\b(?:sin coste|gratuidad|gratuit[ao])\b/.test(body)) continue;
     const inclusive = body.match(/\b(?:solicitudes|reservas|citas)(?: confirmadas)? hasta (?:el )?(.+?)(?:[.!?]|$)/);
     const exclusive = body.match(/\b(?:solicitudes|reservas|citas) anteriores? (?:al|a) (.+?)(?:[.!?]|$)/);
-    if (inclusive) terms.valuationEnd = dateIn(inclusive[1],reference);
-    else if (exclusive) {
-      const firstUnconfirmed = dateIn(exclusive[1],reference);
-      if (firstUnconfirmed) terms.valuationEnd = addDays(firstUnconfirmed,-1);
-    }
+    const deadline = (inclusive || exclusive) && dateIn((inclusive || exclusive)[1],reference);
+    if (!deadline) continue;
+    terms.valuationEnd = inclusive ? deadline : addDays(deadline,-1);
+    // Quote the clinic's own affirmative statement with its eligibility conditions.
+    // An instruction to verify a fee or a discount for another service is not an offer.
+    delete terms.valuationText;
+    const sentences = scoped[2].replace(/\*\*|__|`/g,'').trim().split(/(?<=[.!?])\s+/u);
+    const assessment = sentences.find(sentence => {
+      const words = normalize(sentence);
+      return /^(?:(?:la|nuestra) )?(?:primera )?(?:valoracion|consulta|visita)(?: inicial| de [a-z -]{1,45}?)? (?:es (?:sin coste|gratuita)|no tiene coste)\b/.test(words) &&
+        !/\b(?:no|nunca|tampoco) es (?:sin coste|gratuita)\b/.test(words) &&
+        words.includes((inclusive || exclusive)[0].trim()) && sentence.length <= 320 &&
+        !/https?:|[{}<>¿?]/u.test(sentence);
+    });
+    if (assessment && !sentences.some(s=>/^(?:solo|solamente|excepto|salvo|siempre que|condicionad[ao])\b/.test(normalize(s))))
+      terms.valuationText = assessment.replace(/[.\s]+$/u,'') + '.';
   }
   return terms;
 }

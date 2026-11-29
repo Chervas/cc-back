@@ -367,7 +367,9 @@ function introduceOffer(fields, offer, previous = '', fromAd = false) {
     /\bpresupuesto (?:tras|despu[eé]s de|seg[uú]n) (?:la |una )?valoraci[oó]n\b/iu.test(line));
   if (detail && price && previous?.includes(title) && previous.includes(price))
     return detail.replace(/[.\s]+$/u,'') + '.' + appointmentInvitation;
+  const assessment = offer.saleTerms?.valuationText;
   return [price ? headline + '.' : (fromAd ? 'Nos escribiste por el anuncio de «' : 'Te cuento sobre «') + title + '».',
+    assessment && !previous?.includes(assessment) && assessment,
     detail && detail.replace(/[.\s]+$/u,'')+'.',quotedAfterAssessment && 'El presupuesto se prepara después de la valoración.']
     .filter(Boolean).join(' ') + appointmentInvitation;
 }

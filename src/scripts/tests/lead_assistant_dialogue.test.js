@@ -24,6 +24,26 @@ test('difficulty describing a goal does not imply a question about price', () =>
   assert.equal(willWriteLater('Os escribiré cuando pueda'),true);
   assert.equal(willWriteLater('Os escribiré mañana, pero ¿qué incluye la promoción?'),false);
 });
+
+test('an ad form uses the active promotion before the ordinary tariff for the same treatment', async () => {
+  const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
+  const fields = {
+    context: '| Tratamiento | Descripción | Precio |\n|---|---|---|\n| Luz facial | Una sesión de luz. | 110 € por sesión. |',
+    promotions: '# Luz facial\nPrecio: 65 € por sesión.',
+  };
+  const entry = {type:'dm', channel:'whatsapp', text:'Sí, por aquí', formAccepted:true,
+    ad:{id:'1234567',title:'A08-17 | Base · Feed',groupTitle:'Centro | Luz facial | Ciudad'}};
+  async function firstReply(clinicFields) {
+    const match = exchangeContext(clinicFields,entry,null,'Europe/Madrid');
+    return (await respondToLead({entry, fields:clinicFields, ...match, clinicName:'Centro',
+      firstTurn:true, checkWindow:async()=>null, saveAnswer:async a=>a,
+      analyze:()=>assert.fail('The initial reply uses only the approved sources')})).text;
+  }
+  const promotional = await firstReply(fields);
+  assert.match(promotional,/65 €/); assert.doesNotMatch(promotional,/110 €/);
+  const ordinary = await firstReply({...fields,promotions:''});
+  assert.match(ordinary,/110 €/); assert.doesNotMatch(ordinary,/promoción/iu);
+});
 const { acceptsOfferedTimes, buildDraftRequest, formatCommercialReply, requestedHumanHandoff, formatHandoffReceipt } = require('../../services/leadAssistantDialogue.service');
 
 const fixture = () => ({
@@ -773,8 +793,29 @@ test('the promotion reservation deadline is answered before the agenda and inclu
   const firstVisit = saleTerms('- **Cirugía plástica.** La valoración es sin coste para las citas confirmadas hasta el 30 de noviembre de 2026 inclusive.',
     'Cirugía plástica','Aumento de pecho','Valoración según vigencia');
   assert.equal(firstVisit.valuationEnd,'2026-11-30');
+  assert.match(firstVisit.valuationText,/sin coste para las citas confirmadas hasta el 30/);
   assert.equal(salesRestriction(firstVisit,'2026-11-30'),null);
   assert.equal(salesRestriction(firstVisit,'2026-12-01').reason,'verify_valuation');
+});
+
+test('the introduction includes the published benefit and its booking deadline without extending it to the procedure', () => {
+  const {saleTerms, salesRestriction, restrictionReply} = require('../../lib/lead-assistant-promotion-validity');
+  const {introduceOffer} = require('../../services/leadAssistantOfferDiscovery.service');
+  const condition = 'La valoración de primavera es sin coste para las citas confirmadas hasta el 6 de mayo de 2028, aunque la visita sea más adelante.';
+  const termsFor = (text, group = 'Consultas') => saleTerms('- **Consultas.** '+text,group,'Valoración inicial','Presupuesto tras valoración.');
+  const terms = termsFor(condition+' El presupuesto se concreta tras la valoración.');
+  const offer = {title:'Orientación',terms:['Presupuesto tras valoración.'],saleTerms:terms};
+  const reply = introduceOffer({context:''},offer,'',true);
+  assert.ok(reply.includes(condition));
+  assert.match(reply,/presupuesto se prepara después/iu);
+  assert.match(reply,/horarios/);
+  assert.equal(termsFor(condition,'Otra categoría').valuationText,undefined);
+  assert.equal(termsFor(condition.replace('es sin coste','no es gratuita')).valuationText,undefined);
+  assert.equal(termsFor(condition+' Solo para nuevas altas.').valuationText,undefined);
+  assert.equal(salesRestriction(terms,'2028-05-06'),null);
+  const expired = salesRestriction(terms,'2028-05-07');
+  assert.equal(expired.reason,'verify_valuation');
+  assert.doesNotMatch(restrictionReply(expired,'INFO').text,/es sin coste/);
 });
 
 test('a commercial reference per zone stays distinct from a price per vial and a visit fee', async () => {
