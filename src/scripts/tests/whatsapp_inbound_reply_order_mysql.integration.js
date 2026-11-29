@@ -98,7 +98,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     entry_node_id:'N1',nodes:plan.withAfterHoursReply(baseNodes,'N1',mode),published_at:new Date(Date.now()-3600000),created_by:1,
   });
   let sequence = 0;
-  async function incoming({text='Quiero información',age=0,formChoice=null} = {}) {
+  async function incoming({text='Quiero información',age=0,formChoice=null,brokerReceipt=false} = {}) {
     const n=++sequence;
     const c=await db.Conversation.create({clinic_id:41,channel:'whatsapp',contact_id:'+34600000'+String(n).padStart(3,'0')});
     let quoted;
@@ -125,6 +125,9 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     const m=await db.Message.create({conversation_id:c.id,direction:'inbound',content:text,message_type:'text',status:'sent',sent_at:time,
       metadata:{wamid:'wamid.SYNTHETIC'+n,provider_sent_at:time.toISOString(),phoneId:binding.phoneId,waba_id:'20041',
         provider_type:formChoice ? 'button' : 'text',
+        ...(brokerReceipt ? {passive_recovery:true,historical:false,recovery_without_automation:false,
+          automatic_actions_allowed:true,inbox_receipt:'fixture-receipt',fresh_inbound_authorization_id:'fixture-authorization',
+          fresh_inbound_dispatched_at:time.toISOString()} : {}),
         ...(formChoice ? {button:{payload:'lead_form:'+formChoice,text}} : {}),
         ...(quoted?{context:{id:quoted}}:{})}});
     const claim=await db.AutomationInboundMessageClaim.create({clinic_id:41,conversation_id:c.id,message_id:m.id,channel:'whatsapp',claim_key:'wa:'+n,provider_message_id:m.metadata.wamid});
@@ -207,7 +210,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
 
   await template.update({is_active:true,trigger_config:{...template.trigger_config,response_scope:'commercial',respond_outside_hours:true,
     social_entries:{whatsapp_dm:{action:'message',text:body,audience:'all'}}}});
-  const returning=await incoming({text:'¿Cuánto cuesta la promoción?'});
+  const returning=await incoming({text:'¿Cuánto cuesta la promoción?',brokerReceipt:true});
   await returning.c.update({patient_id:101});
   await assertPrepared(returning);
   const existing=await incoming({text:'¿Me cambiáis la cita del jueves?'});
@@ -268,6 +271,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   assert.equal(sends,5,'the broker retry never creates a second outgoing message');
 
   report.checks.push('commercial mode for returning patients, after-hours priority and verified selected pending reply');
+  report.checks.push('an authenticated inbox receipt can get the configured immediate after-hours reply');
   report.checks.push('form callback notifies once, form decline closes only its lead and keeps WhatsApp preferences');
   report.checks.push('temporary WhatsApp capacity retains the queued reply and the original delivery intent');
   report.checks.push('direct and attributed WA fixed text, broker binding and payload proof, concurrent run and duplicate dispatch, opt-out before waiter, human takeover, delivery window, independent closed-hours Cleo, policy withdrawal, team and original buffered notice');

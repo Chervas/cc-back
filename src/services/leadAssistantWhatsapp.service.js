@@ -61,7 +61,6 @@ function inbound(claim, message, conversation, pending = false) {
     type: 'dm',
     channel: 'whatsapp',
     at,
-    recovered: meta.passive_recovery === true,
     expiresAt: new Date(at + DEFAULT_WINDOW_MS).toISOString(),
     text: message.content,
     buttonPayload: meta.provider_type === 'button' ? meta.button?.payload : null,
@@ -248,8 +247,10 @@ async function plan(db, thread, entry, transaction, selected, pending) {
 
 function replyHours(db, thread, entry, configured, pending, findOpening = false) {
   if (!configured.checkReplyHours) return { allowed: true };
+  // The inbox imports live messages before its verified dispatcher can claim them.
+  // inbound() already excludes historical imports and unsigned recovery messages.
   return answerHours.evaluate({db,clinicId:thread.clinic_id,receivedAt:entry.at,expiresAt:entry.expiresAt,findOpening,
-    allowFreshOutside:configured.allowFreshOutside && !pending && !entry.recovered});
+    allowFreshOutside:configured.allowFreshOutside && !pending});
 }
 
 async function readCampaignContext(db, thread, entry, initial, configured) {
