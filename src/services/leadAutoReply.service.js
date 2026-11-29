@@ -1165,6 +1165,11 @@ function unwrapBatchSummary(value) {
   return value && typeof value === 'object' ? value : {};
 }
 
+function pendingSendOutput(execution) {
+  const outputs = execution.context?.outputs;
+  return outputs?.N9 || outputs?.whatsapp_prepared || outputs?.social_assistant || outputs?.social_interest || {};
+}
+
 async function getPendingBatchProgress({ clinicId, jobId }) {
   const job = await db.JobRequest.findByPk(jobId, { raw: true });
   if (!job || cleanString(job.type) !== BACKFILL_JOB_TYPE || toIntOrNull(job.payload?.clinic_id) !== clinicId) {
@@ -1180,24 +1185,36 @@ async function getPendingBatchProgress({ clinicId, jobId }) {
   const executions = executionIds.length
     ? await db.FlowExecutionV2.findAll({
         where: { id: { [Op.in]: executionIds }, clinic_id: clinicId },
-        attributes: ['id', 'status', 'context', 'last_error'],
+        attributes: ['id', 'status', 'context'],
         raw: true,
       })
     : [];
+  const messageIds = [...new Set(executions.map(execution=>toIntOrNull(pendingSendOutput(execution).message_id)).filter(Boolean))];
+  // The node stores the result of the step. The message holds its transport status.
+  const messages = messageIds.length ? await db.Message.findAll({
+    where:{id:{[Op.in]:messageIds}, direction:'outbound'},
+    attributes:['id','status'],
+    include:[{model:db.Conversation,as:'conversation',attributes:[],where:{clinic_id:clinicId},required:true}],
+    raw:true,
+  }) : [];
+  const transport = new Map(messages.map(message=>[message.id,message.status]));
   let sent = 0;
   let failed = 0;
   let pending = 0;
+  let skipped = Number(summary.skipped || 0);
   for (const execution of executions) {
     const status = cleanString(execution.status).toLowerCase();
-    const outputs = execution.context?.outputs;
-    const sendOutput = outputs?.N9 || outputs?.whatsapp_prepared || outputs?.social_assistant || outputs?.social_interest || {};
-    if (sendOutput.outcome === 'sent' || sendOutput.message_id && ['sent', 'queued'].includes(cleanString(sendOutput.status).toLowerCase())) sent += 1;
-    else if (cleanString(sendOutput.status).toLowerCase() === 'error' || ['failed', 'dead_letter'].includes(status)) failed += 1;
-    else if (['completed', 'cancelled'].includes(status)) summary.skipped = Number(summary.skipped || 0) + 1;
+    const sendOutput = pendingSendOutput(execution);
+    const messageStatus = transport.get(toIntOrNull(sendOutput.message_id));
+    const nodeStatus = cleanString(sendOutput.status).toLowerCase();
+    if (['sent','delivered','read'].includes(messageStatus) ||
+        !messageStatus && (sendOutput.outcome === 'sent' || sendOutput.message_id && ['sent','queued'].includes(nodeStatus))) sent += 1;
+    else if (messageStatus === 'failed' || nodeStatus === 'error' || ['failed','dead_letter'].includes(status)) failed += 1;
+    else if (status !== 'cancelled' && ['pending','sending'].includes(messageStatus)) pending += 1;
+    else if (['completed','cancelled'].includes(status)) skipped += 1;
     else pending += 1;
   }
   const total = Number(summary.total || 0);
-  const skipped = Number(summary.skipped || 0);
   const jobTerminal = ['completed', 'failed', 'cancelled'].includes(cleanString(job.status).toLowerCase());
   const complete = jobTerminal && pending === 0 && sent + failed + skipped >= total;
   return {

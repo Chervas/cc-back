@@ -79,11 +79,12 @@ function salesRestriction(terms, today) {
 }
 
 const reservationTiming = /\b(?:plazo|fecha limite|ultimo dia|cuando caduca|hasta|antes|despues|inclu\w+|hoy|manana|lunes|martes|miercoles|jueves|viernes|\d{1,2} de [a-z]+)\b/;
+const hasReservationTiming = question => reservationTiming.test(question) || datePattern.test(question);
 
 function isReservationPromotionQuestion(text, linkedOffer = false) {
   const question = normalize(text || '');
   const asks = /[¿?]/.test(text) || /^(?:(?:y|pero|entonces) )?(?:si|hasta cuando|cuando|sigue|me respetan)\b/.test(question);
-  if (!asks || !reservationTiming.test(question) ||
+  if (!asks || !hasReservationTiming(question) ||
       /\b(?:cambi\w*|cancel\w*|anul\w*|reprogram\w*|reagend\w*|modific\w*|mover|pospon\w*)\b/.test(question)) return false;
 
   const promo = /\b(?:promo(?:cion(?:es)?)?|oferta|descuento|black friday)\b/.test(question);
@@ -95,7 +96,7 @@ function isReservationPromotionQuestion(text, linkedOffer = false) {
 
 function reservationPromotionReply(booking, { text, offer, previousAnswer = '' }) {
   const question = normalize(text);
-  if (!reservationTiming.test(question)) return null;
+  if (!hasReservationTiming(question)) return null;
   const policy = normalize(booking || '').split('\n').find(line => /\bblack friday\b/.test(line) &&
     /\b(?:citas|reservas)(?: que queden)? confirmadas hasta (?:el )?[^.]+? inclusive\b/.test(line));
   const cutoff = policy && dateIn(policy);

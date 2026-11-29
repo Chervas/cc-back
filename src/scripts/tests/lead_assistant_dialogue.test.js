@@ -622,6 +622,7 @@ test('the promotion reservation deadline is answered before the agenda and inclu
   const later = await route('Si confirmo la reserva por primera vez el 1 de diciembre de 2026, ¿puedo tener todavía el precio de Black Friday?');
   assert.match(later.text,/reservas nuevas desde el 1 de diciembre.*promociones vigentes/);
   assert.match((await route('¿Y si confirmo el martes?',included.text)).text,/30 de noviembre, incluido/);
+  assert.match((await route('¿Si confirmo la reserva el 30/11/2026 se mantiene la promoción?')).text,/30 de noviembre, incluido/);
   assert.equal(require('../../lib/inbound-commercial-language').appointmentIntent('¿Me cambiáis mi cita al martes y conserváis la promoción?'),
     'mixed_appointment_interest');
   const interest = await require('../../services/socialLeadInterestClassification.service').classifyInterest({

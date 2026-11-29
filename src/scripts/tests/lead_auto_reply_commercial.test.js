@@ -34,17 +34,58 @@ test('only the advertising identity verified for this clinic is shown in a form 
   assert.equal(await policy.adReference(db,lead),'Un anuncio acreditado');
 });
 
-test('commercial definitions are additive and leave legacy graphs readable',()=>{
+function loadService(models) {
   const file = require.resolve('../../services/leadAutoReply.service');
   const load = Module.createRequire(file);
   const subject = new Module(file);
   subject.filename = file;
-  subject.require = dependency => ['./jobRequests.service','./jobScheduler.service'].includes(dependency) ? {} : load(dependency);
+  subject.require = dependency => {
+    if (models && dependency === '../../models') return models;
+    return ['./jobRequests.service','./jobScheduler.service'].includes(dependency) ? {} : load(dependency);
+  };
   subject._compile(fs.readFileSync(file,'utf8'),file);
-  const {normalizeConfig,buildManagedNodes} = subject.exports;
+  return subject.exports;
+}
+
+test('commercial definitions are additive and leave legacy graphs readable',()=>{
+  const {normalizeConfig,buildManagedNodes} = loadService();
   const commercial=normalizeConfig({response_scope:'commercial',sources:['write','call'],bulk_followup_template_id:9});
   assert.deepEqual(commercial.sources,['write']);
   assert.equal(commercial.bulk_followup_template_id,9);
   assert.equal(buildManagedNodes(commercial).some(node=>node.id==='N8'),false);
   assert.equal(buildManagedNodes(normalizeConfig({sources:['write','call']})).some(node=>node.id==='N8'),true);
+});
+
+test('batch progress follows transport status when V2 records a successful send step', async () => {
+  const summary = {total:5,execution_ids:[1,2,3,4,5],skipped:0};
+  const executions = [
+    {context:{outputs:{N9:{status:'success',message_id:101}}}},
+    {context:{outputs:{N9:{status:'success',message_id:102}}}},
+    {context:{outputs:{N9:{status:'success',message_id:103}}}},
+    {context:{outputs:{social_assistant:{status:'success',outcome:'sent'}}}},
+    {context:{outputs:{N9:{status:'success',reason:'nearby_call'}}}},
+  ].map(execution=>({status:'completed',...execution}));
+  const messages = [{id:101,status:'delivered'},{id:102,status:'pending'},{id:103,status:'failed'}];
+  const db = {
+    Sequelize:{Op},
+    Conversation:{},
+    JobRequest:{findByPk:async()=>({id:5,type:'lead_auto_reply_backfill',status:'completed',payload:{clinic_id:72},result_summary:summary})},
+    FlowExecutionV2:{findAll:async ({where})=>{
+      assert.equal(where.clinic_id,72);
+      return executions;
+    }},
+    Message:{findAll:async ({where,include})=>{
+      assert.deepEqual(where.id[Op.in],[101,102,103]);
+      assert.equal(where.direction,'outbound');
+      assert.equal(include[0].where.clinic_id,72);
+      return messages;
+    }},
+  };
+  const {getPendingBatchProgress} = loadService(db);
+  const progress = ()=>getPendingBatchProgress({clinicId:72,jobId:5});
+  const first=await progress();
+  assert.deepEqual([first.sent,first.failed,first.skipped,first.pending,first.complete],[2,1,1,1,false]);
+  messages[1].status='sent';
+  const second=await progress();
+  assert.deepEqual([second.sent,second.failed,second.skipped,second.pending,second.complete],[3,1,1,0,true]);
 });
