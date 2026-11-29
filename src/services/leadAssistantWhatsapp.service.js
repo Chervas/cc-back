@@ -15,6 +15,7 @@ const { enqueueInboundExecution, enqueueExistingExecution } = require('./leadAss
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
 const formResponses = require('./leadFormWhatsappChoice.service');
+const dispatchWait = require('../lib/whatsapp-dispatch-wait');
 
 function inbound(claim, message, conversation, pending = false) {
   if (!claim || !message || !conversation) return null;
@@ -472,6 +473,7 @@ function create({
       return marker;
     });
     if (!saved) return { reason: 'assistant_turn_unavailable' };
+    let deferredDelivery = null;
     async function deliver(c, command, guard) {
       const blocked = (reason) => ({ outcome: 'blocked', reason });
       const key = 'assistant-wa:' + command.attemptId;
@@ -481,6 +483,10 @@ function create({
           where: { conversation_id: c.id, automation_delivery_key: key },
           transaction,
         });
+        if (existing?.status === 'pending' && dispatchWait.flowWait(existing)) {
+          deferredDelivery = { outcome: 'waiting', reason: existing.metadata.dispatch_wait.reason, message_id: existing.id };
+          return { result: deferredDelivery };
+        }
         if (existing)
           return {
             result: {
@@ -574,6 +580,17 @@ function create({
         result = { outcome: 'sent' };
       } catch (error) {
         const code = error.code || 'whatsapp_delivery_unknown';
+        if (dispatchWait.deferred(error)) {
+          // The transport has already stored a retry on the same message.
+          // Refresh before updating so the retained retry intent is not lost.
+          await message.reload();
+          if (dispatchWait.accepted(message)) return { outcome: 'sent' };
+          if (message.status === 'pending' && dispatchWait.flowWait(message)) {
+            deferredDelivery = { outcome: 'waiting', reason: code, message_id: message.id };
+            refresh(c, message);
+            return deferredDelivery;
+          }
+        }
         await message.update({
           status: 'failed',
           metadata: {
@@ -593,7 +610,7 @@ function create({
     }
     if (rule.action === 'message') {
       const result = await deliver(thread, {text:rule.text, attemptId:saved.attemptId}, {blockReason});
-      return {reason:result.reason || (result.outcome === 'sent' ? 'whatsapp_prepared_sent' : 'whatsapp_prepared_unconfirmed'), outcome:result.outcome};
+      return deferredDelivery || {reason:result.reason || (result.outcome === 'sent' ? 'whatsapp_prepared_sent' : 'whatsapp_prepared_unconfirmed'), outcome:result.outcome};
     }
     const transport = {
       availability: async (c) => ({
@@ -602,7 +619,7 @@ function create({
       reply: deliver,
       replyWithPromotionImage: deliver,
     };
-    return require('./leadAssistantTurn.service').attend({
+    const result = await require('./leadAssistantTurn.service').attend({
       db,
       social: transport,
       execution,
@@ -614,6 +631,7 @@ function create({
       blockReason,
       analyze,
     });
+    return deferredDelivery ? { ...result, ...deferredDelivery, attention: false } : result;
   }
   async function pendingCandidate(lead, flowId) {
     const thread = await db.Conversation.findOne({

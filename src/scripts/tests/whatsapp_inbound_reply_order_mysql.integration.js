@@ -33,7 +33,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   services('patientDirection').handleLeadDiscarded = async () => {};
   // Separate owners have their own MySQL tests. Drive their normal dispatch contracts to check priority.
   let waiting = false, optedOut = false, closed = false, reopenedAt = null;
-  let attributed = false, captureMarker = true, captures = 0, sends = 0, analyses = 0;
+  let attributed = false, captureMarker = true, captures = 0, sends = 0, analyses = 0, deferTransport = false;
   services('inboundLeadCapture').enqueueWhatsapp = async ({message}) => {
     captures++;
     if (attributed && captureMarker) await message.update({metadata:{...message.metadata,inboundLeadCapture:{origin:'whatsapp_campaign',campaignId:72}}});
@@ -75,6 +75,10 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
       assert(await whatsapp.authorizeDelivery(db,{conversation:c,message:m,intent,selectedBinding:binding}));
       assert.equal(await whatsapp.authorizeDelivery(db,{conversation:c,message:m,intent,selectedBinding:{phoneId:'999'}}),false);
       assert.equal(await whatsapp.authorizeDelivery(db,{conversation:c,message:m,intent:{...intent,message:{...intent.message,text:{body:'Otro texto'}}},selectedBinding:binding}),false);
+      if (deferTransport) {
+        await m.update({ status:'pending',metadata:{...m.metadata,dispatch_wait:{state:'waiting',reason:'whatsapp_capacity_concurrency'}} });
+        throw Object.assign(new Error('whatsapp_capacity_concurrency'),{code:'whatsapp_capacity_concurrency',dispatchDeferred:true});
+      }
       origin.sent.push(m.id); sends++;
       return {messages:[{id:'wamid.TESTOUT'+m.id}]};
     },
@@ -251,7 +255,20 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     'attribution_steps.action':'whatsapp_form_decline'}}),1);
   assert.equal(sends,5,'form actions do not send another WhatsApp message');
 
+  deferTransport = true;
+  const deferred = await incoming();
+  const attempt = await deferred.run();
+  const deferredExecution = await db.FlowExecutionV2.findByPk(attempt.result.execution_id);
+  const deferredReply = await api.run(deferredExecution);
+  assert.equal(deferredReply.outcome,'waiting');
+  assert.equal((await api.run(deferredExecution)).message_id,deferredReply.message_id);
+  const deferredMessage = await db.Message.findByPk(deferredReply.message_id);
+  assert.equal(deferredMessage.status,'pending');
+  assert.equal(deferredMessage.metadata.dispatch_wait.reason,'whatsapp_capacity_concurrency');
+  assert.equal(sends,5,'the broker retry never creates a second outgoing message');
+
   report.checks.push('commercial mode for returning patients, after-hours priority and verified selected pending reply');
   report.checks.push('form callback notifies once, form decline closes only its lead and keeps WhatsApp preferences');
+  report.checks.push('temporary WhatsApp capacity retains the queued reply and the original delivery intent');
   report.checks.push('direct and attributed WA fixed text, broker binding and payload proof, concurrent run and duplicate dispatch, opt-out before waiter, human takeover, delivery window, independent closed-hours Cleo, policy withdrawal, team and original buffered notice');
 }).catch(error=>{console.error(error);process.exitCode=1});
