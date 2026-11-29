@@ -87,7 +87,7 @@ async function adReference(db, lead) {
 async function findAd(db, clinicId, reference) {
   if (!reference || ![reference.account_id, reference.campaign_id, reference.ad_id]
     .every(id => CANONICAL_AD.test(id))) return null;
-  const [rows] = await db.sequelize.query(`SELECT ad.name, ad.parent_id, ad.creative_payload
+  const [rows] = await db.sequelize.query(`SELECT ad.name, ad.parent_id, ad.creative_payload, adset.name AS adset_name
     FROM SocialAdsEntities ad
     INNER JOIN SocialAdsEntities adset ON adset.level='adset' AND adset.entity_id=ad.parent_id
       AND adset.ad_account_id IN (:accountIds) AND adset.parent_id=:campaignId
@@ -117,10 +117,14 @@ async function adContext(db, thread, form) {
   // A lead form identifies the ad, not necessarily which variant was shown.
   // Use only a common headline across its verified alternatives.
   const choices = creative?.alternatives?.length ? creative.alternatives : [creative];
-  const headlines = new Set(choices.map(item => item?.headline?.trim() || ''));
-  const headline = headlines.size === 1 && [...headlines][0];
+  function shared(field) {
+    const values = new Set(choices.map(item => item?.[field]?.trim() || ''));
+    return values.size === 1 ? [...values][0] : '';
+  }
+  const headline = shared('headline'), body = shared('body');
   return { id: reference.ad_id, title: typeof ad.name === 'string' ? ad.name.slice(0, 250) : null,
-    ...(headline && {headline:headline.slice(0,250)}) };
+    ...(headline && {headline:headline.slice(0,250)}), ...(body && {body:body.slice(0,900)}),
+    ...(ad.adset_name && {groupTitle:ad.adset_name.slice(0,250)}) };
 }
 
 async function adImage(db, clinicId, reference, now = new Date()) {

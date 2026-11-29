@@ -1,6 +1,20 @@
 'use strict';
 const assert = require('node:assert/strict');
 const test = require('node:test');
+test('coded ads use an exact treatment from their verified group, below the ad and the current request', () => {
+  const {exchangeContext}=require('../../services/leadAssistantConversation.service');
+  const fields={context:'',promotions:'# Luz facial\nPrecio: 35 €.\n\n# Masaje corporal\nPrecio: 50 €.'};
+  const ad={id:'1234567',title:'A08-17 | Base · Feed',groupTitle:'Centro | A08 | Luz facial | Ciudad'};
+  const entry={type:'dm',channel:'whatsapp',text:'INFO',ad};
+  const context=(e,prev,reply)=>exchangeContext(fields,e,prev,'Europe/Madrid',reply);
+  assert.equal(context(entry).offer?.title,'Luz facial');
+  assert.equal(context({...entry,ad:{...ad,headline:'Masaje corporal'}}).offer?.title,'Masaje corporal');
+  assert.equal(context({...entry,text:'Me interesa Masaje corporal'}).offer?.title,'Masaje corporal');
+  for(const groupTitle of ['Cuerpo','Intereses | Luz facial','Luz facial | Masaje corporal'])
+    assert.equal(context({...entry,ad:{...ad,groupTitle}}).offer,null);
+  const old={postReference:context(entry).post};
+  assert.equal(context({...entry,text:'¿Qué precio tiene?'},old,'¿Qué tratamiento te interesó del anuncio?').offer?.title,'Luz facial');
+});
 test('difficulty describing a goal does not imply a question about price', () => {
   const {asksConsultationFee} = require('../../services/leadAssistantOfferDiscovery.service');
   const {willWriteLater} = require('../../services/leadAssistantBookingInvitation.service');

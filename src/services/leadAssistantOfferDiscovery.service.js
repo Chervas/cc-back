@@ -351,7 +351,7 @@ function currentPrice(lines) {
 
 // Use a single patient-facing fact approved for this offer. An ad name can
 // identify a service, but cannot supply its price or clinical description.
-function introduceOffer(fields, offer, previous = '') {
+function introduceOffer(fields, offer, previous = '', fromAd = false) {
   const title = offer.title.split(' · ')[0];
   const { guideSentences, benefitHeading, procedureHeading } = require('./leadAssistantTreatmentExplanation.service');
   const price = currentPrice(offer.terms);
@@ -363,9 +363,12 @@ function introduceOffer(fields, offer, previous = '') {
   const detail = details.find(line => line && line.length <= 230 && !previous?.includes(line) &&
     !/[€$£]|https?:|\b(?:ficha|argumentario|lead|si (?:pregunta|la persona))\b/iu.test(line) && !price?.includes(line));
   const headline = 'La promoción de «' + title + '»' + (price ? ' es de ' + price : '');
+  const quotedAfterAssessment = !price && offer.terms?.some(line=>
+    /\bpresupuesto (?:tras|despu[eé]s de|seg[uú]n) (?:la |una )?valoraci[oó]n\b/iu.test(line));
   if (detail && price && previous?.includes(title) && previous.includes(price))
     return detail.replace(/[.\s]+$/u,'') + '.' + appointmentInvitation;
-  return [price ? headline + '.' : 'Te cuento sobre «' + title + '».', detail && detail.replace(/[.\s]+$/u,'')+'.']
+  return [price ? headline + '.' : (fromAd ? 'Nos escribiste por el anuncio de «' : 'Te cuento sobre «') + title + '».',
+    detail && detail.replace(/[.\s]+$/u,'')+'.',quotedAfterAssessment && 'El presupuesto se prepara después de la valoración.']
     .filter(Boolean).join(' ') + appointmentInvitation;
 }
 

@@ -74,8 +74,16 @@ function selectOffer(fields, entry, previous, options) {
   const sections = offerSections(fields.promotions);
   const images = catalog(fields.promotions, dates, sections);
   const campaignText = entry.campaign && !entry.campaign.options.length ? entry.campaign.offerText : null;
-  const origin = [entry.post?.caption, entry.ad?.headline, entry.ad?.title, entry.postId, campaignText].filter(Boolean).join(' ');
-  const originMatches = origin ? matchingKeys(sections, origin, images, !!entry.ad && !entry.post?.caption && !campaignText) : [];
+  const origin = [entry.post?.caption, entry.ad?.headline, entry.ad?.title, entry.ad?.body, entry.postId, campaignText].filter(Boolean).join(' ');
+  let originMatches = origin ? matchingKeys(sections, origin, images, !!entry.ad && !entry.post?.caption && !campaignText) : [];
+  // A verified ad group may name the treatment even when the ad itself has only a production code.
+  // Audience labels and generic campaign categories do not identify a treatment.
+  if (!originMatches.length && entry.ad?.groupTitle && !discovery.namedClinicTreatment(fields,origin) &&
+      !discovery.advertisedAlternatives(fields,origin)) {
+    const labels = groupTreatmentLabels(entry.ad.groupTitle);
+    originMatches = [...sections].filter(([,section])=>discovery.promotionNames(section.title)
+      .some(name=>labels.includes(name))).map(([key])=>key);
+  }
   const originKey = originMatches.length === 1 ? originMatches[0] : previous?.originPromotionKey;
   const area = areaIn(entry.text);
   const applicable = key => sections.has(key) && discovery.matchesArea(sections.get(key),area) &&
@@ -118,7 +126,7 @@ function selectOffer(fields, entry, previous, options) {
       matches = (scoped.length ? scoped : topics).map(([key]) => key);
     }
   }
-  if (!matches.length && originMatches.length && !samePublication) matches = originMatches.filter(applicable);
+  if (!matches.length && originMatches.length && (!samePublication || options.recoverOrigin)) matches = originMatches.filter(applicable);
   if (!matches.length && (!postReference(entry) || samePublication || area)) {
     const picked = discovery.areaSelection(sections,entry,dates);
     if (picked) matches = [picked];
@@ -132,6 +140,11 @@ function selectOffer(fields, entry, previous, options) {
 
 function commercialOffer(fields, entry, priorKey, options = {}) {
   return selectOffer(fields, entry, {promotionKey:priorKey}, options).offer;
+}
+
+function groupTreatmentLabels(groupTitle) {
+  if (!groupTitle || /\b(?:retargeting|remarketing|lookalike|intereses|audiencia|similar(?:es)?)\b/iu.test(groupTitle)) return [];
+  return groupTitle.split(/\s*[|·;]\s*|\s+[–—-]\s+/u).map(calendar.normalize).filter(Boolean);
 }
 
 function offerForKey(key, sections, images, options, includeUnavailable) {
@@ -182,11 +195,13 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
   const rejectsUnderEye = /^(?:no (?:tengo|busco|quiero) (?:las )?ojeras?|ojeras? no (?:tengo|busco|quiero))$/.test(calendar.normalize(entry.text));
   const priorOffer = rejectsUnderEye || (!mentioned && priorArea === eyeExpression && !previous?.subjectArea) ? null : previous?.promotionKey;
+  const recoverOrigin = samePublication && entry.ad?.groupTitle && !priorOffer && !priorArea &&
+    /(?:qué (?:promoción|tratamiento)|qué te gustaría tratar).*(?:anuncio|interesa|viste)/iu.test(previousAnswer || '');
   const { offer, originKey } = rejectsUnderEye ? { offer:null, originKey:previous?.originPromotionKey }
     : selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
       promotionKey:priorOffer,
       originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
-    }, {timezone, samePublication, includeUnavailable:true});
+    }, {timezone, samePublication, recoverOrigin, includeUnavailable:true});
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const requestedArea = areaIn(positive || entry.text);
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
@@ -284,9 +299,16 @@ async function planLeadReply({
     return {kind:'reply',text:format(answer.reply),source:answer.source,reason:'assistant_reply'};
   }
 
-  const adSubject = [entry.ad?.headline, entry.ad?.title].filter(Boolean).join(' ');
+  const adSubject = [entry.ad?.headline, entry.ad?.title, entry.ad?.body].filter(Boolean).join(' ');
   const reopensAd = entry.formAccepted || (entry.ad && genericInfoRequest(raw) && firstTurn);
-  const adService = !offer && adSubject && discovery.advertisedTreatment(fields, adSubject);
+  let adService = !offer && adSubject && discovery.advertisedTreatment(fields, adSubject);
+  if (!offer && !adService && entry.ad?.groupTitle && !discovery.advertisedAlternatives(fields,adSubject)) {
+    const labels = new Set(groupTreatmentLabels(entry.ad.groupTitle));
+    const services = [...labels].map(label=>discovery.advertisedTreatment(fields,label))
+      .filter(service=>service && labels.has(calendar.normalize(service.name)));
+    const groupOffers = [...offerSections(fields.promotions).values()].filter(section=>discovery.promotionNames(section.title).some(name=>labels.has(name)));
+    if (!groupOffers.length && services.length === 1) adService = services[0];
+  }
   const priceFollowup = adService && previousAnswer?.includes('«'+adService.name+'»') &&
     /^(?:(?:y|pero) )?(?:(?:el |que )?precio|cuanto (?:vale|cuesta|sale)|que precio tiene)(?: (?:la sesion|el tratamiento))?$/.test(question);
   if (!human && !offer?.restriction && (entry.formAccepted || (reopensAd && (offer || adService)) || priceFollowup)) {
@@ -294,7 +316,7 @@ async function planLeadReply({
     if (blocked) return { kind:'silent', reason:blocked };
     let reply;
     if (offer) {
-      reply = discovery.introduceOffer(fields, offer, previousAnswer);
+      reply = discovery.introduceOffer(fields, offer, previousAnswer, !!entry.ad);
     } else if (adService) {
       const price = adService.price ? ' El precio es de '+adService.price+'.' : '';
       reply = priceFollowup && price ? 'Para «'+adService.name+'», el precio es de '+adService.price+'.' :

@@ -32,10 +32,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.13';
+const policyVersion = '2026.11.29.14';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Si un anuncio de formulario solo lleva un código, Cleo comprueba si su conjunto de anuncios identifica un tratamiento del catálogo de la clínica.',
       'Si el día propuesto le viene mal a la persona, Cleo busca otra fecha con la misma agenda. Si propone un día, comprueba ese día.',
       'Si la persona prefiere escribir más adelante, Cleo espera. Si pregunta cómo se confirma una cita, explica los pasos sin hacer una reserva.',
       'El primer mensaje explica el anuncio o la oferta del WhatsApp. Cleo usa las condiciones de tu clínica y propone consultar la agenda.',

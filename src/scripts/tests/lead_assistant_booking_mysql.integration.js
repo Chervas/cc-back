@@ -535,6 +535,15 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(photos.length,1);assert.equal(trial[0].image.url,'https://media.example.com/rostro.jpg');
   assert(trial.slice(1).every(r=>!r.image));
   assert.equal(await db.CitaPaciente.count(),beforeTrial[0]+1);
+  const returning=await thread('whatsapp','+34600223995');
+  await enter(returning,'Hola',{version:7,analyze:async()=>({reply:'¿Qué tratamiento te interesa?',imageId:null})});
+  const control=require('../../services/leadAssistantHandoff.service');
+  await control.takeConversation(db,returning,1);
+  const operatorReply=await db.Message.create({conversation_id:returning.id,direction:'outbound',message_type:'text',sender_id:1,
+    content:'El anuncio es de Cuidado de rostro y cuello. ¿Quieres que mire horarios?',status:'delivered',sent_at:new Date()});
+  await control.resumeAfterManualReply(db,{clinicId:100,conversationId:returning.id,messageId:operatorReply.id,actorId:1},{canAccess:async()=>true});
+  const acceptedInvite=await enter(returning,'Sí',{version:7});
+  assert.equal((await acceptedInvite.booking()).stage,'offered');
   const handoffTrial = await simulator.start(100,1);
   const handoffText = 'Quiero hablar con una persona';
   const route = await simulator.turn(100,1,handoffTrial.id,{id:randomUUID(),message:handoffText,promotion:''});

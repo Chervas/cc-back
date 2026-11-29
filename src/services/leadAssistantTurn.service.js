@@ -135,13 +135,30 @@ async function attend({
         'metadata.leadAssistantTurn.templateId': scope.templateId,
         'metadata.leadAssistantTurn.publicationVersion': scope.version,
       },
-      attributes: ['metadata'],
+      attributes: ['id','metadata'],
       order: [['id', 'DESC']],
       transaction,
     });
     const timezone = require('../lib/availability-calendar').resolveClinicTimezone(clinic);
     const priorTurn = previous?.metadata?.leadAssistantTurn;
-    const previousReply = priorTurn?.reminder?.state === 'sent' ? priorTurn.reminder.text : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
+    let previousReply = priorTurn?.reminder?.state === 'sent' ? priorTurn.reminder.text : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
+    let correctedOffer;
+    if (humanBoundary > session.origin_message_id && (!previous || previous.id < humanBoundary)) {
+      const manual = await db.Message.findOne({where:{id:humanBoundary,conversation_id:c.id,direction:'outbound',message_type:'text',
+        status:{[db.Sequelize.Op.in]:['delivered','read']}},attributes:['content'],raw:true,transaction});
+      if (manual?.content && require('./leadAssistantDialogue.service').acceptsOfferedTimes('sí',manual.content)) {
+        // Only carry a published offer explicitly named by the operator. The private
+        // text of the correction is not part of the model's conversation history.
+        const normalized = ' '+require('./leadAssistantCalendar.service').normalize(manual.content)+' ';
+        const sections = require('./leadAssistantPromotionImages.service').offerSections(publication.fields.promotions);
+        const names = require('./leadAssistantOfferDiscovery.service').promotionNames;
+        const matches = [...sections].filter(([,section])=>names(section.title).some(name=>normalized.includes(' '+name+' ')));
+        if (matches.length===1) {
+          correctedOffer=matches[0][0];
+          previousReply='¿Quieres que mire horarios para una valoración?';
+        }
+      }
+    }
     const priorCapture = previous?.metadata?.inboundLeadCapture;
     const campaignFromLegacyTurn = !priorTurn?.postReference && entry.campaign &&
       priorCapture?.origin === 'whatsapp_campaign' && priorCapture.campaignId === entry.campaign.campaignId;
@@ -149,9 +166,9 @@ async function attend({
       (entry.campaign && priorTurn?.postReference === postReference(entry)) ? entry.campaign : null;
     const replyEntry = { ...entry, campaign };
     const { offer, changed, correctedArea, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, replyEntry, {
-      promotionKey:priorTurn?.promotionKey,
+      promotionKey:correctedOffer || priorTurn?.promotionKey,
       originPromotionKey:priorTurn?.originPromotionKey,
-      subjectArea:priorTurn?.subjectArea,
+      subjectArea:correctedOffer ? null : priorTurn?.subjectArea,
       postReference:priorTurn?.postReference || (campaignFromLegacyTurn ? postReference(entry) : postReference(previous?.metadata?.social)),
     }, timezone, previousReply);
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
