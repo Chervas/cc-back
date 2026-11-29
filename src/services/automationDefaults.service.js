@@ -12,6 +12,7 @@ const {
 const {
   selectCatalogSourceCandidates,
 } = require('../lib/automation-catalog-source-selection');
+const { APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY, templateFamilyKey } = require('../lib/appointment-template-scope');
 
 const {
   Clinica,
@@ -507,24 +508,29 @@ async function ensureCatalogTemplateForClinic({ clinicId, catalogFlow, actorUser
     return { status: 'failed', reason: 'linked_template_not_found' };
   }
 
-  if (['patient.mobile_verification_requested', 'patient.program_appointments_booked'].includes(linkedTemplate.trigger_type)) {
+  const templateKey = buildCatalogTemplateKey(catalogFlow.id, linkedTemplate.template_key, clinicId);
+  const isConfirmationFollowup = templateFamilyKey(linkedTemplate) === APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY;
+  if (isConfirmationFollowup || ['patient.mobile_verification_requested', 'patient.program_appointments_booked'].includes(linkedTemplate.trigger_type)) {
     // Distribution is not activation. Serialize by clinic, and never replace
     // a locally configured family (including renamed or unpublished copies).
     return db.sequelize.transaction(async (transaction) => {
       await Clinica.findOne({ where: { id_clinica: clinicScope.clinic_id },
         transaction, lock: transaction.LOCK.UPDATE });
       const existing = await AutomationFlowTemplateV2.findAll({
-        where: { clinic_id: clinicScope.clinic_id, trigger_type: linkedTemplate.trigger_type },
+        where: { clinic_id: clinicScope.clinic_id,
+          ...(isConfirmationFollowup ? { template_key: templateKey } : { trigger_type: linkedTemplate.trigger_type }) },
         order: [['version', 'DESC'], ['id', 'DESC']], transaction, lock: transaction.LOCK.UPDATE,
       });
       if (existing.length) {
-        return { status: 'unchanged', reason: linkedTemplate.trigger_type === 'patient.program_appointments_booked'
-          ? 'program_booking_local_configuration_preserved' : 'mobile_verification_local_configuration_preserved',
-          template_key: existing[0].template_key, version: existing[0].version, scheduled_backfill: null };
+        const reason = isConfirmationFollowup ? 'confirmation_followup_local_configuration_preserved'
+          : linkedTemplate.trigger_type === 'patient.program_appointments_booked'
+          ? 'program_booking_local_configuration_preserved' : 'mobile_verification_local_configuration_preserved';
+        return { status: 'unchanged', reason, template_key: existing[0].template_key,
+          version: existing[0].version, scheduled_backfill: null };
       }
       const row = await AutomationFlowTemplateV2.create({
         public_id: await generateUniquePublicId(),
-        template_key: buildCatalogTemplateKey(catalogFlow.id, linkedTemplate.template_key, clinicId),
+        template_key: templateKey,
         version: 1, engine_version: 'v2',
         name: catalogFlow.display_name || linkedTemplate.name,
         description: catalogFlow.description || linkedTemplate.description || null,
@@ -538,7 +544,6 @@ async function ensureCatalogTemplateForClinic({ clinicId, catalogFlow, actorUser
     });
   }
 
-  const templateKey = buildCatalogTemplateKey(catalogFlow.id, linkedTemplate.template_key, clinicId);
   await repairClinicDraftFamily({
     clinicId: clinicScope.clinic_id,
     expectedTemplateKey: templateKey,

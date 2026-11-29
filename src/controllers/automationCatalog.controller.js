@@ -396,7 +396,7 @@ function serializeCatalogItem(item, linkedTemplate = null) {
           trigger_config: linkedTemplate.trigger_config ?? null,
           node_count: Array.isArray(linkedTemplate.nodes) ? linkedTemplate.nodes.length : 0,
           is_system: !!linkedTemplate.is_system,
-          is_active: linkedTemplate.is_active !== false,
+          is_active: parseBoolOrUndefined(linkedTemplate.is_active) === true,
           published_at: linkedTemplate.published_at ?? null,
           clinic_id: linkedTemplate.clinic_id ?? null,
           group_id: linkedTemplate.group_id ?? null,

@@ -9,6 +9,7 @@ const path = require('node:path');
 const vm = require('node:vm');
 const operations = require('../../lib/whatsappImportedAppointmentOperations');
 const daily = require('../../lib/appointment-reminder-sequence');
+const followup = require('../../lib/appointment-confirmation-followup');
 const source = fs.readFileSync(require.resolve('../../services/appointmentAutomationV2Runtime.service'), 'utf8');
 const NOW = Date.parse('2026-10-14T12:00:00.000Z');
 const appointment = (id_cita = 10, changes = {}) => ({ id_cita, clinica_id: 66, paciente_id: 20,
@@ -82,7 +83,8 @@ function fixture({ rows = [appointment()], templates = [template()], sameDayAllo
   const jobs = {
     enqueueUniqueJobRequest: async data => {
       assert(data.type !== 'automations_v2_execute' || state.claims.size > 0
-        || state.executions.get(Number(data.payload.execution_id))?.trigger_type !== 'appointment_reminder_window',
+        || state.executions.get(Number(data.payload.execution_id))?.trigger_type !== 'appointment_reminder_window'
+        || followup.isFamily(templates.find(item => item.id === state.executions.get(Number(data.payload.execution_id))?.template_version_id)),
       'a reminder must claim the durable communication stage before queueing');
       let row = [...state.jobs.values()].find(item => item.dedupeScope && item.dedupeScope === data.dedupeScope);
       if (!row) { row = { id: nextJob++, status: 'pending', ...data }; state.jobs.set(row.id, row); }
@@ -121,7 +123,7 @@ function fixture({ rows = [appointment()], templates = [template()], sameDayAllo
           }, isStop: () => false,
         };
         if (['../lib/appointment-care', '../lib/appointment-synthetic-guard', '../lib/whatsapp-template-locale',
-          '../lib/appointment-template-scope', '../lib/review-automation-config'].includes(name)) {
+          '../lib/appointment-template-scope', '../lib/review-automation-config', '../lib/appointment-confirmation-followup'].includes(name)) {
           return require(path.resolve(__dirname, '../../lib', name.slice('../lib/'.length)));
         }
         throw Error('unexpected_isolated_dependency:' + name);
@@ -218,6 +220,34 @@ test('one stage and queue survive simultaneous calls, confirmation/column edits 
   const otherVersion = await restarted.enqueueExecutionForTemplate(row, template(51), options);
   assert.equal(otherVersion.skipped, true); assert.equal(otherVersion.reason, 'appointment_day_stage_already_owned');
   assert.equal(otherVersion.execution.status, 'cancelled'); assert.equal(f.state.jobs.size, 1);
+});
+
+test('the scheduled follow-up coexists with the first reminder and the old 21:00 rule', async () => {
+  const row = appointment(10, { estado: 'recordatorio_enviado' });
+  const draft = followup.templateDraft(19);
+  const second = template(70, draft.trigger_type, { ...draft, clinic_id: row.clinica_id, is_system: false,
+    is_active: true, published_at: '2026-10-01T09:00:00Z', template_key: draft.template_key + '__clinic_66' });
+  const old = template(75, draft.trigger_type, { template_key: 'system_cancel_unconfirmed_appointment_night_before__clinic_66',
+    trigger_config: { ...draft.trigger_config, custom_time: '21:00' } });
+  const source = template(80, draft.trigger_type, { ...draft, clinic_id: null, is_system: true,
+    is_active: true, published_at: '2026-10-01T09:00:00Z' });
+  const f = fixture({ rows: [row], templates: [template(), second, old, source] });
+  assert.equal((await f.runtime.syncScheduledTriggersForCita(row)).desired_count, 3);
+  const jobs = [...f.state.jobs.values()];
+  const fire = key => jobs.find(job => job.payload.template_key === key).payload;
+  assert.equal(fire(second.template_key).scheduled_for, '2026-10-15T16:00:00.000Z');
+  assert.equal(fire(old.template_key).scheduled_for, '2026-10-15T19:00:00.000Z');
+  f.now('2026-10-15T07:00:00.000Z');
+  const firstRun = await f.runtime.fireScheduledTrigger(fire(template().template_key));
+  assert.equal(firstRun.skipped, undefined);
+  assert.equal(f.state.claims.size, 1);
+  f.now('2026-10-15T16:00:00.000Z');
+  const followupRun = await f.runtime.fireScheduledTrigger(fire(second.template_key));
+  assert.equal(followupRun.skipped, undefined);
+  assert.notEqual(firstRun.execution.id, followupRun.execution.id);
+  assert.equal(f.state.claims.size, 1);
+  f.now('2026-10-15T19:00:00.000Z');
+  assert.equal((await f.runtime.fireScheduledTrigger(fire(old.template_key))).reason, 'appointment_day_stage_already_owned');
 });
 
 test('claim race denial prevents executor queueing while ordinary appointment-created behavior remains independent', async () => {

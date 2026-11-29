@@ -1,5 +1,7 @@
 'use strict';
 
+const APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY = 'system_appointment_confirmation_followup';
+
 // A clinic's group is routing metadata, not another local automation scope.
 function automationScopeWhere(template) {
   return template.clinic_id != null ? { clinic_id: template.clinic_id }
@@ -49,4 +51,5 @@ function selectEffectiveAppointmentTemplates(rows, clinicId, groupId) {
   });
 }
 
-module.exports = { automationScopeWhere, automationScopeKey, belongsToAppointmentScope, templateFamilyKey, selectEffectiveAppointmentTemplates };
+module.exports = { APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY, automationScopeWhere, automationScopeKey,
+  belongsToAppointmentScope, templateFamilyKey, selectEffectiveAppointmentTemplates };

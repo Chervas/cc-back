@@ -399,7 +399,7 @@ function createWhatsappAuthorizedBrokerClient({ environment = () => process.env,
       if (!captured || !sameBinding(captured, expected)) fail('whatsapp_authorized_binding_changed');
       if (!captured.sendEnabled) fail('whatsapp_authorized_send_paused');
       const config = read(); const transport = createTransport(config);
-      await eligibleIntent(intent, config, captured, visitDispatchAuthorization);
+      const eligible = await eligibleIntent(intent, config, captured, visitDispatchAuthorization);
       // Recheck durable scope/asset and private revision immediately before the
       // only network dispatch. There is no credential or legacy fallback.
       const beforeSend = await binding(intent.clinicId, intent.assetId);
@@ -407,6 +407,9 @@ function createWhatsappAuthorizedBrokerClient({ environment = () => process.env,
       if (await isBlocked(intent.clinicId) !== false) fail('whatsapp_authorized_scope_blocked');
       if (JSON.stringify(read()) !== JSON.stringify(config)) fail('whatsapp_authorized_binding_changed');
       runtime.namespace(environment());
+      if (eligible.metadata?.template_family_key === require('./appointment-confirmation-followup').TEMPLATE) {
+        await require('./automation-runtime-stop').assertMessageCanDispatch(Number(intent.messageId));
+      }
       // Seal the durable message slot only at this final pre-send check. A
       // definite earlier binding/scope denial must not spend a delivery right.
       const dispatchMessage = await eligibleIntent(intent, config, captured, visitDispatchAuthorization, { authorizeDaily: true });

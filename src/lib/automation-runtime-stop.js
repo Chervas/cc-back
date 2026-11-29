@@ -3,12 +3,13 @@
 const { Op } = require('sequelize');
 const { templateFamilyKey, automationScopeWhere } = require('./appointment-template-scope');
 const STOP_REASON = 'automation_deactivated';
+const FOLLOWUP_STOP_REASON = 'appointment_confirmation_followup_blocked';
 const OPEN_STATUSES = ['running', 'waiting', 'paused'];
 const models = () => require('../../models');
 const stopped = code => Object.assign(Error(code || STOP_REASON), {
   code: code || STOP_REASON, retryable: false, preserveFlowState: true,
 });
-const isStop = error => [STOP_REASON, 'automation_execution_stopped', 'synthetic_communication_forbidden', 'automation_silence_followup_retired'].includes(error?.code);
+const isStop = error => [STOP_REASON, FOLLOWUP_STOP_REASON, 'automation_execution_stopped', 'synthetic_communication_forbidden', 'automation_silence_followup_retired'].includes(error?.code);
 const simulation = execution => execution?.context?.__simulation === true;
 
 async function assertExecutionNotSynthetic(execution, transaction) {
@@ -44,7 +45,9 @@ function latestPublished(rows) {
 
 async function publicationActivation(template, body, transaction) {
   if (['patient.mobile_verification_requested', 'patient.program_appointments_booked'].includes(template.trigger_type)) return false;
-  if (body?.preserve_activation !== true) return true;
+  const isConfirmationFollowup = require('./appointment-confirmation-followup').isFamily(template);
+  if (isConfirmationFollowup && template.clinic_id == null) return false;
+  if (!isConfirmationFollowup && body?.preserve_activation !== true) return true;
   const previous = latestPublished(await familyRows(template, transaction));
   if (body.expected_published_version != null && Number(body.expected_published_version) !== Number(previous?.version || 0)) {
     throw Object.assign(Error('La familia ha cambiado. Revisa la versión antes de publicar.'), {
@@ -162,11 +165,18 @@ async function assertMessageCanDispatch(messageId) {
   require('./appointment-synthetic-guard').assertNoSyntheticDispatch(execution);
   const current = await assertExecutionActive(execution, undefined, { allowCompleted: true });
   await assertExecutionNotSynthetic(current);
-  await assertSilenceMessageAllowed(execution, metadata);
+  await assertSilenceMessageAllowed(execution, metadata, undefined, message);
 }
 
-async function assertSilenceMessageAllowed(execution, metadata, transaction) {
+async function assertSilenceMessageAllowed(execution, metadata, transaction, message) {
   const template = execution.templateVersion || await models().AutomationFlowTemplateV2.findByPk(execution.template_version_id, { transaction });
+  const followup = require('./appointment-confirmation-followup');
+  if (message && followup.isFamily(template)) {
+    const latest = await assertTemplateActive(template, transaction);
+    if (Number(latest.id) !== Number(template.id)) throw Object.assign(stopped(FOLLOWUP_STOP_REASON), { reason: 'followup_version_changed' });
+    const result = await followup.inspect({ db: models(), execution, template: latest, outgoing: message, transaction });
+    if (!result.allowed) throw Object.assign(stopped(FOLLOWUP_STOP_REASON), { reason: result.reason });
+  }
   const policy = require('./appointment-single-notice-flow');
   if (!policy.scoped(template)) return;
   const latest = await assertTemplateActive(template, transaction);
@@ -177,7 +187,7 @@ async function assertSilenceMessageAllowed(execution, metadata, transaction) {
 }
 
 async function cancelMessage(messageId, reason = STOP_REASON) {
-  if (![STOP_REASON, 'automation_silence_followup_retired'].includes(reason)) reason = STOP_REASON;
+  if (![STOP_REASON, FOLLOWUP_STOP_REASON, 'automation_silence_followup_retired'].includes(reason)) reason = STOP_REASON;
   await models().sequelize.query(`UPDATE Messages SET status='failed',
     metadata=JSON_SET(COALESCE(metadata, JSON_OBJECT()), '$.cancelled', true,
       '$.cancelled_at', :now, '$.cancellation_reason', :reason, '$.error', :reason)
@@ -198,7 +208,7 @@ async function prepareMessageForDispatch(message, patch) {
       require('./appointment-synthetic-guard').assertNoSyntheticDispatch(execution);
       const currentExecution = await assertExecutionActive(execution, transaction, { allowCompleted: true });
       await assertExecutionNotSynthetic(currentExecution, transaction);
-      await assertSilenceMessageAllowed(execution, metadata, transaction);
+      await assertSilenceMessageAllowed(execution, metadata, transaction, message);
     }
     const current = await db.Message.findByPk(message.id, { transaction, lock: transaction.LOCK.UPDATE });
     require('./appointment-synthetic-guard').assertNoSyntheticDispatch(current);
@@ -231,6 +241,10 @@ async function stopExecution(execution) {
 }
 
 async function setActive(template, active, { mobilePolicyActor } = {}) {
+  const followup = require('./appointment-confirmation-followup');
+  if (active && followup.isFamily(template) && (!template.published_at || !followup.canSchedule(template, template.clinic_id))) {
+    throw Object.assign(Error('confirmation_followup_activation_not_ready'), { code: 'confirmation_followup_activation_not_ready', statusCode: 409 });
+  }
   if (active && template.trigger_type === 'patient.program_appointments_booked'
     && (process.env.PATIENT_PROGRAM_BOOKING_NOTICE_ENABLED !== 'true' || template.is_system || !template.clinic_id || !template.published_at
       || !require('./patient-program-booking-confirmation').configValid(template.trigger_config)

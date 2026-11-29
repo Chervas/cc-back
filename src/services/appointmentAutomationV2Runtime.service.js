@@ -13,7 +13,8 @@ const FlowExecutionLogV2 = db.FlowExecutionLogV2;
 const JobRequest = db.JobRequest;
 const { getIO } = require('./socket.service');
 const { normalizeWhatsappLocale } = require('../lib/whatsapp-template-locale');
-const { selectEffectiveAppointmentTemplates } = require('../lib/appointment-template-scope');
+const { selectEffectiveAppointmentTemplates, templateFamilyKey,
+  APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY } = require('../lib/appointment-template-scope');
 const {
   REVIEW_AUTOMATION_TRIGGER,
   REVIEW_AUTOMATION_ACTION,
@@ -1025,7 +1026,11 @@ async function resolveScheduledTemplatesForCita(cita, eventName, options = {}) {
   Array.from(byTemplateKey.values()).forEach((template) => {
     const triggerConfig = getTemplateTriggerConfig(template);
     if (!triggerConfig) return;
-    const slotKey = buildScheduledSlotKey(eventName, triggerConfig);
+    const isFollowup = templateFamilyKey(template) === APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY;
+    if (isFollowup && (!options.includeConfirmationFollowup
+      || !require('../lib/appointment-confirmation-followup').canSchedule(template, clinicId))) return;
+    const slot = buildScheduledSlotKey(eventName, triggerConfig);
+    const slotKey = isFollowup ? `${slot}:${APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY}` : slot;
     const candidate = {
       template,
       slotKey,
@@ -1161,6 +1166,11 @@ async function reminderOrLinkedFollower(cita, eventName) {
 }
 
 async function enqueueExecutionForTemplate(cita, template, options = {}) {
+  const followup = require('../lib/appointment-confirmation-followup');
+  const isFollowup = followup.isFamily(template);
+  if (isFollowup && !followup.canSchedule(template, cita?.clinica_id)) {
+    return { success: true, skipped: true, reason: 'followup_clinic_scope_required' };
+  }
   const eventName = normalizeEventName(options.event_name) || cleanString(template?.trigger_type) || mapEstadoToEvent(cita?.estado) || 'appointment_created';
   if (eventName === 'appointment_rescheduled' && require('../lib/appointment-reschedule-notice').suppressRescheduleNotice(cita)) {
     return { success: true, skipped: true, reason: 'reschedule_notice_declined_by_operator' };
@@ -1171,6 +1181,7 @@ async function enqueueExecutionForTemplate(cita, template, options = {}) {
   const follower = await reminderOrLinkedFollower(cita, eventName);
   if (follower) return { success: true, ...follower };
   if (await require('./appointmentVisitManaged.service').current().managedVisit(cita)) {
+    if (isFollowup) return { success: true, skipped: true, reason: 'followup_visit_requires_own_circuit' };
     return enqueueExecutionForCita(cita, options);
   }
   const citaId = toIntOrNull(cita?.id_cita);
@@ -1218,7 +1229,7 @@ async function enqueueExecutionForTemplate(cita, template, options = {}) {
     if (!['running', 'waiting'].includes(cleanString(execution?.status).toLowerCase())) {
       return null;
     }
-    if (eventName === 'appointment_reminder_window') {
+    if (eventName === 'appointment_reminder_window' && !isFollowup) {
       const claim = await require('./appointmentReminderSequence.service').current().claimExecution({
         appointment: cita, executionId: Number(execution.id), scheduleMoment: templateConfig.schedule_moment });
       if (!claim.allowed) {
@@ -1529,7 +1540,7 @@ async function syncScheduledTriggersForCita(cita, options = {}) {
   for (const triggerType of Array.from(SCHEDULED_APPOINTMENT_TRIGGER_TYPES)) {
     if (triggerType === 'appointment_reminder_window' ? daily.follower : linkedFollower) continue;
     if (!require('../lib/appointment-care').allowsAppointmentAutomation(cita, triggerType)) continue;
-    const templates = await resolveScheduledTemplatesForCita(cita, triggerType);
+    const templates = await resolveScheduledTemplatesForCita(cita, triggerType, { includeConfirmationFollowup: true });
     templates.forEach((template) => {
       if (importedTriggerHeld(cita, template)) return;
       const triggerConfig = getTemplateTriggerConfig(template);
@@ -1793,7 +1804,7 @@ async function fireScheduledTrigger(payload = {}, options = {}) {
     : null;
   const timeZone = resolveClinicTimezone(clinic);
 
-  const effectiveTemplates = await resolveScheduledTemplatesForCita(cita, triggerType);
+  const effectiveTemplates = await resolveScheduledTemplatesForCita(cita, triggerType, { includeConfirmationFollowup: true });
   const template = effectiveTemplates.find(row => cleanString(row.template_key) === templateKey);
   if (!template) {
     return { success: true, skipped: true, reason: 'template_not_active' };

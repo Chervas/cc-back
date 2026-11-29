@@ -3638,7 +3638,7 @@ async function loadConfiguredWhatsappTemplate(
   );
 
   const baseQuery = {
-    attributes: ['id', 'name', 'language', 'status', 'components', 'catalog_template_id', 'clinic_id', 'waba_id'],
+    attributes: ['id', 'name', 'language', 'status', 'category', 'components', 'catalog_template_id', 'clinic_id', 'waba_id'],
     include: [{
       model: WhatsappTemplateCatalog,
       as: 'catalog',
@@ -4023,6 +4023,7 @@ async function handleSendWhatsapp(node, context, runtime) {
   }
   const configured = node?.config && typeof node.config === 'object' ? node.config : {};
   const execution = runtime?.execution || null;
+  const followup = require('../lib/appointment-confirmation-followup');
   const mobileProtocol = isMobileVerificationProtocol(node, execution);
   const mobile = mobileProtocol ? await require('./patientMobileVerification.service').current().sendPreflight({ execution }) : null;
   const program = isProgramBookingProtocol(execution) ? await require('./patientProgramBookingNotice.service').current().sendPreflight({ execution }) : null;
@@ -4043,6 +4044,19 @@ async function handleSendWhatsapp(node, context, runtime) {
     if (existingMessage) {
       if (managedContext) return managedService.reuseMessage(existingMessage, execution, node, runtime?.jobClaim);
       return reuseExistingAutomationWhatsappMessage({ existingMessage, node });
+    }
+  }
+  let confirmationFollowup = null;
+  if (followup.isFamily(execution?.templateVersion)) {
+    confirmationFollowup = await followup.inspect({ db, execution, template: execution.templateVersion });
+    if (!confirmationFollowup.allowed || configured.message_mode !== 'template'
+      || configured.template_name !== followup.TEMPLATE || configured.catalog_family_key !== followup.TEMPLATE
+      || !toIntOrNull(configured.catalog_template_id) || configured.access_guidance_variant
+      || configured.require_current_catalog_body !== true || configured.template_usage !== followup.USAGE
+      || configured.communication_scope !== 'care' || configured.quiet_hours_enabled !== true
+      || configured.outside_send_window_policy !== 'discard' || configured.suppress_flow_event !== true) {
+      return { kind: 'success', output: { status: 'skipped', reason: confirmationFollowup.reason || 'followup_invalid_template' },
+        next_node_id: readOutputTarget(node, 'on_fail') };
     }
   }
   const pendingResponseSuppression = getPendingResponseSuppression(config, context);
@@ -4271,6 +4285,8 @@ async function handleSendWhatsapp(node, context, runtime) {
         expectedFamilyKey: resolveConfiguredCatalogFamilyKey(contentConfig),
       });
       if (!baseTemplate) {
+        if (confirmationFollowup) return { kind: 'success', output: { status: 'skipped', reason: 'followup_template_not_ready' },
+          next_node_id: readOutputTarget(node, 'on_fail') };
         throw new Error(
           languageSelection.enabled
             ? `whatsapp_language_template_unavailable:${languageSelection.selected_language}`
@@ -4279,6 +4295,11 @@ async function handleSendWhatsapp(node, context, runtime) {
       }
 
       const baseTemplateStatus = toLowerSafe(baseTemplate.status);
+      if (confirmationFollowup && (baseTemplateStatus !== 'approved' || baseTemplate.category !== 'UTILITY'
+        || baseTemplate.catalog?.body_text !== followup.BODY || getWhatsappTemplateWabaId(baseTemplate) !== confirmationFollowup.wabaId)) {
+        return { kind: 'success', output: { status: 'skipped', reason: 'followup_template_not_ready' },
+          next_node_id: readOutputTarget(node, 'on_fail') };
+      }
       if (isTemplateBlockedForSend(baseTemplateStatus)) {
         throw new Error(`whatsapp_template_not_approved:${baseTemplate.status}`);
       }
@@ -4482,6 +4503,10 @@ async function handleSendWhatsapp(node, context, runtime) {
     leadId: isolateAppointmentContact ? null : targetLeadId,
     createIfMissing: false,
   });
+  if (confirmationFollowup && Number(conversation?.id) !== Number(confirmationFollowup.conversation.id)) {
+    return { kind: 'success', output: { status: 'skipped', reason: 'followup_conversation_changed' },
+      next_node_id: readOutputTarget(node, 'on_fail') };
+  }
 
   // 2) Si no existe:
   // - modo template: crear conversación del paciente objetivo.
@@ -4574,12 +4599,17 @@ async function handleSendWhatsapp(node, context, runtime) {
   }
 
   senderData = await getSenderData();
+  if (confirmationFollowup && !followup.matchesRoute(confirmationFollowup, conversation.id,
+    recipientData.recipient, senderData.clinic_config)) {
+    return { kind: 'success', output: { status: 'skipped', reason: 'followup_conversation_changed' },
+      next_node_id: readOutputTarget(node, 'on_fail') };
+  }
 
   const dailyStage = require('../lib/appointment-reminder-sequence').messageStage({
     execution,
     message: { metadata: { template_name: template?.name || null,
       fallback_template_name: fallbackTriggeredReason ? template?.name || null : null,
-      appointment_timeout: context.whatsapp_no_response_timeout === true } } });
+      appointment_timeout: !!confirmationFollowup || context.whatsapp_no_response_timeout === true } } });
   if (dailyStage && execution?.trigger_entity_type === 'appointment') {
     const appointment = await CitaPaciente.findByPk(execution.trigger_entity_id);
     const sequence = require('./appointmentReminderSequence.service').current();
@@ -4719,7 +4749,7 @@ async function handleSendWhatsapp(node, context, runtime) {
     kind: 'flow_send_whatsapp',
     ...(operationalEnvelope?.metadata || {}),
     execution_id: execution?.id || null,
-    appointment_timeout: context.whatsapp_no_response_timeout === true,
+    appointment_timeout: !!confirmationFollowup || context.whatsapp_no_response_timeout === true,
     node_id: cleanString(node?.id),
     flow_name: flowName || null,
     flow_reason: 'flow_send_whatsapp',
@@ -4925,7 +4955,7 @@ async function handleSendWhatsapp(node, context, runtime) {
   }
 
   let immediateTransportJobId = null;
-  if (useDurableAccessGuidanceTransport) {
+  if (useDurableAccessGuidanceTransport || confirmationFollowup) {
     try {
       const dispatch = await enqueueAutomationWhatsappTransport({
         msg,
@@ -6711,11 +6741,17 @@ async function processNode(node, context, runtime = {}) {
   const simulation = isSimulationRuntime(runtime, context);
 
   if (nodeType.startsWith('trigger/')) {
+    const followup = require('../lib/appointment-confirmation-followup');
+    const checked = nodeType === 'trigger/appointment_reminder_window' && followup.isFamily(runtime.execution?.templateVersion)
+      ? (simulation ? { allowed: false, reason: 'followup_simulation' }
+        : await followup.inspect({ db, execution: runtime.execution, template: runtime.execution.templateVersion }))
+      : null;
     return {
       kind: 'success',
       output: {
         trigger_type: cleanString(nodeType.slice('trigger/'.length)),
         status: 'trigger_passed',
+        ...(checked ? { followup_allowed: checked.allowed, followup_reason: checked.reason || null } : {}),
       },
       next_node_id: readOutputTarget(node, 'on_success'),
     };

@@ -1,6 +1,7 @@
 'use strict';
 
 const { REVIEW_AUTOMATION_ACTION } = require('./review-automation-config');
+const { APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY, templateFamilyKey } = require('./appointment-template-scope');
 
 function isActive(template) {
   return template?.is_active === true || Number(template?.is_active) === 1;
@@ -22,7 +23,8 @@ function selectCatalogSourceCandidates(templates) {
 
   // Managed masters stay inactive because configuration and activation are local.
   return rows.filter((template) => isReviewAutomation(template) || isManagedLeadAutomation(template)
-    || ['patient.mobile_verification_requested', 'patient.program_appointments_booked'].includes(template?.trigger_type)
+    || (['patient.mobile_verification_requested', 'patient.program_appointments_booked'].includes(template?.trigger_type)
+      || template?.trigger_type === 'appointment_reminder_window' && templateFamilyKey(template) === APPOINTMENT_CONFIRMATION_FOLLOWUP_FAMILY)
       && (template.is_system === true || Number(template.is_system) === 1)
       && !template.clinic_id && !template.group_id);
 }
