@@ -298,14 +298,14 @@ async function processTurn({
         const appointment = current.patient_id === pending.patientId &&
           await db.CitaPaciente.findOne({where:{id_cita:pending.appointmentId,clinica_id:current.clinic_id,
             paciente_id:pending.patientId,inicio:{[db.Sequelize.Op.gt]:now},
-            estado:{[db.Sequelize.Op.ne]:'cancelada'}},attributes:['import_metadata'],transaction});
+            estado:{[db.Sequelize.Op.ne]:'cancelada'}},attributes:['import_metadata','lead_intake_id'],transaction});
         if (appointment?.import_metadata?.source_quickchat_assistant?.request_key !== pending.requestKey ||
             !await hasDelivered(db,current,pending,transaction)) return {stop:'assistant_turn_unavailable'};
         if (backupEmail.email) {
           const empty = {[db.Sequelize.Op.or]:[{email:null},{email:''}]};
           const [updated] = await db.Paciente.update({email:backupEmail.email}, {where:{...empty,id_paciente:pending.patientId,
             clinica_id:current.clinic_id},transaction});
-          if (updated && current.lead_id)
+          if (updated && current.lead_id && current.lead_id === appointment.lead_intake_id)
             await db.LeadIntake.update({email:backupEmail.email}, {where:{...empty,id:current.lead_id,
               clinica_id:current.clinic_id,archived_at:null,es_paciente:true},transaction});
           reply = updated ? 'Gracias. He guardado tu correo como contacto de respaldo.' : 'Gracias. Ya tenemos un correo de contacto para tu cita.';
