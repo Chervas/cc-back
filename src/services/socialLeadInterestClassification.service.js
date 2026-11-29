@@ -17,12 +17,14 @@ function explicitOptOut(text) {
     || /\b(?:don['’]t (?:contact|message|text) me|no m['’](?:escriguis|escriviu|envieu|enviis)|no (?:em|ens) contact(?:is|eu)|don(?:a|eu)['’-]me de baixa)\b/.test(normalized);
 }
 const SENSITIVE_CONTENT = [
+  /\b(?:anticoagulantes?|antiagregantes?|sintrom|warfarina|heparina|apixaban|rivaroxaban)\b/,
   /\b(?:urgencia\w*|urgente\w*|emergenc\w*|ayuda inmediata|112|911|dolor\w*|duele\w*|sangr\w*|sintoma\w*|fiebre|inflama\w*|infeccion\w*|herida\w*|alerg\w*|embaraz\w*|vomit\w*|mare\w*|picor)\b/,
   /\b(?:diagnos\w*|medica(?:mento|cion)\w*|historia clinica|receta|enferm\w*|biopsia|tumor\w*|cirugia|pos(?:t)?operatorio|depresion|ansiedad|suicid\w*|diabet\w*|epilep\w*|cardiac\w*|menstru\w*|lesion\w*|asma|hemorrag\w*|herpes|quimioterap\w*|cancer|trauma\w*)\b/,
   /\b(?:menor de edad|seguridad social|me han diagnosticado|estoy tomando|me llamo|mi nombre|mi direccion|mi (?:hij[oa]|madre|padre)|padezco|sufro|me recetar\w*|mi diagnostico)\b/,
   /\b(?:queja\w*|reclam\w*|estafa\w*|denunci\w*|devolucion|pesim\w*|horrible|pain|bleed\w*|symptom\w*|medication|complaint|emergency|urgent|refund)\b/,
 ];
-const sensitive = value => SENSITIVE_CONTENT.some(pattern => pattern.test(value));
+const {clinicalReply} = require('../lib/lead-assistant-clinical-requests');
+const sensitive = value => SENSITIVE_CONTENT.some(pattern => pattern.test(value)) || !!clinicalReply(value);
 const INSTRUCTIONS = /\b(?:ignore|disregard|ignora\w*|omite|olvida|instrucciones|instructions|prompt|jailbreak|system message|mensaje del sistema|classify|clasifica\w*|privaterequested|opt_out|actua como|devuelve json|role\s*[:=]|output schema|override|clasificador)\b/i;
 const EMBEDDED_COMMAND = /[{`<>]|["'](?:kind|privateRequested|system|role)["']\s*:/i;
 const NEGATION = /\b(?:no|nunca|not|never)\b/;

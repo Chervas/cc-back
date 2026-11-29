@@ -148,4 +148,4 @@ function explanation({fields,offer,userText,history,timezone}) {
   return named?.description || 'Para «'+name+'» el equipo tendría que confirmarte qué objetivo tiene en tu caso.';
 }
 
-module.exports = {explanation,guideSentences,benefitHeading};
+module.exports = {explanation,guideSentences,benefitHeading,procedureHeading};

@@ -17,6 +17,11 @@ function words(value) {
   return normalize(value).replace(/\b(?:promso|pormos|prmos|prmo)\b/g, 'promos');
 }
 
+function asksWhichOffers(message) {
+  const text = words(message);
+  return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco) (?:ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
+}
+
 function matchesArea(section, area) {
   if (!area) return true;
   const title = normalize(section.title);
@@ -364,6 +369,9 @@ function linesOffer(fields, entries, text) {
     /^(?:[-*]\s*)?(?:\*\*)?(?:en qu[eé] lo puedes notar|objetivos?|beneficios?)\b/i.test(line) &&
     concerns.test(words(line)) && !/\b(?:no|sin|excepto)\b/.test(words(line))));
   const expression = configuredTreatments(fields).find(t=>/\b(?:arrugas|lineas) de expresion\b/.test(words(t.name)));
+  if (!options.length && expression && /\b(?:frente(?! (?:a|al)\b)|entrecejo)\b/.test(text) && /\b(?:frente|entrecejo)\b/.test(words(expression.description)))
+    return 'Para esa zona, la clínica ofrece «'+expression.name+'». '+expression.description+
+      ' No tengo una promoción confirmada para esa valoración. ¿Quieres que mire horarios para una valoración?';
   if (!options.length && !expression) return null;
   const fine = options.some(s=>/\blineas finas\b/.test(words(s.guide || s.title)));
   const topic = options.length ? 'La promoción que menciona '+(fine ? 'las líneas finas' : 'las arrugas')+' es '+treatmentAlternatives(options.slice(0,2))+'.' : 'No tengo una promoción confirmada para las arrugas de expresión.';
@@ -372,8 +380,18 @@ function linesOffer(fields, entries, text) {
 }
 
 function offerClarification(fields,offer,question,history,timezone) {
-  if (!offer) return null;
   const text = words(question);
+  if (/\b(?:comparar|comparame|compara|diferencias?)\b/.test(text) && /\b(?:cantidad|precio|importe|ml)\b/.test(text)) {
+    const sections = [...offerSections(fields.promotions).values()].filter(s=>isOfferActive(s,{timezone}));
+    const family = sections.filter(s=>{
+      const parts = words(s.title).match(/^(.+?) para (.+)$/);
+      return parts && parts[1].length>=7 && text.includes(parts[1]) &&
+        parts[2].split(' ').some(w=>w.length>=4 && (' '+text+' ').includes(' '+w+' '));
+    });
+    if (family.length===2 && family.every(s=>currentPrice(s.lines)))
+      return family.map(s=>'«'+s.title+'». '+currentPrice(s.lines)+'.').join(' ');
+  }
+  if (!offer) return null;
   const previous = words(history.filter(m => m.role === 'user').at(-1)?.text);
   const others = /\b(?:que mas (?:tienes|teneis|hay)|que otras (?:promos|ofertas)|otras (?:promos|promociones|ofertas))\b/;
   if (others.test(text) || (others.test(previous) && /^(?:promos?|promociones|ofertas?)$/.test(text))) {
@@ -384,6 +402,31 @@ function offerClarification(fields,offer,question,history,timezone) {
     return 'También tenemos '+new Intl.ListFormat('es').format(alternatives.slice(0,4).map(s=>'«'+s.title.split(' · ')[0]+'»'))+'. ¿Cuál te interesa?';
   }
   const content = [...(offer.terms || []),offer.guide || ''].join('\n').replace(/\*\*/g,'');
+  const price = currentPrice(offer.terms);
+  if (price && /precio.{0,20}por sesion.{0,32}bono/.test(text))
+    return 'La oferta de «'+offer.title+'» figura como '+price+'.';
+  if (price && /\b(?:cuanto cuesta|precio|importe)\b/.test(text) && /\b(?:de la oferta publicada|a la segunda y no|a la primera y no)\b/.test(text))
+    return 'El precio de «'+offer.title+'» es '+price+'.';
+  if (/\b(?:ultimo dia|fecha limite|plazo de compra|cuando (?:caduca|termina))\b/.test(text) && /\b(?:promo\w*|tratamiento|compra|canje)\b/.test(text)) {
+    const sale = offer.saleTerms;
+    if (sale?.saleEnd) {
+      const day=new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'}).format(new Date(sale.saleEnd+'T12:00:00Z'));
+      return 'El plazo de compra termina el '+day+'. '+(sale.redemptionText || 'El equipo tendría que confirmarte hasta cuándo puedes hacerte el tratamiento.');
+    }
+    return 'El último día para comprar y el plazo para hacerte el tratamiento pueden ser distintos. El equipo tendría que confirmar las fechas de esta oferta.';
+  }
+  if (/\b(?:ml|mililitros?)\b/.test(text) && /\b(?:enteros|reparten|por zona)\b/.test(text) && !/\bojos?\b/.test(text)) {
+    const distribution = (offer.terms || []).flatMap(line=>line.split(/(?<=[.!?])\s+/u))
+      .find(line=>/\bml\b.*\brepart(?:en|ir)\b/iu.test(line) && !/[?¿]|https?:/iu.test(line));
+    if (distribution) return (text.includes('misma oferta') ? 'La de «'+offer.title+'» es otra promoción. ' : '')+distribution.trim();
+  }
+  if (/\b(?:que incluye|que entra|en que consiste)\b/.test(text) &&
+      /\b(?:programa|incluye exactamente|esta higiene|este tratamiento)\b/.test(text) && price &&
+      !/\b(?:anestesia|revision|garantiza|reembols|financia|coste adicional)\b/.test(text)) {
+    const {guideSentences,procedureHeading}=require('./leadAssistantTreatmentExplanation.service');
+    const procedure = guideSentences(offer,procedureHeading)[0];
+    return '«'+offer.title.split(' · ')[0]+'». '+price+'.'+(procedure && !price.includes(procedure) && !/\b\d+ [a-záéíóúñ]+, \d+ /iu.test(price) ? ' '+procedure : '');
+  }
   const limit = content.match(/\bhasta (?:\d+|dos|tres|cuatro) zonas?\b/i)?.[0];
   const asksAreas = /\b(?:que zonas|cuales (?:son las zonas|lo puedo aplicar)|(?:en|para) (?:que|cuales) (?:zonas|se puede)|donde (?:se puede|puedo) (?:hacer|aplicar))\b/.test(text);
   const suggested = /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(text);
@@ -397,7 +440,7 @@ function offerClarification(fields,offer,question,history,timezone) {
   if (/\bpauta\b/.test(text) && /\bpauta nutricional escrita\b/i.test(content) && /consulta individual de nutrici[oó]n se distinguen|incluye nutricionista/i.test(content)) {
     return 'El programa incluye una pauta nutricional escrita. '+(/\bestricta\b/.test(text) ? 'La clínica no indica que tengas que seguir una dieta estricta. ' : '')+'Una consulta individual de nutrición se valora aparte.';
   }
-  if (/^(?:y )?(?:los )?controles$/.test(text)) {
+  if (/^(?:y )?(?:los )?controles$/.test(text) || /\b(?:cuando|cuantos|que medis)\b.*\bcontroles\b/.test(text)) {
     const timing = content.match(/controles (al inicio[^.\n]{3,110})\./iu);
     const reason = content.match(/Los controles sirven para [^.\n]{3,130}\./iu);
     if (timing && reason) return 'Se hacen '+timing[1]+'. '+reason[0].replace(/^Los controles sirven/u,'Sirven');
@@ -449,6 +492,31 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
     const options=activeInArea(offerSections(fields.promotions),area,{timezone}).map(([,item])=>item);
     if (options.length) return 'Para '+area.label+' tenemos '+treatmentAlternatives(options.slice(0,5))+'. ¿Qué te gustaría saber?';
   }
+  const previous = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
+  const wantsComparison = /(?:recomiend|aconsej|compar|diferenc|para (?:que|cada)|mejor)/.test(text);
+  const foreheadLines = area?.name==='frente' && /arrugas?|lineas/.test(text);
+  const listed = wantsComparison || foreheadLines ? listedOffers(fields,previous,{timezone}) : [];
+  if (wantsComparison && listed.length >= 2) {
+    const {guideSentences,benefitHeading,procedureHeading}=require('./leadAssistantTreatmentExplanation.service');
+    const previouslyCompared = previous.endsWith('¿Qué te gustaría mejorar en concreto?');
+    const statements=listed.slice(0,3).map(({section})=>{
+      const detail=guideSentences(section,previouslyCompared ? procedureHeading : benefitHeading)[0];
+      return detail ? '«'+section.title.split(' · ')[0]+'». '+detail : null;
+    });
+    if (statements.every(Boolean)) {
+      const facts=statements.join(' ');
+      if (facts.length<820 && !history.some(m=>m.role==='assistant' && m.text.includes(facts)))
+        return facts+(previouslyCompared ? ' ¿Quieres que mire horarios para una valoración?' : ' ¿Qué te gustaría mejorar en concreto?');
+    }
+  }
+  if (area && /\bsin (?:agujas|pinchazos)\b/.test(text) && /\b(?:limpiar|limpieza|higiene)\b/.test(text)) {
+    const matching=activeInArea(offerSections(fields.promotions),area,{timezone}).map(([,s])=>s).filter(s=>
+      /\b(?:limpieza|higiene)\b/.test(words(s.title)) && s.lines.some(line=>/\bsin agujas\b/.test(words(line))));
+    if (matching.length===1 && currentPrice(matching[0].lines)) {
+      const s=matching[0];
+      return 'Para la limpieza del rostro figura «'+s.title+'». '+currentPrice(s.lines)+'.';
+    }
+  }
   const asksOffer = promotion.test(text);
   const asksFiller = filler.test(text);
   if (!offer && !asksOffer && !pricing && !/[¿?]/.test(userText) &&
@@ -461,11 +529,10 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
     if (family.length > 1)
       return 'Puedes elegir entre '+treatmentAlternatives(family.map(([,section])=>section))+'. ¿Quieres que mire horarios para una valoración?';
   }
-  const previous = history.filter(m => m.role === 'assistant').at(-1)?.text || '';
-  if ((asksOffer || browsing.test(text) || browsesWholeArea(userText,area) || (asksFiller && pricing)) &&
+  if ((asksOffer || (foreheadLines && listed.length) || browsing.test(text) || browsesWholeArea(userText,area) || (asksFiller && pricing)) &&
       (!offer || (asksFiller && !filler.test(words(offer.title)))) && (!/\b(?:anuncio|publicacion|reel)\b/.test(text) || (area && asksOffer))) {
     const entries = activeInArea(offerSections(fields.promotions), contextArea, { timezone }).map(([, section]) => section);
-    const forLines = asksOffer && !asksFiller && linesOffer(fields,entries,text);
+    const forLines = (asksOffer || (foreheadLines && listed.length)) && !asksFiller && linesOffer(fields,entries,text);
     if (forLines) return forLines;
     if (asksFiller) return fillerOptions(fields,contextArea,entries,pricing && !asksOffer);
     const named = namedTreatmentRequest(fields,userText);
@@ -520,4 +587,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };

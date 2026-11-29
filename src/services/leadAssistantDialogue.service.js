@@ -7,6 +7,7 @@ const technicalDetail = require('./leadAssistantTechnicalDetail.service');
 
 const baseInstructions = [
   'Escribe la parte comercial de una respuesta de chat de una clínica española. La aplicación se encarga de presentarte como IA, del traspaso al equipo y de comunicar sus operaciones.',
+  'Si preguntan quién atiende una cita, usa la asignación del servicio en las instrucciones de cita. Solo atribuye la titulación que confirma la clínica. No generalices una asignación a todas las visitas. Si preguntan «¿hasta para otro tratamiento?», sigue hablando de quién atiende ese otro tratamiento y, si falta la asignación, dilo.',
   'Responde directamente al último mensaje con el tono indicado. No saludes de nuevo ni menciones que eres IA. Ofrece hablar con el equipo solo si la persona lo pide o si necesitas su ayuda para responder. No uses coletillas, no repitas lo que la persona ya entendió y evita las palabras venta, lead, captación y derivación.',
   'Si escribe INFO desde una promoción identificada, quiere saber en qué consiste: empieza por lo que incluye y el precio cuando estén aprobados. Si no sabes a qué oferta se refiere, pregunta cuál vio.',
   'Responde sobre condiciones de compra, cambios, retrasos, devoluciones o garantías solo cuando estén escritas para esa clínica y, si corresponde, para esa oferta. Si faltan, indica qué condición tendría que confirmar el equipo. Nunca deduzcas la política de una clínica a partir de un precio o de las costumbres de otra.',
@@ -29,10 +30,12 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.1';
+const policyVersion = '2026.11.29.2';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Las dificultades para respirar, las consultas sobre cambios de medicación y las solicitudes de menores sobre consentimiento se atienden antes de consultar promociones o buscar citas.',
+      'Cleo aclara cuándo estás hablando con la IA y consulta las ofertas de la zona antes de proponer horarios si preguntas ambas cosas.',
       'Si retomas una reserva pendiente, Cleo recuerda la hora elegida y pide el siguiente dato necesario para confirmarla.',
       'Al preguntar por una alternativa, Cleo se basa en los tratamientos de la clínica. Si necesita que el equipo confirme el servicio, pregunta antes de pasarle la conversación. La agenda devuelve horas concretas y conserva la elección al pedir los datos.',
       'Una duda de idoneidad puede dar paso a una primera valoración. Tras una consulta comercial, Cleo puede proponerla una sola vez si no hay respuesta en una hora.',
@@ -138,7 +141,7 @@ function acceptsOfferedTimes(message, previous) {
   if (!previous) return false;
   const value = require('./leadAssistantCalendar.service').normalize(message);
   const accepts = /^(?:(?:si|ok|okay|okey|vale|claro|perfecto|venga|de acuerdo)(?: (?:si|vale|por favor|gracias|claro|dimelos|dimelas|dime|miralos)){0,2}|que si(?: (?:cone|cono|claro|por favor))?|por favor|dimelos|dimelas|y las opciones|las de cita)$/.test(value);
-  const asksForTimes = /^(?:y )?(?:las )?(?:alternativas|alernativas)(?: de cita)?$/.test(value) || /^(?:(?:vale|si|ok|perfecto) )?(?:ensen[ae]me|muestrame|dime|dame|mirame) (?:las? |los? |unos? |unas? )?(?:horas?|horarios?|huecos?|opciones)(?: para (?:una? |la |el )?(?:valoracion|consulta|cita))?(?: por favor)?$/.test(value);
+  const asksForTimes = /^(?:y )?(?:las )?(?:alternativas|alernativas)(?: de cita)?$/.test(value) || /^(?:(?:vale|si|ok|perfecto) )?(?:ensen[ae]me|muestrame|dime|dame|mira|mirame|busca|buscame) (?:las? |los? |unos? |unas? )?(?:horas?|horarios?|huecos?|opciones)(?: para (?:una? |la |el )?(?:valoracion|consulta|cita))?(?: por favor)?$/.test(value);
   if (!accepts && !asksForTimes) return false;
   // Only the last invitation is being accepted. Booking operations and previous
   // explanations can contain these same words without inviting a new lookup.
@@ -177,6 +180,34 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
   const facts = [fields.guardrails, fields.booking].filter(Boolean)
     .flatMap(value => value.replace(/https?:\/\/\S+/g, '').match(/[\s\S]{1,1000}/g) || []);
   const history = await readHistory();
+  const normalize = require('./leadAssistantCalendar.service').normalize;
+  const spoken = normalize(userText).replace(/\bnoe res\b/g,'no eres');
+  if (/\b(?:eres|estoy hablando con) (?:tu )?(?:(?:una?|la|el) )?(?:humano|humana|persona(?: real)?|maquina|robot|bot|ia|inteligencia artificial)\b/.test(spoken)) {
+    const last = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
+    const reply = /me refiero a ti|hablo de ti/.test(spoken) ? 'Sí, entendí que preguntas por mí. Soy una asistente de inteligencia artificial.'
+      : last.startsWith('Te responde la asistente') ? 'Así es, soy una IA. Podemos seguir hablando por aquí.'
+      : 'Te responde la asistente de inteligencia artificial de '+clinicName+'. Puedes seguir hablando conmigo por aquí.';
+    return {reply,imageId:null,source:'rules'};
+  }
+  if (spoken === 'que valoracion' || spoken === 'a que valoracion te refieres')
+    return {reply:'Me refiero a la primera visita para hablar de lo que buscas y de las opciones que puede valorar el equipo.',imageId:null,source:'rules'};
+  if (/\bsiempre\b/.test(spoken) && /\b(?:consulta|primera cita|primera visita)\b/.test(spoken) && /\b(?:medico|medica|doctor|doctora)\b/.test(spoken)) {
+    const routes = require('../lib/lead-assistant-tables').tableRows(fields.booking || '',[/promocion|servicio|tratamiento/,/profesional|persona/]);
+    const names = [...new Set(routes.filter(([name])=>normalize(name)===normalize(offer?.title || '')).map(row=>row[1]).filter(Boolean))];
+    return {reply:names.length===1 ? 'Depende del servicio. Para «'+offer.title+'», la clínica indica que la primera cita es con '+names[0]+'.'
+      : 'Depende del servicio y de cómo organice la clínica esa primera visita. ¿Para qué tratamiento quieres comprobarlo?',imageId:null,source:'rules'};
+  }
+  const staffFollowup = spoken.match(/^(?:hasta|incluso|tambien|y) para (.{3,80})$/);
+  const priorStaff = history.filter(m=>m.role==='user').at(-1)?.text || '';
+  if (staffFollowup && /\b(?:medic[oa]|doctor[a]?|profesional|sanitari[oa])\b/.test(normalize(priorStaff))) {
+    const subject = staffFollowup[1].replace(/^(?:(?:el|la|los|las) )/,'');
+    const routes = require('../lib/lead-assistant-tables').tableRows(fields.booking || '',[/promocion|servicio|tratamiento/,/profesional|persona/]);
+    const direct = routes.filter(([name])=>normalize(name)===subject);
+    const staff = [...new Set(direct.map(row=>row[1]).filter(Boolean))];
+    const reply = staff.length===1 ? 'Para '+staffFollowup[1]+', la primera cita está asignada a '+staff[0]+'.'
+      : 'Para '+staffFollowup[1]+' no tengo confirmado quién atiende la primera cita. El equipo te puede aclarar ese dato.';
+    return {reply,imageId:null,source:'rules'};
+  }
   const kind = clinicFacts.intent(userText);
   const ordinaryPrice = kind === 'price' && clinicFacts.regular.test(require('./leadAssistantCalendar.service').normalize(userText));
   if (kind && kind !== 'price') {
@@ -344,7 +375,8 @@ function introduction(clinicName, tone = '') {
 
 function formatCommercialReply({ firstTurn, clinicName, tone, draft }) {
   const clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola[!., ]*|buen[oa]s (?:días|tardes)[., ]*))?(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
-  const content = clean || '¿En qué puedo ayudarte?';
+  const content = firstTurn && clean.startsWith('Te responde la asistente de inteligencia artificial de ')
+    ? 'Puedes seguir hablando conmigo por aquí.' : clean || '¿En qué puedo ayudarte?';
   if (!firstTurn) return content;
   return text(introduction(clinicName, tone) + content, 1000);
 }

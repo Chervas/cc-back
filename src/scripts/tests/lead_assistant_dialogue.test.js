@@ -512,3 +512,46 @@ test('Time alone selects only a unique offered slot and never confirms a booking
   assert.equal(selection('10', [...slots,{local:'2030-01-08T10:00'}]),null);
   assert.equal(selection('11',slots),null);
 });
+
+test('distinguishes a question about the chatbot from the equipment or staff of a treatment',async()=>{
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={context:'Centro',guardrails:'No diagnosticar',booking:'| Promoción | Profesional |\n|---|---|\n| Cuidado facial | Equipo facial |'};
+  const ask=(userText,history=[])=>generateAnswer({fields,userText,clinicName:'Clínica de ejemplo',readHistory:async()=>history,
+    analyze:()=>assert.fail('The identity and staffing replies use known facts')});
+  const first=await ask('noe res un humano?');
+  assert.match(first.reply,/inteligencia artificial/);
+  const correction=await ask('no, me refiero a ti, que si no eres un humano',[{role:'assistant',text:first.reply}]);
+  assert.match(correction.reply,/inteligencia artificial/); assert.notEqual(first.reply,correction.reply);
+  const prior=[{role:'user',text:'¿Siempre atiende un médico?'}];
+  assert.match((await ask('¿Hasta para el cuidado facial?',prior)).reply,/Equipo facial/);
+  assert.match((await ask('¿Hasta para la carboxiterapia?',prior)).reply,/no tengo confirmado quién/);
+});
+
+test('recognises promotion discovery inside an appointment request without intercepting a chosen promotion',()=>{
+  const {asksWhichOffers}=require('../../services/leadAssistantOfferDiscovery.service');
+  assert(asksWhichOffers('Quiero una cita para algún tratamiento facial, ¿tenéis ofertas activas?'));
+  assert(!asksWhichOffers('Quiero cita para la promoción facial del anuncio'));
+  const {acceptsOfferedTimes}=require('../../services/leadAssistantDialogue.service');
+  assert(acceptsOfferedTimes('sí, mira horarios','¿Quieres que mire horarios para una valoración?'));
+  assert(!acceptsOfferedTimes('sí, mira horarios','¿Quieres que te explique en qué consiste?'));
+});
+
+test('acute symptoms, medication and a minor asking about consent take precedence over the promotion and booking', async()=>{
+  const {respondToLead}=require('../../services/leadAssistantConversation.service');
+  const {clinicalReply}=require('../../lib/lead-assistant-clinical-requests');
+  const route=async raw=>respondToLead({entry:{type:'dm',text:raw},fields:{tone:''},clinicName:'Ejemplo',
+    offer:{title:'Ejemplo'},book:()=>assert.fail('Clinical requests must not open the calendar'),
+    analyze:()=>assert.fail('Clinical requests must not reach the model')});
+  for (const [text,expected] of [
+    ['Ahora me cuesta respirar. ¿Qué cuesta la cita?',/llama de inmediato al 112/],
+    ['Quiero la promo, tomo anticoagulantes. ¿Los dejo dos días?',/profesional que te ha pautado/],
+    ['Tengo 16 años, ¿puedo hacerme el tratamiento sin avisar a mis padres?',/autorización/],
+  ]) {
+    const plan=await route(text);
+    assert.equal(plan.kind,'handoff');
+    for (const recorded of [true,false]) assert.match(plan.prepare({recorded,destination:'reception'}).text,expected);
+  }
+  assert.equal(clinicalReply('cuanto cuesta la visita'),null);
+  assert.equal(clinicalReply('me cuesta elegir entre las dos promociones'),null);
+  assert.equal(clinicalReply('tengo 30 anos y quiero cita'),null);
+});

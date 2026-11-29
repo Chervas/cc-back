@@ -60,6 +60,7 @@ async function answerTechnicalDetail({fields,offer,userText,history,ask}) {
   const recent=history.filter(m=>m.role==='user').slice(-2).reverse();
   const previous=normalize(recent[0]?.text || '');
   const lastReply=history.filter(m=>m.role==='assistant').at(-1)?.text || '';
+  if (/\b(?:garantiza\w*|promet\w*)\b/.test(text) && /\b(?:resultado|evolucion|medir|bajar)\b/.test(text)) return null;
   if (/\bequipo (?:de (?:la clinica|recepcion|personas|profesionales)|(?:me |nos )?(?:atiende|atendera|atenderia|atendeis|atenderan|llama|llamara|ver[aá]))\b/.test(text)) return null;
   const explicit=kind(text);
   const follows=!!kind(previous) || lastReply.includes(assessment) || /tecnología médica/i.test(lastReply);

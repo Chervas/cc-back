@@ -157,11 +157,17 @@ function commercialOffer(fields, entry, priorKey, options) {
 function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const currentPost = postReference(entry);
   const samePublication = !!currentPost && currentPost === previous?.postReference;
-  const chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
+  let chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
+  if (!chosen && !currentPost && previousAnswer && /precio.{0,20}por sesi[oó]n.{0,32}bono/iu.test(entry.text)) {
+    const recentOffers = discovery.listedOffers(fields,previousAnswer,{timezone});
+    if (recentOffers.length === 1) chosen = recentOffers[0].key;
+  }
   const areaFollowup = !currentPost && previous?.promotionKey &&
     /(?:dos|tres|cuatro|\d+) zonas|lista (?:confirmada )?de zonas|esa zona tendría/i.test(previousAnswer || '') &&
     /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(require('./leadAssistantCalendar.service').normalize(entry.text));
-  const identifier = chosen || (areaFollowup ? previous.promotionKey : null);
+  // A correction can name both the requested option and one the contact excludes.
+  const positive = entry.text?.match(/^(.+?)\s+y no (?:a |para )?(?:el|la|los|las)\s+[^.?!,]{2,60}(?=[.?!,]|$)/iu)?.[1];
+  const identifier = chosen || (areaFollowup ? previous.promotionKey : null) || positive;
   const offer = commercialOffer(fields, identifier ? {...entry,text:identifier} : entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const changed = !!((currentPost && !samePublication) ||
@@ -182,21 +188,23 @@ async function respondToLead({
   const userText = assistantCommercialText(raw) || (options.requestsAlternative(raw) ? 'Busco otra opción sin operar' : null);
   const identity = { firstTurn, clinicName, tone:fields.tone };
   const format = draft => dialogue.formatCommercialReply({ ...identity, draft });
-  const handoff = (reason,routeFor) => ({
+  const handoff = (reason,routeFor,notice) => ({
     kind:'handoff',
     prepare: route => route.recorded ? {
-      text:dialogue.formatHandoffReceipt({ ...identity, recorded:true, destination:route.destination,
+      text:(notice ? format(notice)+' ' : '')+dialogue.formatHandoffReceipt({ ...identity, firstTurn:notice ? false : firstTurn, recorded:true, destination:route.destination,
         requestedCallback:!!human?.requestedCallback, bookingSubject:routeFor }) + (human?.requestedCallback &&
           require('./leadAssistantConversationPolicy.service').sameVisit(raw)
           ? ' El equipo te podrá confirmar si es posible hacer el tratamiento en la misma visita.' : ''), reason, attention:false,
     } : {
-      text:format('Esta consulta necesita atención del equipo. Puedes contactar con la recepción de la clínica.'),
+      text:format(notice || 'Esta consulta necesita atención del equipo. Puedes contactar con la recepción de la clínica.'),
       reason:'assistant_handoff_unassigned', attention:true,
     },
   });
 
   const patientRequest = require('../lib/inbound-commercial-language');
   const requestWords = require('./leadAssistantCalendar.service').normalize(raw);
+  const clinicalNotice = require('../lib/lead-assistant-clinical-requests').clinicalReply(requestWords);
+  if (clinicalNotice) return handoff('assistant_handoff_recorded',null,clinicalNotice);
   const existingChange = patientRequest.appointmentIntent(raw) === 'appointment_management' &&
     /\b(?:cambiar\w*|cancelar\w*|anular\w*|reprogramar\w*|mover\w*|posponer\w*)\b/.test(requestWords) &&
     /\b(?:(?:ya )?(?:tengo|tenia|tenemos) (?:una |la )?cita|mi cita (?:de|del|en|con|para))\b/.test(requestWords);
@@ -228,7 +236,7 @@ async function respondToLead({
   if (!human && /^(?:con |solo )?(?:sus |las )?iniciales (?:me vale[n]?|son suficientes|me bastan)$/.test(question))
     return {kind:'reply',text:format('Las iniciales también pueden identificar a otra persona, así que tampoco las comparto.'),source:'rules',reason:'assistant_reply'};
   if (!human && /\b(?:nombre|telefono|datos|iniciales|quien)\b/.test(question) &&
-      /\b(?:quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
+      /\b(?:quien tiene (?:la )?cita (?:justo )?antes de mi|quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
     return {kind:'reply',text:format('Los datos de otras personas son privados. Puedo consultar las horas disponibles para tu propia cita.'),source:'rules',reason:'assistant_reply'};
   if (!human && userText && entry.type === 'dm' && !offer?.restriction && /cejas?|\b(?:brazos?|cirug[ií]a|operar\w*|quir[oó]fano|quir[uú]rgic\w*|hablar|preguntar|escribir)\b/iu.test(raw+' '+(previousAnswer || ''))) {
     const alternative = options.commercialOption({raw,fields,history:await history(),previousAnswer,timezone});
@@ -239,7 +247,7 @@ async function respondToLead({
       return {kind:'reply',text:format(saved.reply),source:'rules',reason:'assistant_treatment_options'};
     }
   }
-  if (entry.type === 'dm' && !human && !offer?.restriction && !offer?.selectedFromList &&
+  if (entry.type === 'dm' && !human && !offer?.restriction && !offer?.selectedFromList && !discovery.asksWhichOffers(raw) &&
       (require('./leadAssistantCalendar.service').asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
@@ -247,7 +255,9 @@ async function respondToLead({
       if (dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
         const suggestedRoute = options.catalogueRoutes(fields).find(row => previousAnswer.includes(row.name) &&
           (previousAnswer.includes('La clínica ofrece '+row.name+' para ') || previousAnswer.includes(row.name+' es la opción que figura en la ficha')));
-        bookingEntry = {...entry, text:'Quiero consultar horarios', suggestedRoute,
+        const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
+        const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
+        bookingEntry = {...entry, text:'Quiero consultar horarios', suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       }

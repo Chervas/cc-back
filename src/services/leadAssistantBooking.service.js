@@ -320,12 +320,18 @@ async function processTurn({
     if (options.length > 1) return materialize(async () => ({stage:'service',
       reply:'¿Quieres la valoración para '+discovery.treatmentAlternatives(options.map(([,section])=>section),false)+'?'}));
   }
-  const lastRequest = !offer && ((!subject.area && requestBooking && discovery.namedClinicTreatment(fields,raw)) ||
+  const lastRequest = !offer && ((entry.offeredTreatment && discovery.namedClinicTreatment(fields,entry.offeredTreatment)) || (!subject.area && requestBooking && discovery.namedClinicTreatment(fields,raw)) ||
     [...historical].reverse().filter(m=>m.role === 'user').map(m=>discovery.namedTreatmentRequest(fields,m.text)).find(Boolean));
   if (!mapping && lastRequest) {
     const matches = mappings.filter(([title])=>cal.normalize(title) === cal.normalize(lastRequest.name));
     if (matches.length > 1) return {review:true};
     mapping = matches[0];
+  }
+  if (entry.offeredTreatment && lastRequest && !mapping && !entry.suggestedRoute) {
+    const routes = require('./leadAssistantTreatmentOptions.service').catalogueRoutes(fields).filter(row=>cal.normalize(row.name)===cal.normalize(lastRequest.name));
+    if (routes.length !== 1) return {review:true,routeFor:lastRequest.name};
+    const route = routes[0];
+    mapping = [route.name,route.service,route.person];
   }
   if (!mapping && !offer && subject.area) {
     // Route only a first assessment, based on an unambiguous service AND professional
