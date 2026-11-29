@@ -2,6 +2,7 @@
 
 const { randomUUID } = require('node:crypto');
 const { commercialOffer, exchangeContext, postReference, respondToLead } = require('./leadAssistantConversation.service');
+const { areaByName } = require('./leadAssistantConversationPolicy.service');
 const idleReminder = require('./leadAssistantIdleReminder.service');
 const {eligibleReminder} = require('./leadAssistantBookingInvitation.service');
 const { handoff, refreshAfterCommit } = require('./leadAssistantHandoff.service');
@@ -137,8 +138,10 @@ async function attend({
     const timezone = require('../lib/availability-calendar').resolveClinicTimezone(clinic);
     const priorTurn = previous?.metadata?.leadAssistantTurn;
     const previousReply = priorTurn?.reminder?.state === 'sent' ? priorTurn.reminder.text : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
-    const { offer, changed, post } = exchangeContext(publication.fields, entry, {
+    const { offer, changed, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, entry, {
       promotionKey:priorTurn?.promotionKey,
+      originPromotionKey:priorTurn?.originPromotionKey,
+      subjectArea:priorTurn?.subjectArea,
       postReference:priorTurn?.postReference || postReference(previous?.metadata?.social),
     }, timezone, previousReply);
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
@@ -149,6 +152,8 @@ async function attend({
         publicationVersion: scope.version,
         executionId: execution.id,
         promotionKey: offer?.key || null,
+        originPromotionKey,
+        subjectArea: subjectArea?.name || null,
         postReference: post,
         contextStartId,
         timezone,
@@ -158,7 +163,9 @@ async function attend({
       await message.update({ metadata: { ...message.metadata, leadAssistantTurn: turn } }, { transaction });
     }
     if (turn.executionId !== execution.id || turn.promotionKey !== (offer?.key || null)) return null;
-    return { turn, offer, sessionStartId:session.origin_message_id, previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
+    const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
+    return { turn, offer, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+      previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
   if (lockTurn.receipt) return deliverReceipt(lockTurn.receipt);
@@ -210,7 +217,7 @@ async function attend({
   const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
-    offer, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
+    offer, subjectArea:lockTurn.subjectArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,
     beforeDispatch:async () => { if (await stillOwnsTurn()) throw Error('assistant_turn_unavailable'); },

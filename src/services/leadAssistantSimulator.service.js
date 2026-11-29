@@ -62,18 +62,18 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
-    const { offer, changed, post } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
+    const { offer, changed, post, subjectArea, originPromotionKey } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
     if (changed) {
       s.history = [];
       s.booking = null;
       s.contextStartId = index;
     }
-    s.context = { promotionKey:offer?.key || null, postReference:post };
+    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey };
     let exchange = [];
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
     const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,s.clinicId,kind,question,history,fields,offer),
-      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, firstTurn, post,
+      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, firstTurn, post,
       previousAnswer:changed ? null : s.lastReply, analyze:async request => {
         const result = await analyze(request);
         trace.calls.push({model:result?._ai_model || require('./aiOrchestrator.service').routeFor({useCase:request.useCase}).primary,

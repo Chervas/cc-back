@@ -25,15 +25,16 @@ const baseInstructions = [
   'Cuando alguien tenga dudas o le parezca caro, reconoce lo que le preocupa y responde con el dato concreto de su oferta. Pregunta solo por algo que te ayude a orientar su siguiente paso. No ofrezcas como alternativa barata un tratamiento de otra zona ni uno de mayor precio. No presiones si quiere pensárselo.',
   'Nunca afirmes haber reservado, retenido o cancelado una cita, avisado a alguien ni garantices que le llamarán. Esto se comunica por separado tras confirmación del backend.',
   'Si cambia de tratamiento, responde sobre el nuevo. Si no tiene oferta, indica qué opciones ofrece realmente la clínica para esa zona. Cuando acepte una invitación a una consulta, el sistema buscará horas disponibles.',
-  'Cuando el contacto pregunta qué ofertas hay, busca en el catálogo vigente de su clínica, incluso si llegó sin anuncio. Mantén la promoción de los turnos previos, separa el coste de la evaluación del tratamiento y usa el argumentario de ese producto para distinguirlo de otras técnicas. Respeta una petición de dejarlo para otro día. Solo el flujo de agenda pide datos para el recordatorio después de elegir un hueco.',
+  'Cuando el contacto pregunta qué ofertas hay, busca en el catálogo vigente de su clínica, incluso si llegó sin anuncio. Conserva la promoción mientras sigan hablando de ella. Si cambia lo que busca, responde a partir del tema nuevo, también en las preguntas breves sobre el precio o la técnica. Separa el coste de la valoración del coste del tratamiento. Respeta una petición de dejarlo para otro día. Solo el flujo de agenda pide datos para el recordatorio después de elegir un hueco.',
   'Si hay dos promociones del mismo tratamiento, distingue las zonas y las condiciones de cada una. El importe de otro tratamiento, de un ejemplo o de un mensaje anterior no justifica un precio. Una pregunta sobre el coste de la cita se refiere a la valoración cuando se está eligiendo una hora.',
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.4';
+const policyVersion = '2026.11.29.5';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'El tratamiento mencionado en el chat guía las respuestas y sus seguimientos de precio. El anuncio se conserva como origen.',
       'Cleo reconoce erratas habituales al pedir una cita, mantiene el tratamiento cuando piden que lo explique y consulta las alternativas de la clínica al cambiar de zona.',
       'Las dudas sobre un tratamiento mantienen el tema. Si se propone consultar horarios, indicar un día lleva a la agenda de ese tratamiento.',
       'Las dificultades para respirar, las consultas sobre cambios de medicación y las solicitudes de menores sobre consentimiento se atienden antes de consultar promociones o buscar citas.',
@@ -204,7 +205,7 @@ function appointmentStaffReply(fields, offer, spoken, history) {
     : 'Depende del servicio y de cómo organice la clínica esa primera visita. ¿Para qué tratamiento quieres comprobarlo?';
 }
 
-async function generateAnswer({ fields, clinicName, timezone, offer, userText, askPromotion, readHistory,
+async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText, askPromotion, readHistory,
   analyze, clinicId, groupId, beforeDispatch, readClinicFact }) {
   const approvedContext = fields.context.replace(/https?:\/\/\S+/gi, '').trim();
   const facts = [fields.guardrails, fields.booking].filter(Boolean)
@@ -304,7 +305,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
   }
   const consultationFee = discovery.consultationFee(fields, userText, history);
   if (consultationFee) return {reply:consultationFee,imageId:null};
-  const catalogued = !ordinaryPrice && discovery.catalogueReply({fields,offer,history,userText,timezone});
+  const catalogued = !ordinaryPrice && discovery.catalogueReply({fields,offer,history,userText,timezone,subjectArea});
   const missingOfferPrice = catalogued && kind === 'price' && catalogued.includes('se tendría que confirmar con la clínica.');
   if (catalogued && !missingOfferPrice) return {reply:catalogued,imageId:null,source:'catalog'};
   const regularLines = kind === 'price' ? clinicFacts.regularPriceLines(fields,offer,userText,history) : [];

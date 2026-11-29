@@ -3,9 +3,15 @@
 const { normalize } = require('./leadAssistantCalendar.service');
 const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
 
+const eyeExpression = {
+  name:'expression_around_eyes', label:'las patas de gallo',
+  words:/\b(?:a?pat(?:as?|itas?) de g(?:all|ay|ai|al)o|(?:arrug(?:as?|uitas?)|lineas) (?:de expresion )?(?:que (?:salen|aparecen|se marcan|se ven) )?(?:(?:al lado|en el rabillo|del rabillo) (?:del ojo|de los ojos)|alrededor de los ojos (?:al sonreir|al gesticular)))\b/,
+};
+
 // These labels retain the subject of an administrative or commercial enquiry.
 // They are never diagnoses or authorisation to recommend a treatment.
 const areas = [
+  eyeExpression,
   {name:'cejas',words:/\bcejas?\b/,label:'las cejas'},
   {name:'ojos',words:/\b(?:ojeras?|ojos?|periocular(?:es)?|parpados?)\b/,label:'el contorno de ojos'},
   {name:'cuello', words:/\b(?:cuello|papada|submenton\w*|doble menton|(?:bajo |debajo (?:de |del )?)(?:(?:el|la) )?(?:menton|barbilla))\b/, label:'el cuello'},
@@ -23,6 +29,10 @@ const areas = [
 function areaIn(text) {
   const words = normalize(text);
   return areas.find(area => area.words.test(words));
+}
+
+function areaByName(name) {
+  return areas.find(area => area.name === name);
 }
 
 const volume = /\b(?:volumen|grasa|papada|doble menton)\b/;
@@ -169,4 +179,4 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   return 'Para reducir '+target+', el equipo tendría que valorar qué opción encaja contigo antes de recomendarte un tratamiento.'+propose;
 }
 
-module.exports = { areaIn, goal, groundedFollowup, unresolvedAd, declines, sameVisit };
+module.exports = { areaIn, areaByName, eyeExpression, goal, groundedFollowup, unresolvedAd, declines, sameVisit };

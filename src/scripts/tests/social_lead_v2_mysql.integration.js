@@ -136,7 +136,8 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     availability: async () => ({ available: true }),
     send: async (r, kind, recipient, text, attemptId, imageUrl) => {
       posts.push({ kind, recipient, text, attemptId, ...(imageUrl ? {imageUrl} : {}) });
-      return { available: true, messageId: 'sent-' + attemptId, recipientId: kind === 'dm' ? recipient : ['9951','9952','9953'].includes(recipient) ? '780' : '771' };
+      const commentSender = {'9951':'780','9952':'780','9953':'780','9976':'816'};
+      return { available: true, messageId: 'sent-' + attemptId, recipientId: kind === 'dm' ? recipient : commentSender[recipient] || '771' };
     },
   };
   const social = createInbox({
@@ -348,13 +349,18 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal((await automation.run(queuedExecution)).reason, 'social_entry_unavailable');
   assert.equal(await db.LeadIntake.count(), 2);
   assert.equal(posts.length, 2);
-  const promo = 'C02-03 · Oferta ficticia\nImagen: https://media.example.com/november.png';
+  const promo = 'C02-03 · Oferta ficticia\nImagen: https://media.example.com/november.png\n\nC04-01 · Perfilado de labios\n88 €';
   const imageId = require('../../services/leadAssistantPromotionImages.service').catalog(promo).get('C02-03')[0].id;
   const pictureThread = await db.Conversation.create({ clinic_id:41, channel:'instagram', social_account_id:'501',
     contact_id:'778', last_inbound_at:new Date(), last_message_at:new Date() });
   const incoming = await db.Message.create({conversation_id:pictureThread.id, direction:'inbound', content:'¿Puedo ver la foto?',
     metadata:{leadAssistantTurn:{templateId:flow.id,publicationVersion:4,executionId:73,promotionKey:'C02-03'}}});
-  await db.LeadAssistantPublication.create({clinic_id:41,version:4,approved_at:new Date(),approved_by:7,fields:{tone:'Cercano',context:'Información comercial',guardrails:'Derivar cuestiones clínicas',booking:'Solicitar confirmación',promotions:promo}});
+  const expressionContext = [
+    '| Tratamiento | Casos | Precio | Servicio de primera cita | Profesional |',
+    '| --- | --- | --- | --- | --- |',
+    '| Neuromoduladores · Líneas de expresión | Valoración de las líneas de expresión | 55–65 € para 1 zona | Valoración facial | Irene |',
+  ].join('\n');
+  await db.LeadAssistantPublication.create({clinic_id:41,version:4,approved_at:new Date(),approved_by:7,fields:{tone:'Cercano',context:expressionContext,guardrails:'Derivar cuestiones clínicas',booking:'Solicitar confirmación',promotions:promo}});
   await db.LeadAssistantSession.create({clinic_id:41,conversation_id:pictureThread.id,template_id:flow.id,publication_version:4,
     origin_message_id:incoming.id,origin_input:'instagram_dm',state:'active',updated_at:new Date()});
   const selection = {templateId:flow.id,version:4,executionId:73,messageId:incoming.id,key:'C02-03',id:imageId};
@@ -402,9 +408,9 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await automation.run(assistantExecution,true);
   assert.equal(posts.length,sentCount);
   // A person can react to different advertisements inside a single Instagram conversation.
-  const adComment = (id, postId, adId, title) => ({
+  const adComment = (id, postId, adId, title, sender = '780') => ({
     object:'instagram', entry:[{id:'501',time:Math.ceil(Date.now()/1000),changes:[{field:'comments',value:{
-      id, from:{id:'780',username:'qa_dos_anuncios'}, media:{id:postId,ad_id:adId,...(title ? {ad_title:title} : {})}, text:'INFO',
+      id, from:{id:sender,username:'qa_dos_anuncios'}, media:{id:postId,ad_id:adId,...(title ? {ad_title:title} : {})}, text:'INFO',
     }}]}],
   });
   async function answerAd(body) {
@@ -516,6 +522,21 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   organicDm.entry[0].messaging[0].timestamp = Math.max(Date.now(),activeAssistant.published_at.getTime());
   await receive(organicDm);
   assert.equal(claims.length,beforeOrganic,'A newer organic comment ends the earlier paid context.');
+
+  const lipAd = await answerAd(adComment('9976','983','88103','C04-01','816'));
+  assert.equal(lipAd.message.metadata.leadAssistantTurn.originPromotionKey,'C04-01');
+  const askedForEyes = await answerAd(dm('instagram','501','expression-promo','teneis alguna promo apr apatas de gallo?','816'));
+  assert.equal(askedForEyes.message.metadata.leadAssistantTurn.promotionKey,null);
+  assert.match(posts.at(-1).text,/patas de gallo/);
+  assert.doesNotMatch(posts.at(-1).text,/88 €|labios/);
+  const expressionPrice = await answerAd(dm('instagram','501','expression-price','qué tratamiento usais y que precio tienen?','816'));
+  assert.equal(expressionPrice.message.metadata.leadAssistantTurn.originPromotionKey,'C04-01');
+  assert.equal(expressionPrice.message.metadata.leadAssistantTurn.promotionKey,null);
+  assert.match(posts.at(-1).text,/neuromoduladores.*55–65 € para una zona/);
+  const returnToLipAd = await answerAd(dm('instagram','501','ad-price','¿Y cuánto cuesta la del anuncio?','816'));
+  assert.equal(returnToLipAd.message.metadata.leadAssistantTurn.promotionKey,'C04-01');
+  assert.match(posts.at(-1).text,/88 €/);
+
   const whatsappApi = require('../../services/leadAssistantWhatsapp.service');
   const inboundWhatsapp = await db.Conversation.create({clinic_id:41,channel:'whatsapp',contact_id:'+34600000041'});
   const waMessage = await db.Message.create({conversation_id:inboundWhatsapp.id,direction:'inbound',message_type:'text',

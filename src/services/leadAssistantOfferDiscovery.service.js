@@ -1,7 +1,8 @@
 'use strict';
 
 const { normalize, withoutBookingAside } = require('./leadAssistantCalendar.service');
-const { areaIn } = require('./leadAssistantConversationPolicy.service');
+const { areaIn, eyeExpression } = require('./leadAssistantConversationPolicy.service');
+const { tableRows } = require('../lib/lead-assistant-tables');
 const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
 
 const promotion = /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/;
@@ -29,6 +30,14 @@ function browsesUnspecifiedOffers(text) {
 function matchesArea(section, area) {
   if (!area) return true;
   const title = normalize(section.title);
+  if (area === eyeExpression) {
+    const excludes = /\b(?:no|excepto|exclu\w*|contraindica\w*|otra (?:tecnica|opcion))\b/;
+    return (area.words.test(title) && !excludes.test(title)) ||
+      [section.preamble, ...(section.lines || []), section.guide].filter(Boolean)
+        .flatMap(text => text.split(/\n|(?<=[.!?])\s+/u))
+        .map(words).some(line => area.words.test(line) && !excludes.test(line) &&
+          /\b(?:indicaciones?|zonas?|objetivos?|tratar|suavizar|reducir|atenuar)\b/.test(line));
+  }
   if (area.name === 'cutis') return /\b(?:cutis|facial|rostro|piel de la cara)\b/.test(title);
   return area.name === 'rostro' ? facial.test(title) : area.words.test(title);
 }
@@ -292,7 +301,9 @@ function priceWhenDeferring(offer, message) {
 }
 
 function asksConsultationFee(message, history = [], assessmentBooking = false) {
-  const text = withoutBookingAside(message);
+  const text = withoutBookingAside(message)
+    .replace(/\b(?:(?:pero|aunque|y) )?(?:(?:de momento|ahora|por ahora) )?no (?:quiero|necesito|me des|me deis|me reserves|me agendes) (?:pedir |reservar )?(?:una |la )?(?:cita|valoracion|consulta)\b/g, ' ')
+    .trim();
   const visit = /\b(?:cita|valoracion|consulta|primera visita)\b/;
   const price = /\b(?:precio|cuesta|coste|cuanto (?:vale|sale)|vale dinero|gratis|gratuit[ao]|se (?:paga|cobra)|cobrais)\b/;
   // In a discussion of a treatment session, "cuánto vale y cuánto dura la cita"
@@ -335,32 +346,37 @@ function bookingPriceAnswer(fields, offer, message) {
 const zoneCounts = ['','una','dos','tres','cuatro','cinco','seis','siete','ocho','nueve'];
 const barePrice = /^(?:(?:hola|buenas|y|pero|entonces|por favor|queria|quiero|quisiera|necesito|saber|me dices|dime|el|su|la|que) )*(?:precio|tarifa|cuanto (?:vale|cuesta|sale))(?: por favor)?$/;
 
-function zonePrice(fields, text, history) {
+function zonePrice(fields, text, history, treatmentName) {
+  text = words(text);
   const recent = history.filter(m => m.role === 'user').slice(-3).reverse();
   const previous = recent[0] && words(recent[0].text);
   const asksZones = /\bzonas?\b/.test(text) && tariff.test(text);
   const followsZones = /^(?:y )?(?:si (?:fueran?|son) |(?:para|por|en) )?(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)(?: zonas?)?$/.test(text) &&
     previous && /\bzonas?\b/.test(previous);
   const vial = /\b(?:vial|viales)\b/.test(text) && /\b(?:precio|presu|presupuesto|cuanto|cuesta|vale)\b/.test(text);
-  const generic = barePrice.test(text);
+  const generic = barePrice.test(text) || (treatmentName && tariff.test(text) && !asksZones);
   if (!asksZones && !followsZones && !vial && !generic) return null;
   const namedVial = vial && text.match(/\bvial(?:es)? (?:de|del|para) (.{2,65})/);
 
   const numbers = [...text.matchAll(/\b(una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b/g)]
     .filter(m=>m[1]!=='una' || /^(?: zona\b| (?:o|y) (?:dos|tres)\b|$)/.test(text.slice(m.index+3)))
     .map(m=>zoneCounts.indexOf(m[1]));
-  const sources = require('../lib/lead-assistant-tables').tableRows(fields.context || '',[/^(?:tratamiento|servicio)s?$/, /precio|tarifa/]);
+  const sources = tableRows(fields.context || '',[/^(?:tratamiento|servicio)s?$/, /precio|tarifa/]);
   let rows = [];
-  for (const raw of [text,...recent.map(m=>words(m.text))]) {
-    const question = raw.replace(/\bbotox\b/g,'neuromoduladores');
-    rows = sources.filter(([name]) => words(name).split(' ').some(w =>
-      w.length >= 7 && !/^(?:consulta|tratamiento|valoracion|programa|corporal|primera|promocion|servicio|expresion)/.test(w) &&
-      (' '+question+' ').includes(' '+w+' ')));
-    if (rows.length) break;
-    if (namedVial || ((areaIn(question) || namedClinicTreatment(fields,question)) && !/\bzonas?\b/.test(question))) break;
+  if (treatmentName) {
+    rows = sources.filter(([name])=>words(name) === words(treatmentName));
+  } else {
+    for (const raw of [text,...recent.map(m=>words(m.text))]) {
+      const question = raw.replace(/\bbotox\b/g,'neuromoduladores');
+      rows = sources.filter(([name]) => words(name).split(' ').some(w =>
+        w.length >= 7 && !/^(?:consulta|tratamiento|valoracion|programa|corporal|primera|promocion|servicio|expresion)/.test(w) &&
+        (' '+question+' ').includes(' '+w+' ')));
+      if (rows.length) break;
+      if (namedVial || ((areaIn(question) || namedClinicTreatment(fields,question)) && !/\bzonas?\b/.test(question))) break;
+    }
   }
   if (rows.length !== 1) {
-    if (vial || generic) return null;
+    if (vial || generic || treatmentName) return null;
     if (rows.length || (!areaIn(text) && ![text,...recent.map(m=>m.text)].some(q=>namedClinicTreatment(fields,q))))
       return '¿De qué tratamiento quieres saber el precio por zonas?';
     return null;
@@ -378,7 +394,8 @@ function zonePrice(fields, text, history) {
   if (generic || vial) {
     if (!values.size || [...values.values()].some(value=>!value)) return null;
     const amounts = [...values].map(([n,amount])=>amount+' para '+zoneCounts[n]+(n===1?' zona':' zonas'));
-    const reference = 'Para «'+name+'», la referencia de la clínica es '+new Intl.ListFormat('es').format(amounts)+'.';
+    const reference = (treatmentName ? 'Como referencia, la clínica indica ' : 'Para «'+name+'», la referencia de la clínica es ')+
+      new Intl.ListFormat('es').format(amounts)+'.';
     if (vial) return 'No tengo un precio por vial. '+reference+' '+require('./leadAssistantTreatmentOptions.service').teamQuestion;
     return reference+' El presupuesto para tu caso se concreta en la valoración.';
   }
@@ -477,10 +494,10 @@ function offerClarification(fields,offer,question,history,timezone) {
   return null;
 }
 
-function catalogueReply({ fields, offer, history, userText, timezone }) {
+function catalogueReply({ fields, offer, history, userText, timezone, subjectArea }) {
   const text = words(userText);
   const area = fillerArea(text);
-  const contextArea = area || history.filter(m => m.role === 'user').map(m => areaIn(m.text)).filter(Boolean).at(-1);
+  const contextArea = area || subjectArea || history.filter(m => m.role === 'user').map(m => areaIn(m.text)).filter(Boolean).at(-1);
   const zoned = !offer && zonePrice(fields,withoutBookingAside(userText),history);
   if (zoned) return zoned;
   if (!offer && !contextArea && barePrice.test(text) &&
@@ -616,4 +633,4 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring };
+module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice };

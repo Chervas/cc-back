@@ -1,18 +1,19 @@
 'use strict';
 
 const {tableRows} = require('../lib/lead-assistant-tables');
-const {normalize,defersBooking} = require('./leadAssistantCalendar.service');
-const {areaIn,goal} = require('./leadAssistantConversationPolicy.service');
-const {assistantCommercialText} = require('./socialLeadInterestClassification.service');
+const {normalize,defersBooking,bookingRequest} = require('./leadAssistantCalendar.service');
+const {areaIn,eyeExpression,goal,declines} = require('./leadAssistantConversationPolicy.service');
+const {assistantCommercialText,genericInfoRequest} = require('./socialLeadInterestClassification.service');
 const {offerSections,isOfferActive} = require('./leadAssistantPromotionImages.service');
+const {zonePrice,asksConsultationFee} = require('./leadAssistantOfferDiscovery.service');
+const {bookingQuestion:firstAssessment} = require('./leadAssistantBookingInvitation.service');
+const {namedTariff} = require('./leadAssistantClinicFacts.service');
 
 const teamQuestion = '¿Quieres que el equipo lo compruebe y te responda por aquí?';
 const nonSurgical = /\b(?:sin (?:cirugia|operar(?:me)?|pasar por (?:el )?quirofano)|no (?:quiero (?:cirugia|operarme)|quirurgic[oa]s?))\b/;
 const simpleYes = /^(?:si|vale|ok|claro|de acuerdo)(?: (?:por favor|gracias|claro|cone|cono))?$/;
-const eyeExpressionLines = /\b(?:patas de g(?:all|ay|ai|al)o|(?:arrugas?|lineas) (?:de expresion )?(?:(?:al lado|en el rabillo) (?:del ojo|de los ojos)|alrededor de los ojos (?:al sonreir|al gesticular)))\b/;
 const eyeDefinition = 'Las patas de gallo son las líneas que se marcan junto a los ojos al sonreír.';
 const skinFirmness = /\b(?:flacidez|firmeza|brazos? (?:caidos?|flojos?|flacidos?|colgantes?|descolgados?)|piel (?:sobrante|suelta|descolgada|colgante|que sobra|que (?:me )?cuelga)|(?:me )?cuelga la piel)\b/;
-const firstAssessment = '¿Quieres que mire horarios para una primera valoración?';
 function requestsAlternative(raw) {
   const text = normalize(raw);
   return nonSurgical.test(text) && !!assistantCommercialText(text.replace(nonSurgical,'otra opcion'));
@@ -23,14 +24,61 @@ function catalogueRoutes(fields) {
       service:service.replace(/[.]$/,'').trim(),person:person.replace(/[.]$/,'').trim()}));
 }
 function eyeAssessmentRoute(fields) {
-  const routes = catalogueRoutes(fields).filter(row=>/\b(?:arrugas?|lineas) de expresion\b/.test(normalize(row.name)) &&
+  const routes = catalogueRoutes(fields).filter(row=>(eyeExpression.words.test(normalize(row.name+' '+row.indication)) ||
+    /\b(?:arrugas?|lineas) de expresion\b/.test(normalize(row.name))) &&
     /\b(?:valoracion|evaluacion|primera visita)\b/.test(normalize(row.service)) && row.person);
   return routes.length===1 ? routes[0] : undefined;
 }
-function invitedRoute(fields,previousAnswer) {
-  if (previousAnswer.includes(eyeDefinition) && previousAnswer.endsWith(firstAssessment)) return eyeAssessmentRoute(fields);
+function subjectOfPreviousReply(previousAnswer) {
+  if (previousAnswer?.includes(eyeDefinition)) return eyeExpression;
+  return null;
+}
+function invitedRoute(fields,previousAnswer,subjectArea) {
+  if (subjectArea === eyeExpression && previousAnswer.endsWith(firstAssessment)) return eyeAssessmentRoute(fields);
   return catalogueRoutes(fields).find(row => previousAnswer.includes('La clínica ofrece '+row.name+' para ') ||
     previousAnswer.includes(row.name+' es la opción que figura en la ficha'));
+}
+
+function expressionEnquiry({raw,fields,history,previousAnswer,subjectArea,offer}) {
+  if (subjectArea !== eyeExpression || bookingRequest(raw) || declines(raw) || asksConsultationFee(raw,history)) return null;
+  const text = normalize(raw);
+  const named = eyeExpression.words.test(text);
+  const asksPromotion = /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/.test(text);
+  const asksPrice = /\b(?:precios?|tarifas?|presu(?:puesto)?|cuanto (?:cuesta|vale|sale)|que (?:cuesta|vale)|coste)\b/.test(text);
+  const asksTreatment = /\b(?:que (?:tratamiento|tecnica|opcion)(?:es|s)?|que (?:usais|aplicais|haceis|teneis|poneis) para|como (?:se |las )?(?:trata|tratais|trabajais))\b/.test(text);
+  if (offer && (asksPromotion || asksPrice || asksTreatment)) return null;
+  if (!named && !asksPromotion && !asksPrice && !asksTreatment && !genericInfoRequest(raw)) return null;
+  if (/\b(?:marca|cantidad|dosis|riesgos?|efectos secundarios|contraindic\w*|inyecciones?|duracion)\b/.test(text)) return null;
+
+  const route = eyeAssessmentRoute(fields);
+  const tariffSubject = asksPrice && !named && namedTariff(raw);
+  if (tariffSubject && !/^(?:vial(?:es)?(?: de (?:eso|esto))?|lo que (?:me dices|hemos hablado))$/.test(tariffSubject)) {
+    const requested = tariffSubject.replace(/\bbotox\b/g,'neuromoduladores')
+      .replace(/ (?:para|por|en) .*\bzonas?$/, '');
+    if (!(' '+normalize(route?.name)+' ').includes(' '+requested+' ')) return null;
+  }
+  const onlyInfo = defersBooking(raw) || /\bsolo (?:quiero saber|queria saber|pregunto|busco informacion)\b/.test(text);
+  const invitation = onlyInfo ? '' : ' ' + (route ? firstAssessment : teamQuestion);
+  if (asksPromotion) {
+    const assessment = route ? ' Podemos valorar las líneas de expresión junto a los ojos.' : '';
+    return 'No tengo una promoción confirmada para las patas de gallo.'+assessment+invitation;
+  }
+  if (asksPrice || asksTreatment) {
+    const name = route?.name.split(' · ')[0];
+    if (!name || /^(?:consulta|valoraci[oó]n)\b/iu.test(name))
+      return 'El equipo tendría que confirmar qué tratamiento ofrece para las patas de gallo'+(asksPrice ? ' y cuánto cuesta' : '')+'.'+invitation;
+    const treatment = 'Para las líneas de expresión, en consulta se valora el uso de '+name.charAt(0).toLocaleLowerCase('es')+name.slice(1)+'.';
+    const quote = asksPrice && zonePrice(fields,text,history,route.name);
+    if (quote) return treatment+' '+quote+(quote.includes('¿') ? '' : invitation);
+    return treatment+(asksPrice ? ' El equipo puede confirmar el precio para esa zona en la valoración.' : '')+invitation;
+  }
+  if (named && /\b(?:es (?:esto|eso)|(?:esto|eso) es|(?:sirve|va bien) para)\b/.test(text)) {
+    if (offer) return 'La promoción menciona las líneas de expresión junto a los ojos. El equipo puede valorar si encaja con lo que buscas.';
+    if (route && previousAnswer?.endsWith(firstAssessment))
+      return 'La valoración que te comentaba es para las líneas de expresión que se marcan junto a los ojos al sonreír.';
+  }
+  if (onlyInfo) return eyeDefinition;
+  return eyeDefinition+(route ? ' Podemos valorar esa zona y explicarte las opciones.' : '')+invitation;
 }
 function hasBrowService(fields,timezone) {
   const brow = /\bcejas?\b/;
@@ -41,16 +89,12 @@ function hasBrowService(fields,timezone) {
     tableRows(fields.context || '',[/^(?:tratamiento|servicio)s?$/, /explicar|descripcion|en que consiste/])
       .some(([name])=>brow.test(normalize(name)));
 }
-function commercialOption({raw,fields,history,previousAnswer,timezone}) {
+function commercialOption({raw,fields,history,previousAnswer,timezone,subjectArea,offer}) {
   const text = normalize(raw);
   if (/\b(?:hablar|preguntar|consultar|escribir)(?:te)? (?:contigo|ocntigo|por aqui|aqui)\b/.test(text) &&
       /\b(?:pensaba|creia|puedo|podia|puede|podria)\b/.test(text)) return 'Sí, puedes hablar conmigo por aquí. ¿Qué te gustaría consultar?';
-  if (eyeExpressionLines.test(text) && !/\b(?:precio|cuanto (?:cuesta|vale)|tarifa|presupuesto|no (?:me refiero|hablo) a)\b/.test(text)) {
-    if (defersBooking(raw) || /\bsolo (?:quiero saber|queria saber|pregunto|busco informacion)\b/.test(text)) return eyeDefinition;
-    if (eyeAssessmentRoute(fields))
-      return eyeDefinition+' Podemos valorar esa zona y explicarte qué opciones encajan con lo que buscas. '+firstAssessment;
-    return eyeDefinition+' El equipo puede comprobar qué valoración ofrece la clínica para esa zona. '+teamQuestion;
-  }
+  const expression = expressionEnquiry({raw,fields,history,previousAnswer,subjectArea:subjectArea || areaIn(raw),offer});
+  if (expression) return expression;
   const area = goal(history,raw).area;
   const browReply = previousAnswer?.includes('cejas') && previousAnswer?.endsWith(teamQuestion);
   if (area?.name === 'cejas' && !hasBrowService(fields,timezone) &&
@@ -75,4 +119,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone}) {
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,eyeExpressionLines,invitedRoute};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,eyeAssessmentRoute,invitedRoute};

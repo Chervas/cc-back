@@ -178,3 +178,42 @@ test('the same simulator carries an ad into browsing, a new concern and an actua
   assert.equal((await ask('vale')).slots.length,2);
   assert.deepEqual(routes,['Radiofrecuencia sin agujas','Consulta de líneas de expresión']);
 });
+
+test('a change of subject takes precedence over referral prices and a person can return to the original offer', async () => {
+  const fields = {
+    tone:'Breve', booking:'La valoración es gratuita.', guardrails:'Solo información aprobada.',
+    context:[
+      '| Tratamiento | Casos | Precio | Servicio de primera cita | Profesional |',
+      '| --- | --- | --- | --- | --- |',
+      '| Neuromoduladores · Líneas de expresión | Valoración de líneas de expresión | 60–70 € para 1 zona | Valoración facial | Irene |',
+    ].join('\n'),
+    promotions:'# Perfilado de labios\n200 €\n\n# Cuidado para ojeras\n90 €',
+  };
+  const db = {LeadAssistantDraft:{findByPk:async()=>({version:1,fields})},
+    LeadAssistantPublication:{findOne:async()=>null}, Clinica:{findByPk:async()=>({nombre_clinica:'Centro de prueba'})}};
+  const simulator = create({db,booking:async()=>null,recipients:()=>assert.fail('unexpected handoff'),
+    analyze:()=>assert.fail('the approved facts suffice')});
+  const session = await simulator.start(1,42);
+  const ask = message => simulator.turn(1,42,session.id,{id:randomUUID(),calendar:'demo',promotion:session.promotions[0].key,message});
+
+  assert.equal((await ask('hola!')).trace.promotion,'Perfilado de labios');
+  const promo = await ask('teneis alguna promo apr apatas de gallo?');
+  assert.equal(promo.trace.promotion,null);
+  assert.match(promo.reply,/promoción confirmada.*patas de gallo/);
+  assert.doesNotMatch(promo.reply,/labios|ojeras|€/);
+  assert.match((await ask('para patas de gallo es esto?')).reply,/valoración.*líneas de expresión/);
+  const price = await ask('qué tratamiento usais y que precio tienen?');
+  assert.equal(price.trace.promotion,null);
+  assert.match(price.reply,/neuromoduladores.*60–70 € para una zona.*presupuesto.*valoración/);
+  assert.doesNotMatch(price.reply,/labios|ojeras|200 €|90 €/);
+  const priceOnly = await ask('Dime el precio pero no quiero cita');
+  assert.match(priceOnly.reply,/60–70 €/);
+  assert.doesNotMatch(priceOnly.reply,/horarios|gratuita/);
+  assert.match((await ask('¿Y cuánto cuesta la consulta?')).reply,/valoración es gratuita/);
+  const returnToAd = await ask('¿Y cuánto cuesta la del anuncio?');
+  assert.equal(returnToAd.trace.promotion,'Perfilado de labios');
+  assert.match(returnToAd.reply,/200 €/);
+  const eyeArea = await ask('¿Y tenéis promo para las ojeras?');
+  assert.equal(eyeArea.trace.promotion,'Cuidado para ojeras');
+  assert.match((await ask('¿Cuánto cuesta?')).reply,/90 €/);
+});

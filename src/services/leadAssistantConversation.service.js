@@ -6,7 +6,7 @@ const options = require('./leadAssistantTreatmentOptions.service');
 const invitations = require('./leadAssistantBookingInvitation.service');
 const clinicFacts = require('./leadAssistantClinicFacts.service');
 const calendar = require('./leadAssistantCalendar.service');
-const { areaIn } = require('./leadAssistantConversationPolicy.service');
+const { areaIn, areaByName, eyeExpression } = require('./leadAssistantConversationPolicy.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { restrictionReply } = require('../lib/lead-assistant-promotion-validity');
@@ -20,124 +20,103 @@ function postReference(entry) {
   return JSON.stringify([media || null, !!entry.ad, entry.ad?.id || null]);
 }
 
-function commercialOffer(fields, entry, priorKey, options) {
-  options = { ...options, today: clinicDate(options) };
+function matchingKeys(sections, text, artwork) {
+  const byCode = [...sections.keys()].filter(key => new RegExp('\\b' + key + '\\b', 'i').test(text));
+  if (byCode.length) return byCode;
+  const title = section => calendar.normalize(section.title.split(' · ')[0]);
+  const normalized = ' ' + calendar.normalize(text) + ' ';
+  const names = [...sections].filter(([, section]) => normalized.includes(' ' + title(section) + ' '));
+  if (names.length) return names.map(([key]) => key);
+  const abbreviations = text.toUpperCase().match(/\b[A-Z]{1,4}\s+\d{1,3}\b/g) || [];
+  const shortNames = [...sections].filter(([, section]) => abbreviations.some(code =>
+    (' ' + title(section) + ' ').includes(' ' + calendar.normalize(code) + ' ')));
+  if (shortNames.length) return shortNames.map(([key]) => key);
+
+  const common = new Set(['una','del','para','con','por','promo','promocion','imagen','foto','cartel','creatividad','figma']);
+  const meaningful = value => calendar.normalize(value).replace(/\blimpieza facial\b/g, 'higiene facial')
+    .split(' ').filter(word => (word.length > 2 || /^\d+$/.test(word)) && !common.has(word));
+  const requested = meaningful(text);
+  return [...sections].filter(([key, section]) => {
+    // A generic goal in a subtitle does not identify the campaign.
+    const labels = [section.title.split(' · ')[0].split('.')[0], ...(artwork?.get(key) || []).map(image => image.label)];
+    return labels.some(label => {
+      const tokens = meaningful(label);
+      if (tokens.length === 1) return requested.includes(tokens[0]);
+      return requested.some((part, i) => i > 0 && tokens.some((word, j) => j > 0 &&
+        part === word && requested[i - 1] === tokens[j - 1]));
+    });
+  }).map(([key]) => key);
+}
+
+function selectOffer(fields, entry, previous, options) {
+  const {samePublication, includeUnavailable} = options;
+  const dates = { ...options, today:clinicDate(options) };
   const sections = offerSections(fields.promotions);
-  const images = catalog(fields.promotions, options, sections);
-  const explicit = String(entry.text || '').toUpperCase();
-  const origin = [entry.post?.caption, entry.ad?.title, entry.postId].filter(Boolean).join(' ').toUpperCase();
-  const matched = (text) =>
-    [...sections.keys()].filter((key) => new RegExp('\\b' + key + '\\b', 'i').test(text));
-  let matches = matched(explicit);
-  if (!matches.length) matches = matched(origin);
-  if (!matches.length) {
-    const normalize = require('../lib/lead-assistant-tables').normalize;
-    const titlesIn = (value) => [...sections].filter(([, item]) => {
-      const title = normalize(item.title.split(' · ')[0]);
-      return title && (' ' + normalize(value).replace(/[^a-z0-9]+/g, ' ') + ' ').includes(' ' + title.replace(/[^a-z0-9]+/g, ' ') + ' ');
-    }).map(([key]) => key);
-    matches = titlesIn(explicit);
-    if (!matches.length) {
-      // A short catalogue name such as "BS 28" identifies the same offer as its full title.
-      const codes = explicit.match(/\b[A-Z]{1,4}\s+\d{1,3}\b/g) || [];
-      matches = [...sections].filter(([, item]) => codes.some(code =>
-        (' ' + normalize(item.title).replace(/[^a-z0-9]+/g, ' ') + ' ').includes(' ' + normalize(code) + ' '))).map(([key]) => key);
-    }
-    if (!matches.length) matches = titlesIn(origin);
-  }
-  if (!matches.length) {
-    const words = (value) =>
-      value
-        .normalize('NFKD')
-        .replace(/\p{M}/gu, '')
-        .toLowerCase()
-        .replace(/\blimpieza facial\b/g, 'higiene facial')
-        .match(/[a-z0-9]+/g) || [];
-    const meaningful = (value) =>
-      words(value).filter(
-        (word) =>
-          (word.length > 2 || /^\d+$/.test(word)) &&
-          ![
-            'una',
-            'del',
-            'para',
-            'con',
-            'por',
-            'promo',
-            'promocion',
-            'imagen',
-            'foto',
-            'cartel',
-            'creatividad',
-            'figma',
-          ].includes(word)
-      );
-    const requested = meaningful(explicit + ' ' + origin);
-    matches = [...sections]
-      .filter(([code, lines]) => {
-        // A generic goal in a subtitle (e.g. reducing volume) cannot identify the ad.
-        const aliases = [lines.title.split(' · ')[0].split('.')[0]];
-        if (origin) aliases.push(...(images.get(code) || []).map(image => image.label));
-        return aliases.some((alias) => {
-          const names = meaningful(alias);
-          return (
-            (names.length === 1 && requested.includes(names[0])) ||
-            names.some(
-              (word, i) =>
-                i > 0 &&
-                requested.some((part, j) => j > 0 && part === word && requested[j - 1] === names[i - 1])
-            )
-          );
-        });
-      })
-      .map(([code]) => code);
-  }
+  const images = catalog(fields.promotions, dates, sections);
+  const origin = [entry.post?.caption, entry.ad?.title, entry.postId].filter(Boolean).join(' ');
+  const originMatches = origin ? matchingKeys(sections, origin, images) : [];
+  const originKey = originMatches.length === 1 ? originMatches[0] : previous?.originPromotionKey;
   const area = areaIn(entry.text);
+  const applicable = key => sections.has(key) && discovery.matchesArea(sections.get(key),area) &&
+    !clinicFacts.switchesPricedService(entry.text,sections.get(key).title);
+  const result = key => ({offer:offerForKey(key, sections, images, dates, includeUnavailable), originKey});
+  let matches = matchingKeys(sections, entry.text || '');
+  if (area === eyeExpression) matches = matches.filter(applicable);
   if (discovery.browsesWholeArea(entry.text, area) &&
-      (!postReference(entry) || !matches.some(key=>discovery.matchesArea(sections.get(key),area)))) return null;
-  const priorSection = sections.get(priorKey);
-  // A specific enquiry can change the treatment even inside an ad's thread.
+      (!postReference(entry) || ![...matches,...originMatches].some(applicable))) return result(null);
+
+  // A request about a technique or an area takes priority over a referral.
+  const priorKey = previous?.promotionKey;
   if (discovery.asksFillerOffer(entry.text) && !matches.some(key=>discovery.isFillerOffer(sections.get(key)))) {
-    const requestedArea=discovery.fillerArea(entry.text);
-    const selected=requestedArea && [...sections].filter(([,s])=>discovery.isFillerOffer(s) && discovery.matchesArea(s,requestedArea));
-    const priorArea = priorSection && discovery.fillerArea(priorSection.title);
+    const requestedArea = discovery.fillerArea(entry.text);
+    const selected = requestedArea && [...sections].filter(([, section])=>discovery.isFillerOffer(section) && discovery.matchesArea(section,requestedArea));
+    const priorArea = priorKey && sections.has(priorKey) && discovery.fillerArea(sections.get(priorKey).title);
     if (!requestedArea && priorArea && priorArea.name !== 'rostro' && !/promo|oferta|descuento/i.test(entry.text))
-      matches=[priorKey];
-    else if (selected?.length===1) matches=[selected[0][0]];
-    else return null;
+      matches = [priorKey];
+    else if (selected?.length === 1) matches = [selected[0][0]];
+    else return result(null);
   }
   const named = discovery.namedTreatmentRequest(fields,entry.text);
   if (named && !discovery.asksFillerOffer(entry.text)) {
-    const {normalize} = require('./leadAssistantCalendar.service');
-    const name = ' '+normalize(named.name)+' ';
-    const titled = [...sections].filter(([,section]) => (' '+normalize(section.title)+' ').includes(name));
-    if (!titled.length) return null;
-    if (titled.length===1) matches=[titled[0][0]];
+    const name = ' ' + calendar.normalize(named.name) + ' ';
+    const titled = [...sections].filter(([, section]) => (' ' + calendar.normalize(section.title) + ' ').includes(name));
+    if (!titled.length) return result(null);
+    if (titled.length === 1) matches = [titled[0][0]];
   }
-  if (!matches.length && !postReference(entry)) {
-    const family = discovery.treatmentFamily(sections,entry.text,options);
+  if (!matches.length) {
+    const family = discovery.treatmentFamily(sections,entry.text,dates);
     if (family.length === 1) matches = [family[0][0]];
-    if (family.length > 1 && !family.some(([key]) => key === priorKey)) return null;
+    if (family.length > 1 && !family.some(([key]) => key === priorKey)) return result(null);
   }
   const subject = discovery.definitionSubject(entry.text);
   if (subject) {
-    const topics = discovery.definitionOffers(sections,subject,options);
+    const topics = discovery.definitionOffers(sections,subject,dates);
     if (topics.length) {
       const scoped = topics.filter(([key]) => matches.includes(key) || key === priorKey);
       matches = (scoped.length ? scoped : topics).map(([key]) => key);
     }
   }
-  const carry = priorSection && (!area || discovery.matchesArea(priorSection,area)) &&
-    !clinicFacts.switchesPricedService(entry.text,priorSection.title);
-  if (!matches.length && (!postReference(entry) || options?.samePublication)) {
-    const picked = discovery.areaSelection(sections,entry,options);
+  if (!matches.length && originMatches.length && !samePublication) matches = originMatches.filter(applicable);
+  if (!matches.length && (!postReference(entry) || samePublication || area)) {
+    const picked = discovery.areaSelection(sections,entry,dates);
     if (picked) matches = [picked];
   }
-  const key = matches.length === 1 ? matches[0] : !matches.length && (!postReference(entry) || options?.samePublication) && carry ? priorKey : null;
+  if (!matches.length && (!postReference(entry) || samePublication) && applicable(priorKey)) {
+    matches = [priorKey];
+  }
+  if (area === eyeExpression) matches = matches.filter(applicable);
+  return result(matches.length === 1 ? matches[0] : null);
+}
+
+function commercialOffer(fields, entry, priorKey, options = {}) {
+  return selectOffer(fields, entry, {promotionKey:priorKey}, options).offer;
+}
+
+function offerForKey(key, sections, images, options, includeUnavailable) {
   if (!key) return null;
   if (!isOfferActive(sections.get(key), options)) {
     const restriction = require('../lib/lead-assistant-promotion-validity').salesRestriction(sections.get(key).saleTerms,options.today);
-    return options.includeUnavailable && restriction && isOfferActive({ ...sections.get(key), saleTerms:null }, options)
+    return includeUnavailable && restriction && isOfferActive({ ...sections.get(key), saleTerms:null }, options)
       ? { key, restriction, images:[] } : null;
   }
   const stripLinks = (line) =>
@@ -164,23 +143,36 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
     const recentOffers = discovery.listedOffers(fields,previousAnswer,{timezone});
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
-  const areaFollowup = !currentPost && previous?.promotionKey &&
+  const mentioned = areaIn(entry.text);
+  const areaFollowup = !currentPost && previous?.promotionKey && mentioned !== eyeExpression &&
     /(?:dos|tres|cuatro|\d+) zonas|lista (?:confirmada )?de zonas|esa zona tendría/i.test(previousAnswer || '') &&
-    /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(require('./leadAssistantCalendar.service').normalize(entry.text));
+    /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(calendar.normalize(entry.text));
   // A correction can name both the requested option and one the contact excludes.
   const positive = entry.text?.match(/^(.+?)\s+y no (?:a |para )?(?:el|la|los|las)\s+[^.?!,]{2,60}(?=[.?!,]|$)/iu)?.[1];
-  const identifier = chosen || (areaFollowup ? previous.promotionKey : null) || positive;
-  const offer = commercialOffer(fields, identifier ? {...entry,text:identifier} : entry, previous?.promotionKey, { timezone, samePublication, includeUnavailable:true });
+  const goesBackToAd = !mentioned && /\b(?:la|el|lo) (?:(?:promo(?:cion)?|oferta|tratamiento) )?(?:del|de la|que vi en el) (?:anuncio|reel|publicacion)\b/.test(calendar.normalize(entry.text));
+  const recalledOrigin = goesBackToAd && previous?.originPromotionKey;
+  const identifier = chosen || recalledOrigin || (areaFollowup ? previous.promotionKey : null) || positive;
+  // Conversations started before the subject was stored can still have the
+  // referral's key on a reply that was explicitly about another treatment.
+  const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
+  const priorOffer = !mentioned && priorArea === eyeExpression && !previous?.subjectArea ? null : previous?.promotionKey;
+  const { offer, originKey } = selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
+    promotionKey:priorOffer,
+    originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
+  }, {timezone, samePublication, includeUnavailable:true});
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
+  const currentArea = areaFollowup ? priorArea : areaIn(positive || entry.text);
   const changed = !!((currentPost && !samePublication) ||
-    (previous?.promotionKey && offer?.key !== previous.promotionKey));
-  return { offer, changed, post:currentPost || previous?.postReference };
+    (previous?.promotionKey && offer?.key !== previous.promotionKey) ||
+    (!offer && priorArea && currentArea && currentArea !== priorArea));
+  const subjectArea = currentArea || areaIn(offer?.title) || ((!changed || priorOffer !== previous?.promotionKey) && priorArea) || null;
+  return { offer, changed, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
 }
 
 // Decide one turn for a lead that has reached Cleo. Callers provide the conversation's
 // version, its recent messages and its calendar. Delivery and recording a handoff happen afterwards.
 async function respondToLead({
-  entry, fields, clinicName, timezone, offer, firstTurn, previousAnswer, post, decisionKind,
+  entry, fields, clinicName, timezone, offer, subjectArea, firstTurn, previousAnswer, post, decisionKind,
   analyze, clinicId, groupId, beforeDispatch, readHistory, readClinicFact, book, checkWindow, cachedAnswer, saveAnswer,
 }) {
   const raw = String(entry.text || '').trim();
@@ -250,8 +242,9 @@ async function respondToLead({
       /\b(?:quien tiene (?:la )?cita (?:justo )?antes de mi|quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
     return {kind:'reply',text:format('Los datos de otras personas son privados. Puedo consultar las horas disponibles para tu propia cita.'),source:'rules',reason:'assistant_reply'};
   if (!human && userText && entry.type === 'dm' && !offer?.restriction &&
-      (options.eyeExpressionLines.test(question) || /cejas?|\b(?:brazos?|cirug[ií]a|operar\w*|quir[oó]fano|quir[uú]rgic\w*|hablar|preguntar|escribir)\b/iu.test(raw+' '+(previousAnswer || '')))) {
-    const alternative = options.commercialOption({raw,fields,history:await history(),previousAnswer,timezone});
+      (subjectArea === eyeExpression || eyeExpression.words.test(question) ||
+       /cejas?|\b(?:brazos?|cirug[ií]a|operar\w*|quir[oó]fano|quir[uú]rgic\w*|hablar|preguntar|escribir)\b/iu.test(raw+' '+(previousAnswer || '')))) {
+    const alternative = options.commercialOption({raw,fields,history:await history(),previousAnswer,timezone,subjectArea,offer});
     if (alternative) {
       const blocked = await checkWindow();
       if (blocked) return {kind:'silent',reason:blocked};
@@ -271,12 +264,16 @@ async function respondToLead({
       const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
       if (answersInvitation || dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
-        const suggestedRoute = options.invitedRoute(fields,previousAnswer);
+        const suggestedRoute = options.invitedRoute(fields,previousAnswer,subjectArea);
         const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
         bookingEntry = {...entry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
+      } else if (!offer && subjectArea === eyeExpression && explicitBooking) {
+        const suggestedRoute = options.eyeAssessmentRoute(fields);
+        if (!suggestedRoute) return handoff('assistant_handoff_recorded','una valoración para las patas de gallo');
+        bookingEntry = {...entry,suggestedRoute,assessmentOnly:true};
       }
       appointment = await book(bookingEntry,history);
     } catch (error) {
@@ -311,8 +308,8 @@ async function respondToLead({
 
   let answer = cachedAnswer;
   if (!answer) {
-    const generated = await dialogue.generateAnswer({ fields, clinicName, timezone, offer, userText,
-      askPromotion:!!(!offer && post && genericInfoRequest(raw)), analyze, clinicId, groupId, beforeDispatch, readHistory:history, readClinicFact });
+    const generated = await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,
+      askPromotion:!!(!offer && !subjectArea && post && genericInfoRequest(raw)), analyze, clinicId, groupId, beforeDispatch, readHistory:history, readClinicFact });
     if (!generated) return handoff('assistant_reply_requires_review');
     answer = await saveAnswer(generated, userText);
   }
