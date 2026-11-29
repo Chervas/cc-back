@@ -73,6 +73,24 @@ test('the sample calendar completes a booking with the authorised catalogue and 
   assert.equal((await ask('Confirmo')).event,'booked');
 });
 
+test('a contact can resume a chosen hour after a silent acknowledgement and complete the booking',async()=>{
+  const sim=bookingSimulator();
+  const {id}=await sim.start(1,42);
+  const ask=message=>sim.turn(1,42,id,{id:randomUUID(),message,promotion:'',calendar:'demo'});
+  await ask('¿Qué horarios hay para una valoración el 2030-01-07 por la tarde?');
+  await ask('La primera');
+  await ask('sí');
+  assert.match((await ask('la que hemos dicho')).reply,/sin confirmar/);
+  assert.equal((await ask('ok')).reply,'');
+  const resumed=await ask('que sí coñe');
+  assert.equal(resumed.event,'reply');
+  assert.match(resumed.reply,/16:00.*nombre/);
+  assert.doesNotMatch(resumed.reply,/correo|móvil/);
+  assert.match((await ask('Ana Prueba')).reply,/móvil.*correo/);
+  assert.match((await ask('+34600000001, ana@example.invalid')).reply,/Confirmas.*16:00.*Ana Prueba/);
+  assert.equal((await ask('Confirmo')).event,'booked');
+});
+
 test('the simulated WhatsApp sender already supplies the phone number and cannot change channel mid-thread', async () => {
   const sim = bookingSimulator();
   for (const channel of ['whatsapp','instagram','messenger']) {

@@ -154,14 +154,16 @@ async function processTurn({
   const lastBooking = !!pending?.reply && !!previousAnswer?.endsWith(pending.reply);
   const awaitingAnswer = lastBooking && /[?¿]/u.test(pending.reply);
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
-  const unclear = affirmative || /^(?:so|la que hemos dicho)$/.test(replyWords) ||
+  const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
+  const resumeContact = waitingOnContact && /^(?:si|que si(?: cone)?|(?:si )?(?:quiero (?:la cita|reservar|seguir)|vamos a reservar|sigamos|continuemos|reservamela)|que (?:falta|datos (?:faltan|necesitas)))$/.test(replyWords);
+  const unclear = resumeContact || affirmative || /^(?:so|la que hemos dicho)$/.test(replyWords) ||
     (replyWords.split(' ').length === 1 && offer && require('./leadAssistantConversationPolicy.service').areaIn(raw)?.words.test(cal.normalize(offer.title)));
-  if (pending?.stage === 'contact' && pending.waitingForDetails && unclear && (!previousAnswer || lastBooking)) {
+  if (waitingOnContact && unclear && !resumeContact) {
     return { stop:'assistant_waiting_for_contact' };
   }
   const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
   const contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
-    ((awaitingAnswer && unclear) || (details && (lastBooking || details.phone || details.email)));
+    ((awaitingAnswer && unclear) || resumeContact || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
   const explicitlyConfirms = /^(?:si )?confirmo (?:la |mi )?cita$/.test(replyWords) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const choice =
     pending?.slots?.length &&
@@ -528,7 +530,9 @@ async function processTurn({
     let reply = question.trim();
     if (choice && pending.stage === 'contact' && index !== pending.selected)
       reply = 'De acuerdo, la nueva hora es el ' + cal.display(selected, timezone) + '. ' + reply;
-    if (waitingForDetails)
+    if (resumeContact) {
+      reply = 'Sí, elegiste el ' + cal.display(selected, timezone) + '. Para confirmarla, ¿me indicas ' + missing[0] + '?';
+    } else if (waitingForDetails)
       reply = 'La cita sigue sin confirmar. Cuando quieras retomarla, puedes escribirme ' + missing[0] + '.';
     else if (clarification)
       reply = 'La hora que elegiste es el ' + cal.display(selected, timezone) + '. Vamos paso a paso. ¿Me indicas ' + missing[0] + '?';
