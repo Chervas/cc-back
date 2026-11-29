@@ -207,7 +207,9 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
       if (!same.length || same.length > 3) return null;
       const why = require('./leadAssistantTreatmentExplanation.service');
       const line = why.guideSentences(same[0],why.procedureHeading)[0] || why.guideSentences(same[0],why.benefitHeading)[0];
-      return same.length===1 && line ? '«'+same[0].title+'». '+line : 'Para '+term+' figuran '+require('./leadAssistantOfferDiscovery.service').treatmentAlternatives(same,false)+'.';
+      if (same.length===1 && line) return '«'+same[0].title+'». '+line;
+      const family=same[0].title.split(/ para /iu)[0];
+      return 'Para '+family+' figuran '+require('./leadAssistantOfferDiscovery.service').treatmentAlternatives(same,false)+'.';
     });
     if (descriptions.length===2 && descriptions.every(Boolean)) return {reply:descriptions.join(' '),imageId:null,source:'catalog'};
   }

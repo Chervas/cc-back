@@ -531,6 +531,9 @@ test('recognises promotion discovery inside an appointment request without inter
   const {asksWhichOffers}=require('../../services/leadAssistantOfferDiscovery.service');
   assert(asksWhichOffers('Quiero una cita para algún tratamiento facial, ¿tenéis ofertas activas?'));
   assert(!asksWhichOffers('Quiero cita para la promoción facial del anuncio'));
+  const browse='Quiero ver ofertas faciales antes de darme cita';
+  assert(asksWhichOffers(browse));
+  assert.equal(require('../../services/leadAssistantConversationPolicy.service').areaIn(browse)?.name,'rostro');
   const {acceptsOfferedTimes}=require('../../services/leadAssistantDialogue.service');
   assert(acceptsOfferedTimes('sí, mira horarios','¿Quieres que mire horarios para una valoración?'));
   assert(!acceptsOfferedTimes('sí, mira horarios','¿Quieres que te explique en qué consiste?'));

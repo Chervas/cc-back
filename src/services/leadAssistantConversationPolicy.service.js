@@ -17,7 +17,7 @@ const areas = [
   {name:'cabello',words:/\b(?:capilar|cabello|pelo)\b/,label:'el cabello'},
   {name:'cutis',words:/\b(?:cutis|piel (?:de la cara|del rostro)|piel facial)\b/,label:'la piel del rostro'},
   {name:'frente',words:/\b(?:frente(?! (?:a|al)\b)|entrecejo)\b/,label:'la frente'},
-  {name:'rostro',words:/\b(?:rostro|cara|facial)\b/,label:'el rostro'},
+  {name:'rostro',words:/\b(?:rostro|cara|facial(?:es)?)\b/,label:'el rostro'},
 ];
 
 function areaIn(text) {
