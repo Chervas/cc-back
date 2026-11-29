@@ -33,6 +33,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const models = [
     'CitaPaciente',
     'LeadIntake',
+    'LeadContactAttempt',
     'LeadAttributionAudit',
     'Conversation',
     'Message',
@@ -50,6 +51,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     db[name] = require('../../../models/' + name.toLowerCase())(sql, D.DataTypes);
     await db[name].sync();
   }
+  db.LeadContactAttempt.belongsTo(db.LeadIntake, { foreignKey: 'lead_intake_id', as: 'lead' });
   await db.UsuarioClinica.bulkCreate([
     {
       id_clinica: 41,
@@ -93,6 +95,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
           tenantRef: 'group-test',
         };
   let automation;
+  let acceptLiveAutomatically = true;
   const changedThreads = [];
   const scheduler = require.resolve('../../services/jobScheduler.service');
   require.cache[scheduler] = {
@@ -146,7 +149,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     resolve,
     enqueue: async (j) => jobs.push(j),
     publish: async () => {},
-    dispatchInbound: (e) => automation.enqueue(e),
+    dispatchInbound: (e) => acceptLiveAutomatically && automation.enqueue(e),
   });
   automation = createAutomation({
     db,
@@ -581,7 +584,39 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(await waAssistant.start(input),null);
   assert.equal((await waAssistant.run(waExecution)).reason,'whatsapp_entry_unavailable');
   assert.equal(waPosts.length,1);
+  const pendingInput = dm('instagram', '501', 'pending-prior-activation', 'INFO', '880');
+  acceptLiveAutomatically = false;
+  const pendingKey = await receive(pendingInput);
+  acceptLiveAutomatically = true;
+  const pendingEntry = await social.readEntry(pendingKey, 41);
+  const pendingThread = await db.Conversation.findByPk(pendingEntry.conversationId);
+  const pendingLead = await db.LeadIntake.create({ clinica_id: 41, status_lead: 'nuevo' });
+  await pendingThread.update({ lead_id: pendingLead.id });
+  const pendingMessage = await db.Message.findByPk(pendingEntry.messageId);
+  await pendingMessage.update({metadata: {...pendingMessage.metadata, inboundLeadCapture:{
+    decision:{kind:'interest',privateRequested:true}, leadId:pendingLead.id,
+  }}});
+  await activeAssistant.update({published_at: new Date(Date.now()+1000), trigger_config:{
+    ...activeAssistant.trigger_config, response_scope:'commercial', social_entries:{
+      instagram_dm:{action:'message',text:'Respuesta preparada de prueba.'},
+    },
+  }});
+  assert.equal((await automation.pendingCandidate(pendingThread,activeAssistant.id))?.key,pendingKey);
+  assert.equal(await automation.startPending({lead:pendingLead,key:pendingKey}),null);
+  const pendingJob = await db.JobRequest.create({type:'lead_auto_reply_backfill',requested_by:1,requested_by_role:'user',
+    status:'running',payload:{clinic_id:41,flow_id:activeAssistant.id,lead_ids:[pendingLead.id],social_replies:{[pendingLead.id]:pendingKey}}});
+  const pendingRun = await automation.startPending({lead:pendingLead,key:pendingKey,batchId:pendingJob.id});
+  assert(pendingRun?.execution_id);
+  const pendingExecution = await db.FlowExecutionV2.findByPk(pendingRun.execution_id);
+  await pendingExecution.update({status:'running'});
+  const beforePending = posts.length;
+  assert.equal((await automation.run(pendingExecution)).outcome,'sent');
+  assert.equal(posts.at(-1).recipient,'880');
+  await automation.run(pendingExecution);
+  assert.equal(posts.length,beforePending+1);
+  assert.equal(await automation.pendingCandidate(pendingThread,activeAssistant.id),null);
   report.assertions = [
+    'Instagram pendiente anterior a la activación requiere una selección explícita del operador. Una sola respuesta en la misma conversación.',
     'Un lead previo sigue por DM tras el privado acreditado del anuncio y conserva su origen. Una publicación posterior, otra regla o un privado pendiente impiden heredar ese origen.',
     'Un segundo anuncio sin tratamiento solicita aclaración, separa los datos de la oferta anterior y conserva la aclaración del DM en el mismo anuncio.',
     'Filtro de origen por canal aplicado antes de ejecutar y enviar, con atribución de Leads o de anuncio Meta y reglas anteriores sin filtro.',

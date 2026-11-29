@@ -12,12 +12,16 @@ const { canUserSelectWhatsappTemplate } = require('../lib/whatsapp-template-owne
 const { isApprovedTemplateInWaba } = require('../lib/whatsapp-template-scope');
 const { resolveTemplateInWaba } = require('./whatsappTemplateScope.service');
 const whatsappService = require('./whatsapp.service');
+const forms = require('./leadAutoReplyFormPolicy.service');
 
 const { Op } = db.Sequelize;
 const FEATURE_KEY = 'lead_auto_reply';
 const CATALOG_NAME = 'auto_bienvenida_lead';
 const BASE_TEMPLATE_KEY = 'lead_auto_reply_system';
-const FLOW_NAME = 'Contestar a los leads automáticamente';
+const FLOW_NAME = 'Responder consultas automáticamente';
+const FORM_AD = 'clinicaclick_lead_solicitud_anuncio_v1';
+const FORM_NIGHT = 'clinicaclick_lead_solicitud_fuera_horario_v1';
+const PERMISSION = 'clinicaclick_lead_permiso_contacto';
 const BACKFILL_JOB_TYPE = 'lead_auto_reply_backfill';
 const TERMINAL_LEAD_STATUSES = ['citado', 'acudio_cita', 'convertido', 'descartado'];
 const SOURCE_VALUES = new Set(['write', 'call']);
@@ -28,6 +32,7 @@ const LEAD_TEMPLATE_VARIABLES = new Set([
   'telefono', 'telefono_paciente', 'email', 'email_paciente',
   'nombre_clinica', 'clinic_name', 'telefono_clinica', 'direccion_clinica',
   'nombre_remitente', 'sender_name', 'nombre_persona_contacto',
+  'anuncio', 'origen_solicitud', 'usuario_nombre', 'fecha_entrada_lead',
 ]);
 const LEAD_TEMPLATE_USAGES = new Set(['lead_auto_reply', 'lead_primera_visita']);
 const COMMUNICATION_SCOPE = 'marketing';
@@ -102,7 +107,15 @@ function normalizeConfig(raw = {}) {
     ...(raw.inbound_capture_separate === true ? { inbound_capture_separate: true } : {}),
     managed_feature: FEATURE_KEY,
     configured: raw.configured === true,
-    sources: normalizeSources(raw.sources || raw.contact_sources),
+    ...(raw.response_scope === 'commercial' ? {
+      response_scope: 'commercial',
+      respond_outside_hours: raw.respond_outside_hours === true,
+      form_ad_template_id: toIntOrNull(raw.form_ad_template_id),
+      form_night_template_id: toIntOrNull(raw.form_night_template_id),
+      bulk_followup_template_id: toIntOrNull(raw.bulk_followup_template_id),
+      resume_followup_template_id: toIntOrNull(raw.resume_followup_template_id),
+    } : {}),
+    sources: normalizeSources(raw.sources || raw.contact_sources).filter(source => raw.response_scope !== 'commercial' || source === 'write'),
     social_entries: socialEntries(raw.social_entries),
     timing: TIMING_VALUES.has(cleanString(raw.timing)) ? cleanString(raw.timing) : 'immediate',
     schedule_scope: SCHEDULE_VALUES.has(cleanString(raw.schedule_scope)) ? cleanString(raw.schedule_scope) : 'clinic_hours',
@@ -135,6 +148,10 @@ function leadTemplateBindings(config = {}) {
     nombre_remitente: senderName,
     sender_name: senderName,
     nombre_persona_contacto: senderName,
+    usuario_nombre: senderName || 'Recepción',
+    fecha_entrada_lead: '{{trigger.data.lead_date_display}}',
+    anuncio: '{{trigger.data.ad_reference}}',
+    origen_solicitud: '{{trigger.data.request_reference}}',
   };
 }
 
@@ -174,11 +191,16 @@ function isLeadAutoReplyTemplate(template) {
   const names = [template?.name, template?.catalog?.name, template?.catalog?.family_key]
     .map((value) => cleanString(value).toLowerCase())
     .filter(Boolean);
-  return names.some((name) => name.includes('lead_primera_visita') || name.includes('lead_auto_reply'));
+  return names.some((name) => name.includes('lead_primera_visita') || name.includes('lead_auto_reply') ||
+    [FORM_AD, FORM_NIGHT, PERMISSION].some(family => name === family || name.startsWith(family + '_v')));
+}
+
+function handlesOutbound(config) {
+  return config.sources.length > 0 || !!config.bulk_followup_template_id || !!config.resume_followup_template_id;
 }
 
 function buildManagedNodes(config) {
-  if (!config.sources.length) return attachSocialNodes([
+  if (!handlesOutbound(config)) return attachSocialNodes([
     { id: 'N1', type: 'trigger/lead_nuevo', config: cloneJson(config), outputs: { on_success: 'N10' }, position: { x: 320, y: 120 } },
     { id: 'N10', type: 'control/end', config: {}, outputs: {}, position: { x: 320, y: 320 } },
   ], config);
@@ -190,6 +212,7 @@ function buildManagedNodes(config) {
     timing: config.timing,
     schedule_scope: config.schedule_scope,
     datetime_expression: '{{trigger.data.event_at}}',
+    ...(config.response_scope === 'commercial' ? { managed_form_delivery: true } : {}),
   };
   const nodes = [
     {
@@ -225,9 +248,9 @@ function buildManagedNodes(config) {
         true_label: 'Sí, acaba de llegar',
         false_label: 'No, ya estaba pendiente',
       },
-      outputs: { on_true: 'N9', on_false: 'N8' }, position: { x: 320, y: 880 },
+      outputs: { on_true: 'N9', on_false: config.response_scope === 'commercial' ? 'N9' : 'N8' }, position: { x: 320, y: 880 },
     },
-    {
+    ...(config.response_scope === 'commercial' ? [] : [{
       id: 'N8', type: 'control/rate_limit',
       config: {
         target_node_id: 'N9',
@@ -242,7 +265,7 @@ function buildManagedNodes(config) {
         communication_scope: COMMUNICATION_SCOPE,
       },
       outputs: { on_complete: 'N9' }, position: { x: 620, y: 1060 },
-    },
+    }]),
     {
       id: 'N9', type: 'action/send_whatsapp',
       config: {
@@ -422,6 +445,58 @@ async function selectWhatsappTemplate(config, clinicId, actorUserId) {
   config.whatsapp_template_language = cleanString(selectedTemplate.language) || 'es';
 }
 
+async function selectFormVariant(id, family, clinicId, actorUserId) {
+  const template = await loadSelectedTemplate({whatsapp_template_id:id}, clinicId);
+  const names = [template?.catalog?.family_key, template?.catalog?.name, template?.name].map(cleanString);
+  if (!template || cleanString(template.status).toUpperCase() !== 'APPROVED' ||
+      !names.some(name => name === family || name.startsWith(family + '_v')) ||
+      (actorUserId && !canUserSelectWhatsappTemplate(template.toJSON ? template.toJSON() : template, actorUserId))) {
+    throw Object.assign(new Error('Esta plantilla de formulario debe estar aprobada para el WhatsApp de la clínica.'), {status:409,code:'lead_auto_reply_form_template_unavailable'});
+  }
+  return template;
+}
+
+async function prepareLeadFormSend(execution, nodeConfig, context) {
+  const flow = execution?.templateVersion?.trigger_config;
+  if (flow?.managed_feature !== FEATURE_KEY || flow.response_scope !== 'commercial' ||
+      execution.trigger_type !== 'lead_nuevo' || nodeConfig.template_usage !== FEATURE_KEY) return null;
+  const id = toIntOrNull(execution.trigger_entity_id);
+  const lead = id && await db.LeadIntake.findOne({where:{id,clinica_id:execution.clinic_id},attributes:forms.FORM_ATTRIBUTES,raw:true});
+  const trigger = context.trigger?.data || {};
+  const recontact = trigger.recontact_kind;
+  if (recontact) {
+    const job = trigger.backfill_job_id && await db.JobRequest.findByPk(trigger.backfill_job_id,{
+      attributes:['type','payload','requested_by_role'],raw:true,
+    });
+    const planned = job?.payload?.recontacts?.[id];
+    if (job?.type !== BACKFILL_JOB_TYPE || job?.requested_by_role !== 'user' ||
+        Number(job.payload?.clinic_id) !== Number(execution.clinic_id) ||
+        Number(job.payload?.flow_id) !== Number(execution.template_version_id) ||
+        planned?.kind !== recontact || Number(planned.messageId) !== Number(trigger.recontact_message_id))
+      return {skip:'recontact_scope_mismatch'};
+    const current = await forms.recontact(db,lead);
+    const templateId = recontact === 'bulk' ? flow.bulk_followup_template_id : recontact === 'resume' ? flow.resume_followup_template_id : null;
+    if (!current || current.kind !== recontact || Number(current.messageId) !== Number(trigger.recontact_message_id) || !templateId)
+      return {skip:'recontact_no_longer_eligible'};
+    const template = await selectFormVariant(templateId,PERMISSION,execution.clinic_id);
+    return {config:{...nodeConfig,template_id:template.id,catalog_template_id:template.catalog_template_id,template_name:template.name,
+      language_code:template.language || 'es'}};
+  }
+  const eligibility = await forms.inspect(db, lead);
+  if (!eligibility.eligible) return {skip:eligibility.reason};
+  const ad = await forms.adReference(db, lead);
+  const night = trigger.form_outside_hours === true && flow.form_night_template_id;
+  const variant = night ? [flow.form_night_template_id,FORM_NIGHT] : ad && flow.form_ad_template_id ? [flow.form_ad_template_id,FORM_AD] : null;
+  if (!variant) return null;
+  const template = await selectFormVariant(variant[0],variant[1],execution.clinic_id);
+  return {config:{
+    ...nodeConfig, template_id:template.id, catalog_template_id:template.catalog_template_id, template_name:template.name,
+    language_code:template.language || 'es',
+    variables_named:{...nodeConfig.variables_named, ...(ad ? {anuncio:ad}:{}),
+      origen_solicitud:ad ? 'el anuncio ' + ad : 'nuestro formulario'},
+  }};
+}
+
 async function saveConfig({ clinicId, actorUserId, input }) {
   if (Object.hasOwn(input, 'social_entries')) socialEntries(input.social_entries, true);
   const previous = await findLatestClinicFlow(clinicId);
@@ -433,6 +508,11 @@ async function saveConfig({ clinicId, actorUserId, input }) {
     updated_by: actorUserId,
   });
   config.inbound_capture_separate = true;
+  if (config.response_scope === 'commercial') {
+    for (const rule of Object.values(config.social_entries)) {
+      if (rule.action !== 'notify') rule.audience = 'all';
+    }
+  }
   const priorRules = socialEntries(previous?.trigger_config?.social_entries);
   for (const [key, rule] of Object.entries(config.social_entries)) {
     const prior = priorRules[key];
@@ -441,7 +521,7 @@ async function saveConfig({ clinicId, actorUserId, input }) {
     if (rule.action !== 'notify' && (prior?.inbound_capture_separate || comparable(prior) !== comparable(rule))) rule.inbound_capture_separate = true;
     else delete rule.inbound_capture_separate;
   }
-  const empty = !config.sources.length && !Object.keys(config.social_entries).length;
+  const empty = !handlesOutbound(config) && !Object.keys(config.social_entries).length;
   const clearing = empty && input.active !== true && Object.hasOwn(input, 'social_entries') &&
     Object.keys(socialEntries(previous?.trigger_config?.social_entries)).length > 0;
   if ((empty && !clearing) || (config.sources.length && (!config.whatsapp_template_id || !config.sender_display_name))) {
@@ -451,7 +531,17 @@ async function saveConfig({ clinicId, actorUserId, input }) {
     throw error;
   }
   if (clearing) config.configured = false;
-  if (config.sources.length) await selectWhatsappTemplate(config, clinicId, actorUserId);
+  if (config.sources.length) {
+    await selectWhatsappTemplate(config, clinicId, actorUserId);
+    if (config.response_scope === 'commercial') {
+      for (const [field, family] of [['form_ad_template_id', FORM_AD], ['form_night_template_id', FORM_NIGHT]]) {
+        if (config[field]) await selectFormVariant(config[field], family, clinicId, actorUserId);
+      }
+      if ([config.form_ad_template_id, config.form_night_template_id].filter(Boolean).includes(config.whatsapp_template_id)) {
+        throw Object.assign(new Error('Elige una plantilla habitual de primera visita o de permiso.'), {status:400,code:'lead_auto_reply_form_default_invalid'});
+      }
+    }
+  }
   else {
     // Preserve the last authorized template for re-enabling WhatsApp.
     const previousConfig = normalizeConfig(previous?.trigger_config || {});
@@ -461,6 +551,10 @@ async function saveConfig({ clinicId, actorUserId, input }) {
   }
   const readiness = await buildReadiness(config, clinicId);
   const requestedActive = !clearing && (input.active === true || (input.active === undefined && previous?.is_active === true));
+  if (config.response_scope === 'commercial') {
+    for (const id of new Set([config.bulk_followup_template_id,config.resume_followup_template_id].filter(Boolean)))
+      await selectFormVariant(id,PERMISSION,clinicId,actorUserId);
+  }
   if (requestedActive && !readiness.ready) {
     const error = new Error(readiness.reasons.includes('clinic_hours_not_configured')
       ? 'No hay un horario de clínica configurado.'
@@ -581,6 +675,8 @@ async function enqueueForLead({
   eventAt = new Date(),
   idempotencyScope = 'event',
   bypassSourceFilter = false,
+  expectedFlowId = null,
+  nextRunAt = null,
   triggerData = {},
 }) {
   const clinicId = toIntOrNull(lead?.clinica_id);
@@ -590,13 +686,36 @@ async function enqueueForLead({
     return { skipped: true, reason: 'meta_historical_recovery' };
   }
   const flow = await findLatestClinicFlow(clinicId, { activeOnly: true });
-  if (!flow) return { skipped: true, reason: 'no_active_flow' };
+  if (!flow || expectedFlowId && Number(flow.id) !== Number(expectedFlowId)) return { skipped: true, reason: 'no_active_flow' };
   const config = normalizeConfig(flow.trigger_config || {});
-  if (!config.configured || !config.sources.length || (!bypassSourceFilter && !config.sources.includes(normalizedKind))) {
+  const recontact = config.response_scope === 'commercial' && triggerData.recontact_kind &&
+    expectedFlowId && triggerData.backfill_job_id;
+  if (!config.configured || (!recontact && (!config.sources.length || (!bypassSourceFilter && !config.sources.includes(normalizedKind))))) {
     return { skipped: true, reason: 'event_source_disabled' };
   }
 
   const eventDate = eventAt instanceof Date ? eventAt : new Date(eventAt);
+  if (config.response_scope === 'commercial') {
+    const candidate = await db.LeadIntake.findOne({where:{id:lead.id,clinica_id:clinicId},attributes:forms.FORM_ATTRIBUTES,raw:true});
+    if (recontact) {
+      const current = await forms.recontact(db,candidate);
+      if (!current || current.kind !== triggerData.recontact_kind || Number(current.messageId) !== Number(triggerData.recontact_message_id))
+        return {skipped:true,reason:'recontact_no_longer_eligible'};
+    } else {
+      const eligibility = await forms.inspect(db,candidate);
+      if (normalizedKind !== 'write' || !eligibility.eligible) return {skipped:true,reason:eligibility.reason || 'call_origin'};
+    }
+    const clinic = await db.Clinica.findByPk(clinicId,{attributes:['id_clinica','configuracion'],raw:true});
+    const createdAt = new Date(candidate.created_at || eventDate);
+    triggerData = {...triggerData,lead_date_display:new Intl.DateTimeFormat('es-ES',{
+      timeZone:require('./clinicOpeningHours.service').resolveClinicTimeZone(clinic),day:'2-digit',month:'2-digit',year:'numeric',
+    }).format(createdAt)};
+    if (config.respond_outside_hours && config.form_night_template_id && config.timing === 'immediate' &&
+        !triggerData.historical_pending && Date.now() - eventDate.getTime() < 15 * 60 * 1000) {
+      const open = await require('./clinicOpeningHours.service').resolveClinicOpenState({clinicId,now:eventDate});
+      if (open.has_schedule && open.open_now === false) triggerData = {...triggerData,form_outside_hours:true};
+    }
+  }
   const digest = crypto.createHash('sha256')
     .update(`${flow.id}:${lead.id}:lead_auto_reply:${cleanString(idempotencyScope) || 'event'}`)
     .digest('hex');
@@ -635,10 +754,11 @@ async function enqueueForLead({
     origin: 'lead_auto_reply',
     payload: { execution_id: execution.id },
     dedupeScope: `flow_execution:${execution.id}`,
+    nextRunAt,
     requestedBy: toIntOrNull(flow.created_by) || 1,
     requestedByRole: 'system',
   });
-  jobScheduler.triggerImmediate(job.id).catch(() => {});
+  if (!nextRunAt || +nextRunAt <= Date.now()) jobScheduler.triggerImmediate(job.id).catch(() => {});
   return { skipped: false, created, execution_id: execution.id, job_request_id: job.id };
 }
 
@@ -702,16 +822,169 @@ async function listPendingLeadIds(clinicId, config, { sources = config?.sources 
   return ids;
 }
 
+const INSTAGRAM_REPLY_KEYS = ['instagram_dm', 'instagram_comment'];
+const canReplyToSocial = (config, key) => ['assistant', 'message'].includes(config.social_entries[key]?.action);
+const canSendPending = config => config.response_scope === 'commercial'
+  ? handlesOutbound(config) || canReplyToSocial(config, 'whatsapp_dm') ||
+    INSTAGRAM_REPLY_KEYS.some(key => canReplyToSocial(config, key))
+  : !!config.sources.length;
+
+async function plannedGroups(clinicId, config, flowId) {
+  const openReplies = {}, recontacts = {}, socialReplies = {};
+  const groups = [
+    {key:'wa_open',label:'Mensajes recientes de WhatsApp',
+      description:config.social_entries.whatsapp_dm?.action === 'assistant' ? 'Respuesta de Cleo' : 'Mensaje preparado',eligible:true,lead_ids:[]},
+    {key:'instagram_dm',label:'Mensajes recientes de Instagram',description:'Respuesta en Instagram',eligible:true,lead_ids:[]},
+    {key:'instagram_comment',label:'Comentarios recientes de Instagram',description:'Un mensaje privado',eligible:true,lead_ids:[]},
+    {key:'form_ad',label:'Formularios de anuncios',description:'Plantilla con anuncio',eligible:true,lead_ids:[]},
+    {key:'form',label:'Formularios sin anuncio',description:'Mensaje habitual',eligible:true,lead_ids:[]},
+    {key:'bulk',label:'Respuestas a envíos masivos fuera de plazo',description:'Plantilla para pedir permiso',eligible:true,lead_ids:[]},
+    {key:'resume',label:'Consultas a medias fuera de plazo',description:'Plantilla para retomar el contacto',eligible:true,lead_ids:[]},
+    {key:'call',label:'Nos han llamado',description:'Fuera del envío',eligible:false,lead_ids:[]},
+    {key:'nearby_call',label:'Contactos con llamada reciente',description:'Fuera del envío',eligible:false,lead_ids:[]},
+  ];
+  const byKey = Object.fromEntries(groups.map(group => [group.key,group]));
+  let cursor = null;
+  const seen = new Set();
+  while (true) {
+    const rows = await db.LeadIntake.findAll({
+      where:{clinica_id:clinicId, ...(cursor ? {id:{[Op.lt]:cursor}} : {}), archived_at:null,
+        telefono:{[Op.ne]:null},status_lead:{[Op.notIn]:TERMINAL_LEAD_STATUSES}},
+      attributes:forms.FORM_ATTRIBUTES, order:[['id','DESC']], limit:100, raw:true,
+    });
+    for (const lead of rows) {
+      const identity = require('../lib/phone').getPhoneIdentityCandidates(lead.telefono)[0];
+      if (!identity || seen.has(identity)) continue;
+      if (forms.isCall(lead)) { byKey.call.lead_ids.push(lead.id); seen.add(identity); continue; }
+      if (forms.whatsappDeclined(lead) || await require('../lib/metaLeadHistoricalRecovery').suppressesAutomaticReply(db,lead)) continue;
+      const check = await forms.inspect(db,lead);
+      if (check.reason === 'nearby_call' || check.reason === 'form_source_unverified' && await forms.hasNearbyCall(db,lead)) {
+        byKey.nearby_call.lead_ids.push(lead.id); seen.add(identity); continue;
+      }
+      if (config.social_entries.whatsapp_dm &&
+          (check.eligible || ['form_source_unverified','outbound_message_registered'].includes(check.reason))) {
+        const reply = await require('./leadAssistantWhatsapp.service').current().pendingCandidate(lead,flowId);
+        if (reply) {
+          openReplies[lead.id] = reply.claimId;
+          byKey.wa_open.lead_ids.push(lead.id);
+          seen.add(identity);
+          continue;
+        }
+      }
+      if ((config.bulk_followup_template_id || config.resume_followup_template_id) &&
+          (check.eligible || ['form_source_unverified','outbound_message_registered'].includes(check.reason))) {
+        const followup = await forms.recontact(db,lead);
+        if (followup && config[followup.kind + '_followup_template_id']) {
+          recontacts[lead.id] = followup;
+          byKey[followup.kind].lead_ids.push(lead.id);
+          seen.add(identity);
+          continue;
+        }
+      }
+      if (!config.sources.includes('write') || !check.eligible) continue;
+      const ad = config.form_ad_template_id && await forms.adReference(db,lead);
+      byKey[ad?'form_ad':'form'].lead_ids.push(lead.id);
+      seen.add(identity);
+    }
+    if (rows.length < 100) break;
+    cursor = rows.at(-1).id;
+  }
+  if (INSTAGRAM_REPLY_KEYS.some(key => canReplyToSocial(config, key))) {
+    const handled = new Set(groups.flatMap(group => group.lead_ids));
+    const threads = await db.Conversation.findAll({
+      where: {
+        clinic_id: clinicId, channel: 'instagram', last_message_at: { [Op.gt]: new Date(Date.now() - 7 * 86400000) },
+      },
+      include: [{
+        model: db.LeadIntake, as: 'lead', required: true, attributes: forms.FORM_ATTRIBUTES,
+        where: { clinica_id: clinicId, archived_at: null, status_lead: { [Op.notIn]: TERMINAL_LEAD_STATUSES } },
+      }],
+      order: [['last_message_at', 'DESC']],
+    });
+    for (const thread of threads) {
+      const lead = thread.lead;
+      if (handled.has(lead.id) || forms.isCall(lead) || await forms.hasNearbyCall(db, lead)) continue;
+      const reply = await require('./socialLeadAutomation.service').pendingCandidate(thread, flowId);
+      if (!reply) continue;
+      socialReplies[lead.id] = reply.key;
+      byKey[reply.type].lead_ids.push(lead.id);
+      handled.add(lead.id);
+    }
+  }
+  return {openReplies,recontacts,socialReplies,groups:groups.filter(group => group.lead_ids.length).map(group => ({...group,count:group.lead_ids.length}))};
+}
+
+async function samplePendingGroup(group, config, clinicId) {
+  const explanations = {
+    wa_open:config.social_entries.whatsapp_dm?.action === 'assistant' ?
+      'Cleo responde según la conversación y la promoción, por el mismo número de WhatsApp donde llegó el mensaje.' :
+      config.social_entries.whatsapp_dm?.text,
+    call:'La entrada fue una llamada y queda para el equipo.',
+    nearby_call:'Hay una llamada del mismo contacto cerca de la entrada aunque el lead siga como «Nuevo».',
+  };
+  if (INSTAGRAM_REPLY_KEYS.includes(group.key)) {
+    const rule = config.social_entries[group.key];
+    return {...group,example:rule.action === 'assistant'
+      ? 'Cleo responde por Instagram según la consulta y la promoción de origen.' : rule.text};
+  }
+  if (explanations[group.key]) return {...group,example:explanations[group.key]};
+  const id = {form_ad:config.form_ad_template_id,form:config.whatsapp_template_id,
+    bulk:config.bulk_followup_template_id,resume:config.resume_followup_template_id}[group.key];
+  const template = id && await loadSelectedTemplate({whatsapp_template_id:id},clinicId);
+  const component = (Array.isArray(template?.components) ? template.components : []).find(item => item.type === 'BODY');
+  const body = component?.text || template?.catalog?.body_text || null;
+  return {...group, ...(body ? {example:body.replace(/\{\{\s*([^}]+?)\s*\}\}/g,(_,raw) => {
+    const key = /^\d+$/.test(raw) ? getTemplateVariables(template).find(item=>Number(item.position)===Number(raw))?.name : raw;
+    if (key === 'anuncio') return '[Anuncio de origen]';
+    if (['nombre','nombre_paciente','first_name','patient_name'].includes(key)) return 'Ana';
+    if (['nombre_remitente','usuario_nombre','sender_name'].includes(key)) return config.sender_display_name || 'Recepción';
+    if (['nombre_clinica','clinic_name'].includes(key)) return '[Clínica]';
+    if (key === 'fecha_entrada_lead') return '[Fecha de la consulta]';
+    return '—';
+  })} : {})};
+}
+
+function batchError(code, message) {
+  return Object.assign(new Error(message), {status:400,code});
+}
+
+async function parseDelivery(clinicId, input = {}) {
+  const result = {start_at:new Date().toISOString(), batch_size:null, gap_minutes:null};
+  if (input.start_local) {
+    const value = String(input.start_local);
+    if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(value))
+      throw batchError('lead_auto_reply_invalid_start','Elige una fecha y una hora válidas.');
+    const clinic = await db.Clinica.findByPk(clinicId, {attributes:['id_clinica','configuracion'],raw:true});
+    const timeZone = require('./clinicOpeningHours.service').resolveClinicTimeZone(clinic);
+    const start = require('../lib/voucher-schedule-calendar').resolveLocalInstant(value.slice(0,10),value.slice(11)+':00',timeZone);
+    if (!Number.isFinite(+start) || +start < Date.now())
+      throw batchError('lead_auto_reply_invalid_start','La fecha de envío tiene que ser futura.');
+    result.start_at = start.toISOString();
+  }
+  if (input.batch_size != null || input.gap_minutes != null) {
+    if (!Number.isSafeInteger(input.batch_size) || input.batch_size < 1 || input.batch_size > 100 ||
+        !Number.isSafeInteger(input.gap_minutes) || input.gap_minutes < 1 || input.gap_minutes > 120)
+      throw batchError('lead_auto_reply_invalid_batch','Revisa el tamaño y la pausa de las tandas.');
+    result.batch_size = input.batch_size;
+    result.gap_minutes = input.gap_minutes;
+  }
+  return result;
+}
+
 async function getPendingPreview(clinicId) {
   const flow = await findLatestClinicFlow(clinicId);
   const config = normalizeConfig(flow?.trigger_config || {});
+  if (flow && config.configured && config.response_scope === 'commercial') {
+    const {groups} = await plannedGroups(clinicId,config,flow.id);
+    const shown = await Promise.all(groups.map(group=>samplePendingGroup(group,config,clinicId)));
+    return {clinic_id:clinicId,flow_id:flow.id,count:groups.filter(group=>group.eligible).reduce((sum,group)=>sum+group.count,0),
+      optional_call_count:0,configured:true,groups:shown};
+  }
   if (!flow || !config.configured || !config.sources.length) {
     return { clinic_id: clinicId, count: 0, optional_call_count: 0, configured: false };
   }
-  const leadIds = await listPendingLeadIds(clinicId, config);
-  const optionalCallIds = config.sources.includes('call')
-    ? []
-    : await listPendingLeadIds(clinicId, config, { sources: ['call'] });
+  const leadIds = await listPendingLeadIds(clinicId, config, {sources:config.sources.filter(source=>source==='write')});
+  const optionalCallIds = [];
   return {
     clinic_id: clinicId,
     count: leadIds.length,
@@ -720,7 +993,7 @@ async function getPendingPreview(clinicId) {
   };
 }
 
-async function startPendingBatch({ clinicId, actorUserId, includeCallPending = false }) {
+async function startPendingBatch({ clinicId, actorUserId, selection, flowId, delivery }) {
   const flow = await findLatestClinicFlow(clinicId, { activeOnly: true });
   if (!flow) {
     const error = new Error('Activa la automatización antes de enviar a los leads pendientes.');
@@ -729,33 +1002,40 @@ async function startPendingBatch({ clinicId, actorUserId, includeCallPending = f
     throw error;
   }
   const config = normalizeConfig(flow.trigger_config || {});
-  if (!config.configured || !config.sources.length) return { job_id: null, total: 0, status: 'completed' };
-  const batchSources = resolvePendingBatchSources(config, includeCallPending);
-  const configuredLeadIds = await listPendingLeadIds(clinicId, config);
-  const optionalCallIds = !config.sources.includes('call')
-    ? await listPendingLeadIds(clinicId, config, { sources: ['call'] })
-    : [];
-  const leadIds = Array.from(new Set([
-    ...configuredLeadIds,
-    ...(batchSources.includes('call') && !config.sources.includes('call') ? optionalCallIds : []),
-  ]));
+  if (!config.configured || !canSendPending(config)) return { job_id: null, total: 0, status: 'completed' };
+  const planned = config.response_scope === 'commercial';
+  let leadIds, timing, openReplies, recontacts, socialReplies;
+  if (planned) {
+    if (Number(flowId) !== Number(flow.id) || !Array.isArray(selection) || !selection.length ||
+        selection.some(row => !row || typeof row.group !== 'string' || !Number.isSafeInteger(row.lead_id) || row.lead_id < 1))
+      throw batchError('lead_auto_reply_selection_required','Vuelve a revisar los contactos y selecciona a quién escribir.');
+    const requested = new Set(selection.map(row=>row.group+':'+row.lead_id));
+    const plan = await plannedGroups(clinicId,config,flow.id);
+    leadIds = plan.groups.filter(group=>group.eligible).flatMap(group=>group.lead_ids.filter(id=>requested.has(group.key+':'+id)));
+    openReplies = Object.fromEntries(leadIds.filter(id=>plan.openReplies[id]).map(id=>[id,plan.openReplies[id]]));
+    recontacts = Object.fromEntries(leadIds.filter(id=>plan.recontacts[id]).map(id=>[id,plan.recontacts[id]]));
+    socialReplies = Object.fromEntries(leadIds.filter(id=>plan.socialReplies[id]).map(id=>[id,plan.socialReplies[id]]));
+    timing = await parseDelivery(clinicId,delivery || {});
+  } else {
+    leadIds = await listPendingLeadIds(clinicId,config,{sources:config.sources.filter(source=>source==='write')});
+  }
   if (!leadIds.length) {
     return { job_id: null, total: 0, status: 'completed' };
   }
   const initialSummary = {
     clinic_id: clinicId,
     total: leadIds.length,
-    candidate_total: configuredLeadIds.length + optionalCallIds.length,
-    configured_source_total: configuredLeadIds.length,
-    included_call_total: includeCallPending ? optionalCallIds.length : 0,
-    excluded_call_total: includeCallPending ? 0 : optionalCallIds.length,
+    candidate_total: leadIds.length,
+    configured_source_total: leadIds.length,
+    included_call_total: 0,
+    excluded_call_total: 0,
     processed: 0,
     queued: 0,
     skipped: 0,
     skipped_reasons: {},
     execution_ids: [],
   };
-  const { job } = await jobRequestsService.enqueueUniqueJobRequest({
+  const { job, created } = await jobRequestsService.enqueueUniqueJobRequest({
     type: BACKFILL_JOB_TYPE,
     priority: 'high',
     origin: FEATURE_KEY,
@@ -763,7 +1043,7 @@ async function startPendingBatch({ clinicId, actorUserId, includeCallPending = f
       clinic_id: clinicId,
       flow_id: flow.id,
       lead_ids: leadIds,
-      include_call_pending: includeCallPending === true,
+      ...(timing ? {delivery:timing,open_replies:openReplies,recontacts,social_replies:socialReplies} : {}),
       candidate_total: initialSummary.candidate_total,
       configured_source_total: initialSummary.configured_source_total,
       included_call_total: initialSummary.included_call_total,
@@ -774,8 +1054,10 @@ async function startPendingBatch({ clinicId, actorUserId, includeCallPending = f
     requestedBy: actorUserId,
     requestedByRole: 'user',
   });
+  if (!created && JSON.stringify(job.payload?.lead_ids) !== JSON.stringify(leadIds))
+    throw Object.assign(new Error('Ya hay otro envío a pendientes en curso.'),{status:409,code:'lead_auto_reply_batch_in_progress'});
   jobScheduler.triggerImmediate(job.id).catch(() => {});
-  return { job_id: job.id, total: leadIds.length, status: cleanString(job.status) || 'pending' };
+  return { job_id: job.id, total: job.payload?.lead_ids?.length || leadIds.length, status: cleanString(job.status) || 'pending' };
 }
 
 async function runPendingBatchJob(payload = {}, jobRequest = null) {
@@ -800,20 +1082,45 @@ async function runPendingBatchJob(payload = {}, jobRequest = null) {
     execution_ids: [],
   };
   const currentFlow = await findLatestClinicFlow(clinicId, { activeOnly: true });
-  if (!currentFlow || !normalizeConfig(currentFlow.trigger_config || {}).sources.length) {
+  const currentConfig = normalizeConfig(currentFlow?.trigger_config || {});
+  if (!currentFlow || !canSendPending(currentConfig) ||
+      (currentConfig.response_scope === 'commercial' && (!payload.delivery || Number(currentFlow.id) !== Number(payload.flow_id)))) {
     summary.processed = summary.skipped = leadIds.length;
     summary.skipped_reasons[currentFlow ? 'event_source_disabled' : 'no_active_flow'] = leadIds.length;
     return summary;
   }
-  for (const leadId of leadIds) {
+  const startAt = payload.delivery?.start_at ? +new Date(payload.delivery.start_at) : Date.now();
+  for (const [index, leadId] of leadIds.entries()) {
     const lead = await db.LeadIntake.findOne({ where: { id: leadId, clinica_id: clinicId } });
-    if (!lead) {
+    if (!lead || forms.isCall(lead) || await forms.hasNearbyCall(db,lead)) {
       summary.skipped += 1;
-      addSkipReason(summary, 'lead_not_available');
+      addSkipReason(summary, lead ? 'call_origin_or_nearby_call' : 'lead_not_available');
       summary.processed += 1;
       continue;
     }
-    const contactState = await evaluatePendingLeadContact({
+    const claimId = payload.open_replies?.[leadId];
+    const socialKey = payload.social_replies?.[leadId];
+    const nextRunAt = payload.delivery ? new Date(startAt + (payload.delivery.batch_size
+      ? Math.floor(index / payload.delivery.batch_size) * payload.delivery.gap_minutes * 60000 : 0)) : null;
+    if (claimId || socialKey) {
+      const batchId = jobRequest?.id;
+      const result = claimId
+        ? await require('./leadAssistantWhatsapp.service').current().startPending({lead,claimId,batchId,nextRunAt})
+        : await require('./socialLeadAutomation.service').startPending({lead,key:socialKey,batchId,nextRunAt});
+      if (result?.execution_id) {
+        summary.execution_ids.push(result.execution_id);
+        summary.queued += 1;
+      } else {
+        summary.skipped += 1;
+        addSkipReason(summary,claimId ? 'whatsapp_reply_unavailable' : 'social_entry_unavailable');
+      }
+      summary.processed += 1;
+      if (jobRequest?.update && (summary.processed % 5 === 0 || summary.processed === summary.total))
+        await jobRequest.update({result_summary:summary});
+      continue;
+    }
+    const recontact = payload.recontacts?.[leadId];
+    const contactState = recontact ? {decision:true} : await evaluatePendingLeadContact({
       leadId,
       triggeredAt: lead.created_at || lead.createdAt || new Date(),
     });
@@ -828,11 +1135,13 @@ async function runPendingBatchJob(payload = {}, jobRequest = null) {
         eventKind,
         eventAt: new Date(),
         idempotencyScope: 'backfill',
-        bypassSourceFilter: payload.include_call_pending === true && eventKind === 'call',
+        expectedFlowId: payload.delivery ? payload.flow_id : null,
+        nextRunAt,
         triggerData: {
           backfill: true,
           historical_pending: true,
           backfill_job_id: jobRequest?.id || null,
+          ...(recontact ? {recontact_kind:recontact.kind,recontact_message_id:recontact.messageId} : {}),
         },
       });
       if (!result.skipped && result.execution_id) {
@@ -880,8 +1189,9 @@ async function getPendingBatchProgress({ clinicId, jobId }) {
   let pending = 0;
   for (const execution of executions) {
     const status = cleanString(execution.status).toLowerCase();
-    const sendOutput = execution.context?.outputs?.N9 || execution.context?.outputs?.N7 || {};
-    if (sendOutput.message_id && ['sent', 'queued'].includes(cleanString(sendOutput.status).toLowerCase())) sent += 1;
+    const outputs = execution.context?.outputs;
+    const sendOutput = outputs?.N9 || outputs?.whatsapp_prepared || outputs?.social_assistant || outputs?.social_interest || {};
+    if (sendOutput.outcome === 'sent' || sendOutput.message_id && ['sent', 'queued'].includes(cleanString(sendOutput.status).toLowerCase())) sent += 1;
     else if (cleanString(sendOutput.status).toLowerCase() === 'error' || ['failed', 'dead_letter'].includes(status)) failed += 1;
     else if (['completed', 'cancelled'].includes(status)) summary.skipped = Number(summary.skipped || 0) + 1;
     else pending += 1;
@@ -913,6 +1223,7 @@ module.exports = {
   buildManagedNodes,
   clinicTemplateKey,
   enqueueForLead,
+  prepareLeadFormSend,
   evaluatePendingLeadContact,
   getStatus,
   getPendingBatchProgress,

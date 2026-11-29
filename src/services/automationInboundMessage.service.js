@@ -763,10 +763,14 @@ async function runInboundDispatchJob(payload = {}, jobRequest = null) {
       const outside = whatsappReply.afterHoursChoice(selected);
       const reply = whatsappReply.current();
       let response = await reply.recover({claim, message, conversation});
-      if (!response && (!outside || outside.action === 'assistant')) response = await reply.start({claim, message, conversation, selected});
+      if (!response) response = await reply.start({claim, message, conversation, selected});
       if (response?.execution_id) {
         await markClaimCompleted(claim, 'whatsapp_inbound_reply', response.execution_id);
         return {status:'completed', result:{claim_id:claim.id, owner:'whatsapp_inbound_reply', ...response}};
+      }
+      if (response?.teamPreference) {
+        await markClaimCompleted(claim,'after_hours_team',null,{reason:'contact_channel_preference'});
+        return {status:'completed',result:{claim_id:claim.id,owner:'after_hours_team'}};
       }
       if (outside && outside.action !== 'notice') {
         await markClaimCompleted(claim, 'after_hours_team', outside.flow.id, {reason:'await_clinic_team'});

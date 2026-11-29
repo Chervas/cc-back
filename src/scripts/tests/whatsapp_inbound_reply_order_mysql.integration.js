@@ -12,10 +12,11 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   const schedulerFile = require.resolve('../../services/jobScheduler.service');
   require.cache[schedulerFile] = {id:schedulerFile,filename:schedulerFile,loaded:true,exports:{triggerImmediate:async()=>{}}};
   await sql.getQueryInterface().createTable('Pacientes',{id_paciente:{type:D.INTEGER,primaryKey:true}});
-  for (const name of ['MarketingCompetitionHeatmapCache','MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','LeadIntake','Conversation','Message','AutomationFlowTemplateV2','FlowExecutionV2','AutomationInboundMessageClaim','LeadAssistantSession','ConversationAutomationState','JobRequest']) {
+  for (const name of ['MarketingCompetitionHeatmapCache','MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','LeadIntake','LeadContactAttempt','Conversation','Message','AutomationFlowTemplateV2','FlowExecutionV2','AutomationInboundMessageClaim','LeadAssistantSession','ConversationAutomationState','JobRequest']) {
     db[name] = require('../../../models/'+name.toLowerCase())(sql,D.DataTypes);
     await db[name].sync();
   }
+  db.LeadContactAttempt.belongsTo(db.LeadIntake,{foreignKey:'lead_intake_id',as:'lead'});
   await sql.getQueryInterface().addIndex('FlowExecutionsV2',['idempotency_key'],{unique:true});
   const services = name => require('../../services/'+name+'.service');
   // Separate owners have their own MySQL tests. Drive their normal dispatch contracts to check priority.
@@ -173,5 +174,36 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   assert.equal(legacyResult.result.owner,'message_received');
   assert.equal((await legacy.claim.reload()).owner_type,'message_received');
   assert.equal(sends,3); assert.equal(analyses,1); assert(captures>=9);
+
+  await template.update({is_active:true,trigger_config:{...template.trigger_config,response_scope:'commercial',respond_outside_hours:true,
+    social_entries:{whatsapp_dm:{action:'message',text:body,audience:'all'}}}});
+  const returning=await incoming({text:'¿Cuánto cuesta la promoción?'});
+  await returning.c.update({patient_id:101});
+  await assertPrepared(returning);
+  const existing=await incoming({text:'¿Me cambiáis la cita del jueves?'});
+  await existing.c.update({patient_id:101});
+  assert.equal((await existing.run()).result.owner,'message_received');
+  assert.equal((await (await incoming({text:'Hola'})).run()).result.owner,'message_received');
+  assert.equal(sends,4,'commercial coverage includes linked patients and the normal after-hours rule remains fallback');
+
+  closed=false;reopenedAt=null;
+  await template.update({is_active:false});
+  const prior=await incoming({text:'Quiero información',age:60000});
+  const lead=await db.LeadIntake.create({clinica_id:41,telefono:prior.c.contact_id,nombre:'Contacto de prueba'});
+  await prior.c.update({lead_id:lead.id,last_inbound_at:prior.m.sent_at});
+  assert.equal((await prior.run()).result.owner,'unclaimed');
+  await template.update({is_active:true,published_at:new Date(Date.now()-5000)});
+  const old=await api.pendingCandidate(lead,template.id);
+  assert.equal(Number(old.claimId),Number(prior.claim.id));
+  const batch=await db.JobRequest.create({type:'lead_auto_reply_backfill',status:'running',requested_by:1,requested_by_role:'user',payload:{
+    clinic_id:41,flow_id:template.id,lead_ids:[lead.id],open_replies:{[lead.id]:prior.claim.id},
+  }});
+  assert.equal(await api.startPending({lead,claimId:prior.claim.id,batchId:batch.id+2}),null);
+  const resumed=await api.startPending({lead,claimId:prior.claim.id,batchId:batch.id});
+  const resumedExecution=await db.FlowExecutionV2.findByPk(resumed.execution_id);
+  assert.equal((await api.run(resumedExecution)).outcome,'sent');
+  assert.equal(await api.pendingCandidate(lead,template.id),null);
+  assert.equal(sends,5,'selected clinical lead is handled once and retains its receiving WhatsApp binding');
+  report.checks.push('commercial mode for returning patients, after-hours priority and verified selected pending reply');
   report.checks.push('direct and attributed WA fixed text, broker binding and payload proof, concurrent run and duplicate dispatch, opt-out before waiter, human takeover, delivery window, independent closed-hours Cleo, policy withdrawal, team and original buffered notice');
 }).catch(error=>{console.error(error);process.exitCode=1});

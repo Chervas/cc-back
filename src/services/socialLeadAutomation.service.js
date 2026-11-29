@@ -4,6 +4,9 @@ const { randomUUID } = require('node:crypto');
 const { digest, eventKey } = require('./socialInboxEvents');
 const routes = require('./socialInboxRoute.service');
 const { explicitOptOut, assistantCommercialText } = require('./socialLeadInterestClassification.service');
+const { windowCheck } = require('./socialInbox.service');
+const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
+const forms = require('./leadAutoReplyFormPolicy.service');
 
 const { acceptsOrigin } = require('./leadAssistantOrigin.service');
 
@@ -31,7 +34,7 @@ function create({
   analyzeAssistant = args => require('./aiOrchestrator.service').analyzeStructured(args),
   resolve = routes.resolveRoute,
 }) {
-  async function plan(conversation, entry, transaction) {
+  async function plan(conversation, entry, transaction, pending) {
     const clinicId = conversation.clinic_id;
     const flow = await db.AutomationFlowTemplateV2.findOne({
       where: {
@@ -48,13 +51,14 @@ function create({
     const config = flow?.trigger_config;
     const rule = config?.social_entries?.[inputKey(entry)];
     if (
-      !flow?.is_active ||
+      !flow || (!flow.is_active && !pending?.preview) ||
       flow.is_system ||
       config?.managed_feature !== 'lead_auto_reply' ||
       !config.configured ||
       !rule ||
       !allowed.has(inputKey(entry)) ||
-      new Date(flow.published_at).getTime() > Date.parse(entry.at)
+      (pending ? flow.id !== pending.flowId || config.response_scope !== 'commercial' :
+        new Date(flow.published_at).getTime() > Date.parse(entry.at))
     )
       return null;
     if (
@@ -73,6 +77,70 @@ function create({
     if (rule.action === 'message' && rule.audience && await require('./leadAssistantBooking.service').excludedPatient(db,rule,conversation,entry.messageId,transaction)) return null;
     if ((rule.action === 'assistant' || (rule.action === 'message' && rule.origins)) && !await acceptsOrigin(db, rule, conversation, entry, transaction, flow.id)) return null;
     return { flow, rule };
+  }
+
+  async function selectedByBatch(batchId, thread, entry, transaction) {
+    if (!batchId || !thread.lead_id) return null;
+    const job = await db.JobRequest.findByPk(batchId, {
+      attributes: ['type', 'payload', 'requested_by', 'requested_by_role'], raw: true, transaction,
+    });
+    const payload = job?.payload;
+    if (job?.type !== 'lead_auto_reply_backfill' || job.requested_by_role !== 'user' || !job.requested_by ||
+        payload?.clinic_id !== thread.clinic_id || payload?.social_replies?.[thread.lead_id] !== eventKey(entry) ||
+        !payload?.lead_ids?.includes(thread.lead_id)) return null;
+    const lead = await db.LeadIntake.findOne({
+      where: { id: thread.lead_id, clinica_id: thread.clinic_id, archived_at: null },
+      attributes: forms.FORM_ATTRIBUTES, raw: true, transaction,
+    });
+    if (!lead || forms.isCall(lead) || await forms.hasNearbyCall(db, lead, transaction)) return null;
+    return { flowId: payload.flow_id, batchId };
+  }
+
+  async function pendingCandidate(thread, flowId) {
+    const message = await db.Message.findOne({
+      where: { conversation_id: thread.id, direction: 'inbound' }, order: [['id', 'DESC']], raw: true,
+    });
+    const metadata = message?.metadata;
+    const event = metadata?.social;
+    const decision = metadata?.inboundLeadCapture?.decision;
+    if (!event || event.channel !== 'instagram' || !owned(event, thread) || metadata.socialLead ||
+        metadata.socialContactOptOut || decision?.kind !== 'interest' || !assistantCommercialText(event.text) ||
+        !decision.privateRequested ||
+        !windowCheck(thread, event.type === 'comment' ? message : null, Date.now()).available) return null;
+    if (await db.Message.count({ where: {
+      conversation_id: thread.id, direction: 'outbound', id: { [db.Sequelize.Op.gt]: message.id },
+      status: { [db.Sequelize.Op.ne]: 'failed' },
+    } })) return null;
+    if (await db.LeadAssistantSession.count({ where: {
+      conversation_id: thread.id, clinic_id: thread.clinic_id, state: ['human', 'operator', 'unassigned'],
+    } })) return null;
+    if (thread.patient_id && (await checkPatientRestrictions({
+      clinicIds: [thread.clinic_id], patientId: thread.patient_id,
+    })).marketing_opt_out) return null;
+    const key = eventKey(event);
+    const entry = await social.readEntry(key, thread.clinic_id);
+    if (!entry || entry.messageId !== message.id || entry.conversationId !== thread.id || eventKey(entry) !== key) return null;
+    const eligible = await plan(thread, entry, undefined, { flowId, preview: true });
+    if (!eligible || !['assistant', 'message'].includes(eligible.rule.action) ||
+        await require('./leadAssistantBooking.service').excludedPatient(db, {
+          ...eligible.rule, templateId: eligible.flow.id,
+        }, thread, message.id)) return null;
+    const receipt = await db.SocialInboxReceipt.findByPk(key, { attributes: ['route'] });
+    const route = await resolve(db, entry);
+    return route?.clinicId === thread.clinic_id && routes.sameRoute(receipt?.route, route)
+      ? { key, type: inputKey(entry), entry } : null;
+  }
+
+  async function startPending({ lead, key, batchId, nextRunAt }) {
+    const entry = await social.readEntry(key, lead.clinica_id);
+    const thread = entry && await db.Conversation.findOne({
+      where: { id: entry.conversationId, clinic_id: lead.clinica_id, lead_id: lead.id, channel: 'instagram' },
+    });
+    const pending = thread && await selectedByBatch(batchId, thread, entry);
+    if (!pending || !owned(entry, thread) || (await pendingCandidate(thread, pending.flowId))?.key !== key) return null;
+    const eligible = await plan(thread, entry, undefined, pending);
+    if (!eligible) return null;
+    return startExecution(eligible.flow, thread, entry, key, { pending, nextRunAt });
   }
 
   async function enqueue({ entry, receiptKey, conversation, message, transaction }) {
@@ -110,24 +178,29 @@ function create({
     const eligible = await plan(conversation, entry);
     if (!eligible || eligible.flow.id !== claim.metadata?.social_template_id)
       return { reason: 'social_entry_disabled' };
-    const { flow } = eligible;
-    const idempotencyKey = 'social_lead:' + key;
-    return require('./leadAssistantExecution.service').enqueueInboundExecution({db,createExecution,enqueueJob,
-      flow, clinicId:conversation.clinic_id, messageId:message.id, idempotencyKey, entryNodeId:flow.entry_node_id,
-      origin:'social_lead_interest', context:{
-            trigger: {
-              type: 'mensaje_recibido',
-              data: {
-                event_kind: 'social',
-                social_receipt_key: key,
-                clinic_id: conversation.clinic_id,
-                conversation_id: conversation.id,
-                message_id: message.id,
-              },
-            },
-            conversation: { id: conversation.id, channel: entry.channel },
-            outputs: {},
-          } });
+    return startExecution(eligible.flow, conversation, entry, key);
+  }
+
+  function startExecution(flow, conversation, entry, key, { pending, nextRunAt } = {}) {
+    return enqueueInboundExecution({
+      db, createExecution, enqueueJob, flow, clinicId: conversation.clinic_id,
+      messageId: entry.messageId, idempotencyKey: 'social_lead:' + key, entryNodeId: flow.entry_node_id,
+      origin: 'social_lead_interest', nextRunAt, context: {
+        trigger: {
+          type: 'mensaje_recibido',
+          data: {
+            event_kind: 'social',
+            social_receipt_key: key,
+            clinic_id: conversation.clinic_id,
+            conversation_id: conversation.id,
+            message_id: entry.messageId,
+            ...(pending ? { pending_batch_id: pending.batchId } : {}),
+          },
+        },
+        conversation: { id: conversation.id, channel: entry.channel },
+        outputs: {},
+      },
+    });
   }
 
   async function run(execution, assistantNode = false) {
@@ -154,7 +227,10 @@ function create({
     if (!thread || thread.clinic_id !== clinicId || !owned(entry, thread))
       throw Error('social_lead_thread_scope');
     const current = async (transaction) => {
-      const eligible = await plan(thread, entry, transaction);
+      const pending = data.pending_batch_id
+        ? await selectedByBatch(data.pending_batch_id, thread, entry, transaction) : null;
+      if (data.pending_batch_id && !pending) return null;
+      const eligible = await plan(thread, entry, transaction, pending);
       if (!eligible || eligible.flow.id !== execution.template_version_id) return null;
       const running = await db.FlowExecutionV2.findOne({
         where: {
@@ -186,7 +262,7 @@ function create({
     const recordedDecision = initial.metadata?.socialLead?.decision;
     let decision = recordedDecision || initial.metadata?.inboundLeadCapture?.decision;
     // Capture can ignore a name or a phone number without ending an active appointment chat.
-    if (!recordedDecision && (!decision || decision.kind === 'ignore') && assistantNode && entry.type==='dm') {
+    if (!recordedDecision && (!decision || ['ignore','review'].includes(decision.kind)) && assistantNode && entry.type==='dm') {
       const calendar=require('./leadAssistantCalendar.service');
       if ((assistantCommercialText(entry.text) && calendar.bookingRequest(entry.text)) ||
         (await db.LeadAssistantSession.count({where:{conversation_id:thread.id,state:'active',template_id:execution.template_version_id}}) &&
@@ -287,7 +363,8 @@ function create({
     if (saved.reason === 'social_entry_disabled') return { reason: saved.reason };
     const output = { lead_id: saved.leadId || null, reason: saved.reason || saved.decision.kind };
     if (assistantNode && (saved.reason || saved.decision.kind === 'opt_out' || (await require('./leadAssistantBooking.service').excludedPatient(db,{...selected.rule,templateId:selected.flow.id},thread,entry.messageId)))) return output;
-    if (saved.decision.kind === 'ignore') return output;
+    if (saved.decision.kind === 'ignore' ||
+        (selected.flow.trigger_config.response_scope === 'commercial' && saved.decision.kind !== 'interest')) return output;
     if (!assistantNode && (saved.reason || saved.decision.kind !== 'interest')) return { ...output, attention: true };
     const active = await current();
     if (!active) return { ...output, reason: 'social_entry_disabled' };
@@ -321,6 +398,10 @@ function create({
         return superseded.metadata?.socialContactOptOut || superseded.metadata?.socialLead?.decision?.kind === 'opt_out'
           ? 'marketing_opt_out'
           : 'newer_inbound';
+      // A scheduled first response yields to a human takeover before any provider call.
+      if (data.pending_batch_id && await db.LeadAssistantSession.count({ where: {
+        conversation_id: c.id, clinic_id: clinicId, state: ['human', 'operator', 'unassigned'],
+      }, transaction })) return 'human_takeover';
       if (assistantNode) {
         const jsonText = path => db.sequelize.fn('COALESCE', db.sequelize.fn('JSON_UNQUOTE',
           db.sequelize.fn('JSON_EXTRACT', db.sequelize.col('metadata'), db.sequelize.literal(db.sequelize.escape(path)))), '');
@@ -380,7 +461,7 @@ function create({
     };
   }
 
-  return { enqueue, start, run };
+  return { enqueue, start, run, pendingCandidate, startPending };
 }
 
 let singleton;
@@ -403,4 +484,6 @@ module.exports = {
   enqueue: (e) => service().enqueue(e),
   start: (e) => service().start(e),
   run: (e, assistantNode) => service().run(e, assistantNode),
+  pendingCandidate: (thread, flowId) => service().pendingCandidate(thread, flowId),
+  startPending: (e) => service().startPending(e),
 };

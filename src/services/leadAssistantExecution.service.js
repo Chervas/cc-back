@@ -11,6 +11,7 @@ async function enqueueInboundExecution({
   entryNodeId,
   origin,
   context,
+  nextRunAt = null,
 }) {
   const find = () => db.FlowExecutionV2.findOne({ where: { idempotency_key: idempotencyKey } });
   let execution = await find();
@@ -35,10 +36,10 @@ async function enqueueInboundExecution({
       if (error.name !== 'SequelizeUniqueConstraintError' || !(execution = await find())) throw error;
     }
   }
-  return enqueueExistingExecution(execution, enqueueJob, origin);
+  return enqueueExistingExecution(execution, enqueueJob, origin, nextRunAt);
 }
 
-async function enqueueExistingExecution(execution, enqueueJob, origin) {
+async function enqueueExistingExecution(execution, enqueueJob, origin, nextRunAt = null) {
   if (execution.status === 'running' || execution.status === 'waiting') {
     await enqueueJob({
       type: 'automations_v2_execute',
@@ -46,6 +47,7 @@ async function enqueueExistingExecution(execution, enqueueJob, origin) {
       origin,
       dedupeScope: 'flow_execution:' + execution.id,
       payload: { execution_id: execution.id },
+      nextRunAt,
       requestedBy: execution.created_by,
       requestedByRole: 'system',
     });

@@ -52,7 +52,7 @@ function attachSocialNodes(nodes, config) {
               true_label: 'Redes',
               false_label: 'Otros orígenes',
             },
-            outputs: { on_true: 'social_interest', on_false: config.sources?.length ? ordinary : 'N10' },
+            outputs: { on_true: 'social_interest', on_false: config.sources?.length || config.bulk_followup_template_id || config.resume_followup_template_id ? ordinary : 'N10' },
             position: { x: 640, y: 220 },
           },
           {

@@ -132,7 +132,7 @@ function createWhatsappAuthorizedBrokerClient({ environment = () => process.env,
     const db = require.cache[require.resolve('../../models')]?.exports;
     return db?.AppointmentVisitCommunication?.findOne({ where: { message_id: Number(messageId) }, attributes: ['id', 'runtime_stage'], raw: true }) || null;
   },
-  loadConversation = conversationId => models().Conversation.findByPk(conversationId, { attributes: ['id','clinic_id','patient_id','channel','contact_id'], raw: true }),
+  loadConversation = conversationId => models().Conversation.findByPk(conversationId, { attributes: ['id','clinic_id','patient_id','lead_id','channel','contact_id'], raw: true }),
   loadExecution = executionId => models().FlowExecutionV2.findByPk(executionId, { attributes: ['id','clinic_id','trigger_entity_type','trigger_entity_id','trigger_type','template_version_id','created_at','context','status'], raw: true }),
   loadAppointment = appointmentId => models().CitaPaciente.findByPk(appointmentId, { raw: true }),
   patientHeld = patientId => require('./whatsappAppointmentEligibility').patientImportHeld(patientId),

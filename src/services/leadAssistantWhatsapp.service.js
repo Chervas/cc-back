@@ -13,14 +13,16 @@ const { assistantCommercialText, explicitOptOut, asksForCommercialInformation } 
 const { acceptsOrigin, validOrigins } = require('./leadAssistantOrigin.service');
 const { enqueueInboundExecution, enqueueExistingExecution } = require('./leadAssistantExecution.service');
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
+const forms = require('./leadAutoReplyFormPolicy.service');
 
-function inbound(claim, message, conversation) {
+function inbound(claim, message, conversation, pending = false) {
   if (!claim || !message || !conversation) return null;
   const meta = message?.metadata;
   if (
     conversation?.channel !== 'whatsapp' ||
     claim?.channel !== 'whatsapp' ||
-    (claim.owner_type && !['dispatching', 'whatsapp_inbound_reply'].includes(claim.owner_type)) ||
+    (pending ? (claim.owner_type !== 'unclaimed' || claim.status !== 'completed')
+      : (claim.owner_type && !['dispatching', 'whatsapp_inbound_reply'].includes(claim.owner_type))) ||
     claim.clinic_id !== conversation.clinic_id ||
     claim.conversation_id !== conversation.id ||
     claim.message_id !== message?.id ||
@@ -56,7 +58,9 @@ function inbound(claim, message, conversation) {
     at,
     expiresAt: new Date(at + DEFAULT_WINDOW_MS).toISOString(),
     text: message.content,
+    replyTo: /^wamid\.[A-Za-z0-9+/=_:.-]{1,500}$/.test(meta.context?.id || '') ? meta.context.id : null,
     campaignId: meta.inboundLeadCapture?.origin === 'whatsapp_campaign' ? meta.inboundLeadCapture.campaignId : meta.whatsapp_campaign_attribution?.campaign_id,
+    interest: meta.inboundLeadCapture?.decision?.kind === 'interest',
     wabaId: meta.waba_id || meta.wabaId || null,
     ad: meta.referral?.source_type === 'ad' && (meta.referral.source_id || meta.referral.ctwa_clid) ? {id:meta.referral.source_id || null} : null,
   };
@@ -118,7 +122,36 @@ async function afterHoursLead(db, thread, entry, flow, version, transaction) {
   return !!origin && asksForCommercialInformation(origin.content);
 }
 
-async function plan(db, thread, entry, transaction, selected) {
+async function plannedPendingReply(db, batchId, claim, thread, transaction) {
+  if (!batchId || !claim || !thread?.lead_id) return null;
+  const job = await db.JobRequest.findByPk(batchId,{attributes:['type','payload','requested_by','requested_by_role'],raw:true,transaction});
+  const payload = job?.payload;
+  if (job?.type !== 'lead_auto_reply_backfill' || job.requested_by_role !== 'user' || !job.requested_by ||
+      Number(payload?.clinic_id) !== Number(thread.clinic_id) ||
+      Number(payload?.open_replies?.[thread.lead_id]) !== Number(claim.id) ||
+      !payload.lead_ids?.some(id=>Number(id)===Number(thread.lead_id))) return null;
+  const lead = await db.LeadIntake.findOne({where:{id:thread.lead_id,clinica_id:thread.clinic_id,archived_at:null},
+    attributes:forms.FORM_ATTRIBUTES,raw:true,transaction});
+  if (!lead || forms.isCall(lead) || await forms.hasNearbyCall(db,lead,transaction)) return null;
+  return {flowId:payload.flow_id,batchId:Number(batchId)};
+}
+
+async function formChoice(db, thread, entry, transaction) {
+  const text = entry.text.trim().normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
+  const choice = {'si, por aqui':'accept','si por aqui':'accept','mejor manana':'later','otro canal':'team'}[text];
+  if (!choice || !entry.replyTo) return null;
+  const template = await db.Message.findOne({where:{
+    conversation_id:thread.id,direction:'outbound',message_type:'template','metadata.wamid':entry.replyTo,
+  },attributes:['metadata'],raw:true,transaction});
+  const name = template?.metadata?.template_name || '';
+  const night = /^clinicaclick_lead_solicitud_fuera_horario_v1(?:_v\d+)?$/.test(name);
+  if (template?.metadata?.template_usage !== 'lead_auto_reply' ||
+      (!night && !/^clinicaclick_lead_(?:solicitud_anuncio_v1|permiso_contacto)(?:_v\d+)?$/.test(name)) ||
+      (choice === 'later' && !night)) return null;
+  return choice;
+}
+
+async function plan(db, thread, entry, transaction, selected, pending) {
   if (explicitOptOut(entry.text) || campaignCopy(entry.text).quoted || postTreatmentFollowUp(entry.text)) return null;
   const existingAppointment = appointmentIntent(entry.text);
   const asksSessionStatus = require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text);
@@ -127,10 +160,19 @@ async function plan(db, thread, entry, transaction, selected) {
     ? await require('./automationInboundMessage.service').findEffectiveMessageReceivedTemplate({
         clinicId:thread.clinic_id, channel:'whatsapp', receivedAt:new Date(entry.at), transaction})
     : selected;
-  const outside = afterHoursChoice(resolved);
-  let flow, rule;
+  const outside = pending ? null : afterHoursChoice(resolved);
+  let flow = await db.AutomationFlowTemplateV2.findOne({
+    where: {clinic_id:thread.clinic_id, template_key:'lead_auto_reply_system__clinic_' + thread.clinic_id,
+      published_at:{[db.Sequelize.Op.ne]:null}}, order:[['version','DESC']], transaction,
+  });
+  let rule, deferAt;
   let campaignId = entry.campaignId || null;
-  if (outside) {
+  const available = flow?.is_active || pending?.preview;
+  const commercial = available && flow?.trigger_config?.response_scope === 'commercial';
+  if (pending && (!commercial || Number(flow.id) !== Number(pending.flowId))) return null;
+  const managedAfterHours = commercial && flow.trigger_config.respond_outside_hours === true &&
+    ['message','assistant'].includes(flow.trigger_config.social_entries?.whatsapp_dm?.action);
+  if (outside && !managedAfterHours) {
     flow = outside.flow;
     const version = flow.trigger_config.after_hours_assistant_version;
     if (outside.action !== 'assistant' || Number(flow.clinic_id) !== Number(thread.clinic_id)
@@ -139,16 +181,34 @@ async function plan(db, thread, entry, transaction, selected) {
     if (!await afterHoursLead(db, thread, entry, flow, version, transaction)) return null;
     rule = {action:'assistant', audience:'leads', version};
   } else {
-    flow = await db.AutomationFlowTemplateV2.findOne({
-      where: {clinic_id:thread.clinic_id, template_key:'lead_auto_reply_system__clinic_' + thread.clinic_id,
-        published_at:{[db.Sequelize.Op.ne]:null}}, order:[['version','DESC']], transaction,
-    });
     rule = flow?.trigger_config?.social_entries?.whatsapp_dm;
-    if (!flow?.is_active || flow.is_system || !flow.trigger_config?.configured || flow.trigger_config?.managed_feature !== 'lead_auto_reply'
+    if (!flow || !available || flow.is_system || !flow.trigger_config?.configured || flow.trigger_config?.managed_feature !== 'lead_auto_reply'
         || !rule || !['message','assistant'].includes(rule.action)) return null;
     if (rule.action === 'message') {
       if (typeof rule.text !== 'string' || !rule.text.trim() || rule.text.length > 1000) return null;
     } else if (!Number.isSafeInteger(rule.version) || rule.version <= 0 || !['leads','all'].includes(rule.audience)) return null;
+    if (commercial) {
+      const choice = await formChoice(db,thread,entry,transaction);
+      if (choice === 'team') return {flow,rule,teamPreference:true};
+      if (!managedAfterHours && resolved?.clinicOpenState?.has_schedule && resolved.clinicOpenState.open_now === false) return null;
+      if (choice === 'later') {
+        const opening = await require('./clinicOpeningHours.service').resolveLeadAutoReplyWait({
+          clinicId:thread.clinic_id,scheduleScope:'clinic_hours',timing:'next_day',now:new Date(entry.at),models:db,
+        });
+        if (!opening.available || !opening.waitUntil || +opening.waitUntil >= Date.parse(entry.expiresAt))
+          return {flow,rule,teamPreference:true};
+        deferAt = opening.waitUntil;
+      }
+      const calendar = require('./leadAssistantCalendar.service');
+      const { isAssessmentEnquiry } = require('./leadAssistantBookingInvitation.service');
+      const directInterest = assistantCommercialText(entry.text) &&
+        (choice === 'accept' || choice === 'later' || entry.interest || asksForCommercialInformation(entry.text) || calendar.bookingRequest(entry.text) || isAssessmentEnquiry(entry.text));
+      const hasSession = () => rule.action === 'assistant' && db.LeadAssistantSession.count({
+        where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},
+        transaction,
+      });
+      if (!directInterest && !await hasSession()) return null;
+    }
     // Campaign verification is independent of whether the campaign opted into creating leads.
     if (!campaignId && entry.wabaId) {
       const original = await db.Message.findOne({where:{id:entry.messageId,conversation_id:thread.id}, transaction});
@@ -171,9 +231,9 @@ async function plan(db, thread, entry, transaction, selected) {
   if (asksSessionStatus && (rule.action !== 'assistant' || !await db.LeadAssistantSession.count({
     where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},transaction,
   }))) return null;
-  if (!flow.published_at || +new Date(flow.published_at) > entry.at ||
+  if (!flow.published_at || (!pending && +new Date(flow.published_at) > entry.at) ||
       await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction)) return null;
-  return {flow, rule, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId};
+  return {flow, rule, deferAt, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId};
 }
 
 async function contactRestrictions(thread, transaction) {
@@ -243,7 +303,8 @@ async function authorizeDelivery(db, { message, conversation, intent, selectedBi
     where: { id: marker.messageId, conversation_id: conversation.id, direction: 'inbound' },
   });
   const claim = await db.AutomationInboundMessageClaim.findByPk(marker.claimId);
-  const entry = inbound(claim, original, conversation);
+  const pending = marker.pendingBatchId ? await plannedPendingReply(db,marker.pendingBatchId,claim,conversation) : null;
+  const entry = inbound(claim, original, conversation, !!pending);
   if (
     !entry ||
     entry.accountId !== selectedBinding.phoneId ||
@@ -251,8 +312,8 @@ async function authorizeDelivery(db, { message, conversation, intent, selectedBi
     original.metadata.assistantInbound?.executionId !== message.metadata.execution_id
   )
     return false;
-  const configured = await plan(db, conversation, entry);
-  if (!configured || configured.flow.id !== marker.templateId || configured.rule.version !== marker.version)
+  const configured = await plan(db, conversation, entry, undefined, undefined, pending);
+  if (!configured || configured.teamPreference || configured.deferAt && +configured.deferAt > Date.now() || configured.flow.id !== marker.templateId || configured.rule.version !== marker.version)
     return false;
   if (await supersedingReply(db, conversation.id, entry.messageId, message.metadata.execution_id))
     return false;
@@ -308,10 +369,13 @@ function create({
     return enqueueExistingExecution(execution, enqueueJob, 'lead_assistant');
   }
 
-  async function start({ claim, message, conversation, selected }) {
-    const entry = inbound(claim, message, conversation);
-    const configured = entry && (await plan(db, conversation, entry, undefined, selected));
+  async function start({ claim, message, conversation, selected, pendingBatchId, nextRunAt }) {
+    const pending = pendingBatchId ? await plannedPendingReply(db,pendingBatchId,claim,conversation) : null;
+    if (pendingBatchId && !pending) return null;
+    const entry = inbound(claim, message, conversation, !!pending);
+    const configured = entry && (await plan(db, conversation, entry, undefined, selected, pending));
     if (!configured) return null;
+    if (configured.teamPreference) return {teamPreference:true};
     const { flow } = configured;
     // Claim and flow identity together prevent a retried dispatcher from sending two replies.
     return enqueueInboundExecution({
@@ -324,6 +388,7 @@ function create({
       idempotencyKey: 'lead_assistant_whatsapp:' + claim.id,
       entryNodeId: flow.entry_node_id,
       origin: 'lead_assistant',
+      nextRunAt:nextRunAt || configured.deferAt || null,
       context: {
         trigger: {
           type: 'mensaje_recibido',
@@ -332,6 +397,7 @@ function create({
             reply_origin: configured.origin,
             ...(configured.campaignId ? {campaign_id:configured.campaignId} : {}),
             claim_id: claim.id,
+            ...(pending ? {pending_batch_id:pending.batchId}:{}),
             conversation_id: conversation.id,
             message_id: message.id,
           },
@@ -347,7 +413,8 @@ function create({
     const claim = await db.AutomationInboundMessageClaim.findByPk(data.claim_id);
     const thread = await db.Conversation.findByPk(data.conversation_id);
     const initial = await db.Message.findByPk(data.message_id);
-    const entry = inbound(claim, initial, thread);
+    const pending = data.pending_batch_id ? await plannedPendingReply(db,data.pending_batch_id,claim,thread) : null;
+    const entry = inbound(claim, initial, thread, !!pending);
     if (
       !entry ||
       execution.idempotency_key !== 'lead_assistant_whatsapp:' + claim.id ||
@@ -356,14 +423,16 @@ function create({
       execution.trigger_entity_id !== initial.id
     )
       return { reason: 'whatsapp_entry_unavailable' };
-    const configured = await plan(db, thread, entry);
-    if (configured?.flow.id !== execution.template_version_id) return { reason: 'automation_inactive' };
+    const configured = await plan(db, thread, entry, undefined, undefined, pending);
+    if (configured?.flow.id !== execution.template_version_id || configured.teamPreference) return { reason: 'automation_inactive' };
+    if (configured.deferAt && +configured.deferAt > Date.now()) return { reason:'waiting_for_requested_opening' };
     const rule = configured.rule;
     async function blockReason(transaction) {
       const c = await db.Conversation.findByPk(thread.id, { transaction });
-      const active = c && (await plan(db, c, entry, transaction));
+      const stillPending = !pending || await plannedPendingReply(db,pending.batchId,claim,c,transaction);
+      const active = c && stillPending && (await plan(db, c, entry, transaction, undefined, pending));
       if (
-        !active ||
+        !active || active.teamPreference || active.deferAt && +active.deferAt > Date.now() ||
         active.flow.id !== execution.template_version_id ||
         active.rule.version !== rule.version ||
         c.contact_id !== entry.senderId ||
@@ -441,6 +510,7 @@ function create({
                 messageId: entry.messageId,
                 claimId: claim.id,
                 phoneId: entry.accountId,
+                ...(pending ? {pendingBatchId:pending.batchId}:{}),
                 templateId: execution.template_version_id,
                 action: rule.action,
                 origin: configured.origin,
@@ -543,7 +613,33 @@ function create({
       analyze,
     });
   }
-  return { start, run, recover };
+  async function pendingCandidate(lead, flowId) {
+    const thread = await db.Conversation.findOne({
+      where:{lead_id:lead.id,clinic_id:lead.clinica_id,channel:'whatsapp'},order:[['last_inbound_at','DESC']],
+    });
+    if (!thread || !thread.last_inbound_at || +new Date(thread.last_inbound_at) <= Date.now() - DEFAULT_WINDOW_MS) return null;
+    const message = await db.Message.findOne({
+      where:{conversation_id:thread.id, direction:'inbound'},order:[['id','DESC']],
+    });
+    const claim = message && await db.AutomationInboundMessageClaim.findOne({where:{message_id:message.id}});
+    const entry = inbound(claim,message,thread,true);
+    if (!entry || message.metadata?.assistantInbound || await supersedingReply(db,thread.id,entry.messageId,null)) return null;
+    const configured = await plan(db,thread,entry,undefined,undefined,{flowId,preview:true});
+    if (!configured || configured.teamPreference) return null;
+    const held = await restrictions(thread);
+    if (held.marketing_opt_out || held.whatsapp_number_invalid || held.whatsapp_channel_opt_out || !await resolveRoute(thread,entry.accountId)) return null;
+    return {claimId:claim.id};
+  }
+
+  async function startPending({ lead, claimId, batchId, nextRunAt }) {
+    const claim = await db.AutomationInboundMessageClaim.findByPk(claimId);
+    const thread = claim && await db.Conversation.findOne({where:{id:claim.conversation_id,clinic_id:lead.clinica_id,lead_id:lead.id}});
+    const message = thread && await db.Message.findOne({where:{id:claim.message_id,conversation_id:thread.id}});
+    if (!message || await supersedingReply(db,thread.id,message.id,null)) return null;
+    return start({claim,message,conversation:thread,pendingBatchId:batchId,nextRunAt});
+  }
+
+  return { start, run, recover, pendingCandidate, startPending };
 }
 let singleton;
 function current() {

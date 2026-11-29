@@ -1,0 +1,136 @@
+'use strict';
+
+const { getPhoneIdentityCandidates } = require('../lib/phone');
+
+const RECENT_CALL_MS = 60 * 60 * 1000;
+const EXCLUDED_STATES = new Set(['citado', 'acudio_cita', 'convertido', 'descartado']);
+const FORM_PROVIDERS = new Set(['meta_leadgen', 'google_leadgen', 'google_ads_lead_form']);
+const CANONICAL_AD = /^[1-9]\d{5,24}$/;
+const FORM_ATTRIBUTES = [
+  'id', 'clinica_id', 'grupo_clinica_id', 'source', 'source_detail', 'external_source', 'external_id',
+  'telefono', 'created_at', 'call_initiated', 'call_initiated_at', 'call_outcome_at', 'consentimiento_canal',
+  'web_form_id', 'archived_at', 'status_lead',
+];
+
+function isCall(lead) {
+  return lead?.source === 'call_click' || lead?.call_initiated === true || lead?.call_initiated === 1 || lead?.call_initiated === '1';
+}
+
+function whatsappDeclined(lead) {
+  const consent = lead?.consentimiento_canal;
+  return consent?.whatsapp === false || consent?.whatsapp === 'false' || consent?.whatsapp === 0;
+}
+
+async function hasNearbyCall(db, lead, transaction) {
+  const createdAt = +new Date(lead.created_at || lead.createdAt || '');
+  if (!Number.isFinite(createdAt)) return false;
+  const start = new Date(createdAt - RECENT_CALL_MS);
+  const end = new Date(Math.min(Date.now(), createdAt + RECENT_CALL_MS));
+  if (start > end) return false;
+  const { Op } = db.Sequelize;
+  const phones = getPhoneIdentityCandidates(lead.telefono);
+  const matching = { clinica_id: lead.clinica_id, archived_at: null };
+  const related = phones.length
+    ? await db.LeadIntake.findAll({
+      where: { ...matching, telefono: { [Op.in]: phones }, [Op.or]: [
+        { call_initiated_at: { [Op.between]: [start, end] } },
+        { call_outcome_at: { [Op.between]: [start, end] } },
+      ] },
+      attributes: ['id'], limit: 1, transaction, raw: true,
+    })
+    : [];
+  if (related.length) return true;
+
+  // Call attempts on other leads belonging to the same contact can predate this form.
+  const attempts = await db.LeadContactAttempt.findOne({
+    where: { canal: 'llamada', usuario_id: { [Op.gt]: 0 }, created_at: { [Op.between]: [start, end] } },
+    include: [{
+      model: db.LeadIntake, as: 'lead', attributes: [], required: true,
+      where: phones.length ? { ...matching, telefono: { [Op.in]: phones } } : { ...matching, id: lead.id },
+    }],
+    attributes: ['id'], transaction, raw: true,
+  });
+  return !!attempts;
+}
+
+async function formSource(db, lead, transaction) {
+  const provider = String(lead.external_source || '');
+  if (FORM_PROVIDERS.has(provider) || lead.web_form_id || /^leadgen_form:[1-9]\d*$/.test(lead.source_detail || '')) return true;
+  return !!(await db.FormSubmissionEvent.findOne({
+    where: { clinic_id: lead.clinica_id, lead_intake_id: lead.id }, attributes: ['id'], transaction, raw: true,
+  }));
+}
+
+async function inspect(db, lead, { transaction, verifyContact = true } = {}) {
+  if (!lead || !lead.clinica_id || lead.archived_at || !getPhoneIdentityCandidates(lead.telefono).length)
+    return { eligible: false, reason: 'lead_not_available' };
+  if (isCall(lead)) return { eligible: false, reason: 'call_origin' };
+  if (EXCLUDED_STATES.has(lead.status_lead) || whatsappDeclined(lead)) return { eligible: false, reason: 'lead_not_available' };
+  if (!await formSource(db, lead, transaction)) return { eligible: false, reason: 'form_source_unverified' };
+  if (await hasNearbyCall(db, lead, transaction)) return { eligible: false, reason: 'nearby_call' };
+  if (verifyContact) {
+    const contact = await require('./leadContactState.service')
+      .evaluatePendingLeadContact({ leadId: lead.id, triggeredAt: lead.created_at, models: db });
+    if (!contact.decision) return { eligible: false, reason: contact.reason };
+  }
+  return { eligible: true };
+}
+
+async function adReference(db, lead) {
+  if (lead.external_source !== 'meta_leadgen') return null;
+  const receipt = await db.LeadAttributionAudit.findOne({
+    where: { lead_intake_id: lead.id, 'raw_payload.provider': 'meta_leadgen' },
+    attributes: ['attribution_steps'], order: [['id','DESC']], raw: true,
+  });
+  const identity = receipt?.attribution_steps?.advertising_identity;
+  if (identity?.verified_by !== 'meta_graph' || Number(identity.clinic_id) !== Number(lead.clinica_id) ||
+      !CANONICAL_AD.test(String(identity.ad_id || ''))) return null;
+  // Keep the exact verified advertisement link when a title was not returned with the form.
+  return String(identity.ad_name || identity.ad_title || '').trim().replace(/[\r\n]+/g,' ').slice(0, 120)
+    || 'https://www.facebook.com/ads/library/?id=' + identity.ad_id;
+}
+
+async function recontact(db, lead) {
+  if (!lead || lead.archived_at || isCall(lead) || EXCLUDED_STATES.has(lead.status_lead) ||
+      whatsappDeclined(lead) || await hasNearbyCall(db,lead)) return null;
+  const thread = await db.Conversation.findOne({
+    where:{clinic_id:lead.clinica_id,lead_id:lead.id,channel:'whatsapp'},order:[['last_inbound_at','DESC']],
+    attributes:['id','last_inbound_at','patient_id','contact_id'],raw:true,
+  });
+  const lastInboundAt = +new Date(thread?.last_inbound_at || '');
+  if (!thread || !Number.isFinite(lastInboundAt) || lastInboundAt > Date.now() - 86400000) return null;
+  const message = await db.Message.findOne({where:{conversation_id:thread.id,direction:'inbound'},order:[['id','DESC']],raw:true});
+  const meta = message?.metadata;
+  if (!message || message.message_type !== 'text' || !meta?.wamid || meta.historical || meta.recovery_without_automation ||
+      meta.automatic_actions_allowed === false || (meta.passive_recovery && !meta.fresh_inbound_authorization_id)) return null;
+  const claim = await db.AutomationInboundMessageClaim.findOne({where:{
+    clinic_id:lead.clinica_id,conversation_id:thread.id,message_id:message.id,channel:'whatsapp',
+    provider_message_id:meta.wamid,status:'completed',
+  },attributes:['id'],raw:true});
+  if (!claim) return null;
+  const { assistantCommercialText, asksForCommercialInformation } = require('./socialLeadInterestClassification.service');
+  const captured = meta.inboundLeadCapture;
+  if (!assistantCommercialText(message.content) ||
+      !(captured?.decision?.kind === 'interest' || asksForCommercialInformation(message.content))) return null;
+  const { Op } = db.Sequelize;
+  const later = await db.Message.findOne({
+    where:{conversation_id:thread.id,direction:'outbound',id:{[Op.gt]:message.id},
+      message_type:{[Op.ne]:'event'},status:{[Op.ne]:'failed'}},attributes:['id'],raw:true,
+  });
+  if (later) return null;
+  const state = await db.LeadAssistantSession.findOne({where:{conversation_id:thread.id},attributes:['state'],raw:true});
+  if (state && ['operator','human','unassigned'].includes(state.state)) return null;
+  const held = await require('./marketingOptOut.service').getActiveContactRestrictionsForPatient({
+    clinicIds:[lead.clinica_id],patientId:thread.patient_id,phone:thread.contact_id,
+  });
+  if (held.marketing_opt_out || held.whatsapp_number_invalid || held.whatsapp_channel_opt_out) return null;
+  if (captured?.origin === 'whatsapp_campaign' && captured.campaignId && Number(captured.leadId) === Number(lead.id))
+    return {kind:'bulk',messageId:message.id};
+  const earlier = await db.Message.findOne({
+    where:{conversation_id:thread.id,direction:'outbound',id:{[Op.lt]:message.id},
+      message_type:{[Op.notIn]:['event','template']},status:{[Op.in]:['sent','delivered','read']}},attributes:['id'],raw:true,
+  });
+  return earlier ? {kind:'resume',messageId:message.id} : null;
+}
+
+module.exports = { FORM_ATTRIBUTES, RECENT_CALL_MS, isCall, whatsappDeclined, hasNearbyCall, inspect, adReference, recontact };

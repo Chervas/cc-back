@@ -4029,7 +4029,7 @@ async function handleSendWhatsapp(node, context, runtime) {
   const program = isProgramBookingProtocol(execution) ? await require('./patientProgramBookingNotice.service').current().sendPreflight({ execution }) : null;
   const operational = mobile || program;
   if (operational?.suppressed) return { kind: 'success', output: { suppressed: true, no_send: true }, next_node_id: null };
-  const config = operational ? { ...configured, recipient_mode: 'manual_number', recipient_to: operational.recipient,
+  let config = operational ? { ...configured, recipient_mode: 'manual_number', recipient_to: operational.recipient,
     ...(program?.language_code ? { language_code: program.language_code } : {}),
     communication_scope: 'care', quiet_hours_enabled: true, outside_send_window_policy: 'schedule_next_window', suppress_flow_event: true } : configured;
   const managedService = require('./appointmentVisitManaged.service').current();
@@ -4045,6 +4045,11 @@ async function handleSendWhatsapp(node, context, runtime) {
       if (managedContext) return managedService.reuseMessage(existingMessage, execution, node, runtime?.jobClaim);
       return reuseExistingAutomationWhatsappMessage({ existingMessage, node });
     }
+  }
+  if (configured.template_usage === 'lead_auto_reply') {
+    const form = await require('./leadAutoReply.service').prepareLeadFormSend(execution, configured, context);
+    if (form?.skip) return {kind:'success',output:{status:'skipped',reason:form.skip},next_node_id:readOutputTarget(node,'on_success')};
+    if (form?.config) config = form.config;
   }
   let confirmationFollowup = null;
   if (followup.isFamily(execution?.templateVersion)) {
@@ -7342,12 +7347,16 @@ async function processNode(node, context, runtime = {}) {
       let waitUntil = null;
       let reason = 'wait_until';
       let timeZone = null;
-      if (cleanString(config?.mode) === 'clinic_schedule') {
+      const form = config?.managed_form_delivery === true && context.trigger?.data;
+      if (form && form.form_outside_hours === true) {
+        waitUntil = new Date();
+        reason = 'live_form_outside_hours';
+      } else if (cleanString(config?.mode) === 'clinic_schedule') {
         const targets = resolveRuntimeTargets(runtime?.execution, context);
         const schedule = await resolveLeadAutoReplyWait({
           clinicId: toIntOrNull(targets.clinic_id),
           scheduleScope: cleanString(config?.schedule_scope) || 'clinic_hours',
-          timing: cleanString(config?.timing) || 'immediate',
+          timing: form && form.historical_pending ? 'immediate' : cleanString(config?.timing) || 'immediate',
         });
         if (!schedule.available || !schedule.waitUntil) {
           throw new Error(schedule.reason || 'clinic_opening_not_found');
@@ -7744,7 +7753,11 @@ async function processNode(node, context, runtime = {}) {
     case 'condition/field_check': {
       if (cleanString(config?.mode) === 'lead_contact_state') {
         const targets = resolveRuntimeTargets(runtime?.execution, context);
-        const result = await evaluatePendingLeadContact({
+        // Explicit recontact skips the first-contact check. The managed send
+        // node verifies the batch and the exact still-unanswered message.
+        const recontact = runtime.execution?.templateVersion?.trigger_config?.response_scope === 'commercial' &&
+          ['bulk','resume'].includes(context?.trigger?.data?.recontact_kind);
+        const result = recontact ? {decision:true,reason:'recontact_checked_before_send'} : await evaluatePendingLeadContact({
           leadId: toIntOrNull(targets.lead_intake_id),
           triggeredAt: context?.trigger?.data?.event_at || runtime?.execution?.created_at || null,
         });
