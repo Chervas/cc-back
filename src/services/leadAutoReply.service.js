@@ -484,16 +484,15 @@ async function prepareLeadFormSend(execution, nodeConfig, context) {
   }
   const eligibility = await forms.inspect(db, lead);
   if (!eligibility.eligible) return {skip:eligibility.reason};
-  const ad = await forms.adReference(db, lead);
   const night = trigger.form_outside_hours === true && flow.form_night_template_id;
-  const variant = night ? [flow.form_night_template_id,FORM_NIGHT] : ad && flow.form_ad_template_id ? [flow.form_ad_template_id,FORM_AD] : null;
-  if (!variant) return null;
-  const template = await selectFormVariant(variant[0],variant[1],execution.clinic_id);
+  if (!night) return null;
+  const ad = await forms.adReference(db, lead);
+  const template = await selectFormVariant(flow.form_night_template_id,FORM_NIGHT,execution.clinic_id);
   return {config:{
     ...nodeConfig, template_id:template.id, catalog_template_id:template.catalog_template_id, template_name:template.name,
     language_code:template.language || 'es',
-    variables_named:{...nodeConfig.variables_named, ...(ad ? {anuncio:ad}:{}),
-      origen_solicitud:ad ? 'el anuncio ' + ad : 'nuestro formulario'},
+    variables_named:{...nodeConfig.variables_named,
+      origen_solicitud:ad ? 'un formulario de nuestra campaña' : 'nuestro formulario'},
   }};
 }
 

@@ -85,9 +85,10 @@ async function adReference(db, lead) {
   const identity = receipt?.attribution_steps?.advertising_identity;
   if (identity?.verified_by !== 'meta_graph' || Number(identity.clinic_id) !== Number(lead.clinica_id) ||
       !CANONICAL_AD.test(String(identity.ad_id || ''))) return null;
-  // Keep the exact verified advertisement link when a title was not returned with the form.
-  return String(identity.ad_name || identity.ad_title || '').trim().replace(/[\r\n]+/g,' ').slice(0, 120)
-    || 'https://www.facebook.com/ads/library/?id=' + identity.ad_id;
+  return {
+    provider:'meta_ads', ad_id:String(identity.ad_id), account_id:String(identity.account_id || '').replace(/^act_/,''),
+    campaign_id:String(identity.campaign_id || ''), group_id:String(identity.adset_id || ''),
+  };
 }
 
 async function recontact(db, lead) {

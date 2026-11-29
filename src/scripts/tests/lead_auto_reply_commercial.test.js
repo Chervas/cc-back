@@ -24,14 +24,13 @@ test('a recent call belonging to the same clinic and contact excludes a new-look
   assert.equal((await policy.inspect(db,{...lead,consentimiento_canal:{whatsapp:false}})).eligible,false);
 });
 
-test('only the advertising identity verified for this clinic is shown in a form template', async()=>{
+test('keeps the verified identity of the form advertisement as structured data', async()=>{
   const lead={id:6,clinica_id:72,external_source:'meta_leadgen'};
-  const identity={ad_id:'99955544433',clinic_id:72,verified_by:'meta_graph'};
+  const identity={ad_id:'99955544433',clinic_id:72,verified_by:'meta_graph',account_id:'act_123',
+    campaign_id:'456',adset_id:'789'};
   const db={LeadAttributionAudit:{findOne:async()=>({attribution_steps:{advertising_identity:identity}})}};
-  assert.equal(await policy.adReference(db,lead),'https://www.facebook.com/ads/library/?id=99955544433');
+  assert.deepEqual(await policy.adReference(db,lead),{provider:'meta_ads',ad_id:'99955544433',account_id:'123',campaign_id:'456',group_id:'789'});
   assert.equal(await policy.adReference(db,{...lead,clinica_id:73}),null);
-  identity.ad_name='Un anuncio acreditado';
-  assert.equal(await policy.adReference(db,lead),'Un anuncio acreditado');
 });
 
 function loadService(models) {
