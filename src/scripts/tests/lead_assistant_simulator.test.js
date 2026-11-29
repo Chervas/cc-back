@@ -135,6 +135,20 @@ test('a contact can resume a chosen hour after a silent acknowledgement and comp
   assert.match(email.reply,/¡Nos vemos el lunes 7 de enero a las 16:00!/);
 });
 
+test('declining the proposed day for work offers another date and honours an explicit alternative',async()=>{
+  for (const prioritizeEarliestBooking of [true,false]) {
+    const sim = bookingSimulator({options:{prioritizeEarliestBooking},now:new Date('2030-01-07T07:00:00Z')});
+    const {id}=await sim.start(1,42);
+    const ask=message=>sim.turn(1,42,id,{id:randomUUID(),message,promotion:'',calendar:'demo'});
+    const first=await ask('¿Hay horarios para una valoración el 2030-01-07?');
+    assert(first.slots.every(s=>/lunes 7/.test(s.label)));
+    const later=await ask('No puedo ir ese día porque tengo que trabajar');
+    assert(later.slots?.length);assert(later.slots.every(s=>/martes 8/.test(s.label)));
+    const specified=await ask('Ese día no puedo, ¿el jueves por la tarde?');
+    assert(specified.slots?.length);assert(specified.slots.every(s=>/jueves 10/.test(s.label)));
+  }
+});
+
 test('the simulated WhatsApp sender already supplies the phone number and cannot change channel mid-thread', async () => {
   const sim = bookingSimulator();
   for (const channel of ['whatsapp','instagram','messenger']) {

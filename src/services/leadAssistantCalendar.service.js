@@ -37,6 +37,7 @@ function bookingRequest(text) {
   const value = withoutBookingAside(text).replace(/\bquerria\b/g, 'queria');
   if (defersBooking(text)) return false;
   if (bookingCorrection(text)) return true;
+  if (/\b(?:hay|teneis|tienes|que|cuales son los) horarios? (?:disponibles? )?para (?:una? |la |mi )?(?:primera )?(?:cita|valoracion|consulta)\b/.test(value)) return true;
   if (/^(?:(?:si|vale|ok|bueno|mejor) )*(?:quiero|quisiera|me gustaria|prefiero) (?:q|que) me (?:vea|vean|valore|valoren)(?: (?:por favor|para decidir|en consulta|en la clinica))?$/.test(value)) return true;
   // Only resolve a neighboring-key typo inside an unambiguous request form.
   if (/^(?:hola )?(?:queria|quiero|quisiera|necesito|me gustaria) (?:pedir )?(?:una )?(?:vita|cira|citta|citra)(?: por favor)?$/.test(value)) return true;

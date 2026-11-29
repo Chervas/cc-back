@@ -159,8 +159,14 @@ async function processTurn({
   // booking prompt can select or confirm it implicitly.
   const lastBooking = !!pending?.reply && (previousAnswer?.endsWith(pending.reply) ||
     (pending.stage === 'offered' && previousAnswer === require('./leadAssistantBookingInvitation.service').offeredSlotsReminder));
-  const asksForAnotherDay = pending?.stage === 'offered' && pending.calendar?.earliestDay && lastBooking &&
-    /^(?:y |pero )?(?:(?:(?:puede|podria) ser |(?:hay|tienes|teneis) (?:huecos? (?:para |en )?)?)?otro dia|que otros dias (?:hay|tienes|teneis))$/.test(replyWords);
+  const anotherDay = /^(?:y |pero )?(?:(?:(?:puede|podria) ser |(?:hay|tienes|teneis) (?:huecos? (?:para |en )?)?)?otro dia|que otros dias (?:hay|tienes|teneis))$/.test(replyWords);
+  const dayDoesNotWork = /\b(?:no (?:me (?:va|viene) bien|(?:voy a )?poder(?: ir)?|puedo(?: (?:ir|venir|acudir))?) (?:en )?(?:ese dia|esa fecha)|(?:ese dia|esa fecha) (?:no (?:puedo|me (?:va|viene) bien)|(?:me )?va mal|(?:tengo que )?trabaj[oa]))\b/.test(replyWords);
+  const hasPreferredDate = /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|semana que viene|el \d{1,2})\b/.test(replyWords);
+  const offeredDay = pending?.slots?.[0]?.local?.slice(0,10);
+  const oneDay = offeredDay && pending.slots.every(slot=>slot.local.slice(0,10)===offeredDay);
+  const replyingToDays = pending?.stage === 'offered' && lastBooking && offeredDay;
+  const asksForAnotherDay = replyingToDays && (anotherDay || (oneDay && dayDoesNotWork && !hasPreferredDate));
+  const clarifyDay = replyingToDays && !oneDay && dayDoesNotWork && !hasPreferredDate && !anotherDay;
   const awaitingAnswer = lastBooking && (pending.stage === 'contact' || /[?¿]/u.test(pending.reply));
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
@@ -195,7 +201,7 @@ async function processTurn({
   const unspecifiedYes =
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
-    !postponed && !feeQuestion && !statusRequest && !requestBooking && !asksForAnotherDay && !backupEmail && !companion && !sameForCompanion &&
+    !postponed && !feeQuestion && !statusRequest && !requestBooking && !asksForAnotherDay && !clarifyDay && !backupEmail && !companion && !sameForCompanion &&
     !choice &&
     !contactTurn &&
     !statedTime && !revisesDate &&
@@ -336,6 +342,7 @@ async function processTurn({
       ? price + ' No hemos reservado ninguna hora.'
       : 'Claro, lo dejamos para otro día. No hemos reservado ninguna hora.'}));
   }
+  if (clarifyDay) return materialize(async () => ({...pending,stage:'service',slots:[],reply:'¿Qué día te vendría mejor para la valoración?'}));
   if (feeQuestion) {
     const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
     const clarifying = /\b(?:digo|decia|me refiero)\b/.test(replyWords);
@@ -473,7 +480,7 @@ async function processTurn({
     calendar.date = pending.calendar.date;
     calendar.days = pending.calendar.days;
   }
-  if (calendar?.earliestDay && asksForAnotherDay) calendar.date = addDays(pending.slots[0].local.slice(0, 10), 1);
+  if (calendar && asksForAnotherDay) calendar.date = addDays(pending.slots.at(-1).local.slice(0,10),1);
   if (!calendar)
     return materialize(async () => ({
       stage: 'service',
