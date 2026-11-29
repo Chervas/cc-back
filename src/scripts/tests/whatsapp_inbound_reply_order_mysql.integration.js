@@ -98,17 +98,19 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     entry_node_id:'N1',nodes:plan.withAfterHoursReply(baseNodes,'N1',mode),published_at:new Date(Date.now()-3600000),created_by:1,
   });
   let sequence = 0;
-  async function incoming({text='Quiero información',age=0,formChoice=null,brokerReceipt=false} = {}) {
+  async function incoming({text='Quiero información',age=0,formChoice=null,brokerReceipt=false,existing=null,linkForm=true} = {}) {
     const n=++sequence;
-    const c=await db.Conversation.create({clinic_id:41,channel:'whatsapp',contact_id:'+34600000'+String(n).padStart(3,'0')});
-    let quoted;
+    const c=existing || await db.Conversation.create({clinic_id:41,channel:'whatsapp',contact_id:'+34600000'+String(n).padStart(3,'0')});
+    let quoted, formLeadId;
     if (formChoice) {
       const lead = await db.LeadIntake.create({clinica_id:41,telefono:c.contact_id,nombre:'Contacto ficticio'});
-      await c.update({lead_id:lead.id});
+      formLeadId = lead.id;
+      if (linkForm) await c.update({lead_id:lead.id});
       quoted = 'wamid.FORM'+n;
       const library = require('../../lib/lead-form-whatsapp-templates');
       const metadata = {source:'automations_v2',template_usage:'lead_auto_reply',template_name:library.NIGHT_OPTIONS,
         lead_intake_id:lead.id,wamid:quoted,phoneNumberId:binding.phoneId,wabaId:'20041',
+        ...(formChoice === 'accept' ? {ad_sharing:{purpose:'lead_form_ad',ad_id:'1000123'}} : {}),
         template_components:library.formTemplateComponents(library.catalogDefinitions()[2],[],null,'20041')};
       await db.Message.create({conversation_id:c.id,direction:'outbound',content:'Formulario ficticio',
         status:'delivered',message_type:'template',metadata});
@@ -132,7 +134,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
         ...(quoted?{context:{id:quoted}}:{})}});
     const claim=await db.AutomationInboundMessageClaim.create({clinic_id:41,conversation_id:c.id,message_id:m.id,channel:'whatsapp',claim_key:'wa:'+n,provider_message_id:m.metadata.wamid});
     const run=async()=>dispatch.runInboundDispatchJob({claim_id:claim.id,message_id:m.id,conversation_id:c.id,clinic_id:41,channel:'whatsapp'},{id:n,attempts:1});
-    return {c,m,claim,run};
+    return {c,m,claim,run,formLeadId};
   }
   async function assertPrepared(input) {
     const row=await input.run();
@@ -258,6 +260,34 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     'attribution_steps.action':'whatsapp_form_decline'}}),1);
   assert.equal(sends,5,'form actions do not send another WhatsApp message');
 
+  const preparedConfig = template.trigger_config;
+  await template.update({trigger_config:{...preparedConfig,social_entries:{whatsapp_dm:{action:'assistant',audience:'all',version:9}}}});
+  const accepted = await incoming({text:'Sí, por aquí',formChoice:'accept',linkForm:false,brokerReceipt:true});
+  assert.equal(accepted.c.lead_id ?? null,null);
+  const acceptance = await accepted.run();
+  assert.equal(acceptance.result.owner,'whatsapp_inbound_reply');
+  assert.equal((await accepted.c.reload()).lead_id,accepted.formLeadId);
+  assert.deepEqual((await accepted.m.reload()).metadata.leadFormResponse,
+    {choice:'accept',quotedId:accepted.m.id-1,leadId:accepted.formLeadId,adId:'1000123',applied:true});
+  const detail = await incoming({existing:accepted.c,text:'¿Sería un vial de ácido hilauronico?',brokerReceipt:true});
+  const continued = await detail.run();
+  assert.equal(continued.result.owner,'whatsapp_inbound_reply');
+  const detailsExecution = await db.FlowExecutionV2.findByPk(continued.result.execution_id);
+  assert.equal(detailsExecution.context.trigger.data.reply_origin,'meta_ads');
+  services('leadAutoReplyFormPolicy').adContext = async (_db,thread,form) => {
+    assert.equal(thread.lead_id, accepted.formLeadId);
+    assert.equal(form.adId,'1000123');
+    return {id:'1000123',title:'C02-04 | Labios'};
+  };
+  assistant.attend = async ({entry}) => {
+    assert.equal(entry.ad.title,'C02-04 | Labios');
+    assert.equal(entry.formAccepted,false);
+    return {reason:'kept_form_ad'};
+  };
+  assert.equal((await api.run(detailsExecution)).reason,'kept_form_ad');
+  assert.equal((await api.run(await db.FlowExecutionV2.findByPk(acceptance.result.execution_id))).reason,'newer_inbound');
+  await template.update({trigger_config:preparedConfig});
+
   deferTransport = true;
   const deferred = await incoming();
   const attempt = await deferred.run();
@@ -272,6 +302,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
 
   report.checks.push('commercial mode for returning patients, after-hours priority and verified selected pending reply');
   report.checks.push('an authenticated inbox receipt can get the configured immediate after-hours reply');
+  report.checks.push('an accepted form links its original lead and carries the ad into the first follow-up even before Cleo sends');
   report.checks.push('form callback notifies once, form decline closes only its lead and keeps WhatsApp preferences');
   report.checks.push('temporary WhatsApp capacity retains the queued reply and the original delivery intent');
   report.checks.push('direct and attributed WA fixed text, broker binding and payload proof, concurrent run and duplicate dispatch, opt-out before waiter, human takeover, delivery window, independent closed-hours Cleo, policy withdrawal, team and original buffered notice');

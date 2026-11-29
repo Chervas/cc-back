@@ -143,7 +143,10 @@ async function plannedPendingReply(db, batchId, claim, thread, transaction) {
 }
 
 async function formChoice(db, thread, entry, transaction) {
-  if (entry.buttonPayload?.startsWith('lead_form:')) return (await formResponses.resolve(db, thread, entry, transaction))?.choice;
+  if (entry.buttonPayload?.startsWith('lead_form:')) {
+    const verified = await formResponses.resolve(db, thread, entry, transaction);
+    return verified?.leadId === Number(thread.lead_id) ? { ...verified, at: entry.at } : null;
+  }
   const text = entry.text.trim().normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
   const choice = {'si, por aqui':'accept','si por aqui':'accept','mejor manana':'later','otro canal':'team'}[text];
   if (!choice || !entry.replyTo) return null;
@@ -155,7 +158,7 @@ async function formChoice(db, thread, entry, transaction) {
   if (template?.metadata?.template_usage !== 'lead_auto_reply' ||
       (!night && !/^clinicaclick_lead_(?:solicitud_anuncio_v1|permiso_contacto)(?:_v\d+)?$/.test(name)) ||
       (choice === 'later' && !night)) return null;
-  return choice;
+  return { choice, at: entry.at };
 }
 
 async function plan(db, thread, entry, transaction, selected, pending) {
@@ -172,7 +175,7 @@ async function plan(db, thread, entry, transaction, selected, pending) {
     where: {clinic_id:thread.clinic_id, template_key:'lead_auto_reply_system__clinic_' + thread.clinic_id,
       published_at:{[db.Sequelize.Op.ne]:null}}, order:[['version','DESC']], transaction,
   });
-  let rule, deferAt;
+  let rule, deferAt, form;
   let campaignId = entry.campaignId || null, campaignMatch;
   const available = flow?.is_active || pending?.preview;
   const commercial = available && flow?.trigger_config?.response_scope === 'commercial';
@@ -195,11 +198,15 @@ async function plan(db, thread, entry, transaction, selected, pending) {
       if (typeof rule.text !== 'string' || !rule.text.trim() || rule.text.length > 1000) return null;
     } else if (!Number.isSafeInteger(rule.version) || rule.version <= 0 || !['leads','all'].includes(rule.audience)) return null;
     if (commercial) {
-      const choice = await formChoice(db,thread,entry,transaction);
+      const directForm = await formChoice(db, thread, entry, transaction);
+      form = directForm?.leadId ? directForm : null;
+      if (!directForm && rule.action === 'assistant' && !entry.ad)
+        form = await formResponses.recent(db, thread, entry, transaction);
+      const choice = directForm?.choice || (form?.choice === 'later' ? 'later' : null);
       if (choice === 'team') return {flow,rule,teamPreference:true};
       if (choice === 'later') {
         const opening = await require('./clinicOpeningHours.service').resolveLeadAutoReplyWait({
-          clinicId:thread.clinic_id,scheduleScope:'clinic_hours',timing:'next_day',now:new Date(entry.at),models:db,
+          clinicId:thread.clinic_id,scheduleScope:'clinic_hours',timing:'next_day',now:new Date(directForm?.at ?? form.at),models:db,
         });
         if (!opening.available || !opening.waitUntil || +opening.waitUntil >= Date.parse(entry.expiresAt))
           return {flow,rule,teamPreference:true};
@@ -208,7 +215,8 @@ async function plan(db, thread, entry, transaction, selected, pending) {
       const calendar = require('./leadAssistantCalendar.service');
       const { isAssessmentEnquiry } = require('./leadAssistantBookingInvitation.service');
       const directInterest = assistantCommercialText(entry.text) &&
-        (choice === 'accept' || choice === 'later' || entry.interest || asksForCommercialInformation(entry.text) || calendar.bookingRequest(entry.text) || isAssessmentEnquiry(entry.text));
+        (directForm?.choice === 'accept' || directForm?.choice === 'later' || entry.interest || asksForCommercialInformation(entry.text)
+          || calendar.bookingRequest(entry.text) || isAssessmentEnquiry(entry.text) || (form && formResponses.asksAboutFormTreatment(entry.text)));
       const hasSession = () => rule.action === 'assistant' && db.LeadAssistantSession.count({
         where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},
         transaction,
@@ -230,6 +238,8 @@ async function plan(db, thread, entry, transaction, selected, pending) {
       if (!validOrigins(rule.origins)) return null;
       if (campaignId) {
         if (!rule.origins.includes('bulk_whatsapp')) return null;
+      } else if (form?.adId) {
+        if (!rule.origins.includes('meta_ads')) return null;
       } else if ((!rule.origins.includes('whatsapp') || entry.ad) && !await acceptsOrigin(db, rule, thread, entry, transaction, flow.id)) return null;
     }
   }
@@ -240,7 +250,7 @@ async function plan(db, thread, entry, transaction, selected, pending) {
   }))) return null;
   if (!flow.published_at || (!pending && +new Date(flow.published_at) > entry.at) ||
       await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction)) return null;
-  return {flow, rule, deferAt, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId, campaignMatch,
+  return {flow, rule, deferAt, form, origin:campaignId ? 'bulk_whatsapp' : entry.ad || form?.adId ? 'meta_ads' : 'whatsapp', campaignId, campaignMatch,
     checkReplyHours: commercial || rule.action === 'assistant',
     allowFreshOutside: managedAfterHours || outside?.action === 'assistant'};
 }
@@ -656,11 +666,13 @@ function create({
       replyWithPromotionImage: deliver,
     };
     const campaign = await readCampaignContext(db, thread, entry, initial, configured);
+    const form = campaign ? null : configured.form;
+    const ad = entry.ad || (form && await forms.adContext(db, thread, form));
     const result = await require('./leadAssistantTurn.service').attend({
       db,
       social: transport,
       execution,
-      entry: { ...entry, campaign },
+      entry: { ...entry, campaign, ad, formAccepted: !!form && entry.buttonPayload === 'lead_form:accept' },
       thread,
       saved,
       rule,
@@ -701,7 +713,7 @@ function create({
 let singleton;
 async function applyFormResponse({ claim, message, conversation }) {
   const entry = inbound(claim, message, conversation);
-  return entry?.buttonPayload && ['lead_form:callback', 'lead_form:decline'].includes(entry.buttonPayload) ?
+  return entry?.buttonPayload?.startsWith('lead_form:') ?
     formResponses.apply(require('../../models'), conversation, entry) : null;
 }
 

@@ -84,10 +84,10 @@ async function adReference(db, lead) {
   return { provider, ad_id, account_id, campaign_id };
 }
 
-async function adImage(db, clinicId, reference, now = new Date()) {
+async function findAd(db, clinicId, reference) {
   if (!reference || ![reference.account_id, reference.campaign_id, reference.ad_id]
     .every(id => CANONICAL_AD.test(id))) return null;
-  const [rows] = await db.sequelize.query(`SELECT ad.parent_id, ad.creative_payload
+  const [rows] = await db.sequelize.query(`SELECT ad.name, ad.parent_id, ad.creative_payload
     FROM SocialAdsEntities ad
     INNER JOIN SocialAdsEntities adset ON adset.level='adset' AND adset.entity_id=ad.parent_id
       AND adset.ad_account_id IN (:accountIds) AND adset.parent_id=:campaignId
@@ -101,9 +101,24 @@ async function adImage(db, clinicId, reference, now = new Date()) {
       campaignId: reference.campaign_id, adId: reference.ad_id },
     logging: false,
   });
-  if (rows.length !== 1 || !CANONICAL_AD.test(rows[0].parent_id)) return null;
-  const creative = require('./adSharing.service').creativeFromSnapshot(rows[0].creative_payload,
-    { ...reference, group_id: rows[0].parent_id }, now);
+  return rows.length === 1 && CANONICAL_AD.test(rows[0].parent_id) ? rows[0] : null;
+}
+
+async function adContext(db, thread, form) {
+  if (Number(thread.lead_id) !== form.leadId) return null;
+  const lead = await db.LeadIntake.findOne({ where: { id: form.leadId, clinica_id: thread.clinic_id, archived_at: null },
+    attributes: ['id', 'clinica_id', 'source', 'external_source', 'external_id'], raw: true });
+  const reference = lead && await adReference(db, lead);
+  if (!reference || (form.adId && reference.ad_id !== form.adId)) return null;
+  const ad = await findAd(db, thread.clinic_id, reference);
+  return ad ? { id: reference.ad_id, title: typeof ad.name === 'string' ? ad.name.slice(0, 250) : null } : null;
+}
+
+async function adImage(db, clinicId, reference, now = new Date()) {
+  const ad = await findAd(db, clinicId, reference);
+  if (!ad) return null;
+  const creative = require('./adSharing.service').creativeFromSnapshot(ad.creative_payload,
+    { ...reference, group_id: ad.parent_id }, now);
   if (!creative) return null;
   // Lead Ads identifies the ad. Prefer its original image, then any verified
   // image from that ad, then the supplied cover for a video or dynamic ad.
@@ -156,4 +171,4 @@ async function recontact(db, lead) {
   return earlier ? {kind:'resume',messageId:message.id} : null;
 }
 
-module.exports = { FORM_ATTRIBUTES, RECENT_CALL_MS, isCall, whatsappDeclined, hasNearbyCall, inspect, adReference, adImage, recontact };
+module.exports = { FORM_ATTRIBUTES, RECENT_CALL_MS, isCall, whatsappDeclined, hasNearbyCall, inspect, adReference, adContext, adImage, recontact };

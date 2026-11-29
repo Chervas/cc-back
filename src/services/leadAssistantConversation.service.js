@@ -235,6 +235,28 @@ async function respondToLead({
   if (existingChange || patientRequest.postTreatmentFollowUp(raw) || invitations.pregnancy.test(question))
     return handoff('assistant_handoff_recorded');
 
+  if (entry.formAccepted) {
+    const blocked = await checkWindow();
+    if (blocked) return { kind:'silent', reason:blocked };
+    const subject = offer?.title ? `Sobre «${offer.title}»` : 'Sobre la solicitud que nos dejaste';
+    const reply = `Gracias. ${subject}, ¿quieres que te cuente qué incluye, te diga el precio o mire horarios para una valoración?`;
+    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:'rules' }, userText);
+    return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
+  }
+
+  // The advertised amount covers the treatment. A package or dose is only
+  // confirmed when the clinic has published that detail for the same offer.
+  const unit = /\b(?:vial(?:es)?|ampollas?)\b/u;
+  if (!human && userText && entry.ad && offer?.terms && unit.test(question) && /[?¿]/.test(raw) &&
+      !/\b(?:precio|cuanto (?:cuesta|vale)|presupuesto|tarifa)\b/u.test(question) &&
+      !offer.terms.some(line => unit.test(calendar.normalize(line)))) {
+    const blocked = await checkWindow();
+    if (blocked) return { kind:'silent', reason:blocked };
+    const reply = 'La cantidad la confirma el personal sanitario en la valoración, según el resultado que buscas. ¿Quieres que mire horarios?';
+    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:'rules' }, userText);
+    return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
+  }
+
   const deadlineAnswer = !human && userText && reservationPromotionReply(fields.booking, { text:raw, offer, previousAnswer });
   if (deadlineAnswer) {
     const blocked = await checkWindow();

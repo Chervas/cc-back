@@ -7,6 +7,7 @@ const privateKeys = [
   'inboundLeadCaptureClassification',
   'whatsapp_campaign_attribution',
   'manual_lead_recovery',
+  'leadFormResponse',
 ];
 const outcomes = new Set(['created', 'linked', 'discarded', 'review']);
 const positive = (value) => Number.isSafeInteger(value) && value > 0;

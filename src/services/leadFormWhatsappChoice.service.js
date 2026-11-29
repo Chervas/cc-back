@@ -1,7 +1,8 @@
 'use strict';
 
-const { FORM_CHOICES, formTemplateOptions, optionPayload } = require('../lib/lead-form-whatsapp-templates');
-const { extractWhatsappPhoneNumberId } = require('./whatsappServiceWindow.service');
+const { FORM_CHOICES, FORM_AD_MEDIA_PURPOSE, formTemplateOptions, optionPayload } = require('../lib/lead-form-whatsapp-templates');
+const { extractWhatsappPhoneNumberId, DEFAULT_WINDOW_MS } = require('./whatsappServiceWindow.service');
+const { normalizePhoneE164 } = require('../lib/phone');
 const { recipients, refreshAfterCommit } = require('./leadAssistantHandoff.service');
 
 const TERMINAL_STATES = new Set(['citado', 'acudio_cita', 'convertido', 'descartado']);
@@ -13,6 +14,7 @@ async function resolve(db, conversation, entry, transaction) {
   if (!choice || !entry.replyTo || normalize(entry.text) !== normalize(FORM_CHOICES[choice])) return null;
   const message = await db.Message.findOne({ where: {
     conversation_id: conversation.id, direction: 'outbound', message_type: 'template', 'metadata.wamid': entry.replyTo,
+    status: { [db.Sequelize.Op.in]: ['sent', 'delivered', 'read'] },
     id: { [db.Sequelize.Op.lt]: entry.messageId },
   }, attributes: ['id', 'metadata'], raw: true, transaction });
   const meta = message?.metadata;
@@ -22,7 +24,29 @@ async function resolve(db, conversation, entry, transaction) {
     !meta.template_components?.some(component => component.type === 'button' &&
       component.parameters?.some(parameter => parameter.type === 'payload' && parameter.payload === entry.buttonPayload))) return null;
   const leadId = Number(meta.lead_intake_id);
-  return Number.isSafeInteger(leadId) && leadId > 0 ? { choice, quotedId: message.id, leadId } : null;
+  if (!Number.isSafeInteger(leadId) || leadId <= 0) return null;
+  const ad = meta.ad_sharing;
+  return { choice, quotedId: message.id, leadId,
+    ...(ad?.purpose === FORM_AD_MEDIA_PURPOSE && /^\d{6,25}$/.test(ad.ad_id) && { adId: ad.ad_id }) };
+}
+
+async function recent(db, thread, entry, transaction) {
+  if (!thread.lead_id || !entry.wabaId || !Number.isFinite(entry.at)) return null;
+  const { Op } = db.Sequelize;
+  const message = await db.Message.findOne({ where: {
+    conversation_id: thread.id, direction: 'inbound', id: { [Op.lt]: entry.messageId },
+    sent_at: { [Op.between]: [new Date(entry.at - DEFAULT_WINDOW_MS), new Date(entry.at)] },
+    'metadata.leadFormResponse.leadId': Number(thread.lead_id), 'metadata.leadFormResponse.applied': true,
+  }, attributes: ['sent_at', 'metadata'], order: [['id', 'DESC']], raw: true, transaction });
+  const meta = message?.metadata;
+  if (!sameAccount(meta?.waba_id || meta?.wabaId, entry.wabaId) ||
+      !sameAccount(extractWhatsappPhoneNumberId(meta), entry.accountId)) return null;
+  const response = meta.leadFormResponse;
+  return ['accept', 'later'].includes(response.choice) ? { ...response, at: +new Date(message.sent_at) } : null;
+}
+
+function asksAboutFormTreatment(text) {
+  return /\b(?:vial(?:es)?|ampollas?|mililitros?|ml|sesiones?|tecnica|producto|incluye|consiste|duracion)\b/.test(normalize(text)) && /[?¿]/.test(text);
 }
 
 async function requestCallback(db, thread, leadId, messageId, quotedId, transaction) {
@@ -44,8 +68,9 @@ async function requestCallback(db, thread, leadId, messageId, quotedId, transact
 
 async function apply(db, conversation, entry) {
   const result = await resolve(db, conversation, entry);
-  if (!result || !['callback', 'decline'].includes(result.choice)) return null;
+  if (!result) return null;
   const { choice, leadId, quotedId } = result;
+  const continues = ['accept', 'later'].includes(choice);
   return db.sequelize.transaction(async transaction => {
     const locked = { transaction, lock: transaction.LOCK.UPDATE };
     const thread = await db.Conversation.findOne({ where: {
@@ -59,7 +84,13 @@ async function apply(db, conversation, entry) {
     if (prior) return prior;
     const lead = await db.LeadIntake.findOne({ where: { id: leadId, clinica_id: thread.clinic_id, archived_at: null }, ...locked });
     const applicable = lead && (!thread.lead_id || Number(thread.lead_id) === leadId) && lead.status_lead !== 'descartado';
-    const response = { choice, leadId, applied: false };
+    const response = { ...result, applied: false };
+
+    if (applicable && continues && !TERMINAL_STATES.has(lead.status_lead) &&
+        normalizePhoneE164(lead.telefono) && normalizePhoneE164(lead.telefono) === normalizePhoneE164(thread.contact_id)) {
+      if (!thread.lead_id) await thread.update({ lead_id: leadId }, { transaction });
+      response.applied = true;
+    }
 
     if (applicable && choice === 'callback') {
       response.destination = await requestCallback(db, thread, leadId, inbound.id, quotedId, transaction);
@@ -80,7 +111,7 @@ async function apply(db, conversation, entry) {
       });
       response.applied = true;
     }
-    if (response.applied) {
+    if (response.applied && !continues) {
       await db.LeadAssistantSession.update({ state: 'human', updated_at: new Date() }, { where: {
         conversation_id: thread.id, clinic_id: thread.clinic_id, state: 'active',
         origin_message_id: { [db.Sequelize.Op.lte]: inbound.id },
@@ -92,4 +123,4 @@ async function apply(db, conversation, entry) {
   });
 }
 
-module.exports = { resolve, apply };
+module.exports = { resolve, recent, asksAboutFormTreatment, apply };

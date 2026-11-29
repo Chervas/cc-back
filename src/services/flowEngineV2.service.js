@@ -4506,7 +4506,9 @@ async function handleSendWhatsapp(node, context, runtime) {
   }
 
   const targetPatientId = toIntOrNull(targets.patient_id);
-  const targetLeadId = toIntOrNull(targets.lead_id);
+  const targetLeadId = config.template_usage === 'lead_auto_reply' && execution?.trigger_type === 'lead_nuevo'
+    && toIntOrNull(execution.trigger_entity_id) === toIntOrNull(targets.lead_intake_id)
+    ? toIntOrNull(targets.lead_intake_id) : null;
   const isolateAppointmentContact = !!targetPatientId && execution?.trigger_entity_type === 'appointment'
     && recipientData.recipient_mode === 'context_patient'
     && Number(targets.appointment_id) === Number(execution.trigger_entity_id);
@@ -4520,6 +4522,7 @@ async function handleSendWhatsapp(node, context, runtime) {
     contactId: recipientData.recipient,
     patientId: targetPatientId,
     leadId: isolateAppointmentContact ? null : targetLeadId,
+    preserveExistingLead: true,
     createIfMissing: false,
   });
   if (confirmationFollowup && Number(conversation?.id) !== Number(confirmationFollowup.conversation.id)) {
@@ -4570,6 +4573,7 @@ async function handleSendWhatsapp(node, context, runtime) {
       contactId: recipientData.recipient,
       patientId: targetPatientId,
       leadId: isolateAppointmentContact ? null : targetLeadId,
+      preserveExistingLead: true,
       createIfMissing: true,
       lastMessageAt: new Date(),
     });

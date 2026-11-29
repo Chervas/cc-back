@@ -14,6 +14,7 @@ const {
   explicitOptOut,
 } = require('./socialLeadInterestClassification.service');
 const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
+const formResponses = require('./leadFormWhatsappChoice.service');
 
 function whatsappEntry(claim, message, thread) {
   const meta = message.metadata || {};
@@ -330,6 +331,9 @@ function create({
       };
       const directPhone = whatsapp ? phone(thread.contact_id) : null;
       let reason = decision.reason || (decision.kind === 'review' ? 'intent_ambiguous' : decision.kind);
+      if (reason === 'intent_ambiguous' && whatsapp && !campaign && formResponses.asksAboutFormTreatment(entry.text) &&
+          await formResponses.recent(db, thread, { ...entry, messageId: message.id }, transaction))
+        reason = 'existing_form_conversation';
       if (
         ['interest', 'intent_ambiguous'].includes(reason) && campaign &&
         (campaign.excluded ||
