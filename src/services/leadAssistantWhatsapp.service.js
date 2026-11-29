@@ -12,6 +12,7 @@ const { campaignCopy, postTreatmentFollowUp, appointmentIntent } = require('../l
 const { assistantCommercialText, explicitOptOut, asksForCommercialInformation } = require('./socialLeadInterestClassification.service');
 const { acceptsOrigin, validOrigins } = require('./leadAssistantOrigin.service');
 const { enqueueInboundExecution, enqueueExistingExecution } = require('./leadAssistantExecution.service');
+const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 
 function inbound(claim, message, conversation) {
   if (!claim || !message || !conversation) return null;
@@ -101,8 +102,9 @@ function afterHoursChoice(selected) {
 }
 
 async function afterHoursLead(db, thread, entry, flow, version, transaction) {
-  if (!assistantCommercialText(entry.text) && !require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text) && !require('./leadAssistantBookingInvitation.service').isAssessmentEnquiry(entry.text) && !require('./leadAssistantTreatmentOptions.service').requestsAlternative(entry.text)) return false;
-  if (await require('./leadAssistantBooking.service').excludedPatient(db, {audience:'leads', version}, thread, entry.messageId, transaction)) return false;
+  if (!assistantCommercialText(entry.text) && !(thread.patient_id && backupEmailAnswer(entry.text)) &&
+      !require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text) && !require('./leadAssistantBookingInvitation.service').isAssessmentEnquiry(entry.text) && !require('./leadAssistantTreatmentOptions.service').requestsAlternative(entry.text)) return false;
+  if (await require('./leadAssistantBooking.service').excludedPatient(db, {action:'assistant',audience:'leads', version,templateId:flow.id}, thread, entry.messageId, transaction)) return false;
   if (thread.lead_id) {
     const lead = await db.LeadIntake.findOne({where:{id:thread.lead_id, clinica_id:thread.clinic_id, archived_at:null},attributes:['id'],raw:true,transaction});
     if (lead) return true;
@@ -170,7 +172,7 @@ async function plan(db, thread, entry, transaction, selected) {
     where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},transaction,
   }))) return null;
   if (!flow.published_at || +new Date(flow.published_at) > entry.at ||
-      await require('./leadAssistantBooking.service').excludedPatient(db, rule, thread, entry.messageId, transaction)) return null;
+      await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction)) return null;
   return {flow, rule, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId};
 }
 

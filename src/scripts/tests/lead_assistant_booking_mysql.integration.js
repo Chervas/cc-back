@@ -539,12 +539,14 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       '| --- | --- | --- | --- |',
       '| Neuromoduladores · Líneas de expresión | Valoración de las líneas de expresión | Valoración de prueba | Irene |',
     ].join('\n'),
-    booking:fields.booking+'\nServicio de agenda: Tratamiento sintético 4',
+    booking:fields.booking+'\nServicio de agenda: Tratamiento sintético 4\nPide nombre y un apellido.',
     promotions:'C01-01 · Contorno de ejemplo\n40 €\n\nC01-02 · Higiene facial de ejemplo\n80 €',
   };
   await db.Usuario.update({nombre:'Irene'},{where:{id_usuario:1}});
   await db.LeadAssistantPublication.create({clinic_id:100,version:8,approved_by:1,approved_at:new Date(),fields:eyeFields});
   const expressionThread = await thread('instagram','qa-valoracion-expresion');
+  await db.LeadIntake.update({external_source:'quickchat_social',nombre:expressionThread.contact_id},{where:{id:expressionThread.lead_id}});
+  await expressionThread.update({social_alias:expressionThread.contact_id});
   const expression = (message, options = {}) => enter(expressionThread,message,{version:8,...options});
   await expression('hola',{ad:{title:'C01-01'}});
   await expression('algo para el cutis?');
@@ -560,19 +562,40 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(eyeOffer.professionalId,1);
   assert(eyeOffer.slots.length && eyeOffer.slots.every(slot=>slot.doctorId===1));
   assert.match(eyeOffer.reply,/valorar las patas de gallo con Irene/);
-  await expression('La primera');
-  await expression('Ana Prueba, +34600223997, ana@example.invalid');
+  const firstContact=await expression('La primera');
+  assert.match((await firstContact.booking()).reply,/nombre y un apellido/);
+  assert.doesNotMatch((await firstContact.booking()).reply,/móvil|correo/);
+  assert.match((await (await expression('Ana')).booking()).reply,/también un apellido/);
+  const asksPhone=await expression('Prueba');
+  assert.match((await asksPhone.booking()).reply,/número de móvil/);
+  assert.doesNotMatch((await asksPhone.booking()).reply,/correo/);
+  assert.match((await (await expression('+34600223997')).booking()).reply,/Confirmas.*Ana Prueba/);
   assert.equal(await db.CitaPaciente.count(),beforeStatus,'offering a slot and providing details do not make a booking');
   const eyeConfirmed = await expression('Confirmo la cita');
   const eyeReceipt = await eyeConfirmed.booking();
   assert.equal(eyeReceipt.stage,'booked');
+  assert.equal(eyeReceipt.awaitingBackupEmail,true);
+  assert.match(eyeReceipt.reply,/queda confirmada.*Si quieres.*correo/);
   await eyeConfirmed.run();
   const eyeAppointment = await db.CitaPaciente.findByPk(eyeReceipt.appointmentId);
   assert.equal(eyeAppointment.doctor_id,1);
   assert.equal(eyeAppointment.tratamiento_id,treatment.id_tratamiento);
   assert.equal(eyeAppointment.nota,'Valorar las patas de gallo.');
   assert.equal(await db.CitaPaciente.count(),beforeStatus+1);
+  await expressionThread.reload();
+  assert.equal((await db.Paciente.findByPk(eyeReceipt.patientId)).email,null);
+  const bookingJobs=await db.JobRequest.count({where:{type:'lead_assistant_appointment_created'}});
+  const backup=await expression('Mi correo es ojos@example.invalid');
+  assert.equal((await backup.booking()).stage,'backup_email_done');
+  assert.match(questions.at(-1),/guardado tu correo/);
+  await backup.run();
+  assert.equal((await db.Paciente.findByPk(eyeReceipt.patientId)).email,'ojos@example.invalid');
+  assert.equal((await db.LeadIntake.findByPk(expressionThread.lead_id)).email,'ojos@example.invalid');
+  assert.equal((await expression('otro@example.invalid')).result.reason,'assistant_audience_excluded');
+  assert.equal(await db.CitaPaciente.count(),beforeStatus+1);
+  assert.equal(await db.JobRequest.count({where:{type:'lead_assistant_appointment_created'}}),bookingJobs);
   report.assertions = [
+    'Identidad y móvil en turnos separados. El correo opcional se guarda tras la reserva en el contacto vinculado, sin duplicar la cita ni su automatización.',
     'La aceptación tras una pregunta sobre la técnica conserva la agenda profesional y la nota de la valoración hasta la confirmación única.',
     'El simulador y el worker de QuickChat ofrecen los mismos mensajes, imagen, huecos, recogida de contacto, confirmación y traspaso para el mismo lead ficticio.',
     'Una compra fuera de promoción no ofrece la tarifa, la foto ni la cita. El canje de un bono ya adquirido conserva sus propias condiciones.',

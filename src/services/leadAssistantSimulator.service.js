@@ -5,6 +5,7 @@ const { exchangeContext, respondToLead } = require('./leadAssistantConversation.
 const { display } = require('./leadAssistantCalendar.service');
 const { offerSections } = require('./leadAssistantPromotionImages.service');
 const { processTurn } = require('./leadAssistantBooking.service');
+const { backupEmailAnswer, backupEmailPrompt } = require('./leadAssistantBookingContact.service');
 const { resolveClinicTimezone } = require('../lib/availability-calendar');
 
 const invitations = require('./leadAssistantBookingInvitation.service');
@@ -47,6 +48,10 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
   }
 
   async function respond(s, fields, message, promotion, index) {
+    if (s.booking?.awaitingBackupEmail && !backupEmailAnswer(message)) {
+      return {reply:'Tu cita ya está confirmada.'+backupEmailPrompt,event:'reply',canContinue:true,
+        trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'calendar',calls:[]}};
+    }
     if (message === '/simular 1h') {
       const reply = s.reminder;
       s.reminder = null;
@@ -109,14 +114,17 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       const { destination } = await recipients(db, s.clinicId);
       return {trace,reply:plan.prepare({destination,recorded:destination !== 'unassigned'}).text,event:'handoff'};
     }
-    s.reminder = s.reminded || ['contact','confirm','booked','deferred'].includes(s.booking?.stage) ? null :
+    s.reminder = s.reminded || ['contact','confirm','booked','backup_email_done','deferred'].includes(s.booking?.stage) ? null :
       invitations.eligibleReminder({entry,plan,offer});
     const reminder = s.reminder ? {reminderDelayMs:invitations.delayMs} : {};
     if (plan.kind === 'booking') {
-      const options = s.booking?.stage === 'offered' ? s.booking.slots.map((slot,i)=>({
+      const options = s.booking?.stage === 'offered' && !s.booking.askedAboutCompanion ? s.booking.slots.map((slot,i)=>({
         label:display(slot,s.timezone), message:['La primera','La segunda','La tercera'][i],
       })) : [];
-      return {trace,...reminder,reply:plan.text,event:s.booking?.stage==='booked' ? 'booked' : 'reply', ...(options.length ? {slots:options} : {})};
+      const stage = s.booking?.stage;
+      const canContinue = stage === 'backup_email_done' ? false : s.booking?.awaitingBackupEmail ? true : undefined;
+      return {trace,...reminder,reply:plan.text,event:stage==='booked' ? 'booked' : 'reply',
+        ...(canContinue === undefined ? {} : {canContinue}), ...(options.length ? {slots:options} : {})};
     }
     return {trace,...reminder,reply:plan.text,event:'reply', ...(plan.image ? {image:{label:plan.image.label,url:plan.image.url}} : {})};
   }
@@ -147,7 +155,8 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       const next = {...s,calendar,channel};
       const result = await respond(next, draft.fields, message.trim(), promotion, s.count+1);
       Object.assign(s, {history:next.history,lastReply:next.lastReply,booking:next.booking,context:next.context,contextStartId:next.contextStartId,origin:promotion,calendar,channel,
-        count:s.count+1,reminder:next.reminder,reminded:next.reminded,closed:result.event!=='reply',until:now()+ttl+(next.reminder ? invitations.delayMs : 0)});
+        count:s.count+1,reminder:next.reminder,reminded:next.reminded,closed:!(result.canContinue ?? result.event==='reply'),
+        until:now()+ttl+(next.reminder ? invitations.delayMs : 0)});
       s.receipts.set(id,{fingerprint,result});
       return result;
     } finally { s.busy = false; }

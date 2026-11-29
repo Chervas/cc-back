@@ -183,8 +183,10 @@ function create({
     const initial = await db.Message.findByPk(entry.messageId);
     if (!initial || initial.conversation_id !== thread.id || initial.direction !== 'inbound')
       throw Error('social_lead_message_scope');
-    let decision = initial.metadata?.socialLead?.decision || initial.metadata?.inboundLeadCapture?.decision;
-    if (!decision && assistantNode && entry.type==='dm') {
+    const recordedDecision = initial.metadata?.socialLead?.decision;
+    let decision = recordedDecision || initial.metadata?.inboundLeadCapture?.decision;
+    // Capture can ignore a name or a phone number without ending an active appointment chat.
+    if (!recordedDecision && (!decision || decision.kind === 'ignore') && assistantNode && entry.type==='dm') {
       const calendar=require('./leadAssistantCalendar.service');
       if ((assistantCommercialText(entry.text) && calendar.bookingRequest(entry.text)) ||
         (await db.LeadAssistantSession.count({where:{conversation_id:thread.id,state:'active',template_id:execution.template_version_id}}) &&
@@ -284,7 +286,7 @@ function create({
     });
     if (saved.reason === 'social_entry_disabled') return { reason: saved.reason };
     const output = { lead_id: saved.leadId || null, reason: saved.reason || saved.decision.kind };
-    if (assistantNode && (saved.reason || saved.decision.kind === 'opt_out' || (await require('./leadAssistantBooking.service').excludedPatient(db,selected.rule,thread,entry.messageId)))) return output;
+    if (assistantNode && (saved.reason || saved.decision.kind === 'opt_out' || (await require('./leadAssistantBooking.service').excludedPatient(db,{...selected.rule,templateId:selected.flow.id},thread,entry.messageId)))) return output;
     if (saved.decision.kind === 'ignore') return output;
     if (!assistantNode && (saved.reason || saved.decision.kind !== 'interest')) return { ...output, attention: true };
     const active = await current();
@@ -295,7 +297,7 @@ function create({
       if (!(await current(transaction))) return 'automation_inactive';
       const c = await db.Conversation.findByPk(thread.id, { transaction });
       if (!c || c.clinic_id !== clinicId || !owned(entry, c) || ((!assistantNode || saved.leadId) && c.lead_id !== saved.leadId) ||
-          (assistantNode && await require('./leadAssistantBooking.service').excludedPatient(db,active.rule,c,entry.messageId,transaction)))
+          (assistantNode && await require('./leadAssistantBooking.service').excludedPatient(db,{...active.rule,templateId:active.flow.id},c,entry.messageId,transaction)))
         return 'account_changed';
       if (
         c.patient_id &&

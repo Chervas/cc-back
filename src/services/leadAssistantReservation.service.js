@@ -219,7 +219,7 @@ async function reserve({
     conversationId: thread.id,
     messageId: scope.messageId,
   });
-  return { id: appointment.id_cita, patientId };
+  return { id: appointment.id_cita, patientId, newPatient };
 }
 
 module.exports = { reserve, resolveIdentity };

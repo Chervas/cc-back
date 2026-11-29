@@ -30,7 +30,8 @@ async function attend({
   };
   const stopped = (reason) => ({ reason, attention: false });
   const { excludedPatient } = require('./leadAssistantBooking.service');
-  if (await excludedPatient(db, rule, thread, entry.messageId)) return stopped('assistant_audience_excluded');
+  const bookingRule = {...rule,action:'assistant',templateId:scope.templateId};
+  if (await excludedPatient(db, bookingRule, thread, entry.messageId)) return stopped('assistant_audience_excluded');
   const publication = await db.LeadAssistantPublication.findOne({
     where: { clinic_id: scope.clinicId, version: scope.version },
     attributes: ['fields'],
@@ -53,7 +54,7 @@ async function attend({
       c.contact_id !== entry.senderId ||
       (entry.channel !== 'whatsapp' && c.social_account_id !== entry.accountId) ||
       c.channel !== entry.channel ||
-      (await excludedPatient(db, rule, c, entry.messageId, transaction)) ||
+      (await excludedPatient(db, bookingRule, c, entry.messageId, transaction)) ||
       (await blockReason(transaction))
     )
       return null;

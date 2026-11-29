@@ -6,7 +6,8 @@ const options = require('./leadAssistantTreatmentOptions.service');
 const invitations = require('./leadAssistantBookingInvitation.service');
 const clinicFacts = require('./leadAssistantClinicFacts.service');
 const calendar = require('./leadAssistantCalendar.service');
-const { areaIn, areaByName, eyeExpression } = require('./leadAssistantConversationPolicy.service');
+const { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea } = require('./leadAssistantConversationPolicy.service');
+const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { restrictionReply } = require('../lib/lead-assistant-promotion-validity');
@@ -61,7 +62,7 @@ function selectOffer(fields, entry, previous, options) {
     !clinicFacts.switchesPricedService(entry.text,sections.get(key).title);
   const result = key => ({offer:offerForKey(key, sections, images, dates, includeUnavailable), originKey});
   let matches = matchingKeys(sections, entry.text || '');
-  if (area === eyeExpression) matches = matches.filter(applicable);
+  if (isExpressionArea(area)) matches = matches.filter(applicable);
   if (discovery.browsesWholeArea(entry.text, area) &&
       (!postReference(entry) || ![...matches,...originMatches].some(applicable))) return result(null);
 
@@ -104,7 +105,7 @@ function selectOffer(fields, entry, previous, options) {
   if (!matches.length && (!postReference(entry) || samePublication) && applicable(priorKey)) {
     matches = [priorKey];
   }
-  if (area === eyeExpression) matches = matches.filter(applicable);
+  if (isExpressionArea(area)) matches = matches.filter(applicable);
   return result(matches.length === 1 ? matches[0] : null);
 }
 
@@ -136,6 +137,8 @@ function offerForKey(key, sections, images, options, includeUnavailable) {
 }
 
 function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
+  // A contact address is not a treatment change, even if it includes a catalogue word.
+  if (backupEmailAnswer(entry.text)?.email) entry = {...entry,text:''};
   const currentPost = postReference(entry);
   const samePublication = !!currentPost && currentPost === previous?.postReference;
   let chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
@@ -144,7 +147,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
   const mentioned = areaIn(entry.text);
-  const areaFollowup = !currentPost && previous?.promotionKey && mentioned !== eyeExpression &&
+  const areaFollowup = !currentPost && previous?.promotionKey && !isExpressionArea(mentioned) &&
     /(?:dos|tres|cuatro|\d+) zonas|lista (?:confirmada )?de zonas|esa zona tendría/i.test(previousAnswer || '') &&
     /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(calendar.normalize(entry.text));
   // A correction can name both the requested option and one the contact excludes.
@@ -161,7 +164,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
     originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
   }, {timezone, samePublication, includeUnavailable:true});
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
-  const currentArea = areaFollowup ? priorArea : areaIn(positive || entry.text);
+  const requestedArea = areaIn(positive || entry.text);
+  const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
+    ? priorArea : requestedArea;
   const changed = !!((currentPost && !samePublication) ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey) ||
     (!offer && priorArea && currentArea && currentArea !== priorArea));
@@ -264,16 +269,16 @@ async function respondToLead({
       const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
       const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer);
-      const eyeAssessment = !offer && subjectArea === eyeExpression && (acceptsInvitation || explicitBooking);
-      const assessmentRoute = eyeAssessment && options.eyeAssessmentRoute(fields);
-      if (eyeAssessment && !assessmentRoute)
-        return handoff('assistant_handoff_recorded','una valoración para las patas de gallo');
+      const expressionAssessment = !offer && isExpressionArea(subjectArea) && (acceptsInvitation || explicitBooking);
+      const assessmentRoute = expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea);
+      if (expressionAssessment && !assessmentRoute)
+        return handoff('assistant_handoff_recorded','una valoración para '+subjectArea.label);
       if (acceptsInvitation) {
         const suggestedRoute = assessmentRoute || options.invitedRoute(fields,previousAnswer);
         const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
         bookingEntry = {...bookingEntry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
-          assessmentOnly: eyeAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
+          assessmentOnly: expressionAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       } else if (assessmentRoute) {
         bookingEntry = {...bookingEntry,suggestedRoute:assessmentRoute,assessmentOnly:true};

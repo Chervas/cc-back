@@ -7,6 +7,7 @@ const { normalizePhoneE164 } = require('../lib/phone');
 const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { areaByName, areaIn, goal } = require('./leadAssistantConversationPolicy.service');
+const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt } = require('./leadAssistantBookingContact.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
 function readContact(text) {
@@ -140,6 +141,9 @@ async function processTurn({
     : findSlots || cal.available;
   const pending = preview ? preview.booking : await previous(db, scope);
   const replyWords = cal.normalize(raw);
+  const backupEmail = pending?.stage === 'booked' && pending.awaitingBackupEmail && backupEmailAnswer(raw);
+  const companion = ['offered','contact','confirm'].includes(pending?.stage) && /\b(?:mi [a-z]+ y yo|yo y mi [a-z]+|somos dos|(?:ir|venir|cita|valoracion) (?:las|los) dos|dos (?:personas|valoraciones|citas))\b/.test(replyWords);
+  const sameForCompanion = pending?.askedAboutCompanion && /^(?:si|la misma|lo mismo|el mismo|las dos|los dos)(?: zona| valoracion| tratamiento| para lo mismo)?$/.test(replyWords);
   const discovery = require('./leadAssistantOfferDiscovery.service');
   const assessment = ['contact','confirm','offered'].includes(pending?.stage) &&
     /\b(?:valoracion|primera (?:visita|consulta)|evaluacion)\b/.test(cal.normalize(pending.treatment?.name));
@@ -154,7 +158,7 @@ async function processTurn({
   // booking prompt can select or confirm it implicitly.
   const lastBooking = !!pending?.reply && (previousAnswer?.endsWith(pending.reply) ||
     (pending.stage === 'offered' && previousAnswer === require('./leadAssistantBookingInvitation.service').offeredSlotsReminder));
-  const awaitingAnswer = lastBooking && /[?¿]/u.test(pending.reply);
+  const awaitingAnswer = lastBooking && (pending.stage === 'contact' || /[?¿]/u.test(pending.reply));
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
   const resumeContact = waitingOnContact && /^(?:si|que si(?: cone)?|(?:si )?(?:quiero (?:la cita|reservar|seguir)|vamos a reservar|sigamos|continuemos|reservamela)|que (?:falta|datos (?:faltan|necesitas)))$/.test(replyWords);
@@ -188,7 +192,7 @@ async function processTurn({
   const unspecifiedYes =
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
-    !postponed && !feeQuestion && !statusRequest && !requestBooking &&
+    !postponed && !feeQuestion && !statusRequest && !requestBooking && !backupEmail && !companion && !sameForCompanion &&
     !choice &&
     !contactTurn &&
     !statedTime && !revisesDate &&
@@ -286,6 +290,32 @@ async function processTurn({
       return { reply: state.reply };
     });
   }
+  if (backupEmail) {
+    if (!(await allowed(execution.created_by, thread.clinic_id))) return { stop:'assistant_turn_unavailable' };
+    return materialize(async ({ current, transaction }) => {
+      let reply = 'De acuerdo. Tu cita queda confirmada.';
+      if (!preview) {
+        const appointment = current.patient_id === pending.patientId &&
+          await db.CitaPaciente.findOne({where:{id_cita:pending.appointmentId,clinica_id:current.clinic_id,
+            paciente_id:pending.patientId,inicio:{[db.Sequelize.Op.gt]:now},
+            estado:{[db.Sequelize.Op.ne]:'cancelada'}},attributes:['import_metadata'],transaction});
+        if (appointment?.import_metadata?.source_quickchat_assistant?.request_key !== pending.requestKey ||
+            !await hasDelivered(db,current,pending,transaction)) return {stop:'assistant_turn_unavailable'};
+        if (backupEmail.email) {
+          const empty = {[db.Sequelize.Op.or]:[{email:null},{email:''}]};
+          const [updated] = await db.Paciente.update({email:backupEmail.email}, {where:{...empty,id_paciente:pending.patientId,
+            clinica_id:current.clinic_id},transaction});
+          if (updated && current.lead_id)
+            await db.LeadIntake.update({email:backupEmail.email}, {where:{...empty,id:current.lead_id,
+              clinica_id:current.clinic_id,archived_at:null,es_paciente:true},transaction});
+          reply = updated ? 'Gracias. He guardado tu correo como contacto de respaldo.' : 'Gracias. Ya tenemos un correo de contacto para tu cita.';
+        }
+      } else if (backupEmail.email) {
+        reply = 'Gracias. He guardado tu correo como contacto de respaldo.';
+      }
+      return {...pending,stage:'backup_email_done',awaitingBackupEmail:false,reply};
+    });
+  }
   if (postponed) {
     const price = require('./leadAssistantOfferDiscovery.service').priceWhenDeferring(offer, raw);
     return materialize(async () => ({stage:'deferred', reply:price
@@ -307,6 +337,15 @@ async function processTurn({
       return {reply:'La cita que confirmamos en esta conversación era para el '+cal.display(pending.slots[pending.selected],timezone)+'.'};
     return materialize(async()=>({...pending,stage:pending?.stage || 'status',
       reply:'En esta conversación todavía no hemos confirmado ninguna cita. ¿Quieres que mire horarios?'}));
+  }
+  if (companion || sameForCompanion) {
+    const purpose = subject.area ? ' para valorar '+subject.area.label : ' para esta valoración';
+    const resume = pending.replyBeforeCompanion || pending.reply;
+    const reply = sameForCompanion
+      ? 'De acuerdo, queréis una cita cada una'+purpose+'. Podemos seguir con tu cita por aquí. Tu acompañante puede escribirnos para pedir la suya. '+
+        (pending.stage === 'offered' ? '¿Cuál de los horarios que te propuse te viene mejor?' : resume)
+      : 'Si tu acompañante también quiere una valoración, cada persona necesita su cita'+purpose+'. ¿Quiere valorar lo mismo que tú?';
+    return materialize(async () => ({...pending,askedAboutCompanion:!sameForCompanion,replyBeforeCompanion:sameForCompanion ? null : resume,reply}));
   }
   if (!(await allowed(execution.created_by, thread.clinic_id))) return { review: true };
   const mappings = require('../lib/lead-assistant-tables').tableRows(fields.booking, [
@@ -521,44 +560,47 @@ async function processTurn({
   const entered = contactTurn && !unclear && !choice ? details : null;
   const name =
     lead?.external_source === 'quickchat_social' && lead.nombre === thread.social_alias ? null : lead?.nombre;
+  const wantsBackupEmail = offersBackupEmail(fields.booking);
+  const needsSurname = /\bnombre y (?:un )?apellido/i.test(fields.booking);
+  const enteredName = pending.requestedContact === 'surname' && pending.contact?.name && entered?.name && !entered.name.includes(' ')
+    ? pending.contact.name+' '+entered.name : entered?.name;
   const contact = {
-    name: entered?.name || pending.contact?.name || name || null,
+    name: enteredName || pending.contact?.name || name || null,
     phone: knownPhone || entered?.phone || pending.contact?.phone || lead?.telefono || null,
   };
-  const needsEmail = fields.booking.split(/\r?\n/).some(line =>
-    /\b(?:pregunta|pide|solicita|recoge)\w*\b.{0,190}\b(?:correo electr[oó]nico|email|e-mail)\b/i.test(line) &&
-    !/\bno\s+(?:(?:hace falta|debes?)\s+)?(?:pregunt|pid|solicit|recog)/i.test(line));
-  if (needsEmail) contact.email = entered?.email || pending.contact?.email || lead?.email || null;
-  const needsSurname = /\bnombre y (?:un )?apellido/i.test(fields.booking);
-  const missing = [];
-  if (!thread.patient_id && (!contact.name || (needsSurname && !contact.name.trim().includes(' ')))) missing.push(needsSurname ? 'tu nombre y un apellido' : 'tu nombre');
-  if (!thread.patient_id && !contact.phone) missing.push('tu número de móvil');
-  if (needsEmail && !contact.email) missing.push('tu correo electrónico');
-  if (missing.length) {
-    const need = new Intl.ListFormat('es').format(missing);
-    const needsReminderDetails = (!thread.patient_id && !contact.phone) || (needsEmail && !contact.email);
-    const question = needsReminderDetails
-      ? (knownPhone && needsEmail && !contact.email
-          ? 'Para el recordatorio ya tengo el móvil desde el que me escribes. ¿Me indicas ' + need + '?'
-          : 'Para enviarte el recordatorio de la cita, ¿me indicas ' + need + '?')
-      : '¿A qué nombre dejo la cita del ' + cal.display(selected, timezone) + '? ' +
-        (needsSurname ? 'Con tu nombre y un apellido es suficiente.' : '');
+  if (wantsBackupEmail) contact.email = entered?.email || pending.contact?.email || lead?.email || null;
+  let requestedContact, need, question;
+  if (!thread.patient_id && !contact.name) {
+    requestedContact = 'name';
+    need = needsSurname ? 'tu nombre y un apellido' : 'tu nombre';
+    question = 'Para enviarte el recordatorio de la cita, ¿me indicas '+need+'?';
+  } else if (!thread.patient_id && needsSurname && !contact.name.trim().includes(' ')) {
+    requestedContact = 'surname';
+    need = 'un apellido';
+    question = 'Gracias. ¿Me indicas también un apellido?';
+  } else if (!thread.patient_id && !contact.phone) {
+    requestedContact = 'phone';
+    need = 'tu número de móvil';
+    question = 'Ahora necesito tu número de móvil para enviarte el recordatorio.';
+  }
+  if (requestedContact) {
     const clarification = contactTurn && unclear;
     const waitingForDetails = clarification && !!pending.askedForOneDetail;
     let reply = question.trim();
     if (choice && pending.stage === 'contact' && index !== pending.selected)
       reply = 'De acuerdo, la nueva hora es el ' + cal.display(selected, timezone) + '. ' + reply;
     if (resumeContact) {
-      reply = 'Sí, elegiste el ' + cal.display(selected, timezone) + '. Para confirmarla, ¿me indicas ' + missing[0] + '?';
+      reply = 'Sí, elegiste el ' + cal.display(selected, timezone) + '. Para confirmarla, ¿me indicas ' + need + '?';
     } else if (waitingForDetails)
-      reply = 'La cita sigue sin confirmar. Cuando quieras retomarla, puedes escribirme ' + missing[0] + '.';
+      reply = 'La cita sigue sin confirmar. Cuando quieras retomarla, puedes escribirme ' + need + '.';
     else if (clarification)
-      reply = 'La hora que elegiste es el ' + cal.display(selected, timezone) + '. Vamos paso a paso. ¿Me indicas ' + missing[0] + '?';
+      reply = 'La hora que elegiste es el ' + cal.display(selected, timezone) + '. ¿Me indicas ' + need + '?';
     return materialize(async () => ({
       ...common,
       stage: 'contact',
       askedForOneDetail: !!clarification,
       waitingForDetails: !!waitingForDetails,
+      requestedContact,
       contact,
       reply,
     }));
@@ -574,7 +616,13 @@ async function processTurn({
         (contact.name ? ' a nombre de ' + contact.name : '') +
         '?',
     }));
-  const confirmation = () => 'Tu cita ha quedado reservada para el ' + cal.display(selected, timezone) + '. Gracias.';
+  const awaitingBackupEmail = wantsBackupEmail && !contact.email;
+  function confirmed(askEmail) {
+    const time = cal.display(selected, timezone);
+    return askEmail
+      ? {awaitingBackupEmail:true,reply:'Tu cita queda confirmada para el '+time+'.'+backupEmailPrompt}
+      : {reply:'Tu cita ha quedado reservada para el '+time+'. Gracias.'};
+  }
   // A test can confirm only a slot offered in its own in-memory conversation.
   // Re-read availability, then finish the preview before entering the real reservation transaction.
   if (preview) {
@@ -582,8 +630,7 @@ async function processTurn({
       pairLead:allowLeadPair ? { id:null } : null, professionalId, now, capabilities });
     if (!fresh.some(slot => slot.start === selected.start && slot.doctorId === selected.doctorId && slot.receipt === selected.receipt))
       return propose({range:pending.calendar, prefix:'Ese hueco se acaba de ocupar. ', afterConflict:true});
-    return materialize(async () => ({ ...common, stage:'booked',
-      reply:confirmation() }));
+    return materialize(async () => ({ ...common, stage:'booked', ...confirmed(awaitingBackupEmail) }));
   }
   try {
     return await materialize(async ({ current, transaction }) => {
@@ -687,7 +734,7 @@ async function processTurn({
         stage: 'booked',
         appointmentId: booked.id,
         patientId: booked.patientId,
-        reply:confirmation(),
+        ...confirmed(awaitingBackupEmail && booked.newPatient),
       };
     });
   } catch (error) {
@@ -708,22 +755,33 @@ async function processTurn({
   }
 }
 
-// A lead-only rule may finish the receipt for the same turn that linked the patient.
+// A lead-only rule can finish its own reservation or collect the requested backup address.
 async function excludedPatient(db, rule, thread, messageId, transaction) {
   if (rule.audience !== 'leads' || !thread.patient_id) return false;
   const row = await db.Message.findOne({
     where: { id: messageId, conversation_id: thread.id, direction: 'inbound' },
-    attributes: ['metadata'],
+    attributes: ['metadata','content'],
     transaction,
     raw: true,
   });
   const receipt = row?.metadata?.assistantBooking;
-  return !(
+  if (
     receipt?.stage === 'booked' &&
     receipt.patientId === thread.patient_id &&
     receipt.appointmentId === row.metadata.assistantAppointment?.id &&
     row.metadata.leadAssistantTurn?.publicationVersion === rule.version
-  );
+  ) return false;
+  if (rule.action !== 'assistant' || row?.metadata?.social?.type === 'comment' || !backupEmailAnswer(row?.content)) return true;
+  const session = await db.LeadAssistantSession.findOne({
+    where:{conversation_id:thread.id,clinic_id:thread.clinic_id,publication_version:rule.version,state:'active',
+      ...(rule.templateId ? {template_id:rule.templateId} : {})},
+    attributes:['origin_message_id','template_id'],raw:true,transaction,
+  });
+  if (!session) return true;
+  const offered = await previous(db,{conversationId:thread.id,messageId,originMessageId:session.origin_message_id,
+    templateId:session.template_id,version:rule.version},transaction);
+  return !(offered?.stage === 'booked' && offered.awaitingBackupEmail && offered.patientId === thread.patient_id &&
+    await hasDelivered(db,thread,offered,transaction));
 }
 
 module.exports = { processTurn, previous, readContact, excludedPatient, bookingHistory };

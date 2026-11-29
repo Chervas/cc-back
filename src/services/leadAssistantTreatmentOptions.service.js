@@ -2,7 +2,7 @@
 
 const {tableRows} = require('../lib/lead-assistant-tables');
 const {normalize,defersBooking,bookingRequest} = require('./leadAssistantCalendar.service');
-const {areaIn,eyeExpression,goal,declines} = require('./leadAssistantConversationPolicy.service');
+const {areaIn,eyeExpression,expressionTreatment,goal,declines} = require('./leadAssistantConversationPolicy.service');
 const {assistantCommercialText,genericInfoRequest} = require('./socialLeadInterestClassification.service');
 const {offerSections,isOfferActive} = require('./leadAssistantPromotionImages.service');
 const {zonePrice,asksConsultationFee} = require('./leadAssistantOfferDiscovery.service');
@@ -23,11 +23,12 @@ function catalogueRoutes(fields) {
     .map(([name,indication,service,person]) => ({name,indication:indication.replace(/\[[^\]]*\]\([^)]*\)/g,'').trim(),
       service:service.replace(/[.]$/,'').trim(),person:person.replace(/[.]$/,'').trim()}));
 }
-function eyeAssessmentRoute(fields) {
-  const routes = catalogueRoutes(fields).filter(row=>(eyeExpression.words.test(normalize(row.name+' '+row.indication)) ||
-    /\b(?:arrugas?|lineas) de expresion\b/.test(normalize(row.name))) &&
+function expressionAssessmentRoute(fields, area) {
+  const routes = catalogueRoutes(fields).filter(row=>
     /\b(?:valoracion|evaluacion|primera visita)\b/.test(normalize(row.service)) && row.person);
-  return routes.length===1 ? routes[0] : undefined;
+  const specific = area === eyeExpression ? routes.filter(row=>eyeExpression.words.test(normalize(row.name+' '+row.indication))) : [];
+  const matching = specific.length ? specific : routes.filter(row=>expressionTreatment.words.test(normalize(row.name)));
+  return matching.length===1 ? matching[0] : undefined;
 }
 function subjectOfPreviousReply(previousAnswer) {
   if (previousAnswer?.includes(eyeDefinition)) return eyeExpression;
@@ -49,7 +50,7 @@ function expressionEnquiry({raw,fields,history,previousAnswer,subjectArea,offer}
   if (!named && !asksPromotion && !asksPrice && !asksTreatment && !genericInfoRequest(raw)) return null;
   if (/\b(?:marca|cantidad|dosis|riesgos?|efectos secundarios|contraindic\w*|inyecciones?|duracion)\b/.test(text)) return null;
 
-  const route = eyeAssessmentRoute(fields);
+  const route = expressionAssessmentRoute(fields,subjectArea);
   const tariffSubject = asksPrice && !named && namedTariff(raw);
   if (tariffSubject && !/^(?:vial(?:es)?(?: de (?:eso|esto))?|lo que (?:me dices|hemos hablado))$/.test(tariffSubject)) {
     const requested = tariffSubject.replace(/\bbotox\b/g,'neuromoduladores')
@@ -118,4 +119,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,eyeAssessmentRoute,invitedRoute};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,invitedRoute};

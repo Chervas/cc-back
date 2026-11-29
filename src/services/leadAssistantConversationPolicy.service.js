@@ -7,11 +7,16 @@ const eyeExpression = {
   name:'expression_around_eyes', label:'las patas de gallo',
   words:/\b(?:a?pat(?:as?|itas?) de g(?:all|ay|ai|al)o|(?:arrug(?:as?|uitas?)|lineas) (?:de expresion )?(?:que (?:salen|aparecen|se marcan|se ven) )?(?:(?:al lado|en el rabillo|del rabillo) (?:del ojo|de los ojos)|alrededor de los ojos (?:al sonreir|al gesticular)))\b/,
 };
+const expressionTreatment = {
+  name:'expression_lines', label:'las líneas de expresión',
+  words:/\b(?:botox|neuromoduladores?|toxina botulinica|(?:arrugas?|lineas) de expresion)\b/,
+};
 
 // These labels retain the subject of an administrative or commercial enquiry.
 // They are never diagnoses or authorisation to recommend a treatment.
 const areas = [
   eyeExpression,
+  expressionTreatment,
   {name:'cejas',words:/\bcejas?\b/,label:'las cejas'},
   {name:'ojos',words:/\b(?:ojeras?|ojos?|periocular(?:es)?|parpados?)\b/,label:'el contorno de ojos'},
   {name:'cuello', words:/\b(?:cuello|papada|submenton\w*|doble menton|(?:bajo |debajo (?:de |del )?)(?:(?:el|la) )?(?:menton|barbilla))\b/, label:'el cuello'},
@@ -33,6 +38,10 @@ function areaIn(text) {
 
 function areaByName(name) {
   return areas.find(area => area.name === name);
+}
+
+function isExpressionArea(area) {
+  return area === eyeExpression || area === expressionTreatment;
 }
 
 const volume = /\b(?:volumen|grasa|papada|doble menton)\b/;
@@ -179,4 +188,4 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   return 'Para reducir '+target+', el equipo tendría que valorar qué opción encaja contigo antes de recomendarte un tratamiento.'+propose;
 }
 
-module.exports = { areaIn, areaByName, eyeExpression, goal, groundedFollowup, unresolvedAd, declines, sameVisit };
+module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, groundedFollowup, unresolvedAd, declines, sameVisit };

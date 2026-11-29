@@ -86,9 +86,17 @@ test('a contact can resume a chosen hour after a silent acknowledgement and comp
   assert.equal(resumed.event,'reply');
   assert.match(resumed.reply,/16:00.*nombre/);
   assert.doesNotMatch(resumed.reply,/correo|móvil/);
-  assert.match((await ask('Ana Prueba')).reply,/móvil.*correo/);
-  assert.match((await ask('+34600000001, ana@example.invalid')).reply,/Confirmas.*16:00.*Ana Prueba/);
-  assert.equal((await ask('Confirmo')).event,'booked');
+  const asksMobile=await ask('Ana Prueba');
+  assert.match(asksMobile.reply,/número de móvil.*recordatorio/);
+  assert.doesNotMatch(asksMobile.reply,/correo/);
+  assert.match((await ask('+34600000001')).reply,/Confirmas.*16:00.*Ana Prueba/);
+  const confirmation=await ask('Confirmo');
+  assert.equal(confirmation.event,'booked');
+  assert.equal(confirmation.canContinue,true);
+  assert.match(confirmation.reply,/queda confirmada.*Si quieres.*correo/);
+  const email=await ask('Mi correo es ojos@example.invalid');
+  assert.equal(email.canContinue,false);
+  assert.match(email.reply,/correo como contacto de respaldo/);
 });
 
 test('the simulated WhatsApp sender already supplies the phone number and cannot change channel mid-thread', async () => {
@@ -99,8 +107,20 @@ test('the simulated WhatsApp sender already supplies the phone number and cannot
     await ask('¿Qué horarios hay para el 2030-01-07?');
     await assert.rejects(ask('La primera',channel==='whatsapp'?'instagram':'whatsapp'),{code:'assistant_simulator_invalid'});
     const prompt=(await ask('La primera')).reply;
-    if (channel==='whatsapp') assert.match(prompt,/ya tengo el móvil/);
-    else assert.match(prompt,/tu número de móvil/);
+    assert.match(prompt,/tu nombre/);
+    assert.doesNotMatch(prompt,/móvil|correo/);
+    const next = await ask('Ana Prueba');
+    if (channel==='whatsapp') {
+      assert.match(next.reply,/Confirmas/);
+      assert.doesNotMatch(next.reply,/móvil|correo/);
+      assert.equal((await ask('Confirmo')).canContinue,true);
+      const declined=await ask('No, gracias');
+      assert.equal(declined.canContinue,false);
+      assert.match(declined.reply,/cita queda confirmada/);
+    } else {
+      assert.match(next.reply,/tu número de móvil/);
+      assert.doesNotMatch(next.reply,/correo/);
+    }
   }
 });
 
@@ -176,7 +196,20 @@ test('the same simulator carries an ad into browsing, a new concern and an actua
   assert.match((await ask('algo para mejorar el cutis')).reply,/Higiene facial/);
   assert.match((await ask('las patas de gayo')).reply,/patas de gallo.*ojos.*horarios/);
   assert.equal((await ask('vale')).slots.length,2);
-  assert.deepEqual(routes,['Radiofrecuencia sin agujas','Consulta de líneas de expresión']);
+  const fromBody = await sim.start(1,42);
+  const askFromBody=message=>sim.turn(1,42,fromBody.id,{id:randomUUID(),calendar:'demo',promotion:fromBody.promotions[0].key,message});
+  await askFromBody('hola');
+  const expressionHours=await askFromBody('quiero cita para botox');
+  assert.match(expressionHours.reply,/valorar las líneas de expresión con Irene/);
+  assert.equal(expressionHours.trace.promotion,null);
+  const company=await askFromBody('podemos ir mi prima y yo');
+  assert.match(company.reply,/cada persona necesita su cita.*líneas de expresión/);
+  assert.equal(company.slots,undefined);
+  const same=await askFromBody('la misma');
+  assert.match(same.reply,/líneas de expresión/);
+  assert.doesNotMatch(same.reply,/qué zona|Bono corporal/);
+  assert.deepEqual(same.slots,expressionHours.slots);
+  assert.deepEqual(routes,['Radiofrecuencia sin agujas','Consulta de líneas de expresión','Consulta de líneas de expresión']);
 });
 
 test('a change of subject takes precedence over referral prices and a person can return to the original offer', async () => {
