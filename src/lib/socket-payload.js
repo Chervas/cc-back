@@ -36,6 +36,11 @@ function packetFor(event, payload) {
     };
   }
   const body = project(payload, fields[family]);
+  if (event === 'conversation:updated' && positive(payload.lead_assistant_processing_message_id)
+      && Number.isSafeInteger(payload.lead_assistant_processing_until) && payload.lead_assistant_processing_until >= 0) {
+    body.lead_assistant_processing_message_id = Number(payload.lead_assistant_processing_message_id);
+    body.lead_assistant_processing_until = payload.lead_assistant_processing_until;
+  }
   if (family === 'message') {
     body.realtime_refresh = true;
     body.metadata = {};

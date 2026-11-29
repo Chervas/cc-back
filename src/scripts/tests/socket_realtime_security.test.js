@@ -36,6 +36,20 @@ test('closed browser projection strips provider secrets and hidden messages, pre
   const flow = packetFor('flow_execution:log', { execution_id: 4, log: { id: 2, audit_snapshot: { token: 'SECRET' }, error_message: 'SECRET' }, last_error: 'SECRET' });
   assert(!JSON.stringify(flow).includes('SECRET')); assert.equal(flow.body.log.audit_snapshot, null);
 });
+test('Cleo processing is visible only through the authorized conversation projection', async () => {
+  const f = fixture();
+  const socket = f.connect(501);
+  await f.idle();
+  const presence = { id: '9', lead_assistant_processing_message_id: 4, lead_assistant_processing_until: Date.now() + 120_000 };
+  f.guard.deliver('conversation:updated', { ...presence, metadata: { prompt: 'SECRET' } }, ['clinic:71']);
+  await f.idle();
+  assert.deepEqual(socket.sent.at(-1), ['conversation:updated', presence]);
+  f.deny();
+  f.guard.deliver('conversation:updated', { ...presence, lead_assistant_processing_until: 0 }, ['clinic:71']);
+  await f.idle();
+  assert.equal(socket.sent.length, 1);
+  assert.deepEqual(packetFor('conversation:updated', { ...presence, lead_assistant_processing_until: 'PRIVATE' }).body, { id: '9' });
+});
 test('real notification DTO preserves only the closed delivery-alert overlay flags on created and updated packets', () => {
   const notification = { id: 96, userId: 1, event: 'automation.persistent_alert', category: 'whatsapp',
     level: 'warning', clinicaId: 72, title: 'Paciente ficticio',

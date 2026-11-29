@@ -6,6 +6,7 @@ const { areaByName } = require('./leadAssistantConversationPolicy.service');
 const idleReminder = require('./leadAssistantIdleReminder.service');
 const {eligibleReminder} = require('./leadAssistantBookingInvitation.service');
 const { handoff, refreshAfterCommit } = require('./leadAssistantHandoff.service');
+const processing = require('./leadAssistantProcessing.service');
 
 async function attend({
   db,
@@ -161,9 +162,13 @@ async function attend({
         imageAttemptId: randomUUID(),
         firstTurn: session.origin_message_id === message.id,
       };
-      await message.update({ metadata: { ...message.metadata, leadAssistantTurn: turn } }, { transaction });
     }
     if (turn.executionId !== execution.id || turn.promotionKey !== (offer?.key || null)) return null;
+    if (!turn.reminder) {
+      turn = { ...turn, processingUntil: Date.now() + processing.PROCESSING_TIMEOUT_MS };
+      await message.update({ metadata: { ...message.metadata, leadAssistantTurn: turn } }, { transaction });
+      transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
+    }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
     return { turn, offer, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
@@ -280,7 +285,7 @@ async function attend({
       );
       return answer;
     }),
-  });
+  }).finally(() => processing.finish(db, scope, turn.processingUntil));
   if (plan.kind === 'silent') return stopped(plan.reason);
   if (plan.kind === 'handoff') return handoffAndReply(plan.prepare);
   const { text, image } = plan;

@@ -401,7 +401,28 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const assistantExecution = await begin(nextClaim);
   const invoke = await automation.run(assistantExecution);
   assert.equal(invoke.invoke_assistant,true);
-  const response = await automation.run(assistantExecution,true);
+  const processingEvents = [];
+  const realtime = require('../../services/socket.service');
+  const getIO = realtime.getIO;
+  realtime.getIO = () => ({ to: room => ({ emit: (event, payload) => {
+    if (event === 'conversation:updated' && payload.lead_assistant_processing_message_id) {
+      assert.equal(room, 'clinic:41');
+      processingEvents.push(require('../../lib/socket-payload').packetFor(event, payload).body);
+    }
+  } }) });
+  let response;
+  try {
+    response = await automation.run(assistantExecution,true);
+  } finally {
+    realtime.getIO = getIO;
+  }
+  const inbound = await db.Message.findByPk(assistantExecution.trigger_entity_id);
+  assert.equal(processingEvents.length, 2);
+  assert.equal(processingEvents[0].id, String(inbound.conversation_id));
+  assert.equal(processingEvents[0].lead_assistant_processing_message_id, inbound.id);
+  assert.ok(processingEvents[0].lead_assistant_processing_until > Date.now());
+  assert.equal(processingEvents[1].lead_assistant_processing_until, 0);
+  assert.equal(inbound.metadata.leadAssistantTurn.processingUntil, undefined);
   assert.equal(response.outcome,'sent', JSON.stringify(response));
   assert.equal(response.image,'sent', JSON.stringify(response));
   assert.match(posts.at(-2).text,/asistente de IA de Demo A/);
@@ -616,6 +637,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(posts.length,beforePending+1);
   assert.equal(await automation.pendingCandidate(pendingThread,activeAssistant.id),null);
   report.assertions = [
+    'Cleo publishes scoped start and finish for its real response, and the persisted indicator clears after processing.',
     'Instagram pendiente anterior a la activación requiere una selección explícita del operador. Una sola respuesta en la misma conversación.',
     'Un lead previo sigue por DM tras el privado acreditado del anuncio y conserva su origen. Una publicación posterior, otra regla o un privado pendiente impiden heredar ese origen.',
     'Un segundo anuncio sin tratamiento solicita aclaración, separa los datos de la oferta anterior y conserva la aclaración del DM en el mismo anuncio.',

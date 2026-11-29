@@ -2,6 +2,7 @@
 const { Op } = require('sequelize');
 const db = require('../../models');
 const capturePresentation = require('../services/inboundLeadCapturePresentation.service');
+const leadAssistantProcessing = require('../services/leadAssistantProcessing.service');
 const contactIdentity=require('../services/whatsappContactIdentity.service');
 const { queues } = require('../services/queue.service');
 const { getIO } = require('../services/socket.service');
@@ -1371,7 +1372,18 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
   const conversationIds = rows.map((row) => parsePositiveInt(row?.id)).filter(Boolean);
   if (!conversationIds.length) return rows;
   if (!db.PatientDirectionAssignment) return enrichLeadPatientAttention(await require('../services/temporaryPatientDirection.service').enrich(rows), actorId);
-  const assignments = await db.PatientDirectionAssignment.findAll({
+  const externalClinicIds = [...new Set(rows.filter(row => row.channel !== 'internal').map(row => Number(row.clinic_id)))];
+  const activeDirectorProfiles = externalClinicIds.length && db.PatientDirectionProfile
+    ? db.PatientDirectionProfile.findAll({
+      where: { is_active: true },
+      attributes: ['user_id'],
+      include: [
+        { association: 'user', attributes: [], required: true, where: { estado_cuenta: 'activo' } },
+        { association: 'clinicSettings', attributes: ['clinic_id'], required: true, where: { clinic_id: externalClinicIds } },
+      ],
+      raw: true,
+    }) : [];
+  const [directors, assignments] = await Promise.all([activeDirectorProfiles, db.PatientDirectionAssignment.findAll({
     where: {
       conversation_id: { [Op.in]: conversationIds },
       status: { [Op.in]: patientDirectionService.ACTIVE_STATUSES },
@@ -1383,7 +1395,8 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
       required: false,
     }],
     order: [['updated_at', 'DESC']],
-  });
+  })]);
+  const clinicsWithDirector = new Set(directors.map(row => Number(row['clinicSettings.clinic_id'])));
   const byConversation = new Map();
   for (const row of assignments) {
     if (!byConversation.has(Number(row.conversation_id))) {
@@ -1404,6 +1417,7 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
   return enrichLeadPatientAttention(await require('../services/temporaryPatientDirection.service').enrich(rows.map((row) => ({
     ...row,
     patient_direction: byConversation.get(Number(row.id)) || null,
+    clinic_has_patient_director: row.channel !== 'internal' && clinicsWithDirector.has(Number(row.clinic_id)),
   }))), actorId);
 }
 
@@ -1614,6 +1628,7 @@ exports.listConversations = async (req, res) => {
       );
       data.lastMessage = capturePresentation.stripInternalCapture(recentMessages.find(message => !isTechnicalWhatsappFailureNotice(message))
         || recentMessages[0] || null);
+      Object.assign(data, leadAssistantProcessing.presentation(recentMessages));
       if (hideUnansweredBulk) data.last_message_at = data.quickchat_activity_at;
       delete data.quickchat_activity_at;
       delete data.messages;
@@ -1771,6 +1786,7 @@ exports.getMessages = async (req, res) => {
         where: { conversation_id: conversation.id, clinic_id: conversation.clinic_id }, attributes: ['state'], raw: true,
       });
       identified.lead_assistant_state = session?.state || null;
+      if (session?.state === 'active') Object.assign(identified, leadAssistantProcessing.presentation(messages));
     }
     if (['instagram','messenger'].includes(conversation.channel)) {
       identified.social_replies=await require('../services/socialInbox.service').service().availability(conversation, messages, { historyView: true });
