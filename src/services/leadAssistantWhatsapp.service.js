@@ -14,6 +14,7 @@ const { acceptsOrigin, validOrigins } = require('./leadAssistantOrigin.service')
 const { enqueueInboundExecution, enqueueExistingExecution } = require('./leadAssistantExecution.service');
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
+const formResponses = require('./leadFormWhatsappChoice.service');
 
 function inbound(claim, message, conversation, pending = false) {
   if (!claim || !message || !conversation) return null;
@@ -58,6 +59,7 @@ function inbound(claim, message, conversation, pending = false) {
     at,
     expiresAt: new Date(at + DEFAULT_WINDOW_MS).toISOString(),
     text: message.content,
+    buttonPayload: meta.provider_type === 'button' ? meta.button?.payload : null,
     replyTo: /^wamid\.[A-Za-z0-9+/=_:.-]{1,500}$/.test(meta.context?.id || '') ? meta.context.id : null,
     campaignId: meta.inboundLeadCapture?.origin === 'whatsapp_campaign' ? meta.inboundLeadCapture.campaignId : meta.whatsapp_campaign_attribution?.campaign_id,
     interest: meta.inboundLeadCapture?.decision?.kind === 'interest',
@@ -137,6 +139,7 @@ async function plannedPendingReply(db, batchId, claim, thread, transaction) {
 }
 
 async function formChoice(db, thread, entry, transaction) {
+  if (entry.buttonPayload?.startsWith('lead_form:')) return (await formResponses.resolve(db, thread, entry, transaction))?.choice;
   const text = entry.text.trim().normalize('NFD').replace(/\p{M}/gu,'').toLowerCase();
   const choice = {'si, por aqui':'accept','si por aqui':'accept','mejor manana':'later','otro canal':'team'}[text];
   if (!choice || !entry.replyTo) return null;
@@ -190,7 +193,6 @@ async function plan(db, thread, entry, transaction, selected, pending) {
     if (commercial) {
       const choice = await formChoice(db,thread,entry,transaction);
       if (choice === 'team') return {flow,rule,teamPreference:true};
-      if (!managedAfterHours && resolved?.clinicOpenState?.has_schedule && resolved.clinicOpenState.open_now === false) return null;
       if (choice === 'later') {
         const opening = await require('./clinicOpeningHours.service').resolveLeadAutoReplyWait({
           clinicId:thread.clinic_id,scheduleScope:'clinic_hours',timing:'next_day',now:new Date(entry.at),models:db,
@@ -198,7 +200,7 @@ async function plan(db, thread, entry, transaction, selected, pending) {
         if (!opening.available || !opening.waitUntil || +opening.waitUntil >= Date.parse(entry.expiresAt))
           return {flow,rule,teamPreference:true};
         deferAt = opening.waitUntil;
-      }
+      } else if (!managedAfterHours && resolved?.clinicOpenState?.has_schedule && resolved.clinicOpenState.open_now === false) return null;
       const calendar = require('./leadAssistantCalendar.service');
       const { isAssessmentEnquiry } = require('./leadAssistantBookingInvitation.service');
       const directInterest = assistantCommercialText(entry.text) &&
@@ -642,6 +644,12 @@ function create({
   return { start, run, recover, pendingCandidate, startPending };
 }
 let singleton;
+async function applyFormResponse({ claim, message, conversation }) {
+  const entry = inbound(claim, message, conversation);
+  return entry?.buttonPayload && ['lead_form:callback', 'lead_form:decline'].includes(entry.buttonPayload) ?
+    formResponses.apply(require('../../models'), conversation, entry) : null;
+}
+
 function current() {
   return (singleton ||= create({
     db: require('../../models'),
@@ -650,4 +658,4 @@ function current() {
     analyze: (args) => require('./aiOrchestrator.service').analyzeStructured(args),
   }));
 }
-module.exports = { create, current, authorizeDelivery, afterHoursChoice };
+module.exports = { create, current, authorizeDelivery, afterHoursChoice, applyFormResponse };

@@ -1,6 +1,7 @@
 'use strict';
 
 const { getPhoneIdentityCandidates } = require('../lib/phone');
+const { resolveNativeMetaLeadIdentity } = require('./leadAdvertisingIdentity.service');
 
 const RECENT_CALL_MS = 60 * 60 * 1000;
 const EXCLUDED_STATES = new Set(['citado', 'acudio_cita', 'convertido', 'descartado']);
@@ -77,18 +78,37 @@ async function inspect(db, lead, { transaction, verifyContact = true } = {}) {
 }
 
 async function adReference(db, lead) {
-  if (lead.external_source !== 'meta_leadgen') return null;
-  const receipt = await db.LeadAttributionAudit.findOne({
-    where: { lead_intake_id: lead.id, 'raw_payload.provider': 'meta_leadgen' },
-    attributes: ['attribution_steps'], order: [['id','DESC']], raw: true,
+  const identity = await resolveNativeMetaLeadIdentity({ models: db, lead });
+  if (!identity || !CANONICAL_AD.test(identity.ad_id)) return null;
+  const { provider, ad_id, account_id, campaign_id } = identity;
+  return { provider, ad_id, account_id, campaign_id };
+}
+
+async function adImage(db, clinicId, reference, now = new Date()) {
+  if (!reference || ![reference.account_id, reference.campaign_id, reference.ad_id]
+    .every(id => CANONICAL_AD.test(id))) return null;
+  const [rows] = await db.sequelize.query(`SELECT ad.parent_id, ad.creative_payload
+    FROM SocialAdsEntities ad
+    INNER JOIN SocialAdsEntities adset ON adset.level='adset' AND adset.entity_id=ad.parent_id
+      AND adset.ad_account_id IN (:accountIds) AND adset.parent_id=:campaignId
+    INNER JOIN Clinicas clinic ON clinic.id_clinica=:clinicId
+    WHERE ad.level='ad' AND ad.entity_id=:adId AND ad.ad_account_id IN (:accountIds)
+    AND EXISTS (SELECT 1 FROM ClinicMetaAssets asset
+      WHERE asset.assetType='ad_account' AND asset.isActive=1 AND asset.metaAssetId IN (:accountIds)
+      AND ((asset.assignmentScope='clinic' AND asset.clinicaId=clinic.id_clinica)
+        OR (asset.assignmentScope='group' AND asset.grupoClinicaId=clinic.grupoClinicaId)))`, {
+    replacements: { clinicId, accountIds: [reference.account_id, 'act_' + reference.account_id],
+      campaignId: reference.campaign_id, adId: reference.ad_id },
+    logging: false,
   });
-  const identity = receipt?.attribution_steps?.advertising_identity;
-  if (identity?.verified_by !== 'meta_graph' || Number(identity.clinic_id) !== Number(lead.clinica_id) ||
-      !CANONICAL_AD.test(String(identity.ad_id || ''))) return null;
-  return {
-    provider:'meta_ads', ad_id:String(identity.ad_id), account_id:String(identity.account_id || '').replace(/^act_/,''),
-    campaign_id:String(identity.campaign_id || ''), group_id:String(identity.adset_id || ''),
-  };
+  if (rows.length !== 1 || !CANONICAL_AD.test(rows[0].parent_id)) return null;
+  const creative = require('./adSharing.service').creativeFromSnapshot(rows[0].creative_payload,
+    { ...reference, group_id: rows[0].parent_id }, now);
+  const candidates = creative?.alternatives || (creative ? [creative] : []);
+  // The form proves the ad, but not which dynamic variant the lead saw.
+  const image = candidates[0]?.imageUrl;
+  return image && candidates.every(item => item.available && item.kind === 'IMAGE' && item.imageUrl === image)
+    ? image : null;
 }
 
 async function recontact(db, lead) {
@@ -134,4 +154,4 @@ async function recontact(db, lead) {
   return earlier ? {kind:'resume',messageId:message.id} : null;
 }
 
-module.exports = { FORM_ATTRIBUTES, RECENT_CALL_MS, isCall, whatsappDeclined, hasNearbyCall, inspect, adReference, recontact };
+module.exports = { FORM_ATTRIBUTES, RECENT_CALL_MS, isCall, whatsappDeclined, hasNearbyCall, inspect, adReference, adImage, recontact };

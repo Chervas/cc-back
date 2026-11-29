@@ -10,6 +10,10 @@ const { resolveLeadAutoReplyWait } = require('./clinicOpeningHours.service');
 const { evaluatePendingLeadContact, isEffectiveContactAttempt } = require('./leadContactState.service');
 const { canUserSelectWhatsappTemplate } = require('../lib/whatsapp-template-ownership');
 const { isApprovedTemplateInWaba } = require('../lib/whatsapp-template-scope');
+const { haveSameTemplateComponents } = require('../lib/whatsapp-template-components');
+const { extractWhatsappTemplateDisplayButtons } = require('../lib/whatsapp-template-display');
+const { FORM_AD, FORM_NIGHT, PERMISSION, AD_IMAGE, NIGHT_IMAGE, NIGHT_OPTIONS, matchesFamily } =
+  require('../lib/lead-form-whatsapp-templates');
 const { resolveTemplateInWaba } = require('./whatsappTemplateScope.service');
 const whatsappService = require('./whatsapp.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
@@ -19,9 +23,6 @@ const FEATURE_KEY = 'lead_auto_reply';
 const CATALOG_NAME = 'auto_bienvenida_lead';
 const BASE_TEMPLATE_KEY = 'lead_auto_reply_system';
 const FLOW_NAME = 'Responder consultas automáticamente';
-const FORM_AD = 'clinicaclick_lead_solicitud_anuncio_v1';
-const FORM_NIGHT = 'clinicaclick_lead_solicitud_fuera_horario_v1';
-const PERMISSION = 'clinicaclick_lead_permiso_contacto';
 const BACKFILL_JOB_TYPE = 'lead_auto_reply_backfill';
 const TERMINAL_LEAD_STATUSES = ['citado', 'acudio_cita', 'convertido', 'descartado'];
 const SOURCE_VALUES = new Set(['write', 'call']);
@@ -321,7 +322,7 @@ async function findLatestClinicFlow(clinicId, options = {}) {
   });
 }
 
-async function loadSelectedTemplate(config, clinicId) {
+async function loadSelectedTemplate(config, clinicId, wabaId) {
   if (!config.whatsapp_template_id) return null;
   const template = await db.WhatsappTemplate.findOne({
     where: { id: config.whatsapp_template_id, is_active: true },
@@ -334,18 +335,9 @@ async function loadSelectedTemplate(config, clinicId) {
   if (!template) return null;
 
   const row = template.toJSON ? template.toJSON() : template;
-  const clinicConfig = await whatsappService.getClinicConfig(clinicId, {
-    purpose: 'lead_first_contact',
-  });
-  if (isApprovedTemplateInWaba(row, {
-    wabaId: clinicConfig?.wabaId,
-    clinicId,
-  })) return template;
-  return resolveTemplateInWaba({
-    template,
-    wabaId: clinicConfig?.wabaId,
-    clinicId,
-  });
+  const targetWaba = wabaId ?? (await whatsappService.getClinicConfig(clinicId, { purpose: 'lead_first_contact' }))?.wabaId;
+  if (isApprovedTemplateInWaba(row, { wabaId: targetWaba, clinicId })) return template;
+  return resolveTemplateInWaba({ template, wabaId: targetWaba, clinicId });
 }
 
 async function buildReadiness(config, clinicId) {
@@ -445,8 +437,8 @@ async function selectWhatsappTemplate(config, clinicId, actorUserId) {
   config.whatsapp_template_language = cleanString(selectedTemplate.language) || 'es';
 }
 
-async function selectFormVariant(id, family, clinicId, actorUserId) {
-  const template = await loadSelectedTemplate({whatsapp_template_id:id}, clinicId);
+async function selectFormVariant(id, family, clinicId, actorUserId, wabaId) {
+  const template = await loadSelectedTemplate({whatsapp_template_id:id}, clinicId, wabaId);
   const names = [template?.catalog?.family_key, template?.catalog?.name, template?.name].map(cleanString);
   if (!template || cleanString(template.status).toUpperCase() !== 'APPROVED' ||
       !names.some(name => name === family || name.startsWith(family + '_v')) ||
@@ -456,7 +448,64 @@ async function selectFormVariant(id, family, clinicId, actorUserId) {
   return template;
 }
 
-async function prepareLeadFormSend(execution, nodeConfig, context) {
+async function approvedFormTemplates(clinicId, wabaId, families, language) {
+  if (!wabaId || !families.length) return {};
+  const rows = await db.WhatsappTemplate.findAll({
+    where: { waba_id: wabaId, status: 'APPROVED', is_active: true, retired_at: null, superseded_by_template_id: null,
+      ...(language ? { language } : {}) },
+    include: [{ model: db.WhatsappTemplateCatalog, as: 'catalog', required: true,
+      attributes: ['id', 'name', 'family_key', 'components'],
+      where: { family_key: { [Op.in]: families }, is_active: true } }],
+    order: [['id','DESC']],
+  });
+  const templates = {};
+  for (const row of rows) {
+    const family = row.catalog.family_key;
+    if (!templates[family] && isApprovedTemplateInWaba(row, { wabaId, clinicId }) && matchesFamily(row.name, family) &&
+        haveSameTemplateComponents(row.components, row.catalog.components)) templates[family] = row;
+  }
+  return templates;
+}
+
+async function formDelivery({ clinicId, lead, config, wabaId, night }) {
+  const ad = (night || config.form_ad_template_id) ? await forms.adReference(db, lead) : null;
+  if (!ad && !night) return null;
+  const family = night ? NIGHT_IMAGE : AD_IMAGE;
+  const families = [...(ad ? [family] : []), ...(night ? [NIGHT_OPTIONS] : [])];
+  const approved = await approvedFormTemplates(clinicId, wabaId, families, config.whatsapp_template_language || 'es');
+  if (approved[family]) {
+    const image = await forms.adImage(db, clinicId, ad);
+    if (image) return { template: approved[family], image, ad };
+  }
+  if (!night) return null;
+  const template = approved[NIGHT_OPTIONS] ||
+    await selectFormVariant(config.form_night_template_id, FORM_NIGHT, clinicId, null, wabaId);
+  return { template, requestReference: ad ? 'un formulario de nuestra campaña' : 'nuestro formulario' };
+}
+
+async function getFormPreview(clinicId) {
+  const [flow, sender] = await Promise.all([
+    findLatestClinicFlow(clinicId),
+    whatsappService.getClinicConfig(clinicId, { purpose: 'lead_first_contact' }),
+  ]);
+  const templates = await approvedFormTemplates(clinicId, sender?.wabaId,
+    [AD_IMAGE, NIGHT_IMAGE, NIGHT_OPTIONS], flow?.trigger_config?.whatsapp_template_language || 'es');
+  const preview = { day_image_template_id: templates[AD_IMAGE]?.id || null,
+    night_image_template_id: templates[NIGHT_IMAGE]?.id || null, night_text_template_id: templates[NIGHT_OPTIONS]?.id || null,
+    image_url: null };
+  if (!preview.day_image_template_id && !preview.night_image_template_id) return preview;
+  const leads = await db.LeadIntake.findAll({ where: { clinica_id: clinicId, source: 'meta_ads',
+    external_source: 'meta_leadgen', archived_at: null }, order: [['id','DESC']], limit: 8,
+    attributes: ['id','clinica_id','source','external_source','external_id'], raw: true });
+  for (const lead of leads) {
+    const ad = await forms.adReference(db, lead);
+    preview.image_url = await forms.adImage(db, clinicId, ad);
+    if (preview.image_url) break;
+  }
+  return preview;
+}
+
+async function prepareLeadFormSend(execution, nodeConfig, context, resolveSenderWaba) {
   const flow = execution?.templateVersion?.trigger_config;
   if (flow?.managed_feature !== FEATURE_KEY || flow.response_scope !== 'commercial' ||
       execution.trigger_type !== 'lead_nuevo' || nodeConfig.template_usage !== FEATURE_KEY) return null;
@@ -478,22 +527,24 @@ async function prepareLeadFormSend(execution, nodeConfig, context) {
     const templateId = recontact === 'bulk' ? flow.bulk_followup_template_id : recontact === 'resume' ? flow.resume_followup_template_id : null;
     if (!current || current.kind !== recontact || Number(current.messageId) !== Number(trigger.recontact_message_id) || !templateId)
       return {skip:'recontact_no_longer_eligible'};
-    const template = await selectFormVariant(templateId,PERMISSION,execution.clinic_id);
+    const template = await selectFormVariant(templateId, PERMISSION, execution.clinic_id, null, await resolveSenderWaba?.());
     return {config:{...nodeConfig,template_id:template.id,catalog_template_id:template.catalog_template_id,template_name:template.name,
       language_code:template.language || 'es'}};
   }
   const eligibility = await forms.inspect(db, lead);
   if (!eligibility.eligible) return {skip:eligibility.reason};
   const night = trigger.form_outside_hours === true && flow.form_night_template_id;
-  if (!night) return null;
-  const ad = await forms.adReference(db, lead);
-  const template = await selectFormVariant(flow.form_night_template_id,FORM_NIGHT,execution.clinic_id);
+  if (!night && !flow.form_ad_template_id) return null;
+  const wabaId = resolveSenderWaba ? await resolveSenderWaba() :
+    (await whatsappService.getClinicConfig(execution.clinic_id, { purpose: 'lead_first_contact' }))?.wabaId;
+  const delivery = await formDelivery({ clinicId: execution.clinic_id, lead, config: flow, wabaId, night });
+  if (!delivery) return null;
+  const { template, image, ad, requestReference } = delivery;
   return {config:{
     ...nodeConfig, template_id:template.id, catalog_template_id:template.catalog_template_id, template_name:template.name,
     language_code:template.language || 'es',
-    variables_named:{...nodeConfig.variables_named,
-      origen_solicitud:ad ? 'un formulario de nuestra campaña' : 'nuestro formulario'},
-  }};
+    ...(requestReference ? { variables_named: { ...nodeConfig.variables_named, origen_solicitud: requestReference } } : {}),
+  }, ...(image ? { adMedia: { image, adId: ad.ad_id, templateId: template.id, wabaId } } : {}) };
 }
 
 async function saveConfig({ clinicId, actorUserId, input }) {
@@ -835,7 +886,7 @@ async function plannedGroups(clinicId, config, flowId) {
       description:config.social_entries.whatsapp_dm?.action === 'assistant' ? 'Respuesta de Cleo' : 'Mensaje preparado',eligible:true,lead_ids:[]},
     {key:'instagram_dm',label:'Mensajes recientes de Instagram',description:'Respuesta en Instagram',eligible:true,lead_ids:[]},
     {key:'instagram_comment',label:'Comentarios recientes de Instagram',description:'Un mensaje privado',eligible:true,lead_ids:[]},
-    {key:'form_ad',label:'Formularios de anuncios',description:'Plantilla con anuncio',eligible:true,lead_ids:[]},
+    {key:'form_ad',label:'Formularios de anuncios',description:'Respuesta por WhatsApp',eligible:true,lead_ids:[]},
     {key:'form',label:'Formularios sin anuncio',description:'Mensaje habitual',eligible:true,lead_ids:[]},
     {key:'bulk',label:'Respuestas a envíos masivos fuera de plazo',description:'Plantilla para pedir permiso',eligible:true,lead_ids:[]},
     {key:'resume',label:'Consultas a medias fuera de plazo',description:'Plantilla para retomar el contacto',eligible:true,lead_ids:[]},
@@ -927,12 +978,23 @@ async function samplePendingGroup(group, config, clinicId) {
       ? 'Cleo responde por Instagram según la consulta y la promoción de origen.' : rule.text};
   }
   if (explanations[group.key]) return {...group,example:explanations[group.key]};
-  const id = {form_ad:config.form_ad_template_id,form:config.whatsapp_template_id,
+  const id = {form_ad:config.whatsapp_template_id,form:config.whatsapp_template_id,
     bulk:config.bulk_followup_template_id,resume:config.resume_followup_template_id}[group.key];
-  const template = id && await loadSelectedTemplate({whatsapp_template_id:id},clinicId);
+  let delivery = null;
+  if (group.key === 'form_ad' && group.lead_ids.length) {
+    const [lead, sender] = await Promise.all([
+      db.LeadIntake.findOne({ where: {id:group.lead_ids[0],clinica_id:clinicId}, attributes:forms.FORM_ATTRIBUTES,raw:true }),
+      whatsappService.getClinicConfig(clinicId, { purpose: 'lead_first_contact' }),
+    ]);
+    if (lead) delivery = await formDelivery({ clinicId, lead, config, wabaId:sender?.wabaId, night:false });
+  }
+  const template = delivery?.template || (id && await loadSelectedTemplate({whatsapp_template_id:id},clinicId));
   const component = (Array.isArray(template?.components) ? template.components : []).find(item => item.type === 'BODY');
   const body = component?.text || template?.catalog?.body_text || null;
-  return {...group, ...(body ? {example:body.replace(/\{\{\s*([^}]+?)\s*\}\}/g,(_,raw) => {
+  return {...group, ...(group.key === 'form_ad' ? {description:'Incluye la imagen cuando está disponible'} : {}),
+    ...(delivery?.image ? {example_image:delivery.image} : {}),
+    ...(body ? {example_buttons:extractWhatsappTemplateDisplayButtons(template).map(button=>button.text),
+      example:body.replace(/\{\{\s*([^}]+?)\s*\}\}/g,(_,raw) => {
     const key = /^\d+$/.test(raw) ? getTemplateVariables(template).find(item=>Number(item.position)===Number(raw))?.name : raw;
     if (key === 'anuncio') return '[Anuncio de origen]';
     if (['nombre','nombre_paciente','first_name','patient_name'].includes(key)) return 'Ana';
@@ -1241,6 +1303,7 @@ module.exports = {
   enqueueForLead,
   prepareLeadFormSend,
   evaluatePendingLeadContact,
+  getFormPreview,
   getStatus,
   getPendingBatchProgress,
   getPendingPreview,
@@ -1257,5 +1320,6 @@ module.exports = {
   validateFlowActivation,
   __testing: {
     loadSelectedTemplate,
+    formDelivery,
   },
 };

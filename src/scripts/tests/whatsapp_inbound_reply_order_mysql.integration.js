@@ -17,8 +17,20 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     await db[name].sync();
   }
   db.LeadContactAttempt.belongsTo(db.LeadIntake,{foreignKey:'lead_intake_id',as:'lead'});
+  db.LeadAttributionAudit = require('../../../models/leadattributionaudit')(sql,D.DataTypes);
+  await db.LeadAttributionAudit.sync();
+  db.Notification = sql.define('Notification', { dedupeKey:{type:D.STRING,unique:true},userId:D.INTEGER,
+    clinicaId:D.INTEGER,title:D.STRING,data:D.JSON, category:D.STRING,event:D.STRING,message:D.STRING,icon:D.STRING,level:D.STRING },
+  {timestamps:false});
+  await db.Notification.sync();
   await sql.getQueryInterface().addIndex('FlowExecutionsV2',['idempotency_key'],{unique:true});
   const services = name => require('../../services/'+name+'.service');
+  services('leadAssistantHandoff').recipients = async (_db,clinicId) => {
+    assert.equal(clinicId,41);
+    return {destination:'designated_staff',ids:[17]};
+  };
+  services('notificationsRealtime').emitNotificationCreated = () => {};
+  services('patientDirection').handleLeadDiscarded = async () => {};
   // Separate owners have their own MySQL tests. Drive their normal dispatch contracts to check priority.
   let waiting = false, optedOut = false, closed = false, reopenedAt = null;
   let attributed = false, captureMarker = true, captures = 0, sends = 0, analyses = 0;
@@ -82,10 +94,21 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     entry_node_id:'N1',nodes:plan.withAfterHoursReply(baseNodes,'N1',mode),published_at:new Date(Date.now()-3600000),created_by:1,
   });
   let sequence = 0;
-  async function incoming({text='Quiero información',age=0} = {}) {
+  async function incoming({text='Quiero información',age=0,formChoice=null} = {}) {
     const n=++sequence;
     const c=await db.Conversation.create({clinic_id:41,channel:'whatsapp',contact_id:'+34600000'+String(n).padStart(3,'0')});
     let quoted;
+    if (formChoice) {
+      const lead = await db.LeadIntake.create({clinica_id:41,telefono:c.contact_id,nombre:'Contacto ficticio'});
+      await c.update({lead_id:lead.id});
+      quoted = 'wamid.FORM'+n;
+      const library = require('../../lib/lead-form-whatsapp-templates');
+      const metadata = {source:'automations_v2',template_usage:'lead_auto_reply',template_name:library.NIGHT_OPTIONS,
+        lead_intake_id:lead.id,wamid:quoted,phoneNumberId:binding.phoneId,wabaId:'20041',
+        template_components:library.formTemplateComponents(library.catalogDefinitions()[2],[],null,'20041')};
+      await db.Message.create({conversation_id:c.id,direction:'outbound',content:'Formulario ficticio',
+        status:'delivered',message_type:'template',metadata});
+    }
     if (attributed) {
       const campaign = await db.MarketingPatientList.create({name:'Campaña ficticia',clinica_id:41,objective_id:'mass_sends',criteria:{},created_by:1});
       const item = await db.MarketingPatientListItem.create({list_id:campaign.id,clinica_id:41,conversation_id:c.id,name:'Contacto ficticio',phone:c.contact_id,dispatch_status:'sent'});
@@ -96,7 +119,10 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
     }
     const time=new Date(Date.now()-age);
     const m=await db.Message.create({conversation_id:c.id,direction:'inbound',content:text,message_type:'text',status:'sent',sent_at:time,
-      metadata:{wamid:'wamid.SYNTHETIC'+n,provider_sent_at:time.toISOString(),phoneId:binding.phoneId,waba_id:'20041',provider_type:'text',...(quoted?{context:{id:quoted}}:{})}});
+      metadata:{wamid:'wamid.SYNTHETIC'+n,provider_sent_at:time.toISOString(),phoneId:binding.phoneId,waba_id:'20041',
+        provider_type:formChoice ? 'button' : 'text',
+        ...(formChoice ? {button:{payload:'lead_form:'+formChoice,text}} : {}),
+        ...(quoted?{context:{id:quoted}}:{})}});
     const claim=await db.AutomationInboundMessageClaim.create({clinic_id:41,conversation_id:c.id,message_id:m.id,channel:'whatsapp',claim_key:'wa:'+n,provider_message_id:m.metadata.wamid});
     const run=async()=>dispatch.runInboundDispatchJob({claim_id:claim.id,message_id:m.id,conversation_id:c.id,clinic_id:41,channel:'whatsapp'},{id:n,attempts:1});
     return {c,m,claim,run};
@@ -204,6 +230,28 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   assert.equal((await api.run(resumedExecution)).outcome,'sent');
   assert.equal(await api.pendingCandidate(lead,template.id),null);
   assert.equal(sends,5,'selected clinical lead is handled once and retains its receiving WhatsApp binding');
+
+  const callback = await incoming({text:'Llamadme cuando podáis',formChoice:'callback'});
+  assert.equal((await callback.run()).result.owner,'lead_form_choice');
+  assert((await callback.run()).result.deduplicated);
+  const notice = await db.Notification.findOne({where:{userId:17}});
+  assert.equal(notice.title,'Llamada solicitada');
+  assert.equal(notice.data.quickChatConversationId, callback.c.id);
+  assert.equal(await db.Notification.count(),1);
+  assert.equal((await db.LeadIntake.findByPk(callback.c.lead_id)).status_lead,'nuevo');
+
+  const decline = await incoming({text:'No, ya no me interesa',formChoice:'decline'});
+  assert.equal((await decline.run()).result.owner,'lead_form_choice');
+  const closedLead = await db.LeadIntake.findByPk(decline.c.lead_id);
+  assert.equal(closedLead.status_lead,'descartado');
+  assert.equal(closedLead.motivo_descarte,'No, ya no me interesa');
+  assert.equal(closedLead.consentimiento_canal,null);
+  assert.equal((await db.LeadIntake.findByPk(callback.c.lead_id)).status_lead,'nuevo');
+  assert.equal(await db.LeadAttributionAudit.count({where:{lead_intake_id:closedLead.id,
+    'attribution_steps.action':'whatsapp_form_decline'}}),1);
+  assert.equal(sends,5,'form actions do not send another WhatsApp message');
+
   report.checks.push('commercial mode for returning patients, after-hours priority and verified selected pending reply');
+  report.checks.push('form callback notifies once, form decline closes only its lead and keeps WhatsApp preferences');
   report.checks.push('direct and attributed WA fixed text, broker binding and payload proof, concurrent run and duplicate dispatch, opt-out before waiter, human takeover, delivery window, independent closed-hours Cleo, policy withdrawal, team and original buffered notice');
 }).catch(error=>{console.error(error);process.exitCode=1});

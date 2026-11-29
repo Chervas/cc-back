@@ -39,6 +39,7 @@ router.route('/leads/assistant-draft/:clinicId')
   .put(intakeController.leadAssistantDraft);
 router.route('/leads/after-hours/:clinicId').get(intakeController.afterHoursLeadSettings).put(intakeController.afterHoursLeadSettings);
 router.get('/leads/auto-reply/status', intakeController.getLeadAutoReplyStatus);
+router.get('/leads/auto-reply/form-preview', intakeController.getLeadAutoReplyFormPreview);
 router.get('/leads/auto-reply/pending', intakeController.getLeadAutoReplyPendingPreview);
 router.post('/leads/auto-reply/pending/send', intakeController.startLeadAutoReplyPendingSend);
 router.get('/leads/auto-reply/pending/:jobId', intakeController.getLeadAutoReplyPendingProgress);

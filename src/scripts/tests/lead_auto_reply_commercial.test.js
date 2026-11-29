@@ -6,6 +6,8 @@ const fs = require('node:fs');
 const Module = require('node:module');
 const { Op } = require('sequelize');
 const policy = require('../../services/leadAutoReplyFormPolicy.service');
+const templates = require('../../lib/lead-form-whatsapp-templates');
+const { socialAdCreativeSnapshot } = require('../../lib/social-ad-creative-snapshot');
 
 test('a recent call belonging to the same clinic and contact excludes a new-looking lead', async () => {
   const created = new Date('2026-10-30T10:00:00Z');
@@ -25,12 +27,80 @@ test('a recent call belonging to the same clinic and contact excludes a new-look
 });
 
 test('keeps the verified identity of the form advertisement as structured data', async()=>{
-  const lead={id:6,clinica_id:72,external_source:'meta_leadgen'};
-  const identity={ad_id:'99955544433',clinic_id:72,verified_by:'meta_graph',account_id:'act_123',
-    campaign_id:'456',adset_id:'789'};
-  const db={LeadAttributionAudit:{findOne:async()=>({attribution_steps:{advertising_identity:identity}})}};
-  assert.deepEqual(await policy.adReference(db,lead),{provider:'meta_ads',ad_id:'99955544433',account_id:'123',campaign_id:'456',group_id:'789'});
+  const lead={id:6,clinica_id:72,source:'meta_ads',external_source:'meta_leadgen',external_id:'609655'};
+  const identity={version:1,provider:'meta_ads',ad_id:'99955544433',clinic_id:72,verified_by:'meta_graph',
+    account_id:'123456',campaign_id:'456789',page_id:'789111',form_id:'987000'};
+  const rows = [{identity,native_lead_id:lead.external_id}];
+  const db={LeadAttributionAudit:{findAll:async()=>rows}};
+  assert.deepEqual(await policy.adReference(db,lead),
+    {provider:'meta_ads',ad_id:'99955544433',account_id:'123456',campaign_id:'456789'});
   assert.equal(await policy.adReference(db,{...lead,clinica_id:73}),null);
+  rows.push({identity:{...identity,ad_id:'77755544433'},native_lead_id:lead.external_id});
+  assert.equal(await policy.adReference(db,lead),null);
+});
+
+test('the ad header comes from the scoped synchronization, with no sample or arbitrary media fallback', async () => {
+  const now = new Date();
+  const reference = { provider:'meta_ads', ad_id:'100003', account_id:'100001', campaign_id:'100002' };
+  const image = 'https://scontent.fbcdn.net/real-ad.jpg';
+  const payload = socialAdCreativeSnapshot({ accountId:reference.account_id, now,
+    ad:{ id:reference.ad_id, campaign_id:reference.campaign_id, adset_id:'100004',
+      creative:{ sharing:{ version:1, kind:'IMAGE', image_url:image, thumbnail_url:image,
+        original_media_url:null, body:'Fixture', title:'Synthetic ad', video_id:null, source_issue:null, has_variants:false } } } });
+  assert.ok(payload);
+  let row = { parent_id:'100004', creative_payload:payload };
+  const db = { sequelize:{ query:async (sql,{replacements})=>{
+    assert.match(sql,/asset\.isActive=1/);
+    assert.equal(replacements.clinicId,72);
+    return [row && replacements.campaignId === reference.campaign_id ? [row] : []];
+  } } };
+  assert.equal(await policy.adImage(db,72,reference,now),image);
+  assert.equal(await policy.adImage(db,72,{...reference,campaign_id:'100005'},now),null);
+  row.creative_payload.creative.image_url = image+'?expires=1';
+  assert.equal(await policy.adImage(db,72,reference,now),null);
+  row = null;
+  assert.equal(await policy.adImage(db,72,reference,now),null);
+});
+
+test('new night templates attach the exact ad and use the same four replies with or without media', async () => {
+  const image = 'https://scontent.fbcdn.net/actual-form-ad.jpg';
+  const body = [{type:'body',parameters:[{type:'text',text:'Ana'},{type:'text',text:'Clínica Centro'}]}];
+  const [_, night, plain] = templates.catalogDefinitions();
+  const expected = ['Sí, por aquí','Mejor mañana','Llamadme cuando podáis','No, ya no me interesa'];
+  assert.deepEqual(night.components.at(-1).buttons.map(item=>item.text), expected);
+  assert.deepEqual(plain.components.at(-1).buttons.map(item=>item.text), expected);
+  const chosen = { ...night, name:night.name+'_v2', id:12 };
+  const binding = { image, templateId:12, wabaId:'2002' };
+  assert.throws(()=>templates.formTemplateComponents(chosen,body,binding,'2003'), /lead_form_ad_image_required/);
+  assert.throws(()=>templates.formTemplateComponents(chosen,body,null,'2002'), /lead_form_ad_image_required/);
+  const components = templates.formTemplateComponents(chosen,body,binding,'2002');
+  assert.equal(components[0].parameters[0].image.link,image);
+  assert.deepEqual(templates.formTemplateComponents(plain,body,null,'2002'),components.slice(1));
+  const options = components.slice(2).map(item=>item.parameters[0].payload);
+  assert.deepEqual(options,['lead_form:accept','lead_form:later','lead_form:callback','lead_form:decline']);
+});
+
+test('callback and decline are bound to the actual template sent in the same WhatsApp account', async () => {
+  const service = require('../../services/leadFormWhatsappChoice.service');
+  const night = templates.catalogDefinitions()[1];
+  const outbound = { id:4, metadata:{ source:'automations_v2', template_name:night.name, template_usage:'lead_auto_reply',
+    lead_intake_id:123, wabaId:'8001', phoneNumberId:'8002',
+    template_components:[{type:'button', parameters:[{type:'payload',payload:'lead_form:decline'}]}] } };
+  const db = {Sequelize:{Op},Message:{findOne:async({where})=>{
+    assert.equal(where['metadata.wamid'],'wamid.synthetic');
+    assert.equal(where.conversation_id,9);
+    return outbound;
+  }}};
+  const entry = { messageId:5, text:'No, ya no me interesa', wabaId:'8001', accountId:'8002',
+    replyTo:'wamid.synthetic', buttonPayload:'lead_form:decline' };
+  const conversation = {id:9};
+  const check = input => service.resolve(db,conversation,input);
+  assert.deepEqual(await check(entry),{choice:'decline',quotedId:4,leadId:123});
+  assert.equal(await check({...entry,buttonPayload:null}),null);
+  assert.equal(await check({...entry,accountId:'8003'}),null);
+  assert.equal(await check({...entry,replyTo:null}),null);
+  outbound.metadata.template_components = [];
+  assert.equal(await check(entry),null);
 });
 
 function loadService(models) {

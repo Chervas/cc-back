@@ -6819,6 +6819,14 @@ exports.afterHoursLeadSettings = asyncHandler(async (req, res) => {
   }
 });
 
+exports.getLeadAutoReplyFormPreview = asyncHandler(async (req, res) => {
+  const clinicId = parseInteger(req.query.clinic_id);
+  if (!clinicId) return res.status(400).json({ success: false, error: 'clinic_id_required' });
+  if (!(await requireLeadAutomationClinicAccess(req, res, clinicId))) return;
+  res.set('Cache-Control', 'private, no-store');
+  return res.json({ success: true, data: await leadAutoReplyService.getFormPreview(clinicId) });
+});
+
 exports.getLeadAutoReplyPendingPreview = asyncHandler(async (req, res) => {
   const clinicId = parseInteger(req.query.clinic_id || req.query.clinicId);
   if (clinicId === null) return res.status(400).json({ success: false, error: 'clinic_id_required' });

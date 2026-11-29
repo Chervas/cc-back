@@ -4046,11 +4046,6 @@ async function handleSendWhatsapp(node, context, runtime) {
       return reuseExistingAutomationWhatsappMessage({ existingMessage, node });
     }
   }
-  if (configured.template_usage === 'lead_auto_reply') {
-    const form = await require('./leadAutoReply.service').prepareLeadFormSend(execution, configured, context);
-    if (form?.skip) return {kind:'success',output:{status:'skipped',reason:form.skip},next_node_id:readOutputTarget(node,'on_success')};
-    if (form?.config) config = form.config;
-  }
   let confirmationFollowup = null;
   if (followup.isFamily(execution?.templateVersion)) {
     confirmationFollowup = await followup.inspect({ db, execution, template: execution.templateVersion });
@@ -4135,7 +4130,7 @@ async function handleSendWhatsapp(node, context, runtime) {
     },
   });
   const languageSelection = resolveWhatsappLanguageRouting(config, templateContext);
-  const contentConfig = languageSelection.config;
+  let contentConfig = languageSelection.config;
   const selectedOutsideSendWindowPolicy = normalizeOutsideSendWindowPolicy(
     resolveTemplateValue(
       contentConfig?.outside_send_window_policy || contentConfig?.send_window_policy || outsideSendWindowPolicy,
@@ -4169,6 +4164,7 @@ async function handleSendWhatsapp(node, context, runtime) {
   let fallbackPreviewText = '';
   let fallbackTriggeredReason = null;
   let templateComponents = null;
+  let formAdMedia = null;
   let accessGuidanceDecision = {
     branch: 'base',
     variant_requested: false,
@@ -4184,6 +4180,17 @@ async function handleSendWhatsapp(node, context, runtime) {
     }
     return senderData;
   };
+
+  if (configured.template_usage === 'lead_auto_reply') {
+    const form = await require('./leadAutoReply.service').prepareLeadFormSend(execution, contentConfig, context,
+      async () => (await getSenderData()).clinic_config?.wabaId);
+    if (form?.skip) return {kind:'success',output:{status:'skipped',reason:form.skip},next_node_id:readOutputTarget(node,'on_success')};
+    if (form?.config) {
+      config = form.config;
+      contentConfig = form.config;
+      formAdMedia = form.adMedia || null;
+    }
+  }
 
   if (messageMode === 'template') {
     senderData = await getSenderData();
@@ -4413,6 +4420,11 @@ async function handleSendWhatsapp(node, context, runtime) {
         templateParams,
         imageUrl: accessGuidanceDecision.access_guidance?.image_url,
       });
+    }
+    if (configured.template_usage === 'lead_auto_reply') {
+      const { formTemplateComponents } = require('../lib/lead-form-whatsapp-templates');
+      templateComponents = formTemplateComponents(template, whatsappService.buildTemplateComponents({ templateParams }) || [],
+        formAdMedia, senderData.clinic_config?.wabaId) || templateComponents;
     }
   } else {
     const acknowledgement = require('../lib/appointment-message-copy').acknowledgementForExecution(
@@ -4778,6 +4790,10 @@ async function handleSendWhatsapp(node, context, runtime) {
     template_language: templateLanguage || template?.language || 'es_ES',
     template_params: templateParams,
     template_components: templateComponents,
+    ...(formAdMedia ? { ad_sharing: {
+      purpose: require('../lib/lead-form-whatsapp-templates').FORM_AD_MEDIA_PURPOSE,
+      media_kind: 'IMAGE', ad_id: formAdMedia.adId,
+    } } : {}),
     template_buttons: messageType === 'template'
       ? extractWhatsappTemplateDisplayButtons(template)
       : [],
@@ -4938,7 +4954,8 @@ async function handleSendWhatsapp(node, context, runtime) {
         access_guidance_variant_used: accessGuidanceDecision.variant_used,
         access_guidance_fallback_used: accessGuidanceDecision.fallback_used,
         access_guidance_fallback_reason: accessGuidanceDecision.fallback_reason,
-        template_has_image: Array.isArray(templateComponents),
+        template_has_image: templateComponents?.some(component => component.type === 'header' &&
+          component.parameters?.some(parameter => parameter.type === 'image')) === true,
         message_preview: previewText,
         recipient_mode: recipientData.recipient_mode,
         recipient: recipientData.recipient,
@@ -5130,7 +5147,8 @@ async function handleSendWhatsapp(node, context, runtime) {
       access_guidance_variant_used: accessGuidanceDecision.variant_used,
       access_guidance_fallback_used: accessGuidanceDecision.fallback_used,
       access_guidance_fallback_reason: accessGuidanceDecision.fallback_reason,
-      template_has_image: Array.isArray(templateComponents),
+      template_has_image: templateComponents?.some(component => component.type === 'header' &&
+        component.parameters?.some(parameter => parameter.type === 'image')) === true,
       message_preview: previewText,
       recipient_mode: recipientData.recipient_mode,
       recipient: recipientData.recipient,

@@ -646,6 +646,13 @@ async function runInboundDispatchJob(payload = {}, jobRequest = null) {
         { verification: mobileVerification.state || 'ignored' });
       return { status: 'completed', result: { claim_id: claim.id, owner: 'patient_mobile_verification' } };
     }
+    if (channel === 'whatsapp' && message.metadata?.button?.payload?.startsWith('lead_form:')) {
+      const response = await require('./leadAssistantWhatsapp.service').applyFormResponse({ claim, message, conversation });
+      if (response) {
+        await markClaimCompleted(claim, 'lead_form_choice', response.leadId, { choice: response.choice, applied: response.applied });
+        return { status: 'completed', result: { claim_id: claim.id, owner: 'lead_form_choice' } };
+      }
+    }
     const optOutResult = await marketingOptOutService.applyInboundOptOutIfNeeded({
       clinicId,
       conversation,
