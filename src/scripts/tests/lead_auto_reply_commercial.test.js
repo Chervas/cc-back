@@ -39,7 +39,7 @@ test('keeps the verified identity of the form advertisement as structured data',
   assert.equal(await policy.adReference(db,lead),null);
 });
 
-test('the ad header comes from the scoped synchronization, with no sample or arbitrary media fallback', async () => {
+test('the ad header uses synchronized originals or covers from the exact ad only', async () => {
   const now = new Date();
   const reference = { provider:'meta_ads', ad_id:'100003', account_id:'100001', campaign_id:'100002' };
   const image = 'https://scontent.fbcdn.net/real-ad.jpg';
@@ -58,6 +58,12 @@ test('the ad header comes from the scoped synchronization, with no sample or arb
   assert.equal(await policy.adImage(db,72,{...reference,campaign_id:'100005'},now),null);
   row.creative_payload.creative.image_url = image+'?expires=1';
   assert.equal(await policy.adImage(db,72,reference,now),null);
+  row.creative_payload = {
+    ...payload, version:2, creative:{ ...payload.creative, version:2, image_url:null, kind:null,
+      thumbnail_url:image, source_issue:'creative_relationship_ambiguous', has_variants:true, copies:[],alternatives:[] },
+  };
+  assert.equal(await policy.adImage(db,72,reference,now),image);
+  assert.equal(await policy.adImage(db,72,{...reference,ad_id:'100010'},now),null);
   row = null;
   assert.equal(await policy.adImage(db,72,reference,now),null);
 });

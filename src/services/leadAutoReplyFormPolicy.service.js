@@ -104,11 +104,13 @@ async function adImage(db, clinicId, reference, now = new Date()) {
   if (rows.length !== 1 || !CANONICAL_AD.test(rows[0].parent_id)) return null;
   const creative = require('./adSharing.service').creativeFromSnapshot(rows[0].creative_payload,
     { ...reference, group_id: rows[0].parent_id }, now);
-  const candidates = creative?.alternatives || (creative ? [creative] : []);
-  // The form proves the ad, but not which dynamic variant the lead saw.
-  const image = candidates[0]?.imageUrl;
-  return image && candidates.every(item => item.available && item.kind === 'IMAGE' && item.imageUrl === image)
-    ? image : null;
+  if (!creative) return null;
+  // Lead Ads identifies the ad. Prefer its original image, then any verified
+  // image from that ad, then the supplied cover for a video or dynamic ad.
+  const candidates = [creative, ...(creative.alternatives || [])];
+  return candidates.find(item => item.available && item.kind === 'IMAGE' && item.imageUrl)?.imageUrl
+    || candidates.find(item => item.thumbnailUrl)?.thumbnailUrl
+    || null;
 }
 
 async function recontact(db, lead) {
