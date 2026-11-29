@@ -501,8 +501,11 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.match(trial.at(-3).reply,/aspecto de la piel/);
   assert.match(trial.at(-2).reply,/limpia la zona/);
   assert.equal(trial.at(-2).event,'reply');
-  assert.equal(trial[0].trace.source,'model');
-  assert.equal(trial[0].trace.calls[0].prompt,trialInputs[0].prompt);
+  assert.equal(trial[0].trace.source,'catalog');
+  assert.equal(trial[0].trace.calls.length,0);
+  assert.match(trial[0].reply,/35 €/);
+  const firstModelAnswer=trial.find(r=>r.trace.calls.length);
+  assert.equal(firstModelAnswer.trace.calls[0].prompt,trialInputs[0].prompt);
   assert.equal(trial[3].trace.source,'calendar');
   assert.match(trial[4].reply,/primera hora/);
   assert.match(trial[5].reply,/recordatorio/);

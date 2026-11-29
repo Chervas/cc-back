@@ -1,6 +1,15 @@
 'use strict';
 const assert = require('node:assert/strict');
 const test = require('node:test');
+test('difficulty describing a goal does not imply a question about price', () => {
+  const {asksConsultationFee} = require('../../services/leadAssistantOfferDiscovery.service');
+  const {willWriteLater} = require('../../services/leadAssistantBookingInvitation.service');
+  assert.equal(asksConsultationFee('Me cuesta explicarlo. ¿Qué puedo comentar en la primera visita?'),false);
+  assert.equal(asksConsultationFee('¿Cuánto me cuesta la primera visita?'),true);
+  assert.equal(asksConsultationFee('Me cuesta explicarlo. ¿La primera visita tiene un coste?'),true);
+  assert.equal(willWriteLater('Os escribiré cuando pueda'),true);
+  assert.equal(willWriteLater('Os escribiré mañana, pero ¿qué incluye la promoción?'),false);
+});
 const { acceptsOfferedTimes, buildDraftRequest, formatCommercialReply, requestedHumanHandoff, formatHandoffReceipt } = require('../../services/leadAssistantDialogue.service');
 
 const fixture = () => ({

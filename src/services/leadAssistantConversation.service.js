@@ -229,6 +229,12 @@ async function planLeadReply({
   const userText = assistantCommercialText(raw) || (options.requestsAlternative(raw) ? 'Busco otra opción sin operar' : null);
   const identity = { firstTurn, clinicName, tone:fields.tone };
   const format = draft => dialogue.formatCommercialReply({ ...identity, draft });
+  function replyWithApprovedMedia(answer) {
+    const image = offer?.images?.find(item => item.id === answer.imageId);
+    let text = format(answer.reply);
+    if (entry.type === 'comment' && image && text.length + image.url.length + 1 <= 1000) text += '\n' + image.url;
+    return {kind:'reply',text,image,source:answer.source,reason:'assistant_reply'};
+  }
   const handoff = (reason,routeFor,notice) => ({
     kind:'handoff',
     prepare: route => route.recorded ? {
@@ -263,6 +269,8 @@ async function planLeadReply({
   if (billingRequest) return handoff('assistant_handoff_recorded');
   if (existingChange || patientRequest.postTreatmentFollowUp(raw) || invitations.pregnancy.test(question))
     return handoff('assistant_handoff_recorded');
+  if (!human && entry.type === 'dm' && invitations.willWriteLater(raw))
+    return {kind:'silent',reason:'contact_will_reconnect'};
 
   if (!human && ((entry.unansweredAddress && clinicFacts.ownLocality(raw)) ||
       (offer && !offer.restriction && clinicFacts.locationQuestion(raw)))) {
@@ -298,8 +306,11 @@ async function planLeadReply({
       reply = alternatives || (entry.ad ? '¿Qué tratamiento te interesó del anuncio? Así puedo explicártelo y mirar horarios.' :
         '¿Sobre qué tratamiento pediste información en el formulario?');
     }
-    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:offer || adService ? 'catalog' : 'rules' }, userText);
-    return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
+    // The form contact has just received the ad in the opening template.
+    // On an inbound enquiry about a known offer the clinic's approved image can accompany the explanation.
+    const imageId = firstTurn && !entry.formAccepted ? offer?.images?.[0]?.id : null;
+    const answer = cachedAnswer || await saveAnswer({ reply, imageId:imageId || null, source:offer || adService ? 'catalog' : 'rules' }, userText);
+    return replyWithApprovedMedia(answer);
   }
 
   // The advertised amount covers the treatment. A package or dose is only
@@ -410,6 +421,12 @@ async function planLeadReply({
     }
     if (appointment?.review) return handoff('assistant_handoff_recorded',appointment.routeFor);
   }
+  if (!human && entry.type === 'dm' && invitations.confirmationQuestion(raw)) {
+    const blocked = await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const answer = cachedAnswer || await saveAnswer({reply:invitations.confirmationExplanation,imageId:null,source:'rules'},userText);
+    return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_reply'};
+  }
   if (human || !userText || decisionKind === 'review') return handoff('assistant_handoff_recorded');
   if (!cachedAnswer) {
     const blocked = await checkWindow();
@@ -438,10 +455,7 @@ async function planLeadReply({
     if (!generated) return handoff('assistant_reply_requires_review');
     answer = await saveAnswer(generated, userText);
   }
-  const image = offer?.images.find(item => item.id === answer.imageId);
-  let text = format(answer.reply);
-  if (entry.type === 'comment' && image && text.length + image.url.length + 1 <= 1000) text += '\n' + image.url;
-  return {kind:'reply', text, image, source:answer.source, reason:'assistant_reply'};
+  return replyWithApprovedMedia(answer);
 }
 
 module.exports = { commercialOffer, exchangeContext, postReference, respondToLead };

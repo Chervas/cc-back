@@ -7,6 +7,17 @@ const delayMs = 60 * 60 * 1000;
 const assessmentInvitation = 'El equipo sanitario tiene que valorar si este tratamiento es adecuado para ti. ¿Quieres que mire horarios para una primera valoración?';
 const offeredSlotsReminder = '¿Te encaja alguno de los horarios que te propuse o prefieres otro día?';
 const bookingQuestion = '¿Quieres que mire horarios para una primera valoración?';
+function confirmationQuestion(raw) {
+  const text = normalize(raw);
+  return /\b(?:que diferencia|a partir de (?:que|cuando)|cuando (?:se |queda)|(?:solo )?por (?:preguntar|pedir informacion))\b/.test(text) &&
+    /\b(?:inform(?:acion|arme)|preguntar|consultar)\b/.test(text) && /\b(?:confirm\w*|reservad[ao])\b/.test(text);
+}
+const confirmationExplanation = 'Puedes pedir información o mirar horarios sin compromiso. Para reservar, eliges una hora y te pedimos que la confirmes. Después recibirás la confirmación por aquí.';
+function willWriteLater(raw) {
+  const text = normalize(raw);
+  if (/[?¿]/u.test(raw) || /\b(?:pero|cuanto cuesta|que precio|que incluye|donde estais|donde estan|me podeis|podrias)\b/.test(text)) return false;
+  return /\b(?:(?:os|les|te) (?:vuelvo a escribir|escribire|avisare|llamare)(?: yo)?|(?:os|les|te) escribo (?:yo |cuando |otro dia|manana)|volver[eé] a (?:escribiros|escribirles|escribirte|llamaros|llamarles))\b/.test(text);
+}
 
 // Only a simple eligibility enquiry can be handled administratively. Additional
 // symptoms, requests for personal advice and conversations taken by staff keep their usual route.
@@ -31,4 +42,4 @@ function eligibleReminder({entry,plan,offer}) {
   return title ? '¿Quieres que mire horarios para una valoración de «'+title+'»?' : bookingQuestion;
 }
 
-module.exports = {delayMs,offeredSlotsReminder,assessmentInvitation,bookingQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy};
+module.exports = {delayMs,offeredSlotsReminder,assessmentInvitation,bookingQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy,confirmationQuestion,confirmationExplanation,willWriteLater};

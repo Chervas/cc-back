@@ -433,6 +433,7 @@ function priceWhenDeferring(offer, message, fields) {
 
 function asksConsultationFee(message, history = [], assessmentBooking = false) {
   const text = withoutBookingAside(message)
+    .replace(/\b(?:me|te|le|nos|os|les) cuesta (?:(?:mucho|un poco|bastante) )?(?:[a-z]{2,}(?:ar|er|ir)(?:lo|la|me|se|los|las)?|trabajo)\b/g, ' ')
     .replace(/\b(?:(?:pero|aunque|y) )?(?:(?:de momento|ahora|por ahora) )?no (?:quiero|necesito|me des|me deis|me reserves|me agendes) (?:pedir |reservar )?(?:una |la )?(?:cita|valoracion|consulta)\b/g, ' ')
     .trim();
   const visit = /\b(?:cita|valoracion|consulta|primera visita)\b/;

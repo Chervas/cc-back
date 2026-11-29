@@ -329,6 +329,9 @@ async function processTurn({
   }
   if (postponed) {
     const price = discovery.priceWhenDeferring(offer, raw, fields);
+    const invitation = require('./leadAssistantBookingInvitation.service');
+    if (invitation.confirmationQuestion(raw))
+      return materialize(async () => ({stage:'deferred',reply:invitation.confirmationExplanation}));
     return materialize(async () => ({stage:'deferred', reply:price
       ? price + ' No hemos reservado ninguna hora.'
       : 'Claro, lo dejamos para otro día. No hemos reservado ninguna hora.'}));

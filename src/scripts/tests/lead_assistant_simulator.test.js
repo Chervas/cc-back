@@ -56,6 +56,18 @@ function bookingSimulator({services = [{id_tratamiento:1,nombre:'Valoración',co
     booking:args=>require('../../services/leadAssistantBooking.service').processTurn({...args,now,mayBook:async()=>allowed})});
 }
 
+test('asking how confirmation works can defer an offered time without booking or handing off', async () => {
+  const sim = bookingSimulator();
+  const {id} = await sim.start(1,42);
+  const ask = message => sim.turn(1,42,id,{id:randomUUID(),message,promotion:'',calendar:'demo'});
+  assert((await ask('Quiero reservar el 2030-01-07')).slots.length);
+  const reply = await ask('No quiero que me reservéis nada todavía. ¿Qué diferencia hay entre pedir información y dejar una cita confirmada?');
+  assert.equal(reply.event,'reply');assert.equal(reply.slots,undefined);
+  assert.match(reply.reply,/sin compromiso.*eliges una hora.*confirmes/iu);
+  const pause = await ask('Les vuelvo a escribir cuando tenga un día libre. Saludos');
+  assert.equal(pause.event,'reply');assert.equal(pause.reply,'');assert.equal(pause.reminderDelayMs,undefined);
+});
+
 test('earliest booking suggests one remaining slot first and can offer another day without a date', async () => {
   for (const prioritizeEarliestBooking of [false, true]) {
     const sim = bookingSimulator({options: {prioritizeEarliestBooking}, now: new Date('2030-01-07T15:30:00Z')});

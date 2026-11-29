@@ -18,6 +18,7 @@ const contains = (phrase, name) => !!name && (' ' + phrase + ' ').includes(' ' +
 function defersBooking(text) {
   const words = normalize(text);
   if (/^(?:que pasa |y )?si no confirmo/.test(words)) return false;
+  if (/\bno (?:quiero|necesito|hace falta) que (?:me |nos )?(?:la )?(?:reserves|reserveis|agendes|agendeis|confirmes|confirmeis)\b/.test(words)) return true;
   return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no (?:quiero|voy a|pienso) (?:reservar|agendar|pedir (?:una )?cita)|no quiero (?:una )?cita|(?:lo dejamos|dejemoslo|prefiero dejarlo) para (?:otro dia|mas adelante)|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
 }
 
