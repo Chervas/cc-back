@@ -106,7 +106,7 @@ async function resolveCampaignReply({ db, message, conversation, binding, transa
 
 // A short category name can refer to a newer exchange. Only an explicit provider
 // quote can bypass that exchange, after resolveCampaignReply verified the quote.
-async function hasSelectionContext({ db, message, campaign, transaction }) {
+async function hasSelectionContext({ db, message, campaign, transaction, allowShortInterest = false }) {
   if (message.metadata?.context?.id) return true;
   const { fn, col } = db.Sequelize;
   const logicalTime = fn('COALESCE', col('sent_at'), col('createdAt'));
@@ -123,7 +123,7 @@ async function hasSelectionContext({ db, message, campaign, transaction }) {
     },
     attributes: ['content', 'direction', 'message_type'], limit: 21, raw: true, transaction,
   });
-  return rows.length <= 20 && require('./inboundLeadCaptureDecision.service').contextPreserved(rows);
+  return rows.length <= 20 && require('./inboundLeadCaptureDecision.service').contextPreserved(rows, allowShortInterest);
 }
 
 async function attributeCampaignInfoReply({ db, message, conversation, binding, transaction, captureFrom = null, match = null, verifiedInterest = false, freshDispatch = false }) {

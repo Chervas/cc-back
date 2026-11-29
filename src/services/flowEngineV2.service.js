@@ -4184,6 +4184,8 @@ async function handleSendWhatsapp(node, context, runtime) {
   if (configured.template_usage === 'lead_auto_reply') {
     const form = await require('./leadAutoReply.service').prepareLeadFormSend(execution, contentConfig, context,
       async () => (await getSenderData()).clinic_config?.wabaId);
+    if (form?.waitUntil) return {kind:'waiting',output:{reason:'lead_reply_outside_hours'},wait_until:form.waitUntil,
+      waiting_meta:{type:'delay',resume_mode:'retry_current_node',runtime_namespace:CURRENT_RUNTIME_NAMESPACE}};
     if (form?.skip) return {kind:'success',output:{status:'skipped',reason:form.skip},next_node_id:readOutputTarget(node,'on_success')};
     if (form?.config) {
       config = form.config;
@@ -6797,6 +6799,8 @@ async function processNode(node, context, runtime = {}) {
         return {kind:'success',output:{reason:'whatsapp_entry_unavailable'},next_node_id:readOutputTarget(node,'on_success')};
       const result = whatsappAssistant ? await require('./leadAssistantWhatsapp.service').current().run(runtime.execution)
         : await require('./socialLeadAutomation.service').run(runtime.execution, nodeType === 'action/attend_with_lead_assistant');
+      if (whatsappAssistant && result.replyAfter) return {kind:'waiting',output:result,wait_until:new Date(result.replyAfter),
+        waiting_meta:{type:'delay',resume_mode:'retry_current_node',runtime_namespace:CURRENT_RUNTIME_NAMESPACE}};
       if (result.remindAt && nodeType === 'action/attend_with_lead_assistant') return {
         kind:'waiting',output:result,wait_until:new Date(result.remindAt),
         waiting_meta:{type:'delay',resume_mode:'retry_current_node',runtime_namespace:CURRENT_RUNTIME_NAMESPACE},

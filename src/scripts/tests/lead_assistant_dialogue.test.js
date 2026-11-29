@@ -303,6 +303,63 @@ test('a compound offer recognises either treatment name and answers about the pr
   assert.equal(overviewAndPrice(offer,'¿Cómo se hace y cuál es ese precio por vial?'),null);
   const separate={...fields,promotions:fields.promotions+'\n## Aumento de labios\n310 € por sesión.'};
   assert.equal(exchangeContext(separate,entry,null,timezone).offer.title,'Aumento de labios');
+  assert.equal(exchangeContext(fields,{...entry,text:'Lo de los labios, ¿cómo es y qué precio tiene?'},null,timezone).offer.key,offer.key);
+  const unit = await generateAnswer({fields,offer,subjectArea,clinicName:'Clínica de prueba',timezone,
+    userText:'¿Cuánto cuesta cada vial del aumento de labios?',readHistory:async()=>[],analyze:()=>assert.fail('quote only the requested unit')});
+  assert.match(unit.reply,/precio por vial en la valoración/);
+  assert.doesNotMatch(unit.reply,/230|440/);
+});
+
+test('a verified bulk reply answers with the offered categories and follows a choice', async()=>{
+  const {offeredOptions}=require('../../services/inboundLeadCaptureDecision.service');
+  const {exchangeContext,respondToLead}=require('../../services/leadAssistantConversation.service');
+  const offerText='Hola CLIENTE. Programa BS 10 por 299 €. ¿Quieres ver las promos de rostro, cuerpo y escote y cirugía? Responde *INFO*. Responde *BAJA* para dar de baja.';
+  const campaign={messageId:501,options:offeredOptions(offerText),offerText};
+  assert.deepEqual(campaign.options,['rostro','cuerpo','escote','cirugía']);
+  const fields={tone:'Cercana',booking:'La valoración es gratuita.',context:'',guardrails:'',
+    promotions:'## Higiene facial INDIBA\n95 € por sesión.\n## Polinucleótidos para rostro y cuello\n260 €.\n## INDIBA corporal\n200 €.'};
+  const timezone='Europe/Madrid';
+  const replyTo=async text=>{
+    const entry={channel:'whatsapp',type:'dm',campaign,text};
+    const context=exchangeContext(fields,entry,null,timezone);
+    return respondToLead({entry,fields,timezone,clinicName:'Clínica de prueba',...context,decisionKind:'interest',
+      analyze:()=>assert.fail('verified campaign choices need no model'),book:()=>null,checkWindow:async()=>null,
+      readHistory:async()=>[],saveAnswer:async answer=>answer});
+  };
+  const first=await replyTo('Info');
+  assert.match(first.text,/rostro, cuerpo, escote o cirugía/);
+  assert.doesNotMatch(first.text,/qué promoción has visto|CLIENTE|299/);
+  const category=await replyTo('rostro');
+  assert.match(category.text,/Higiene facial INDIBA.*Polinucleótidos para rostro y cuello/);
+  assert.doesNotMatch(category.text,/INDIBA corporal/);
+});
+
+test('a facial subject change drops the eye promotion and an informal appointment request uses the new subject', async()=>{
+  const {exchangeContext,respondToLead}=require('../../services/leadAssistantConversation.service');
+  const fields={tone:'Breve',context:'',guardrails:'',booking:'La valoración es gratuita.',
+    promotions:'## Polinucleótidos para el contorno de ojos\n170 € por sesión.'};
+  const first={channel:'whatsapp',type:'dm',text:'INFO contorno de ojos'};
+  const timezone='Europe/Madrid';
+  const eyes=exchangeContext(fields,first,null,timezone);
+  assert(eyes.offer);
+  const last={promotionKey:eyes.offer.key,subjectArea:eyes.subjectArea.name};
+  assert.equal(exchangeContext(fields,{...first,text:'Ojeras no tengo'},last,timezone).offer,null);
+  for(const [question,area] of [['Pómulos','pomulos'],['Surcos','surcos']]){
+    const changed=exchangeContext(fields,{...first,text:question},last,timezone);
+    assert.equal(changed.offer,null);
+    assert.equal(changed.subjectArea.name,area);
+    const entry={...first,text:'Quiero q me vean'};
+    const context=exchangeContext(fields,entry,{subjectArea:area},timezone);
+    let bookCalls=0;
+    const reply=await respondToLead({entry,fields,timezone,clinicName:'Clínica de prueba',...context,decisionKind:'interest',
+      analyze:()=>assert.fail('an explicit assessment request goes to the calendar'),readHistory:async()=>[],
+      book:input=>{bookCalls++;assert.equal(input.subjectArea,area);return {reply:'Puedo darte cita el lunes a las 10:45. ¿Te viene bien?'};}});
+    assert.equal(bookCalls,1);
+    assert.equal(reply.kind,'booking');
+    assert.match(reply.text,/10:45/);
+    assert.doesNotMatch(reply.text,/170|ojos|qué zona/i);
+  }
+  assert.deepEqual(requestedHumanHandoff('No espero mejor q me llamen'),{requestedCallback:true});
 });
 
 test('an explicitly configured ordinary price beats the general context and the optional catalogue',async()=>{

@@ -328,7 +328,7 @@ async function processTurn({
     });
   }
   if (postponed) {
-    const price = require('./leadAssistantOfferDiscovery.service').priceWhenDeferring(offer, raw);
+    const price = discovery.priceWhenDeferring(offer, raw, fields);
     return materialize(async () => ({stage:'deferred', reply:price
       ? price + ' No hemos reservado ninguna hora.'
       : 'Claro, lo dejamos para otro día. No hemos reservado ninguna hora.'}));
@@ -396,6 +396,13 @@ async function processTurn({
       /\b(?:valoracion|primera visita|evaluacion)\b/.test(cal.normalize(service)));
     const routes = new Set(matching.map(([,service,professional]) => JSON.stringify([cal.normalize(service),cal.normalize(professional)])));
     if (routes.size === 1 && !/\b(?:servicio de agenda|profesional de agenda)\b/i.test(raw)) mapping = matching[0];
+  }
+  if (!mapping && !offer && ['rostro','pomulos','surcos'].includes(subject.area?.name)
+      && (requestBooking || pending?.stage === 'service')) {
+    const assessments = mappings.filter(([title,service]) => /\b(?:facial|rostro|pomulos|surcos|labios|ojeras?)\b/.test(cal.normalize(title)) &&
+      /\b(?:valoracion|evaluacion|consulta inicial) medica\b/.test(cal.normalize(service)));
+    const routes = new Set(assessments.map(([,service,professional]) => JSON.stringify([cal.normalize(service),cal.normalize(professional)])));
+    if (routes.size === 1) mapping = assessments[0];
   }
   if (!mapping && !offer && (!subject.area || subject.area.name === 'rostro')) {
     const lastSubject = [...historical.filter(m => m.role === 'user').map(m => m.text),raw]

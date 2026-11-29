@@ -469,18 +469,18 @@ async function approvedFormTemplates(clinicId, wabaId, families, language) {
 
 async function formDelivery({ clinicId, lead, config, wabaId, night }) {
   const ad = (night || config.form_ad_template_id) ? await forms.adReference(db, lead) : null;
-  if (!ad && !night) return null;
+  const modern = !!config.form_ad_template_id;
+  if (!ad && !night && !modern) return null;
   const family = night ? NIGHT_IMAGE : AD_IMAGE;
-  const families = [...(ad ? [family] : []), ...(night ? [NIGHT_OPTIONS] : [])];
+  const families = [...(ad ? [family] : []), ...((night || modern) ? [NIGHT_OPTIONS] : [])];
   const approved = await approvedFormTemplates(clinicId, wabaId, families, config.whatsapp_template_language || 'es');
   if (approved[family]) {
     const image = await forms.adImage(db, clinicId, ad);
     if (image) return { template: approved[family], image, ad };
   }
-  if (!night) return null;
   const template = approved[NIGHT_OPTIONS] ||
-    await selectFormVariant(config.form_night_template_id, FORM_NIGHT, clinicId, null, wabaId);
-  return { template, requestReference: ad ? 'un formulario de nuestra campaña' : 'nuestro formulario' };
+    (!modern && night ? await selectFormVariant(config.form_night_template_id, FORM_NIGHT, clinicId, null, wabaId) : null);
+  return template ? { template, requestReference: ad ? 'un formulario de nuestra campaña' : 'nuestro formulario' } : null;
 }
 
 async function getFormPreview(clinicId) {
@@ -513,6 +513,12 @@ async function prepareLeadFormSend(execution, nodeConfig, context, resolveSender
   const lead = id && await db.LeadIntake.findOne({where:{id,clinica_id:execution.clinic_id},attributes:forms.FORM_ATTRIBUTES,raw:true});
   const trigger = context.trigger?.data || {};
   const recontact = trigger.recontact_kind;
+  const hours = await require('./leadAutoReplySendHours.service').evaluate({
+    db, clinicId: execution.clinic_id, receivedAt: Date.parse(trigger.event_at), findOpening: true,
+    allowFreshOutside: flow.respond_outside_hours === true && trigger.form_outside_hours === true &&
+      trigger.historical_pending !== true && !recontact,
+  });
+  if (!hours.allowed) return hours.waitUntil ? { waitUntil: hours.waitUntil } : { skip:'lead_reply_outside_hours' };
   if (recontact) {
     const job = trigger.backfill_job_id && await db.JobRequest.findByPk(trigger.backfill_job_id,{
       attributes:['type','payload','requested_by_role'],raw:true,
@@ -538,7 +544,7 @@ async function prepareLeadFormSend(execution, nodeConfig, context, resolveSender
   const wabaId = resolveSenderWaba ? await resolveSenderWaba() :
     (await whatsappService.getClinicConfig(execution.clinic_id, { purpose: 'lead_first_contact' }))?.wabaId;
   const delivery = await formDelivery({ clinicId: execution.clinic_id, lead, config: flow, wabaId, night });
-  if (!delivery) return null;
+  if (!delivery) return flow.form_ad_template_id ? { skip:'lead_form_updated_template_unavailable' } : null;
   const { template, image, ad, requestReference } = delivery;
   return {config:{
     ...nodeConfig, template_id:template.id, catalog_template_id:template.catalog_template_id, template_name:template.name,
@@ -761,7 +767,7 @@ async function enqueueForLead({
       timeZone:require('./clinicOpeningHours.service').resolveClinicTimeZone(clinic),day:'2-digit',month:'2-digit',year:'numeric',
     }).format(createdAt)};
     if (config.respond_outside_hours && config.form_night_template_id && config.timing === 'immediate' &&
-        !triggerData.historical_pending && Date.now() - eventDate.getTime() < 15 * 60 * 1000) {
+        !triggerData.historical_pending && Date.now() - eventDate.getTime() < require('./leadAutoReplySendHours.service').FRESH_REPLY_MS) {
       const open = await require('./clinicOpeningHours.service').resolveClinicOpenState({clinicId,now:eventDate});
       if (open.has_schedule && open.open_now === false) triggerData = {...triggerData,form_outside_hours:true};
     }

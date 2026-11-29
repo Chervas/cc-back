@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const D = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
-const { handoff, recipients } = require('../../services/leadAssistantHandoff.service');
+const { handoff, recipients, resumeAfterManualReply, humanReplyBoundary } = require('../../services/leadAssistantHandoff.service');
 
 withIsolatedCampaignMysql(async ({ sql, report }) => {
   const db = { sequelize: sql, Sequelize: D };
@@ -14,7 +14,8 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   db.PatientDirectionSetting.belongsTo(db.Usuario, { as: 'director', foreignKey: 'director_user_id' });
   db.UsuarioClinica.belongsTo(db.Usuario, { as: 'Usuario', foreignKey: 'id_usuario' });
   db.Conversation = sql.define('Conversation', { clinic_id: D.INTEGER, channel: D.STRING, patient_id: D.INTEGER, contact_id: D.STRING, social_account_id: D.STRING }, { timestamps: false });
-  db.Message = sql.define('Message', { conversation_id: D.INTEGER, direction: D.STRING, status: D.STRING, metadata: D.JSON }, { timestamps: false });
+  db.Message = sql.define('Message', { conversation_id: D.INTEGER, direction: D.STRING, status: D.STRING,
+    sender_id: D.INTEGER, message_type: D.STRING, metadata: D.JSON }, { timestamps: false });
   db.Clinica = sql.define('Clinica', { id_clinica: { type:D.INTEGER,primaryKey:true }, nombre_clinica:D.STRING, configuracion:D.JSON }, { timestamps:false });
   await sql.sync();
   await db.Clinica.bulkCreate([7,8,9,10].map(id => ({id_clinica:id, configuracion:id===9 ? {} : {leadAssistantHandoffUserId:id===10 ? 5 : 6}})));
@@ -98,6 +99,21 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   assert.equal((await db.LeadAssistantSession.findByPk(thread.id)).state, 'operator');
   assert.deepEqual(await record(manualTurn), { recorded:false, destination:null });
   assert.equal(await take(db,{id:thread.id,clinic_id:999},3),null);
+  const resumeTurn = await turn(7);
+  const whatsappThread = await db.Conversation.findByPk(resumeTurn.conversationId);
+  await whatsappThread.update({ channel:'whatsapp' });
+  await take(db, whatsappThread, 2);
+  const correction = await db.Message.create({ conversation_id:whatsappThread.id, direction:'outbound', status:'sent', sender_id:2, message_type:'text' });
+  const resume = { clinicId:7, conversationId:whatsappThread.id, actorId:2, messageId:correction.id };
+  const canAccess = async ({clinicId, actorId}) => clinicId === 7 && actorId === 2;
+  await assert.rejects(resumeAfterManualReply(db, resume, {canAccess}), /assistant_resume_correction_unconfirmed/);
+  await correction.update({ status:'delivered' });
+  await assert.rejects(resumeAfterManualReply(db, {...resume,actorId:3}, {canAccess}), /assistant_resume_forbidden/);
+  assert.equal(await resumeAfterManualReply(db, resume, {canAccess}), 'active');
+  assert.equal(await resumeAfterManualReply(db, resume, {canAccess}), 'active');
+  const resumed = await db.LeadAssistantSession.findByPk(whatsappThread.id);
+  assert.equal(await humanReplyBoundary(db, resumed), correction.id);
+  assert.equal(resumed.origin_message_id, resumeTurn.messageId);
   await db.Clinica.update({configuracion:{leadAssistantHandoffUserId:8}}, {where:{id_clinica:9}});
   assert.deepEqual(await routeFor(9), {destination:'reception',ids:[7]});
   await db.UsuarioClinica.destroy({where:{id_clinica:9}});

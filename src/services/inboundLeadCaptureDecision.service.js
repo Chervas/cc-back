@@ -6,6 +6,12 @@ const verdict = (kind, reason) => ({ kind, privateRequested: false, ...(reason ?
 const normalize = value => value.normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\*/g, '').trim();
 const greeting = /^(?:hola|buenos dias|buenas(?: tardes| noches)?|buen dia)\b[\s,.!¡]*/u;
 
+function asksAboutCampaign(value) {
+  const text = normalize(String(value || '')).replace(/^[¡¿\s]+|[.?!\s]+$/gu,'').replace(greeting,'');
+  return /^(?:mas )?info(?:rmacion)?(?: por favor)?$/.test(text) ||
+    /^(?:(?:si|vale)[,. ]+)?(?:(?:me interesa|estoy interesad[oa])(?: la promo(?:cion)?| la oferta)?|(?:quiero|quisiera|me gustaria) (?:ver las promos|mas info(?:rmacion)?))$/.test(text);
+}
+
 function simpleDecision(entry, optedOut) {
   if (optedOut || explicitOptOut(entry.text)) return verdict('opt_out');
   if (campaignCopy(entry.text).quoted) return verdict('ignore', 'quoted_campaign');
@@ -24,7 +30,20 @@ async function classifyDecision(entry, options, classify = classifyInterest) {
 }
 
 function optionName(text) {
-  return text.trim().replace(/^(?:(?:el|la|los|las)\s+)?(?:de(?:l| la| los| las)?\s+)?/u, '').trim();
+  return text.trim().replace(/^(?:(?:el|la|los|las)\s+)?(?:de(?:l| la| los| las)?\s+)?/iu, '').trim();
+}
+
+function offeredOptions(campaignText) {
+  if (!campaignText) return [];
+  const options = new Map();
+  for (const sentence of campaignText.slice(0, 12000).normalize('NFC').replace(/\*/g, '').split(/[¿?!.\n]/u)) {
+    const listed = /^(?:(?:quieres|quiere|te gustar[ií]a) (?:ver|conocer|recibir) (?:nuestras? |las? |los? )?(?:promos?|promoci[oó]n(?:es)?|promociones|ofertas?|descuentos?|bonos?|tratamientos?) (?:de|para|en)\s+|qu[eé] (?:zona|tratamiento|promo|promoci[oó]n|oferta) (?:te interesa|prefieres)\s*[:,]\s*|elige (?:entre|tu (?:zona|tratamiento|promo)\s*:)\s*)(.+)$/iu.exec(sentence.trim());
+    if (!listed) continue;
+    for (const choice of listed[1].split(/\s*[,/]\s*|\s+(?:y|o|e|u)\s+/iu).map(optionName)) {
+      if (choice) options.set(normalize(choice), choice);
+    }
+  }
+  return [...options.values()];
 }
 
 function selectsOfferedOption(reply, campaignText) {
@@ -36,18 +55,13 @@ function selectsOfferedOption(reply, campaignText) {
   if (!/^[\p{L}]+(?: [\p{L}]+){0,5}$/u.test(choice) ||
       /\b(?:no|ni|sin|hola|baja|stop|gracias|cita|consulta medica|dolor|sintomas?|ningun[oa]?|si|quizas|todo|nada)\b/u.test(choice)) return false;
   // Only the options in an invitation count. Mentions elsewhere in the campaign (including its footer) do not.
-  const questions = normalize(campaignText.slice(0, 12000)).split(/[¿?!.\n]/u);
-  return questions.some(sentence => {
-    const listed = /^(?:(?:quieres|quiere|te gustaria) (?:ver|conocer|recibir) (?:nuestras? |las? |los? )?(?:promos?|promociones|ofertas?|descuentos?|bonos?|tratamientos?) (?:de|para|en)\s+|que (?:zona|tratamiento|promo|promocion|oferta) (?:te interesa|prefieres)\s*[:,]\s*|elige (?:entre|tu (?:zona|tratamiento|promo)\s*:)\s*)(.+)$/u.exec(sentence.trim());
-    if (!listed) return false;
-    const options = listed[1].split(/\s*[,/]\s*|\s+(?:y|o|e|u)\s+/u).map(optionName);
-    return options.includes(choice);
-  });
+  return offeredOptions(campaignText).some(option => normalize(option) === choice);
 }
 
-function contextPreserved(messages) {
+function contextPreserved(messages, allowShortInterest = false) {
   return messages.every(m => m.direction === 'inbound' && m.message_type === 'text' &&
-    typeof m.content === 'string' && /^(?:¡?hola|buenos dias|buenas(?: tardes| noches)?|buen dia)[!. ]*$/u.test(normalize(m.content)));
+    typeof m.content === 'string' && (/^(?:¡?hola|buenos dias|buenas(?: tardes| noches)?|buen dia)[!. ]*$/u.test(normalize(m.content)) ||
+      (allowShortInterest && asksAboutCampaign(m.content))));
 }
 
 function eligibleChoice(decision, text, offer) {
@@ -70,4 +84,4 @@ async function simulate({ campaignText, message, history, optedOut }, scope) {
   return { kind:decision.kind, reason:decision.reason || (decision.campaignChoice ? 'campaign_choice' : reasons[decision.kind]) };
 }
 
-module.exports = { simpleDecision, classifyDecision, eligibleChoice, selectedDecision, contextPreserved, simulate };
+module.exports = { simpleDecision, classifyDecision, eligibleChoice, selectedDecision, contextPreserved, simulate, offeredOptions, asksAboutCampaign };

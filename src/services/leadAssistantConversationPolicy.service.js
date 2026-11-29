@@ -18,6 +18,8 @@ const areas = [
   eyeExpression,
   expressionTreatment,
   {name:'cejas',words:/\bcejas?\b/,label:'las cejas'},
+  {name:'pomulos',words:/\b(?:pomulos?|mejillas?)\b/,label:'los pómulos'},
+  {name:'surcos',words:/\b(?:surcos?|pliegues? (?:nasolabiales|nasogenianos))\b/,label:'los surcos'},
   {name:'ojos',words:/\b(?:ojeras?|ojos?|periocular(?:es)?|parpados?)\b/,label:'el contorno de ojos'},
   {name:'cuello', words:/\b(?:cuello|papada|submenton\w*|doble menton|(?:bajo |debajo (?:de |del )?)(?:(?:el|la) )?(?:menton|barbilla))\b/, label:'el cuello'},
   {name:'abdomen',words:/\b(?:abdomen|barriga|abdominal)\b/,label:'el abdomen'},
@@ -33,7 +35,8 @@ const areas = [
 
 function areaIn(text) {
   const words = normalize(text);
-  return areas.find(area => area.words.test(words));
+  const positive = words.replace(/\b(?:no (?:tengo|busco|quiero)(?: tratar)? (?:las? |los? )?(?:ojeras?|arrugas?)|(?:ojeras?|arrugas?) no (?:tengo|busco|quiero))\b/g, ' ');
+  return areas.find(area => area.words.test(positive));
 }
 
 function areaByName(name) {

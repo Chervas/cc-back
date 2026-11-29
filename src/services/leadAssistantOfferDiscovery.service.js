@@ -153,10 +153,32 @@ function areaSelection(sections, entry, options) {
   const text = words(entry.text);
   const area = areaIn(text);
   if (!area || ['rostro','cutis'].includes(area.name) || /\b(?:reducir|papada|volumen|grasa|alerg\w*|dolor|despues|no quiero|no me interesa)\b/.test(text)) return null;
-  if (!(promotion.test(text) || asksIfPriceApplies(entry.text) || text.split(' ').length <= 4 || /\b(?:que entra|que incluye|que (?:ten[eé]is|hay|ofreceis) para|algo para|me interesan?|opciones para|sobre todo|(?:info|informacion) (?:de|sobre|para)|para (?:la zona|debajo|el contorno))\b/.test(text))) return null;
+  const asksAreaPrice = tariff.test(text) && [area.label, area.name].some(label => {
+    const prefix = 'lo de ' + words(label) + ' ';
+    return text.startsWith(prefix) && /^(?:como|cuanto|que|cual)\b/.test(text.slice(prefix.length));
+  });
+  if (!(asksAreaPrice || promotion.test(text) || asksIfPriceApplies(entry.text) || text.split(' ').length <= 4 || /\b(?:que entra|que incluye|que (?:ten[eé]is|hay|ofreceis) para|algo para|me interesan?|opciones para|sobre todo|(?:info|informacion) (?:de|sobre|para)|para (?:la zona|debajo|el contorno))\b/.test(text))) return null;
   const matches = activeInArea(sections, area, options).filter(([, section]) =>
     !filler.test(text) || filler.test(words(section.title)));
   return matches.length === 1 ? matches[0][0] : null;
+}
+
+function campaignOptionReply(fields, option, timezone) {
+  const topic = words(option);
+  const area = areaIn(topic);
+  const surgery = /\b(?:cirugia|cirujan\w*|quirurgic\w*|liposuccion|abdominoplastia|dermolipectomia)\b/;
+  const body = /\b(?:corporal|cuerpo|volumen localizado|drenaje linfatico|ondas acusticas)\b/;
+  const sections = [...offerSections(fields.promotions).values()].filter(section => {
+    if (!isOfferActive(section, { timezone })) return false;
+    if (area) return matchesArea(section, area);
+    const label = words([section.title, section.preamble, ...section.lines].filter(Boolean).join(' '));
+    if (topic === 'cirugia') return surgery.test(label);
+    if (['cuerpo', 'corporal'].includes(topic)) return body.test(label) && !surgery.test(label);
+    return (' ' + words(section.title) + ' ').includes(' ' + topic + ' ');
+  });
+  if (!sections.length) return '¿Qué tratamiento quieres consultar en esa categoría? Puedo contarte qué incluye y mirar disponibilidad para una valoración.';
+  return 'Para ' + option.toLocaleLowerCase('es') + ' tenemos ' + treatmentAlternatives(sections.slice(0, 5), false) +
+    (sections.length === 1 ? '. ¿Qué te gustaría saber?' : '. ¿Cuál te interesa?');
 }
 
 // A comparison with a filler or the presence of hyaluronic acid in another
@@ -337,7 +359,9 @@ function fillerComparison(offer) {
   return answer && answer.length <= 550 ? answer.split(/(?<=[.!?])\s+/u).slice(0, 2).join(' ') : null;
 }
 
-function priceWhenDeferring(offer, message) {
+function priceWhenDeferring(offer, message, fields) {
+  const vial = pricePerVial(fields, offer, message);
+  if (vial) return vial;
   const text = words(message);
   const parts = String(message).split(/[,;.!?¿¡]/u).map(words).filter(Boolean);
   const sessionPrice = /\b(?:cuanto (?:cuesta|vale|sale)|precio (?:de|del)) (?:la |el )?(?:sesion|tratamiento)\b/.test(text);
@@ -382,6 +406,8 @@ function bookingPriceAnswer(fields, offer, message) {
   const text = words(message);
   const fee = consultationFee(fields,message);
   if (fee) return fee;
+  const vial = pricePerVial(fields, offer, message);
+  if (vial) return vial;
   const price = offer && currentPrice(offer.terms);
   if (!price || !tariff.test(text) || /\b(?:habitual|antes|sin descuento|plazos?|financia\w*|otras?)\b/.test(text)) return '';
   if (!/\b(?:tratamiento|sesion|programa|bono|oferta|promo(?:cion)?)\b/.test(text)) return '';
@@ -453,6 +479,17 @@ function zonePrice(fields, text, history, treatmentName) {
     return values.get(n) ? label+' la referencia es '+values.get(n) : label+' el equipo tendría que confirmarte el importe';
   });
   return 'Sobre «'+name+'», '+quotes.join(' y ')+'.';
+}
+
+function pricePerVial(fields, offer, message, history = []) {
+  const query = withoutBookingAside(message);
+  if (!tariff.test(query) || !/\b(?:(?:por(?: cada| un)?|cada|un|el) vial(?:es)?|precio del vial)\b/.test(query)) return null;
+  const ordinary = require('./leadAssistantClinicFacts.service').regular.test(query);
+  const price = !ordinary && currentPrice(offer?.terms);
+  const published = price && price.match(/((?:desde\s+)?\d+(?:[.,]\d+)?\s*(?:€|euros?))\s+(?:por|el|cada)\s+vial\b/iu);
+  if (published) return 'El precio de la promoción es ' + published[1] + ' por vial.';
+  const written = fields && zonePrice(fields, query, history, offer?.title);
+  return written || 'El equipo puede confirmarte el precio por vial en la valoración.';
 }
 
 function linesOffer(fields, entries, text) {
@@ -680,4 +717,4 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames };
+module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };

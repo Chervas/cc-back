@@ -262,6 +262,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     if (kind === 'address' && !clinicFacts.relevantManual(kind,fields,offer,userText))
       return {reply:'No tengo una dirección confirmada para esta sede.',imageId:null,source:'rules'};
   }
+  const vial = require('./leadAssistantOfferDiscovery.service').pricePerVial(fields, offer, userText, history);
+  if (vial) return {reply:vial,imageId:null,source:'rules'};
   const condition = require('./leadAssistantCommercialConditions.service').commercialCondition(fields,offer,userText);
   if (condition) return {reply:condition,imageId:null,source:'rules'};
   const ingredient = require('./leadAssistantOfferDiscovery.service').hyaluronicClarification({offer,userText,history});
@@ -422,7 +424,7 @@ function introduction(clinicName, tone = '') {
 }
 
 function formatCommercialReply({ firstTurn, clinicName, tone, draft }) {
-  let clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola|buen[oa]s(?: (?:días|tardes|noches))?|(?:muy )?bien(?:,? gracias)?)[!.,\s]+)*(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
+  let clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola|buen[oa]s(?: (?:días|tardes|noches))?|(?:muy )?bien(?:,? gracias)?|encantad[oa] de saludarte|un placer saludarte)[!.,\s]+)*(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
   if (firstTurn) clean = clean.replace(/^(?:(?:Como (?:asistente de |una )?IA|Ten en cuenta que)[, ]+)?puedo (?:cometer errores|equivocarme)\b[^.?!]*(?:[.!?]\s*|$)/iu,'').trim();
   const content = firstTurn && clean.startsWith('Te responde la asistente de inteligencia artificial de ')
     ? 'Puedes seguir hablando conmigo por aquí.' : clean || '¿En qué puedo ayudarte?';
@@ -431,7 +433,7 @@ function formatCommercialReply({ firstTurn, clinicName, tone, draft }) {
 }
 
 function requestedHumanHandoff(message, previous) {
-  const body = text(message, 1000).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase();
+  const body = text(message, 1000).normalize('NFD').replace(/\p{M}/gu, '').toLowerCase().replace(/\bq\b/g, 'que');
   if (/^(?:si|vale|de acuerdo|por favor|si por favor)[,.! ]*$/.test(body.replace(/,/g,'').trim()) &&
       /¿quieres que (?:pida al equipo que te llame|solicite una llamada|te llame el equipo)\b/i.test(previous || '')) return {requestedCallback:true};
   const asksForPerson = /\b(?:hablar con|pas(?:a|ame|as|arme) con|atienda|atenderme|contactar con) (?:una? |alguien de |el |la )?(?:persona|directora?(?: de pacientes)?|recepcion(?:ista)?|equipo|alguien|humano)\b/;

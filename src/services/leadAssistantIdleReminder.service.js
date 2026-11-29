@@ -61,6 +61,8 @@ async function resume({db,thread,scope,marker,social,blockReason,actorId}) {
   if (Date.now()<due) return wait(marker.dueAt);
   async function guard(transaction) {
     if (!Number.isFinite(due) || Date.now()>due+delayMs) return 'assistant_booking_invitation_expired';
+    if (thread.channel === 'whatsapp' && !(await require('./leadAutoReplySendHours.service').evaluate({db,clinicId:thread.clinic_id})).allowed)
+      return 'assistant_outside_reply_hours';
     const blocked = await blockReason(transaction);
     if (blocked) return blocked;
     const current = await db.Conversation.findByPk(thread.id,{transaction});

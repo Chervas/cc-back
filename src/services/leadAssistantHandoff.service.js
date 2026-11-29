@@ -1,5 +1,7 @@
 'use strict';
 
+const WHATSAPP_RESUMED_ORIGIN = 'whatsapp_operator_resume';
+
 // PatientDirectionSettings assigns the person to a clinic. Its is_enabled flag
 // governs the separate phone workflow; the director can be assigned before that.
 async function recipients(db, clinicId, transaction, {
@@ -128,4 +130,45 @@ async function takeConversation(db, conversation, actorId) {
   });
 }
 
-module.exports = { recipients, handoff, takeConversation, refreshAfterCommit };
+// Use the verified CRM sender and an already delivered correction as the
+// boundary of the resumed session. Other manual replies still stop Cleo.
+async function resumeAfterManualReply(db, { clinicId, conversationId, messageId, actorId }, {
+  canAccess = require('../lib/access-policy').canUserAccessFeature,
+} = {}) {
+  return db.sequelize.transaction(async transaction => {
+    const locked = { transaction, lock: transaction.LOCK.UPDATE };
+    const conversation = await db.Conversation.findOne({
+      where: { id: conversationId, clinic_id: clinicId, channel: 'whatsapp' }, ...locked,
+    });
+    if (!conversation) throw Error('assistant_resume_scope');
+    const featureKey = conversation.patient_id ? 'quickchat.read_patients' : 'quickchat.read_leads';
+    if (!await canAccess({ actorId, clinicId, featureKey, transaction }))
+      throw Error('assistant_resume_forbidden');
+    const session = await db.LeadAssistantSession.findOne({ where: { conversation_id: conversationId, clinic_id: clinicId }, ...locked });
+    if (!session) throw Error('assistant_resume_scope');
+    const origin = await db.Message.findOne({ where: { id: session.origin_message_id, conversation_id: conversationId, direction: 'inbound' }, ...locked });
+    if (session.state === 'active' && origin?.metadata?.assistantResume?.afterMessageId === messageId) return session.state;
+    const reply = await db.Message.findOne({
+      where: { conversation_id: conversationId, direction: 'outbound', message_type: { [db.Sequelize.Op.ne]: 'event' },
+        status: { [db.Sequelize.Op.ne]: 'failed' } },
+      order: [['id', 'DESC']], ...locked,
+    });
+    if (!origin || session.state !== 'operator' || reply?.id !== messageId || reply.sender_id !== actorId ||
+        reply.message_type !== 'text' || !['delivered', 'read'].includes(reply.status) || reply.id <= origin.id)
+      throw Error('assistant_resume_correction_unconfirmed');
+    await origin.update({ metadata: { ...origin.metadata, assistantResume: { afterMessageId: reply.id, actorId, at: new Date().toISOString() } } }, { transaction });
+    await session.update({ state: 'active', origin_input: WHATSAPP_RESUMED_ORIGIN, updated_at: new Date() }, { transaction });
+    refreshAfterCommit(transaction, clinicId, conversationId, origin.id);
+    return session.state;
+  });
+}
+
+async function humanReplyBoundary(db, session, transaction) {
+  if (session.origin_input !== WHATSAPP_RESUMED_ORIGIN) return session.origin_message_id;
+  const origin = await db.Message.findOne({ where: { id: session.origin_message_id, conversation_id: session.conversation_id, direction: 'inbound' },
+    attributes: ['metadata'], raw: true, transaction });
+  const resumed = origin?.metadata?.assistantResume?.afterMessageId;
+  return Number.isSafeInteger(resumed) && resumed > session.origin_message_id ? resumed : session.origin_message_id;
+}
+
+module.exports = { recipients, handoff, takeConversation, refreshAfterCommit, resumeAfterManualReply, humanReplyBoundary };

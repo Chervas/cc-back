@@ -5,7 +5,7 @@ const { commercialOffer, exchangeContext, postReference, respondToLead } = requi
 const { areaByName } = require('./leadAssistantConversationPolicy.service');
 const idleReminder = require('./leadAssistantIdleReminder.service');
 const {eligibleReminder} = require('./leadAssistantBookingInvitation.service');
-const { handoff, refreshAfterCommit } = require('./leadAssistantHandoff.service');
+const { handoff, refreshAfterCommit, humanReplyBoundary } = require('./leadAssistantHandoff.service');
 const processing = require('./leadAssistantProcessing.service');
 
 async function attend({
@@ -93,11 +93,12 @@ async function attend({
           receipt.executionId === execution.id && receipt.attemptId === saved.attemptId) return { receipt };
       return null;
     }
+    const humanBoundary = await humanReplyBoundary(db, session, transaction);
     const humanMessage = await db.Message.findOne({
       where: {
         conversation_id: c.id,
         direction: 'outbound',
-        id: { [db.Sequelize.Op.gt]: session.origin_message_id },
+        id: { [db.Sequelize.Op.gt]: humanBoundary },
         status: { [db.Sequelize.Op.ne]: 'failed' },
         [db.Sequelize.Op.and]: [
           db.sequelize.where(
@@ -140,11 +141,17 @@ async function attend({
     const timezone = require('../lib/availability-calendar').resolveClinicTimezone(clinic);
     const priorTurn = previous?.metadata?.leadAssistantTurn;
     const previousReply = priorTurn?.reminder?.state === 'sent' ? priorTurn.reminder.text : priorTurn?.answer?.reply || previous?.metadata?.assistantBooking?.reply;
-    const { offer, changed, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, entry, {
+    const priorCapture = previous?.metadata?.inboundLeadCapture;
+    const campaignFromLegacyTurn = !priorTurn?.postReference && entry.campaign &&
+      priorCapture?.origin === 'whatsapp_campaign' && priorCapture.campaignId === entry.campaign.campaignId;
+    const campaign = entry.campaign?.followsSend || campaignFromLegacyTurn ||
+      (entry.campaign && priorTurn?.postReference === postReference(entry)) ? entry.campaign : null;
+    const replyEntry = { ...entry, campaign };
+    const { offer, changed, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:priorTurn?.promotionKey,
       originPromotionKey:priorTurn?.originPromotionKey,
       subjectArea:priorTurn?.subjectArea,
-      postReference:priorTurn?.postReference || postReference(previous?.metadata?.social),
+      postReference:priorTurn?.postReference || (campaignFromLegacyTurn ? postReference(entry) : postReference(previous?.metadata?.social)),
     }, timezone, previousReply);
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
     let turn = message.metadata.leadAssistantTurn;
@@ -170,7 +177,7 @@ async function attend({
       transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
     }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
-    return { turn, offer, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+    return { turn, offer, replyEntry, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
@@ -222,7 +229,7 @@ async function attend({
     actorId:execution.created_by,social,blockReason:stillOwnsTurn});
   const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
-    entry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
+    entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
     offer, subjectArea:lockTurn.subjectArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,

@@ -16,6 +16,9 @@ const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
 const formResponses = require('./leadFormWhatsappChoice.service');
 const dispatchWait = require('../lib/whatsapp-dispatch-wait');
+const campaigns = require('./marketingWhatsappReplyLead.service');
+const { offeredOptions } = require('./inboundLeadCaptureDecision.service');
+const answerHours = require('./leadAutoReplySendHours.service');
 
 function inbound(claim, message, conversation, pending = false) {
   if (!claim || !message || !conversation) return null;
@@ -58,6 +61,7 @@ function inbound(claim, message, conversation, pending = false) {
     type: 'dm',
     channel: 'whatsapp',
     at,
+    recovered: meta.passive_recovery === true,
     expiresAt: new Date(at + DEFAULT_WINDOW_MS).toISOString(),
     text: message.content,
     buttonPayload: meta.provider_type === 'button' ? meta.button?.payload : null,
@@ -170,7 +174,7 @@ async function plan(db, thread, entry, transaction, selected, pending) {
       published_at:{[db.Sequelize.Op.ne]:null}}, order:[['version','DESC']], transaction,
   });
   let rule, deferAt;
-  let campaignId = entry.campaignId || null;
+  let campaignId = entry.campaignId || null, campaignMatch;
   const available = flow?.is_active || pending?.preview;
   const commercial = available && flow?.trigger_config?.response_scope === 'commercial';
   if (pending && (!commercial || Number(flow.id) !== Number(pending.flowId))) return null;
@@ -215,10 +219,11 @@ async function plan(db, thread, entry, transaction, selected, pending) {
     // Campaign verification is independent of whether the campaign opted into creating leads.
     if (!campaignId && entry.wabaId) {
       const original = await db.Message.findOne({where:{id:entry.messageId,conversation_id:thread.id}, transaction});
-      const attribution = original && await require('./marketingWhatsappReplyLead.service').resolveCampaignReply({
+      const attribution = original && await campaigns.resolveCampaignReply({
         db, message:original, conversation:thread, transaction,
         binding:{clinicId:thread.clinic_id,phoneId:entry.accountId,wabaId:entry.wabaId},
       });
+      campaignMatch = attribution;
       if (attribution?.commercial && attribution.campaignId) campaignId = attribution.campaignId;
       else if (attribution?.excluded && rule.origins) return null;
     }
@@ -236,7 +241,33 @@ async function plan(db, thread, entry, transaction, selected, pending) {
   }))) return null;
   if (!flow.published_at || (!pending && +new Date(flow.published_at) > entry.at) ||
       await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction)) return null;
-  return {flow, rule, deferAt, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId};
+  return {flow, rule, deferAt, origin:campaignId ? 'bulk_whatsapp' : entry.ad ? 'meta_ads' : 'whatsapp', campaignId, campaignMatch,
+    checkReplyHours: commercial || rule.action === 'assistant',
+    allowFreshOutside: managedAfterHours || outside?.action === 'assistant'};
+}
+
+function replyHours(db, thread, entry, configured, pending, findOpening = false) {
+  if (!configured.checkReplyHours) return { allowed: true };
+  return answerHours.evaluate({db,clinicId:thread.clinic_id,receivedAt:entry.at,expiresAt:entry.expiresAt,findOpening,
+    allowFreshOutside:configured.allowFreshOutside && !pending && !entry.recovered});
+}
+
+async function readCampaignContext(db, thread, entry, initial, configured) {
+  if (!configured.campaignId || !entry.wabaId) return null;
+  const match = configured.campaignMatch || await campaigns.resolveCampaignReply({
+    db, conversation: thread, message: initial,
+    binding: { clinicId: thread.clinic_id, phoneId: entry.accountId, wabaId: entry.wabaId },
+  });
+  if (match?.campaignId !== configured.campaignId || !match.commercial || match.excluded) return null;
+  const options = offeredOptions(match.offerText).filter(option => /^[\p{L}][\p{L} -]{1,45}$/u.test(option)).slice(0, 8);
+  return {
+    campaignId: match.campaignId,
+    messageId: match.originalId,
+    options,
+    // The outbound copy identifies an offer; catalogue facts are read separately.
+    offerText: match.offerText,
+    followsSend: await campaigns.hasSelectionContext({ db, message: initial, campaign: match, allowShortInterest: true }),
+  };
 }
 
 async function contactRestrictions(thread, transaction) {
@@ -318,6 +349,7 @@ async function authorizeDelivery(db, { message, conversation, intent, selectedBi
   const configured = await plan(db, conversation, entry, undefined, undefined, pending);
   if (!configured || configured.teamPreference || configured.deferAt && +configured.deferAt > Date.now() || configured.flow.id !== marker.templateId || configured.rule.version !== marker.version)
     return false;
+  if (!(await replyHours(db, conversation, entry, configured, pending)).allowed) return false;
   if (await supersedingReply(db, conversation.id, entry.messageId, message.metadata.execution_id))
     return false;
   const held = await contactRestrictions(conversation);
@@ -429,6 +461,8 @@ function create({
     const configured = await plan(db, thread, entry, undefined, undefined, pending);
     if (configured?.flow.id !== execution.template_version_id || configured.teamPreference) return { reason: 'automation_inactive' };
     if (configured.deferAt && +configured.deferAt > Date.now()) return { reason:'waiting_for_requested_opening' };
+    const timing = await replyHours(db, thread, entry, configured, pending, true);
+    if (!timing.allowed) return { reason:'assistant_outside_reply_hours', ...(timing.waitUntil ? { replyAfter: timing.waitUntil.toISOString() } : {}) };
     const rule = configured.rule;
     async function blockReason(transaction) {
       const c = await db.Conversation.findByPk(thread.id, { transaction });
@@ -451,6 +485,7 @@ function create({
       )
         return 'automation_inactive';
       if (Date.parse(entry.expiresAt) <= Date.now()) return 'dm_window_closed';
+      if (!(await replyHours(db, c, entry, active, pending)).allowed) return 'assistant_outside_reply_hours';
       const session = await db.LeadAssistantSession.findOne({where:{conversation_id:c.id, clinic_id:c.clinic_id}, attributes:['state'], raw:true, transaction});
       if (session?.state === 'operator' || (rule.action === 'message' && ['human','unassigned'].includes(session?.state))) return 'human_takeover';
       const held = await restrictions(c, transaction);
@@ -619,11 +654,12 @@ function create({
       reply: deliver,
       replyWithPromotionImage: deliver,
     };
+    const campaign = await readCampaignContext(db, thread, entry, initial, configured);
     const result = await require('./leadAssistantTurn.service').attend({
       db,
       social: transport,
       execution,
-      entry,
+      entry: { ...entry, campaign },
       thread,
       saved,
       rule,

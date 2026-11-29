@@ -9,6 +9,11 @@ const { events, eventKey } = require('../../services/socialInboxEvents');
 
 withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   db.Sequelize = D;
+  // This fixture exercises channel delivery. Opening-hour boundaries have a
+  // separate clock-controlled suite and must not depend on when CI runs.
+  require('../../services/clinicOpeningHours.service').resolveClinicOpenState = async () => ({
+    has_schedule: true, open_now: true, local_time: '15:00',
+  });
   const q = sql.getQueryInterface();
   db.Clinica = sql.define(
     'Clinica',

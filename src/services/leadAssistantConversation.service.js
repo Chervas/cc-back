@@ -11,10 +11,13 @@ const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { restrictionReply, reservationPromotionReply, salesRestriction } = require('../lib/lead-assistant-promotion-validity');
+const { asksAboutCampaign } = require('./inboundLeadCaptureDecision.service');
 
 // Meta may supply only a media ID for an advertisement. Two separate posts
 // from the same account still share a QuickChat thread and a virtual assistant.
 function postReference(entry) {
+  if (entry?.channel === 'whatsapp' && Number.isSafeInteger(entry.campaign?.messageId))
+    return JSON.stringify(['whatsapp_campaign', entry.campaign.messageId]);
   if (entry?.type !== 'comment' && !entry?.ad) return null;
   const media = entry.postId || entry.ad?.originalMediaId;
   if (!media && !entry.ad?.id) return 'message:' + (entry.messageId || entry.eventId);
@@ -57,7 +60,8 @@ function selectOffer(fields, entry, previous, options) {
   const dates = { ...options, today:clinicDate(options) };
   const sections = offerSections(fields.promotions);
   const images = catalog(fields.promotions, dates, sections);
-  const origin = [entry.post?.caption, entry.ad?.title, entry.postId].filter(Boolean).join(' ');
+  const campaignText = entry.campaign && !entry.campaign.options.length ? entry.campaign.offerText : null;
+  const origin = [entry.post?.caption, entry.ad?.title, entry.postId, campaignText].filter(Boolean).join(' ');
   const originMatches = origin ? matchingKeys(sections, origin, images) : [];
   const originKey = originMatches.length === 1 ? originMatches[0] : previous?.originPromotionKey;
   const area = areaIn(entry.text);
@@ -163,11 +167,13 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   // Conversations started before the subject was stored can still have the
   // referral's key on a reply that was explicitly about another treatment.
   const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
-  const priorOffer = !mentioned && priorArea === eyeExpression && !previous?.subjectArea ? null : previous?.promotionKey;
-  const { offer, originKey } = selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
-    promotionKey:priorOffer,
-    originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
-  }, {timezone, samePublication, includeUnavailable:true});
+  const rejectsUnderEye = /^(?:no (?:tengo|busco|quiero) (?:las )?ojeras?|ojeras? no (?:tengo|busco|quiero))$/.test(calendar.normalize(entry.text));
+  const priorOffer = rejectsUnderEye || (!mentioned && priorArea === eyeExpression && !previous?.subjectArea) ? null : previous?.promotionKey;
+  const { offer, originKey } = rejectsUnderEye ? { offer:null, originKey:previous?.originPromotionKey }
+    : selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
+      promotionKey:priorOffer,
+      originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
+    }, {timezone, samePublication, includeUnavailable:true});
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const requestedArea = areaIn(positive || entry.text);
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
@@ -175,8 +181,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const changed = !!((currentPost && !samePublication) ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey) ||
     (!offer && priorArea && currentArea && currentArea !== priorArea));
-  const subjectArea = currentArea || areaIn(offer?.title) || ((!changed || priorOffer !== previous?.promotionKey) && priorArea) || null;
-  return { offer, changed, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
+  const subjectArea = currentArea || areaIn(offer?.title) || (rejectsUnderEye ? areaByName('rostro')
+    : (!changed || priorOffer !== previous?.promotionKey) && priorArea) || null;
+  return { offer, changed: changed || rejectsUnderEye, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
 }
 
 // Decide one turn for a lead that has reached Cleo. Callers provide the conversation's
@@ -234,6 +241,18 @@ async function respondToLead({
     if (blocked) return {kind:'silent',reason:blocked};
     const answer = cachedAnswer || await saveAnswer({reply:deadlineAnswer,imageId:null,source:'rules'},userText);
     return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_promotion_reservation_terms'};
+  }
+
+  const campaignChoice = entry.campaign?.options.find(option => calendar.normalize(option) === question.replace(/^(?:me interesa(?:n)?|quiero|prefiero|la de|las de|para|de) (?:las? de |el |la |los |las )?/, ''));
+  if (!human && decisionKind !== 'review' && entry.campaign && !offer && (asksAboutCampaign(raw) || campaignChoice)) {
+    const blocked = await checkWindow();
+    if (blocked) return { kind:'silent', reason:blocked };
+    const topics = new Intl.ListFormat('es', { type: 'disjunction' }).format(entry.campaign.options);
+    const reply = campaignChoice ? discovery.campaignOptionReply(fields, campaignChoice, timezone)
+      : topics ? `Gracias por responder al WhatsApp. ¿Te interesan las promociones de ${topics}?`
+        : 'Gracias por responder al WhatsApp. ¿Qué te gustaría saber sobre la promoción que te enviamos?';
+    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:'rules' }, userText);
+    return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
   }
 
   if (!human && entry.type === 'dm' && !offer?.restriction && invitations.isAssessmentEnquiry(raw)) {
