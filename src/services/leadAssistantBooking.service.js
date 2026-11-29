@@ -151,7 +151,8 @@ async function processTurn({
     (cal.defersBooking(raw) || /^(?:(?:p+f+|bueno|gracias) )?(?:mejor (?:para )?otro dia|lo dejamos para otro dia|ahora no|lo pensare|me lo (?:pienso|pensare)|prefiero pensarlo)(?: gracias)?$/.test(replyWords));
   // A pending slot can survive a side question. Only a reply to the actual
   // booking prompt can select or confirm it implicitly.
-  const lastBooking = !!pending?.reply && !!previousAnswer?.endsWith(pending.reply);
+  const lastBooking = !!pending?.reply && (previousAnswer?.endsWith(pending.reply) ||
+    (pending.stage === 'offered' && previousAnswer === require('./leadAssistantBookingInvitation.service').offeredSlotsReminder));
   const awaitingAnswer = lastBooking && /[?¿]/u.test(pending.reply);
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
@@ -432,7 +433,7 @@ async function processTurn({
         prefix += afterConflict ? 'Si te encaja otro día, tengo estas alternativas. ' : 'Ese día no quedan huecos. ';
       }
     }
-    if (!available.length && statedTime && range.hourMinute?.kind === 'at') {
+    if (!available.length && range.hourMinute?.kind === 'at') {
       const nearby = {...range, hourMinute:null};
       available = await search(nearby);
       if (available.length) {

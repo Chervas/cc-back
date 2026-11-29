@@ -5,6 +5,7 @@ const { assistantCommercialText } = require('./socialLeadInterestClassification.
 
 const delayMs = 60 * 60 * 1000;
 const assessmentInvitation = 'El equipo sanitario tiene que valorar si este tratamiento es adecuado para ti. ¿Quieres que mire horarios para una primera valoración?';
+const offeredSlotsReminder = '¿Te encaja alguno de los horarios que te propuse o prefieres otro día?';
 const bookingQuestion = '¿Quieres que mire horarios para una primera valoración?';
 
 // Only a simple eligibility enquiry can be handled administratively. Additional
@@ -25,8 +26,9 @@ function eligibleReminder({entry,plan,offer}) {
   const interested = offer && /\b(?:info|informacion|me interesa|cuanto (?:vale|cuesta)|precio|que incluye|quiero saber)\b/.test(text);
   if (!offeredTimes && !(plan.kind === 'reply' && interested)) return null;
   if (/personal sanitario|tiene que valorar|no tengo confirmado|no hemos reservado/i.test(plan.text)) return null;
+  if (offeredTimes) return offeredSlotsReminder;
   const title = offer?.title?.split(' · ')[0];
   return title ? '¿Quieres que mire horarios para una valoración de «'+title+'»?' : bookingQuestion;
 }
 
-module.exports = {delayMs,assessmentInvitation,bookingQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy};
+module.exports = {delayMs,offeredSlotsReminder,assessmentInvitation,bookingQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy};

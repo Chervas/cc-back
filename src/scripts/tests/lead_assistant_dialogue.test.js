@@ -579,3 +579,24 @@ test('acute symptoms, medication and a minor asking about consent take precedenc
   assert.equal(clinicalReply('me cuesta elegir entre las dos promociones'),null);
   assert.equal(clinicalReply('tengo 30 anos y quiero cita'),null);
 });
+
+test('a commercial reference per zone stays distinct from a price per vial and a visit fee', async () => {
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={tone:'Breve',context:'| Tratamiento | Precio |\n|---|---|\n| Neuromoduladores | 50–60 € por 1 zona y 90 € por 3 zonas. |',promotions:'',guardrails:'',booking:'La primera visita cuesta 15 €.'};
+  const ask=(message,context=fields.context)=>generateAnswer({fields:{...fields,context},clinicName:'Centro',userText:message,readHistory:async()=>[{role:'user',text:'Me interesa el bótox para la cara.'}],analyze:()=>assert.fail('Use the published units')});
+  assert.match((await ask('¿Cuánto vale?')).reply,/50–60 € para una zona.*90 € para tres zonas/);
+  assert.match((await ask('¿Cuánto cuesta un vial?')).reply,/No tengo un precio por vial.*50–60 €.*responda por aquí/);
+  assert.match((await ask('¿Cuánto cuesta un vial?',fields.context.replace('50–60 € por 1 zona y 90 € por 3 zonas','60 € por vial'))).reply,/60 € por vial/);
+  assert.match((await ask('¿Cuánto cuesta la primera visita?')).reply,/15 €/);
+});
+
+test('a definition with transposed letters and a repeated question stay on the named product', () => {
+  const {explanation}=require('../../services/leadAssistantTreatmentExplanation.service');
+  const fields={context:'',promotions:'C01-01 – Lumiterapia para rostro\n70 € por sesión.\n- **Qué es.** Se aplica luz suave.\n\nC01-02 – Lumiterapia para cuello\n80 € por sesión.\n- **Qué es.** Se aplica luz suave.'};
+  const message='que osn los lumiterapia?';
+  const reply=explanation({userText:message,fields,history:[]});
+  assert.match(reply,/luz suave/i);
+  const next=explanation({userText:'pero qué son',fields,history:[{role:'user',text:message},{role:'assistant',text:reply}]});
+  assert.match(next,/luz suave/i);
+  assert.doesNotMatch(next,/precio|horarios|identifico/);
+});

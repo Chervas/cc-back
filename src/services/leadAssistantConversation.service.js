@@ -233,6 +233,16 @@ async function respondToLead({
   let recent;
   const history = () => recent ||= readHistory();
   const question = require('./leadAssistantCalendar.service').normalize(raw);
+  if (!human && userText && post && !offer && /\b(?:anuncio|publicacion|reel)\b/.test(question) && /\b(?:yo (?:quiero|busco)|lo que (?:quiero|busco)|en realidad busco)\b/.test(question)) {
+    const treatment = discovery.namedClinicTreatment(fields, question.split(/\b(?:yo quiero|yo busco|lo que quiero|lo que busco|en realidad busco)\b/).at(-1));
+    if (treatment) {
+      const blocked = await checkWindow();
+      if (blocked) return {kind:'silent',reason:blocked};
+      const reply = 'Entendido. Dejamos la promoción del anuncio. Para lo que buscas, la clínica ofrece «'+treatment.name+'». '+treatment.description;
+      const answer = cachedAnswer || await saveAnswer({reply,imageId:null,source:'catalog'},userText);
+      return {kind:'reply',text:format(answer.reply),source:'catalog',reason:'assistant_reply'};
+    }
+  }
   if (!human && /^(?:con |solo )?(?:sus |las )?iniciales (?:me vale[n]?|son suficientes|me bastan)$/.test(question))
     return {kind:'reply',text:format('Las iniciales también pueden identificar a otra persona, así que tampoco las comparto.'),source:'rules',reason:'assistant_reply'};
   if (!human && /\b(?:nombre|telefono|datos|iniciales|quien)\b/.test(question) &&
@@ -252,12 +262,15 @@ async function respondToLead({
     let appointment;
     try {
       let bookingEntry = entry;
-      if (dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
+      const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|por la (?:manana|tarde)|por favor))?$/.test(question);
+      const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
+        (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
+      if (answersInvitation || dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
         const suggestedRoute = options.catalogueRoutes(fields).find(row => previousAnswer.includes(row.name) &&
           (previousAnswer.includes('La clínica ofrece '+row.name+' para ') || previousAnswer.includes(row.name+' es la opción que figura en la ficha')));
         const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
-        bookingEntry = {...entry, text:'Quiero consultar horarios', suggestedRoute, offeredTreatment:offeredTreatment?.name,
+        bookingEntry = {...entry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       }

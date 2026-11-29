@@ -2,7 +2,7 @@
 
 const {normalize} = require('./leadAssistantCalendar.service');
 const {offerSections} = require('./leadAssistantPromotionImages.service');
-const {namedDefinition,definitionSubject,definitionOffers,fillerComparison,namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
+const {namedDefinition,definitionSubject,definitionOffers,treatmentFamily,fillerComparison,namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
 
 const purpose = /\b(?:para (?:que|q) (?:me )?(?:sir[vb]es?|sirven|sirbe|sirben|es (?:el|este|ese) tratamiento)|(?:esto|eso|ese tratamiento|el tratamiento) que hace|que (?:hace|beneficios tiene)(?: el| este| ese)? tratamiento|cual es (?:su|el) objetivo)\b/;
 const treatmentCorrection = /^(?:(?:perdon|perdona|no|yo no|tu no|eso no) )*(?:(?:me (?:refiero|referia)|pregunto|decia|digo)(?: (?:a|por))? )?(?:el|al|del) tratamiento(?: digo| decia| me refiero| no tu| no yo)?$/;
@@ -32,11 +32,20 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
   const comparison = /\b(?:rellenos?|volumen)\b/.test(normalize(userText)) &&
     /\b(?:es|son|como|aportan?|dan?|rellena[n]?)\b/.test(normalize(userText));
   const current = definitionSubject(userText);
-  if (!current && !continuing && !comparison && !mechanism) return null;
+  const reasks = /^(?:(?:pero|y|entonces|si|vale) )*(?:que|q) (?:es|son|osn|sno)(?: (?:eso|esto|exactamente|en realidad))?$/.test(text);
+  if (!current && !continuing && !comparison && !mechanism && !reasks) return null;
   const previous = history.filter(m => m.role === 'user' && !acceptance.test(normalize(m.text))).at(-1);
-  const subject = current || definitionSubject(previous?.text);
-  if (!subject) return null;
   const sections = offerSections(fields.promotions);
+  let subject = current || definitionSubject(previous?.text);
+  if (reasks && !subject) {
+    const named = treatmentFamily(sections,previous?.text || '',{timezone});
+    const listed = listedOffers(fields,prior,{timezone}).map(item=>[item.key,item.section]);
+    const options = named.length ? named : listed;
+    const names = [...new Set(options.map(([,section])=>normalize(section.title.split(/ para | · /iu)[0])))];
+    subject = names.length === 1 ? names[0] : offer?.title;
+    if (!subject && listed.length>1) return '¿De cuál quieres que te hable? '+new Intl.ListFormat('es',{type:'disjunction'}).format(listed.slice(0,4).map(([,s])=>s.title.split(' · ')[0]))+'.';
+  }
+  if (!subject) return null;
   if (/\s[yo] (?:el|la|los|las) /.test(subject) && !subject.includes(' para ')) {
     return '¿Cuál de los dos tratamientos quieres que te explique primero?';
   }
@@ -55,6 +64,12 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
     return '¿De cuál quieres saber más? '+new Intl.ListFormat('es',{type:'disjunction'}).format(titles.slice(0,4).map(t=>'«'+t+'»'))+'.';
   }
   const contrasts = items.map(fillerComparison).filter(Boolean);
+  if (reasks) {
+    const definitions = items.map(item=>guideSentences(item,/^(?:que es|que son|composicion|ingredientes?|definicion)(?: del (?:producto|tratamiento))?$/)[0]);
+    if (definitions[0] && definitions.every(value=>value===definitions[0])) return definitions[0];
+    const name = family ? variants[0][1] : titles[0];
+    return 'Te referías al producto en sí. Sobre «'+name+'», la información de la clínica describe su uso, pero no detalla su composición. El personal sanitario te puede explicar de qué está hecho en la valoración.';
+  }
   const oldFillerClaim = continuing && /\b(?:son|es) (?:un tipo de |un |unos )?relleno/i.test(prior);
   if (((comparison && !current) || oldFillerClaim) && contrasts.length) {
     const correction = oldFillerClaim ? 'Corrijo lo que te dije sobre el relleno. ' : '';

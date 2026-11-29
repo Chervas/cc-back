@@ -43,7 +43,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       groupId:clinic.grupoClinicaId, timezone:resolveClinicTimezone(clinic), until:now()+ttl,
       calendar:null, channel:null, count:0, receipts:new Map(), history:[], booking:null, context:null, contextStartId:1, origin:null, closed:false, busy:false });
     const promotions = [...offerSections(draft.fields.promotions)].map(([key,p])=>({key,title:p.title.split('\n')[0].slice(0,180)}));
-    return { id, clinicName:clinic.nombre_clinica, version:draft.version, approved:published?.version === draft.version, promotions };
+    return { id, clinicName:clinic.nombre_clinica, model:dialogue.platformPolicy().model, version:draft.version, approved:published?.version === draft.version, promotions };
   }
 
   async function respond(s, fields, message, promotion, index) {

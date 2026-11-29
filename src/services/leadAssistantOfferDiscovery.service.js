@@ -72,7 +72,9 @@ function treatmentFamily(sections, message, options) {
 
 function definitionSubject(message) {
   const text = words(message);
-  const enquiry = text.replace(/^(?:(?:hola|buenas|oye|y|entonces|una pregunta) )+/, '');
+  const enquiry = text.replace(/^(?:(?:hola|buenas|oye|y|pero|entonces|una pregunta) )+/, '')
+    .replace(/^(que|q) (?:osn|sno)\b/, '$1 son');
+  if (/^(?:que|q) (?:son|es)(?: (?:eso|esto|exactamente|en realidad))?$/.test(enquiry)) return null;
   const match = enquiry.match(/^(?:(?:me puedes explicar|me podrias explicar|queria saber|me explicas) )?(?:(?:que|q) (?:es|son)|en que consisten?) (.+)$/) ||
     enquiry.match(/^(.+?) (?:que|q) (?:es|son)(?: exactamente)?$/) ||
     enquiry.match(/^(?:me (?:puedes |podrias )?explica[rs]|cuentame (?:un poco )?sobre) (.+)$/);
@@ -170,6 +172,10 @@ function namedTreatmentRequest(fields, message) {
 
 function namedClinicTreatment(fields, message) {
   const text = ' '+words(message)+' ';
+  if (/\b(?:botox|neuromoduladores?)\b/.test(text)) {
+    const matching = configuredTreatments(fields).filter(row=>/\b(?:botox|neuromoduladores?)\b/.test(words(row.name)));
+    if (matching.length === 1) return matching[0];
+  }
   const tokens = [...new Set(text.trim().split(' '))].filter(word => word.length >= 6 &&
     !/^(?:valoracion|evaluacion|tratamiento|consulta|quisiera|quiero|gustaria|primera|visita|reservar|agendar|horario|disponibl)\w*$/.test(word));
   const matching = configuredTreatments(fields).filter(({name}) => {
@@ -297,10 +303,10 @@ function consultationFee(fields, userText, history = [], assessmentBooking = fal
   const fees = new Set();
   for (const line of (fields.booking || '').split('\n')) {
     const fee = words(line.replace(/^\s*si te preguntan[^,]*,\s*/iu, '').split(/,\s*los tratamientos/iu)[0]);
-    if (!/\b(?:valoracion|consulta)\b/.test(fee) ||
+    if (!/\b(?:valoracion|consulta|primera visita)\b/.test(fee) ||
         /\b(?:hasta|excepto|salvo|solo|unicamente|cirujano|segun|siempre que|no es|cuando|depende|si)\b/.test(fee)) continue;
     if (/\b(?:es gratis|es gratuita|sin coste|no (?:tiene (?:ningun )?coste|tiene costo|lo tiene))\b/.test(fee)) fees.add('gratuita');
-    const fixed = line.trim().replace(/\*\*/g,'').match(/^(?:[-*] )?(?:la |el precio de la )?(?:primera )?(?:valoraci[oó]n|consulta)(?: inicial)?\s*(?:cuesta|tiene un (?:precio|coste) de|es de|:)\s*(\d+(?:[.,]\d{1,2})?\s*(?:€|euros?))\.?$/iu);
+    const fixed = line.trim().replace(/\*\*/g,'').match(/^(?:[-*] )?(?:la |el precio de la )?(?:primera visita|(?:primera )?(?:valoraci[oó]n|consulta)(?: inicial)?)\s*(?:cuesta|tiene un (?:precio|coste) de|es de|:)\s*(\d+(?:[.,]\d{1,2})?\s*(?:€|euros?))\.?$/iu);
     if (fixed) fees.add(fixed[1]);
   }
   if (fees.size !== 1) return null;
@@ -329,29 +335,46 @@ function zonePrice(fields, text, history) {
   const asksZones = /\bzonas?\b/.test(text) && tariff.test(text);
   const followsZones = /^(?:y )?(?:si (?:fueran?|son) |(?:para|por|en) )?(?:una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)(?: zonas?)?$/.test(text) &&
     previous && /\bzonas?\b/.test(previous);
-  if (!asksZones && !followsZones) return null;
+  const vial = /\b(?:vial|viales)\b/.test(text) && /\b(?:precio|presu|presupuesto|cuanto|cuesta|vale)\b/.test(text);
+  const generic = barePrice.test(text);
+  if (!asksZones && !followsZones && !vial && !generic) return null;
+  const namedVial = vial && text.match(/\bvial(?:es)? (?:de|del|para) (.{2,65})/);
+
   const numbers = [...text.matchAll(/\b(una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve)\b/g)]
     .filter(m=>m[1]!=='una' || /^(?: zona\b| (?:o|y) (?:dos|tres)\b|$)/.test(text.slice(m.index+3)))
     .map(m=>zoneCounts.indexOf(m[1]));
   const sources = require('../lib/lead-assistant-tables').tableRows(fields.context || '',[/^(?:tratamiento|servicio)s?$/, /precio|tarifa/]);
   let rows = [];
-  for (const question of [text,...recent.map(m=>words(m.text))]) {
+  for (const raw of [text,...recent.map(m=>words(m.text))]) {
+    const question = raw.replace(/\bbotox\b/g,'neuromoduladores');
     rows = sources.filter(([name]) => words(name).split(' ').some(w =>
       w.length >= 7 && !/^(?:consulta|tratamiento|valoracion|programa|corporal|primera|promocion|servicio|expresion)/.test(w) &&
       (' '+question+' ').includes(' '+w+' ')));
     if (rows.length) break;
-    if (areaIn(question) && question !== text && !/\bzonas?\b/.test(question)) break;
+    if (namedVial || ((areaIn(question) || namedClinicTreatment(fields,question)) && !/\bzonas?\b/.test(question))) break;
   }
   if (rows.length !== 1) {
+    if (vial || generic) return null;
     if (rows.length || (!areaIn(text) && ![text,...recent.map(m=>m.text)].some(q=>namedClinicTreatment(fields,q))))
       return '¿De qué tratamiento quieres saber el precio por zonas?';
     return null;
   }
   const [name,price] = rows[0];
   const values = new Map();
+  if (vial) {
+    const perVial = price.match(/((?:desde\s+)?\d+(?:[.,]\d+)?(?:\s*[–—-]\s*\d+(?:[.,]\d+)?)?\s*(?:€|euros?))\s+(?:por|el|cada|para (?:un|1))\s+vial\b/iu);
+    if (perVial) return 'La tarifa que indica la clínica es '+perVial[1]+' por vial.';
+  }
   for (const m of price.matchAll(/((?:desde\s+)?\d+(?:[.,]\d+)?(?:\s*[–—-]\s*\d+(?:[.,]\d+)?)?\s*(?:€|euros?))\s+(?:para|por)\s+(una|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|[1-9])\s+zonas?\b/giu)) {
     const quantity=Number(m[2]) || zoneCounts.indexOf(m[2].toLowerCase());
     values.set(quantity,values.has(quantity) ? null : m[1]);
+  }
+  if (generic || vial) {
+    if (!values.size || [...values.values()].some(value=>!value)) return null;
+    const amounts = [...values].map(([n,amount])=>amount+' para '+zoneCounts[n]+(n===1?' zona':' zonas'));
+    const reference = 'Para «'+name+'», la referencia de la clínica es '+new Intl.ListFormat('es').format(amounts)+'.';
+    if (vial) return 'No tengo un precio por vial. '+reference+' '+require('./leadAssistantTreatmentOptions.service').teamQuestion;
+    return reference+' El presupuesto para tu caso se concreta en la valoración.';
   }
   if (!values.size) return 'Para «'+name+'» el equipo tendría que confirmarte el precio por zonas.';
   if (!numbers.length) return '¿Para cuántas zonas de «'+name+'» quieres saber el precio?';

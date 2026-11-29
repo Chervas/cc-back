@@ -30,10 +30,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.2';
+const policyVersion = '2026.11.29.3';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Las dudas sobre un tratamiento mantienen el tema. Si se propone consultar horarios, indicar un día lleva a la agenda de ese tratamiento.',
       'Las dificultades para respirar, las consultas sobre cambios de medicación y las solicitudes de menores sobre consentimiento se atienden antes de consultar promociones o buscar citas.',
       'Cleo aclara cuándo estás hablando con la IA y consulta las ofertas de la zona antes de proponer horarios si preguntas ambas cosas.',
       'Si retomas una reserva pendiente, Cleo recuerda la hora elegida y pide el siguiente dato necesario para confirmarla.',
@@ -219,6 +220,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
   }
   if (spoken === 'que valoracion' || spoken === 'a que valoracion te refieres')
     return {reply:'Me refiero a la primera visita para hablar de lo que buscas y de las opciones que puede valorar el equipo.',imageId:null,source:'rules'};
+  if (offer?.title && /^(?:(?:si|pues|vale) )?(?:es[ae] me (?:gusta|interesa)|me (?:gusta|interesa) es[ae]|me quedo con es[ae])$/.test(spoken))
+    return {reply:'¿Quieres que mire horarios para «'+offer.title.split(' · ')[0]+'»?',imageId:null,source:'rules'};
   const staffReply = appointmentStaffReply(fields, offer, spoken, history);
   if (staffReply) return {reply:staffReply,imageId:null,source:'rules'};
   if (/\b(?:elegir|decidirme) entre .{3,100} y .{3,100}/.test(spoken)) {
