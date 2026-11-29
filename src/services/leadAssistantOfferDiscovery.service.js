@@ -19,7 +19,7 @@ function words(value) {
 
 function asksWhichOffers(message) {
   const text = words(message);
-  return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco) (?:ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
+  return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco|(?:quiero|quisiera|puedo) (?:ver|comparar|conocer|consultar)) (?:las |ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
 }
 
 function matchesArea(section, area) {
@@ -421,7 +421,7 @@ function offerClarification(fields,offer,question,history,timezone) {
     if (distribution) return (text.includes('misma oferta') ? 'La de «'+offer.title+'» es otra promoción. ' : '')+distribution.trim();
   }
   if (/\b(?:que incluye|que entra|en que consiste)\b/.test(text) &&
-      /\b(?:programa|incluye exactamente|esta higiene|este tratamiento)\b/.test(text) && price &&
+      /\b(?:programa|la higiene|esta higiene|este tratamiento)\b/.test(text) && price &&
       !/\b(?:anestesia|revision|garantiza|reembols|financia|coste adicional)\b/.test(text)) {
     const {guideSentences,procedureHeading}=require('./leadAssistantTreatmentExplanation.service');
     const procedure = guideSentences(offer,procedureHeading)[0];

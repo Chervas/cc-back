@@ -197,6 +197,20 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
     return {reply:names.length===1 ? 'Depende del servicio. Para «'+offer.title+'», la clínica indica que la primera cita es con '+names[0]+'.'
       : 'Depende del servicio y de cómo organice la clínica esa primera visita. ¿Para qué tratamiento quieres comprobarlo?',imageId:null,source:'rules'};
   }
+  if (/\b(?:elegir|decidirme) entre .{3,100} y .{3,100}/.test(spoken)) {
+    const options = [...require('./leadAssistantPromotionImages.service').offerSections(fields.promotions || '').values()]
+      .filter(s=>require('./leadAssistantPromotionImages.service').isOfferActive(s,{timezone}));
+    const names = spoken.match(/\bentre (.+?) y (.+?)(?: que (?:cambia|diferencia)|$)/)?.slice(1);
+    const descriptions = (names || []).map(name=>{
+      const term = name.replace(/^(?:el|la|los|las) /,'').trim();
+      const same = options.filter(s=>(' '+normalize(s.title)+' ').includes(' '+term+' '));
+      if (!same.length || same.length > 3) return null;
+      const why = require('./leadAssistantTreatmentExplanation.service');
+      const line = why.guideSentences(same[0],why.procedureHeading)[0] || why.guideSentences(same[0],why.benefitHeading)[0];
+      return same.length===1 && line ? '«'+same[0].title+'». '+line : 'Para '+term+' figuran '+require('./leadAssistantOfferDiscovery.service').treatmentAlternatives(same,false)+'.';
+    });
+    if (descriptions.length===2 && descriptions.every(Boolean)) return {reply:descriptions.join(' '),imageId:null,source:'catalog'};
+  }
   const staffFollowup = spoken.match(/^(?:hasta|incluso|tambien|y) para (.{3,80})$/);
   const priorStaff = history.filter(m=>m.role==='user').at(-1)?.text || '';
   if (staffFollowup && /\b(?:medic[oa]|doctor[a]?|profesional|sanitari[oa])\b/.test(normalize(priorStaff))) {
