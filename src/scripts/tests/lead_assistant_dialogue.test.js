@@ -600,3 +600,14 @@ test('a definition with transposed letters and a repeated question stay on the n
   assert.match(next,/luz suave/i);
   assert.doesNotMatch(next,/precio|horarios|identifico/);
 });
+
+test('a short description after offering a visit keeps the area without listing unrelated services', async () => {
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={tone:'Breve',context:'Para el cuello, hay una consulta inicial. Para el volumen del abdomen, ofrecemos un programa corporal. La ficha del cuello menciona la diferencia entre volumen y textura.',promotions:'',guardrails:'',booking:''};
+  const reply=await generateAnswer({fields,clinicName:'Centro',userText:'el volumen y la grasa',readHistory:async()=>[
+    {role:'user',text:'Consulta sobre el cuello.'},
+    {role:'assistant',text:'Se ofrecieron horarios. Aún no se ha confirmado la cita.'},
+  ],analyze:()=>assert.fail('A preference is not a treatment recommendation')});
+  assert.match(reply.reply,/valorar el volumen del cuello/);
+  assert.doesNotMatch(reply.reply,/abdomen|programa corporal|mire horarios/i);
+});

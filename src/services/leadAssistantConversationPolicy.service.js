@@ -119,6 +119,11 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
     ? 'la papada' : 'el volumen '+area.label.replace(/^el /,'del ').replace(/^los /,'de los ');
   const alreadyOffered = history.slice(-4).some(m=>m.role==='assistant' && /horarios|primera valoraci[oó]n|confirmado la cita/i.test(m.text));
   const propose = alreadyOffered ? '' : ' ¿Quieres que mire horarios para una valoración?';
+  // A short clarification about what the person wants to assess does not
+  // request treatment recommendations. Keep the area across calendar turns.
+  if (!offer && /^(?:(?:me preocupa|quiero valorar|sobre todo) )?(?:el |la )?(?:volumen|grasa|papada)(?: y (?:el |la )?(?:volumen|grasa|papada))?$/.test(words)) {
+    return 'Entiendo. Quieres valorar '+target+'. El equipo puede revisar contigo qué opciones encajan.'+propose;
+  }
   if (alternative.test(words) || promoPrice.test(words)) {
     // Consider other active promotions by their own stated indication. Neither a
     // general price table nor another area's price is evidence for this request.
