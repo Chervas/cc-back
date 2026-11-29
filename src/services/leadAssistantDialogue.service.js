@@ -279,11 +279,16 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     outputFormat:{sentence:{type:'number',description:'Número de frase en facts, empezando por 1; 0 si ninguna responde.'}, detail:{type:'string',description:'Dato específico copiado literalmente de la frase o cadena vacía.'}},
   })});
   if (technical) return {reply:technical,imageId:null,source:'rules'};
-  const explanation = require('./leadAssistantTreatmentExplanation.service').explanation({fields,offer,userText,history,timezone});
+  const discovery = require('./leadAssistantOfferDiscovery.service');
+  const treatments = require('./leadAssistantTreatmentExplanation.service');
+  if (!ordinaryPrice && !discovery.asksConsultationFee(userText, history)) {
+    const overview = treatments.overviewAndPrice(offer, userText);
+    if (overview) return {reply:overview,imageId:null,source:'catalog'};
+  }
+  const explanation = treatments.explanation({fields,offer,userText,history,timezone});
   if (explanation) return {reply:explanation,imageId:null,source:'rules'};
   const localAnswer = require('./leadAssistantConversationPolicy.service').groundedFollowup({userText,history,offer,fields,timezone});
   if (localAnswer) return {reply:localAnswer,imageId:null};
-  const discovery = require('./leadAssistantOfferDiscovery.service');
   if (/\b(?:cuesta[n]?|vale[n]?|precio es) (?:lo mismo|igual|el mismo) (?:que|para)\b/.test(require('./leadAssistantCalendar.service').normalize(userText))) {
     const previous = [...history].reverse().find(m=>m.role === 'user' && discovery.asksFillerOffer(m.text));
     const priorArea=previous && discovery.fillerArea(previous.text);

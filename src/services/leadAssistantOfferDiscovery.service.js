@@ -18,6 +18,13 @@ function words(value) {
   return normalize(value).replace(/\b(?:promso|pormos|prmos|prmo)\b/g, 'promos');
 }
 
+function promotionNames(value) {
+  const title = words(String(value || '').split(' · ')[0]);
+  // A coordinated title can share the same complement across both services.
+  const shared = title.match(/^([a-z ]+) y ([a-z]{4,}) ((?:de|del|para) .+)$/);
+  return shared ? [title, shared[1] + ' ' + shared[3], shared[2] + ' ' + shared[3]] : [title];
+}
+
 function asksWhichOffers(message) {
   const text = words(message);
   return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco|quiero|quisiera|puedo (?:ver|comparar|conocer|consultar)) (?:ver |comparar |conocer |consultar )?(?:las |ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
@@ -103,7 +110,10 @@ function definitionSubject(message) {
 function definitionOffers(sections,subject,options) {
   const exact = [...sections].filter(([,section]) =>
     words(section.title.split(' · ')[0]) === subject && isOfferActive(section,options));
-  return exact.length ? exact : treatmentFamily(sections,subject,options);
+  if (exact.length) return exact;
+  const aliases = [...sections].filter(([,section]) =>
+    promotionNames(section.title).slice(1).includes(subject) && isOfferActive(section,options));
+  return aliases.length ? aliases : treatmentFamily(sections,subject,options);
 }
 
 function listedOffers(fields, reply, options) {
@@ -619,7 +629,7 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
     if (forLines) return forLines;
     if (asksFiller) return fillerOptions(fields,contextArea,entries,pricing && !asksOffer);
     const named = namedTreatmentRequest(fields,userText);
-    if (named && !entries.some(s => words(s.title) === words(named.name)))
+    if (named && !entries.some(s => promotionNames(s.title).includes(words(named.name))))
       return 'Ahora mismo no tenemos una promoción de '+named.name+'. Sí hacemos ese tratamiento. '+named.description+' ¿Quieres que mire horarios para una valoración?';
     if (!entries.length) return contextArea ? 'No encuentro una promoción vigente para ' + contextArea.label + '.' : 'No veo promociones vigentes en el catálogo de la clínica.';
     const names = entries.slice(0, 5).map(s => s.title.split(' · ')[0]);
@@ -670,4 +680,4 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer };
+module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames };

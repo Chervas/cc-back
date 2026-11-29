@@ -28,6 +28,9 @@ function matchingKeys(sections, text, artwork) {
   const normalized = ' ' + calendar.normalize(text) + ' ';
   const names = [...sections].filter(([, section]) => normalized.includes(' ' + title(section) + ' '));
   if (names.length) return names.map(([key]) => key);
+  const aliases = [...sections].filter(([, section]) => discovery.promotionNames(section.title).slice(1)
+    .some(name => normalized.includes(' ' + name + ' ')));
+  if (aliases.length) return aliases.map(([key]) => key);
   const abbreviations = text.toUpperCase().match(/\b[A-Z]{1,4}\s+\d{1,3}\b/g) || [];
   const shortNames = [...sections].filter(([, section]) => abbreviations.some(code =>
     (' ' + title(section) + ' ').includes(' ' + calendar.normalize(code) + ' ')));
@@ -80,7 +83,8 @@ function selectOffer(fields, entry, previous, options) {
   const named = discovery.namedTreatmentRequest(fields,entry.text);
   if (named && !discovery.asksFillerOffer(entry.text)) {
     const name = ' ' + calendar.normalize(named.name) + ' ';
-    const titled = [...sections].filter(([, section]) => (' ' + calendar.normalize(section.title) + ' ').includes(name));
+    const titled = [...sections].filter(([, section]) => discovery.promotionNames(section.title)
+      .some(title => (' ' + title + ' ').includes(name)));
     if (!titled.length) return result(null);
     if (titled.length === 1) matches = [titled[0][0]];
   }

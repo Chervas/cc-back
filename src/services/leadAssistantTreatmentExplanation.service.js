@@ -25,6 +25,21 @@ function guideSentences(offer, heading) {
   return [];
 }
 
+function overviewAndPrice(offer, userText) {
+  if (!offer) return null;
+  const text = normalize(userText);
+  const procedure = /\b(?:como (?:es|se hace|se realiza)|en que consiste)\b/;
+  const price = /\b(?:que precio|precio tiene|cuanto (?:cuesta|vale|sale)|que coste)\b/;
+  const visitPrice = /\b(?:precio de|cuanto (?:cuesta|vale|sale)) (?:la |una |esa )?(?:cita|consulta|valoracion|primera visita)\b/;
+  if (!procedure.test(text) || !price.test(text) ||
+      visitPrice.test(text) || /\b(?:por (?:vial|mililitro|ml)|(?:el|un) vial|financi\w*|cuotas)\b/.test(text)) return null;
+  const amount = currentPrice(offer.terms);
+  const steps = guideSentences(offer, procedureHeading).slice(0, 2).join(' ');
+  if (!amount || !steps) return null;
+  const description = /[.!?]$/.test(steps) ? steps : steps + '.';
+  return description + ' El precio de la promoción es ' + amount + '. ¿Quieres que mire horarios para una valoración?';
+}
+
 // Resolve definitions against this clinic's own entries. A previous answer can
 // identify the topic, but it never supplies medical facts for the next answer.
 function explainNamedTreatment({fields,offer,userText,history,prior,timezone,continuing}) {
@@ -171,4 +186,4 @@ function explanation({fields,offer,userText,history,timezone}) {
   return named?.description || 'Para «'+name+'» el equipo tendría que confirmarte qué objetivo tiene en tu caso.';
 }
 
-module.exports = {explanation,guideSentences,benefitHeading,procedureHeading};
+module.exports = {explanation,overviewAndPrice,guideSentences,benefitHeading,procedureHeading};

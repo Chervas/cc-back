@@ -280,6 +280,31 @@ test('a named service does not inherit the price or the booking context of anoth
     assert.equal(commercialOffer(fields,{type:'dm',text:question},previous.key,{}).key,previous.key);
 });
 
+test('a compound offer recognises either treatment name and answers about the procedure and promotional price together', async()=>{
+  const {exchangeContext}=require('../../services/leadAssistantConversation.service');
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const {overviewAndPrice}=require('../../services/leadAssistantTreatmentExplanation.service');
+  const fields={tone:'Cercano',booking:'Primera valoración sin coste.',context:'',guardrails:'Sin diagnósticos.',
+    promotions:'## Aumento y perfilado de labios\n230 €. Antes 440 €.\n'+
+      'Qué se hace. El equipo valora si buscas volumen o definir el contorno. La técnica se elige en consulta.\n'+
+      '## Aumento de pecho\nPresupuesto tras valoración.'};
+  const timezone='Europe/Madrid';
+  const question='Los labios, me gustaría saber un poquito cómo es el tratamiento de aumento de labios y qué precio tiene';
+  const entry={type:'dm',channel:'whatsapp',text:question};
+  const previousAnswer='¿Qué tratamiento te interesa o qué zona quieres valorar?';
+  const {offer,subjectArea}=exchangeContext(fields,entry,null,timezone,previousAnswer);
+  assert.equal(offer.title,'Aumento y perfilado de labios');
+  const answer=await generateAnswer({fields,offer,subjectArea,clinicName:'Clínica de prueba',timezone,userText:question,
+    readHistory:async()=>[{role:'assistant',text:previousAnswer}],analyze:()=>assert.fail('unnecessary generation')});
+  assert.match(answer.reply,/volumen o definir el contorno.*230 €.*horarios/);
+  assert.doesNotMatch(answer.reply,/440 €|aumento de pecho/i);
+  assert.equal(exchangeContext(fields,{...entry,text:'¿Cuánto cuesta el perfilado de labios?'},null,timezone).offer.key,offer.key);
+  assert.equal(overviewAndPrice(offer,'¿Cómo es este tratamiento y cuánto cuesta la valoración?'),null);
+  assert.equal(overviewAndPrice(offer,'¿Cómo se hace y cuál es ese precio por vial?'),null);
+  const separate={...fields,promotions:fields.promotions+'\n## Aumento de labios\n310 € por sesión.'};
+  assert.equal(exchangeContext(separate,entry,null,timezone).offer.title,'Aumento de labios');
+});
+
 test('an explicitly configured ordinary price beats the general context and the optional catalogue',async()=>{
   const fields={tone:'Breve',booking:'Precio habitual de Drenaje suave: 42 €.',context:'Precio habitual de Drenaje suave: 95 €.',guardrails:'Sin diagnósticos.',promotions:''};
   for(const useClinicData of [true,false]){
