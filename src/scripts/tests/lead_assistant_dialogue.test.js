@@ -605,6 +605,43 @@ test('acute symptoms, medication and a minor asking about consent take precedenc
   assert.equal(clinicalReply('tengo 30 anos y quiero cita'),null);
 });
 
+test('the promotion reservation deadline is answered before the agenda and includes the final day', async () => {
+  const { respondToLead } = require('../../services/leadAssistantConversation.service');
+  const { reservationPromotionReply, saleTerms, salesRestriction } = require('../../lib/lead-assistant-promotion-validity');
+  const booking = 'Las citas que queden confirmadas hasta el 30 de noviembre de 2026 inclusive, en hora local, conservan la promoción de Black Friday aunque la visita sea después.';
+  const offer = { title:'Escote', saleTerms:{priceMonth:'2026-11'} };
+  const route = (text, previousAnswer) => respondToLead({
+    entry:{type:'dm',text}, fields:{tone:'',booking}, clinicName:'Clínica de prueba', offer, previousAnswer,
+    checkWindow:async()=>null, saveAnswer:async reply=>reply,
+    book:()=>assert.fail('La pregunta sobre el plazo no abre la agenda'),
+    analyze:()=>assert.fail('La respuesta sale de las instrucciones aprobadas'),
+  });
+  const included = await route('Si confirmo mi reserva el lunes 30 de noviembre de 2026 y voy el 3 de diciembre, ¿conservo la promoción del Black Friday?');
+  assert.equal(included.kind,'reply');
+  assert.match(included.text,/30 de noviembre, incluido, aunque vengas más adelante/);
+  const later = await route('Si confirmo la reserva por primera vez el 1 de diciembre de 2026, ¿puedo tener todavía el precio de Black Friday?');
+  assert.match(later.text,/reservas nuevas desde el 1 de diciembre.*promociones vigentes/);
+  assert.match((await route('¿Y si confirmo el martes?',included.text)).text,/30 de noviembre, incluido/);
+  assert.equal(require('../../lib/inbound-commercial-language').appointmentIntent('¿Me cambiáis mi cita al martes y conserváis la promoción?'),
+    'mixed_appointment_interest');
+  const interest = await require('../../services/socialLeadInterestClassification.service').classifyInterest({
+    type:'dm', text:'¿Si confirmo mi reserva el 30 de noviembre se mantiene la promoción?',
+  });
+  assert.deepEqual(interest,{kind:'interest',privateRequested:true});
+  assert.equal(reservationPromotionReply(booking,{text:'¿Me das cita mañana para la promo de escote?',offer}),null);
+  assert.equal(reservationPromotionReply(booking,{text:'¿La oferta de capilar se conserva después del 30?',offer:{title:'Capilar'}}),null);
+  const bono = {saleTerms:{saleEnd:'2026-11-30',redemptionText:'Canje hasta el 31 de diciembre.'}};
+  assert.match(reservationPromotionReply(booking,{text:'¿Si reservo el bono de Black Friday hoy se mantiene el precio?',offer:bono}),
+    /completas la compra hasta el 30 de noviembre, incluido.*31 de diciembre/);
+  assert.match(reservationPromotionReply(booking,{text:'¿Si reservo el bono de Black Friday hoy se mantiene el precio?'}),
+    /qué bono de Black Friday te interesa/i);
+  const firstVisit = saleTerms('- **Cirugía plástica.** La valoración es sin coste para las citas confirmadas hasta el 30 de noviembre de 2026 inclusive.',
+    'Cirugía plástica','Aumento de pecho','Valoración según vigencia');
+  assert.equal(firstVisit.valuationEnd,'2026-11-30');
+  assert.equal(salesRestriction(firstVisit,'2026-11-30'),null);
+  assert.equal(salesRestriction(firstVisit,'2026-12-01').reason,'verify_valuation');
+});
+
 test('a commercial reference per zone stays distinct from a price per vial and a visit fee', async () => {
   const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
   const fields={tone:'Breve',context:'| Tratamiento | Precio |\n|---|---|\n| Neuromoduladores | 50–60 € por 1 zona y 90 € por 3 zonas. |',promotions:'',guardrails:'',booking:'La primera visita cuesta 15 €.'};

@@ -5,6 +5,9 @@ const { addDays } = require('./personal-schedule-recurring');
 
 const months = ['enero','febrero','marzo','abril','mayo','junio','julio','agosto','septiembre','octubre','noviembre','diciembre'];
 const datePattern = /\b(?:(\d{4})-(\d{2})-(\d{2})|(\d{1,2})[/-](\d{1,2})[/-](\d{4})|(\d{1,2}) de ([a-z]+)(?: de (\d{4}))?)\b/;
+const displayDate = (value, includeYear = false) => new Intl.DateTimeFormat('es-ES', {
+  timeZone:'UTC', day:'numeric', month:'long', ...(includeYear ? {year:'numeric'} : {}),
+}).format(new Date(value+'T12:00:00Z'));
 
 function dateIn(text, reference) {
   const match = normalize(text).match(datePattern);
@@ -55,9 +58,12 @@ function saleTerms(preamble, group, title, description) {
     if (sameGroup && reference && /\botro mes\b.{0,55}\bconfirma\w*\b.{0,30}\b(?:tarifa|precio)/.test(body)) {
       terms.priceMonth = reference.slice(0,7);
     }
-    const before = body.match(/\b(?:solicitudes|reservas|citas) anteriores? (?:al|a) (.+?)(?:[.!?]|$)/);
-    if (before && /\b(?:sin coste|gratuidad|gratuit[ao])\b/.test(body)) {
-      const firstUnconfirmed = dateIn(before[1],reference);
+    if (!/\b(?:sin coste|gratuidad|gratuit[ao])\b/.test(body)) continue;
+    const inclusive = body.match(/\b(?:solicitudes|reservas|citas)(?: confirmadas)? hasta (?:el )?(.+?)(?:[.!?]|$)/);
+    const exclusive = body.match(/\b(?:solicitudes|reservas|citas) anteriores? (?:al|a) (.+?)(?:[.!?]|$)/);
+    if (inclusive) terms.valuationEnd = dateIn(inclusive[1],reference);
+    else if (exclusive) {
+      const firstUnconfirmed = dateIn(exclusive[1],reference);
       if (firstUnconfirmed) terms.valuationEnd = addDays(firstUnconfirmed,-1);
     }
   }
@@ -72,19 +78,61 @@ function salesRestriction(terms, today) {
   return null;
 }
 
+const reservationTiming = /\b(?:plazo|fecha limite|ultimo dia|cuando caduca|hasta|antes|despues|inclu\w+|hoy|manana|lunes|martes|miercoles|jueves|viernes|\d{1,2} de [a-z]+)\b/;
+
+function isReservationPromotionQuestion(text, linkedOffer = false) {
+  const question = normalize(text || '');
+  const asks = /[¿?]/.test(text) || /^(?:(?:y|pero|entonces) )?(?:si|hasta cuando|cuando|sigue|me respetan)\b/.test(question);
+  if (!asks || !reservationTiming.test(question) ||
+      /\b(?:cambi\w*|cancel\w*|anul\w*|reprogram\w*|reagend\w*|modific\w*|mover|pospon\w*)\b/.test(question)) return false;
+
+  const promo = /\b(?:promo(?:cion(?:es)?)?|oferta|descuento|black friday)\b/.test(question);
+  const deadline = /\b(?:hasta cuando|fecha limite|ultimo dia|cuando (?:caduca|termina)|sigue vigente|conserv\w*|manten\w*|respet\w*|perder\w*|pierdo)\b/.test(question);
+  const conditional = /\bsi (?:confirm\w*|reserv\w*|la cita|la reserva|pido|vengo|voy|compr\w*)\b/.test(question);
+  const laterVisit = /\b(?:venir|ir|voy|visita)\b.{0,45}\b(?:despues|diciembre|mas adelante)\b/.test(question);
+  return (promo || linkedOffer) && (deadline || conditional || laterVisit);
+}
+
+function reservationPromotionReply(booking, { text, offer, previousAnswer = '' }) {
+  const question = normalize(text);
+  if (!reservationTiming.test(question)) return null;
+  const policy = normalize(booking || '').split('\n').find(line => /\bblack friday\b/.test(line) &&
+    /\b(?:citas|reservas)(?: que queden)? confirmadas hasta (?:el )?[^.]+? inclusive\b/.test(line));
+  const cutoff = policy && dateIn(policy);
+  if (!cutoff) return null;
+
+  const terms = offer?.saleTerms;
+  const campaignOffer = terms && (terms.priceMonth === cutoff.slice(0,7) || terms.saleEnd === cutoff || terms.valuationEnd === cutoff);
+  const followup = /^\s*(?:y |pero )?si\b/.test(question) &&
+    normalize(previousAnswer || '').includes('la promocion de black friday se conserva');
+  const campaign = /\bblack friday\b/.test(question) || campaignOffer || followup;
+  if (!campaign || !isReservationPromotionQuestion(text, campaignOffer || followup)) return null;
+
+  if (terms?.saleEnd) {
+    return 'Para ese bono, mantienes el precio de Black Friday si completas la compra hasta el '+
+      displayDate(terms.saleEnd)+', incluido.'+(terms.redemptionText ? ' '+terms.redemptionText : '');
+  }
+  if (!campaignOffer && /\b(?:bonos?|compr\w*)\b/.test(question)) {
+    return '¿Qué bono de Black Friday te interesa? Con el nombre puedo comprobar el plazo de compra y hasta cuándo puedes usarlo.';
+  }
+  const deadline = displayDate(cutoff);
+  return 'La promoción de Black Friday se conserva si la cita queda confirmada hasta el '+deadline+
+    ', incluido, aunque vengas más adelante. Para las reservas nuevas desde el '+displayDate(addDays(cutoff,1))+
+    ' se aplican las promociones vigentes al reservar.';
+}
+
 function restrictionReply(restriction, text) {
   if (restriction.reason === 'sale_ended') {
-    const format = value => new Intl.DateTimeFormat('es-ES',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'}).format(new Date(value+'T12:00:00Z'));
     const question = normalize(text);
     const purchase = /\b(?:comprar\w*|compro|comprase|adquirir\w*|adquiero|contratar\w*|no (?:lo )?(?:he )?comprad?o)\b/.test(question);
     const redeem = /\b(?:canje\w*|ya (?:lo )?(?:compre|tengo)|bono (?:ya )?(?:comprado|adquirido))\b/.test(question);
     if (!purchase && redeem && restriction.redemptionEnd) {
       if (restriction.today <= restriction.redemptionEnd) return {text:restriction.redemptionText, handoff:false};
-      return {text:'El plazo de canje de este bono terminó el '+format(restriction.redemptionEnd)+'.',handoff:true};
+      return {text:'El plazo de canje de este bono terminó el '+displayDate(restriction.redemptionEnd,true)+'.',handoff:true};
     }
-    return {text:'El plazo de compra al precio promocional terminó el '+format(restriction.saleEnd)+'. El equipo puede confirmarte las condiciones actuales.',handoff:true};
+    return {text:'El plazo de compra al precio promocional terminó el '+displayDate(restriction.saleEnd,true)+'. El equipo puede confirmarte las condiciones actuales.',handoff:true};
   }
   return {text:restriction.reason === 'verify_valuation' ? 'La clínica tiene que confirmar si tu valoración sigue siendo gratuita.' :
     'Para darte el precio de esta promoción, la clínica tiene que confirmar la tarifa vigente.',handoff:true};
 }
-module.exports = {saleTerms, salesRestriction, restrictionReply};
+module.exports = {saleTerms, salesRestriction, restrictionReply, isReservationPromotionQuestion, reservationPromotionReply};

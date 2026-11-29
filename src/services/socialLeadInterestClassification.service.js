@@ -109,6 +109,8 @@ async function classifyInterest(entry, { clinicId, groupId, beforeDispatch, anal
     !callsToAction.some(sentence => NEGATION.test(sentence));
   const body = normalize(text);
   if (genericInfoRequest(text)) return verdict('interest', privateMessage || promo);
+  if (privateMessage && require('../lib/lead-assistant-promotion-validity').isReservationPromotionQuestion(entry.text))
+    return verdict('interest', true);
   if (PRAISE.test(body)) return verdict('ignore');
   // A short follow-up question can refer to a priced item in this exact publication.
   const contextual = !privateMessage && !!caption && /[?¿]/.test(entry.text) &&

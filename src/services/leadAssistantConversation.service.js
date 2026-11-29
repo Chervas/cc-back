@@ -10,7 +10,7 @@ const { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
-const { restrictionReply } = require('../lib/lead-assistant-promotion-validity');
+const { restrictionReply, reservationPromotionReply, salesRestriction } = require('../lib/lead-assistant-promotion-validity');
 
 // Meta may supply only a media ID for an advertisement. Two separate posts
 // from the same account still share a QuickChat thread and a virtual assistant.
@@ -115,14 +115,14 @@ function commercialOffer(fields, entry, priorKey, options = {}) {
 
 function offerForKey(key, sections, images, options, includeUnavailable) {
   if (!key) return null;
-  if (!isOfferActive(sections.get(key), options)) {
-    const restriction = require('../lib/lead-assistant-promotion-validity').salesRestriction(sections.get(key).saleTerms,options.today);
-    return includeUnavailable && restriction && isOfferActive({ ...sections.get(key), saleTerms:null }, options)
-      ? { key, restriction, images:[] } : null;
+  const section = sections.get(key);
+  if (!isOfferActive(section, options)) {
+    const restriction = salesRestriction(section.saleTerms, options.today);
+    return includeUnavailable && restriction && isOfferActive({ ...section, saleTerms:null }, options)
+      ? { key, restriction, saleTerms:section.saleTerms, images:[] } : null;
   }
   const stripLinks = (line) =>
     line.replace(/!?\[([^\]\n]*)\]\(https?:\/\/[^\s()]+\)/gi, '$1').replace(/https?:\/\/\S+/gi, '');
-  const section = sections.get(key);
   const body = [section.preamble, ...section.lines].filter(Boolean).map(stripLinks).join('\n').trim();
   if (!body) return null;
   return {
@@ -221,14 +221,22 @@ async function respondToLead({
   const billingRequest = /\b(?:factura|recibo|justificante de (?:pago|asistencia))\b/.test(question) &&
     /\b(?:mi|necesito|quiero|envi\w*|manda\w*|pedir|solicit\w*|abon\w*|pague|cobr\w*|duplicado)\b/.test(question);
   if (billingRequest) return handoff('assistant_handoff_recorded');
-  if (existingChange || patientRequest.postTreatmentFollowUp(raw)) return handoff('assistant_handoff_recorded');
+  if (existingChange || patientRequest.postTreatmentFollowUp(raw) || invitations.pregnancy.test(question))
+    return handoff('assistant_handoff_recorded');
+
+  const deadlineAnswer = !human && userText && reservationPromotionReply(fields.booking, { text:raw, offer, previousAnswer });
+  if (deadlineAnswer) {
+    const blocked = await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const answer = cachedAnswer || await saveAnswer({reply:deadlineAnswer,imageId:null,source:'rules'},userText);
+    return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_promotion_reservation_terms'};
+  }
 
   if (!human && entry.type === 'dm' && !offer?.restriction && invitations.isAssessmentEnquiry(raw)) {
     if (await checkWindow()) return {kind:'silent',reason:'dm_window_closed'};
     const answer = cachedAnswer || await saveAnswer({reply:invitations.assessmentInvitation,imageId:null,source:'rules'}, 'Consulta sobre una primera valoración');
     return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_assessment_invitation'};
   }
-  if (invitations.pregnancy.test(question)) return handoff('assistant_handoff_recorded');
 
   let recent;
   const history = () => recent ||= readHistory();

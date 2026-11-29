@@ -24,7 +24,7 @@ const mixed = /\b(?:precio\w*|presupuesto\w*|tarifa\w*|cuanto (?:cuestan?|valen?
 function appointmentIntent(text) {
   const value = normalize(text);
   const existing = appointment.test(value) && (change.test(value) || (askTime.test(value) && /\b(?:mi|mis|tengo|tenia|tenemos|reservad\w*|programad\w*)\b/.test(value)));
-  if (!existing) return null;
+  if (!existing || require('./lead-assistant-promotion-validity').isReservationPromotionQuestion(text)) return null;
   return mixed.test(value) ? 'mixed_appointment_interest' : 'appointment_management';
 }
 
