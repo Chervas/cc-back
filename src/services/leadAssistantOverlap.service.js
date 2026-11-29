@@ -1,12 +1,11 @@
 'use strict';
 
 const { bookingProfileDurationMinutes } = require('../lib/booking-profile');
-const { formatLocal } = require('../lib/availability-calendar');
+const { formatDateLocal, formatLocal, resolveClinicTimezone } = require('../lib/availability-calendar');
+const { addDays } = require('../lib/personal-schedule-recurring');
 const { LEAD_PATIENT_CONTEXT_TYPE } = require('../lib/lead-patient-context');
 
 const firstVisits = ['primera_sin_trat', 'primera_con_trat'];
-const activeStates = ['pendiente', 'info_enviada', 'info_confirmada', 'recordatorio_enviado',
-  'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada'];
 
 // Only the clinic's published booking settings can enable sharing.
 function allowsLeadPair(booking, configured) {
@@ -44,15 +43,28 @@ function simpleVisit(profile) {
     && !phase.equipment_requirements?.length && !phase.staff_attention;
 }
 
-async function leadAppointments({ db, clinic, profile, start, end, doctorId, leadId, patientId, transaction, exactStart = false }) {
+function noticeDays(now, timeZone) {
+  const today = formatDateLocal(now, timeZone);
+  return new Map([
+    [addDays(today, 1), 'recordatorio_enviado'],
+    [addDays(today, 2), 'info_enviada'],
+  ]);
+}
+
+async function leadAppointments({ db, clinic, profile, start, end, doctorId, leadId, patientId,
+  timeZone, now, transaction, exactStart = false }) {
   const { Op } = db.Sequelize;
+  const days = noticeDays(now, timeZone);
+  const stateAtStart = exactStart && days.get(formatDateLocal(start, timeZone));
+  if (exactStart && !stateAtStart) return [];
   const rows = await db.CitaPaciente.findAll({ where: {
     clinica_id: clinic.id_clinica, doctor_id: doctorId || { [Op.in]: profile.phases[0].professionals.ids },
     inicio: exactStart ? start : { [Op.gte]: start, [Op.lt]: end }, tipo_cita: { [Op.in]: firstVisits },
-    estado: { [Op.in]: activeStates }, lead_intake_id: { [Op.ne]: null },
-  }, attributes: ['id_cita', 'inicio', 'fin', 'doctor_id', 'instalacion_id', 'lead_intake_id', 'paciente_id', 'es_provisional'],
-  raw: true, transaction });
-  const candidates = rows.filter(r => r.lead_intake_id !== leadId && r.paciente_id !== patientId && !r.es_provisional);
+    estado: exactStart ? stateAtStart : { [Op.in]: [...days.values()] }, lead_intake_id: { [Op.ne]: null },
+  }, attributes: ['id_cita', 'inicio', 'fin', 'estado', 'doctor_id', 'instalacion_id', 'lead_intake_id', 'paciente_id', 'es_provisional'],
+  raw: true, transaction, ...(exactStart ? {lock:transaction.LOCK.UPDATE} : {}) });
+  const candidates = rows.filter(r => r.lead_intake_id !== leadId && r.paciente_id !== patientId && !r.es_provisional &&
+    days.get(formatDateLocal(r.inicio, timeZone)) === r.estado);
   if (!candidates.length) return [];
   const ids = [...new Set(candidates.map(r => r.lead_intake_id))];
   const [leads, existing] = await Promise.all([
@@ -95,7 +107,7 @@ async function pairedSlots(params, solve) {
   const { profile, context, now } = params;
   if (!simpleVisit(profile)) return [];
   const minutes = bookingProfileDurationMinutes(profile);
-  const peers = await leadAppointments(params);
+  const peers = await leadAppointments({ ...params, timeZone: context.timeZone });
   return peers.flatMap(peer => {
     const start = new Date(peer.inicio);
     if (start < now) return [];
@@ -114,14 +126,14 @@ async function pairedSlots(params, solve) {
   });
 }
 
-// Called within the ordinary writer, after locking doctor, room and patient.
-// A callback is deliberately a server-only capability, never a JSON input.
-async function lockedPairContext({ db, clinic, profile, context, start, end, values, transaction }) {
-  if (!simpleVisit(profile) || !firstVisits.includes(values.tipo_cita) || !values.lead_intake_id) return context;
-  const peers = await leadAppointments({ db, clinic, profile, start, exactStart: true, doctorId: values.doctor_id,
-    leadId: values.lead_intake_id, patientId: values.paciente_id, transaction });
-  if (peers.length !== 1) return context;
-  return contextForPair(context, peers[0], start, end, values.instalacion_id) || context;
+// Lock the peer before the writer locks calendar resources, in the same order
+// as a reschedule. A confirmation can change eligibility between offer and booking.
+async function preparePairAdjustment({ db, clinic, profile, values, now, transaction }) {
+  if (!simpleVisit(profile) || !firstVisits.includes(values.tipo_cita) || !values.lead_intake_id) return null;
+  const peers = await leadAppointments({ db, clinic, profile, start:values.inicio, exactStart:true, doctorId:values.doctor_id,
+    leadId:values.lead_intake_id, patientId:values.paciente_id, timeZone:resolveClinicTimezone(clinic), now, transaction });
+  if (peers.length !== 1) return null;
+  return ({context, start, end}) => contextForPair(context, peers[0], start, end, values.instalacion_id) || context;
 }
 
-module.exports = { allowsLeadPair, pairedSlots, lockedPairContext };
+module.exports = { allowsLeadPair, pairedSlots, preparePairAdjustment };

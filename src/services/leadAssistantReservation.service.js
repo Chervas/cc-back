@@ -101,6 +101,7 @@ async function reserve({
   allowLeadPair = false,
   requestKey,
   transaction,
+  now = new Date(),
   capabilities,
   getPatient = resolveIdentity,
   visitManager,
@@ -163,6 +164,9 @@ async function reserve({
     values.source_system = 'quickchat_assistant';
     values.source_reference = requestKey;
   }
+  const adjustPair = allowLeadPair && newPatient && lead && !thread.patient_id
+    ? await require('./leadAssistantOverlap.service').preparePairAdjustment({db, clinic, profile, values, now, transaction})
+    : null;
   // The canonical writer owns the registry used to validate managed visit tokens.
   const appointment = await mutateAppointmentBooking({
     db,
@@ -170,9 +174,9 @@ async function reserve({
     transaction,
     capabilities,
     visitBirth: birth,
-    adjustLeadPair: allowLeadPair && newPatient && lead && !thread.patient_id
-      ? async params => {
-        const adjusted = await require('./leadAssistantOverlap.service').lockedPairContext(params);
+    adjustLeadPair: adjustPair
+      ? params => {
+        const adjusted = adjustPair(params);
         if (adjusted !== params.context) provenance.shared_lead_slot = true;
         return adjusted;
       } : null,

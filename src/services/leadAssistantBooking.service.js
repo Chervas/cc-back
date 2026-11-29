@@ -726,6 +726,7 @@ async function processTurn({
         assessmentArea: original.assessmentOnly ? original.area : null,
         requestKey: pending.requestKey,
         transaction,
+        now,
         capabilities,
       });
       await current.update({ patient_id: booked.patientId }, { transaction });

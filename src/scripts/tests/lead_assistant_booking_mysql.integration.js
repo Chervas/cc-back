@@ -79,7 +79,8 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   async function enter(
     c,
     text,
-    { open = true, send = true, canManage = true, audience = 'leads', version = 3, beforeCheck, expiresAt, ad, analyze, imageDelivery } = {}
+    { open = true, send = true, canManage = true, audience = 'leads', version = 3, beforeCheck, expiresAt, ad, analyze, imageDelivery,
+      bookingNow = new Date('2030-01-06T12:00:00Z') } = {}
   ) {
     const execution = { id: ++sequence, template_version_id: 51, group_id: 50, created_by: 1 };
     const initial = await db.Message.create({
@@ -125,7 +126,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
           return canManage;
         },
         capabilities: f.capabilities,
-        now: new Date('2030-01-06T12:00:00Z'),
+        now: bookingNow,
         book: (args) =>
           reserve({
             ...args,
@@ -340,35 +341,49 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const originalPub = await db.LeadAssistantPublication.findOne({ where: { clinic_id: 100, version: 3 } });
   await db.LeadAssistantPublication.create({ clinic_id: 100, version: 4, approved_by: 1, approved_at: new Date(),
     fields: { ...originalPub.fields, allowLeadAppointmentOverlap: true } });
-  const withPair = (c, text, options) => enter(c, text, { version: 4, ...options });
-  const extra = await Promise.all(Array.from({ length: 11 }, (_, i) => thread('whatsapp', '+3460012350' + i)));
+  const pairDay = '2030-01-11', testDate = '2030-01-14', patientDate = '2030-01-15', blockedDate = '2030-01-16', movedDate = '2030-01-17';
+  const clockDays = ['2030-01-10', '2030-01-10', '2030-01-10', '2030-01-12', '2030-01-12', '2030-01-12',
+    '2030-01-14', '2030-01-14', '2030-01-15', '2030-01-15', '2030-01-15', '2030-01-16'];
+  const extra = await Promise.all(clockDays.map((_, i) => thread('whatsapp', '+346001235' + String(i).padStart(2, '0'))));
+  const withPair = (c, text, options) => enter(c, text, { version: 4,
+    bookingNow: new Date(clockDays[extra.indexOf(c)] + 'T12:00:00Z'), ...options });
   const ask = date => 'Quiero reservar el ' + date + ' a las 09:00';
   const save = c => withPair(c, 'Confirmo la primera');
-  const pairDay = '2030-01-11';
   const freeProposals = await Promise.all(extra.slice(0, 2).map(c => withPair(c, ask(pairDay))));
   const freeSlot = (await freeProposals[0].booking()).slots[0];
   assert.equal((await freeProposals[1].booking()).slots[0].start, freeSlot.start);
   assert.equal((await (await save(extra[0])).booking()).stage, 'booked');
-  assert.equal((await (await save(extra[1])).booking()).stage, 'booked', 'A second lead may confirm an initially free slot');
+  const firstPeer = await db.CitaPaciente.findOne({where:{lead_intake_id:extra[0].lead_id}});
+  for (const estado of ['pendiente', 'info_enviada', 'recordatorio_confirmado']) {
+    await firstPeer.update({estado});
+    assert.equal((await (await withPair(extra[2], ask(pairDay))).booking()).stage, 'service');
+  }
+  await firstPeer.update({estado:'recordatorio_enviado'});
+  assert.equal((await (await save(extra[1])).booking()).stage, 'booked', 'Tomorrow can be shared after the reminder is sent');
   assert.equal(await db.CitaPaciente.count({ where: { inicio: new Date(freeSlot.start) } }), 2);
   assert.equal((await (await withPair(extra[2], ask(pairDay))).booking()).stage, 'service');
   // A first visit scheduled outside Cleo is also a lead appointment.
-  const testDate = '2030-01-14';
   const manualOffer = await (await withPair(extra[3], ask(testDate))).booking();
   const requested = manualOffer.slots[0];
   const leadAppointment = await db.CitaPaciente.create({
     clinica_id: 100, paciente_id: confirmed.patientId, tratamiento_id: treatment.id_tratamiento,
     doctor_id: requested.doctorId, instalacion_id: requested.roomId, inicio: new Date(requested.start),
-    fin: new Date(requested.end), estado: 'pendiente', tipo_cita: 'primera_sin_trat', lead_intake_id: extra[4].lead_id,
+    fin: new Date(requested.end), estado: 'info_confirmada', tipo_cita: 'primera_sin_trat', lead_intake_id: extra[4].lead_id,
   });
   await db.LeadIntake.update({ call_outcome_appointment_id: leadAppointment.id_cita }, { where: { id: extra[4].lead_id } });
+  assert.equal((await (await withPair(extra[5], ask(testDate))).booking()).stage, 'service');
+  await leadAppointment.update({estado:'info_enviada'});
   assert.equal((await (await withPair(extra[5], ask(testDate))).booking()).slots[0].start, requested.start,
-    'An already occupied lead-only slot can be offered');
+    'The day after tomorrow can be shared after appointment details are sent');
+  await leadAppointment.update({estado:'info_confirmada'});
+  assert.equal((await (await save(extra[5])).booking()).stage, 'offered', 'A confirmation after the offer rules out sharing');
+  assert.equal(await db.CitaPaciente.count({ where: { inicio: new Date(requested.start) } }), 1);
+  await leadAppointment.update({estado:'info_enviada'});
+  await withPair(extra[5], ask(testDate));
   const results = await Promise.all([extra[3], extra[5]].map(save));
   assert.deepEqual((await Promise.all(results.map(item => item.booking()))).map(item => item.stage).sort(), ['booked', 'offered']);
   assert.equal(await db.CitaPaciente.count({ where: { inicio: new Date(requested.start) } }), 2);
   // A subsequent non-lead appointment can block part of the requested visit.
-  const patientDate = '2030-01-15';
   const before = (await (await withPair(extra[6], ask(patientDate))).booking()).slots[0];
   const normal = await db.CitaPaciente.create({
     clinica_id: 100, paciente_id: confirmed.patientId, tratamiento_id: treatment.id_tratamiento,
@@ -378,11 +393,10 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal((await (await save(extra[6])).booking()).stage, 'offered');
   await normal.update({ inicio: new Date(before.start), tipo_cita: 'primera_con_trat', lead_intake_id: null });
   assert.equal((await (await withPair(extra[7], ask(patientDate))).booking()).stage, 'service');
-  const blockedDate = '2030-01-16';
   const availableBeforeBlock = (await (await withPair(extra[8], ask(blockedDate))).booking()).slots[0];
   const manualValues = { clinica_id: 100, paciente_id: confirmed.patientId, tratamiento_id: treatment.id_tratamiento,
     doctor_id: availableBeforeBlock.doctorId, instalacion_id: availableBeforeBlock.roomId,
-    inicio: new Date(availableBeforeBlock.start), fin: new Date(availableBeforeBlock.end), estado: 'pendiente',
+    inicio: new Date(availableBeforeBlock.start), fin: new Date(availableBeforeBlock.end), estado: 'recordatorio_enviado',
     tipo_cita: 'primera_sin_trat', lead_intake_id: extra[9].lead_id };
   const manualLead = await db.CitaPaciente.create(manualValues);
   const roomBlock = await db.InstalacionBloqueo.create({ instalacion_id: manualValues.instalacion_id,
@@ -396,8 +410,11 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await db.LeadAttributionAudit.create({ lead_intake_id: extra[9].lead_id, attribution_steps: {
     type: 'lead_patient_context_v1', lead_patient_context_v1: { relationship: 'existing_patient' } } });
   assert.equal((await (await withPair(extra[10], ask(blockedDate))).booking()).stage, 'service');
-  await manualLead.update({ estado: 'cancelada' });
+  await manualLead.update({estado:'reprogramada',inicio:new Date(+manualValues.inicio+86400000),fin:new Date(+manualValues.fin+86400000)});
   assert.equal((await (await withPair(extra[10], ask(blockedDate))).booking()).stage, 'offered');
+  assert.equal((await (await withPair(extra[11], ask(movedDate))).booking()).stage, 'service');
+  await manualLead.update({ estado: 'cancelada' });
+  assert.equal((await (await withPair(extra[11], ask(movedDate))).booking()).stage, 'offered');
   const secondInPair = await db.CitaPaciente.findOne({ where: { lead_intake_id: extra[1].lead_id } });
   assert.equal(secondInPair.import_metadata.source_quickchat_assistant.shared_lead_slot, true);
   assert(
