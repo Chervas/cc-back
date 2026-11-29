@@ -33,8 +33,7 @@ function subjectOfPreviousReply(previousAnswer) {
   if (previousAnswer?.includes(eyeDefinition)) return eyeExpression;
   return null;
 }
-function invitedRoute(fields,previousAnswer,subjectArea) {
-  if (subjectArea === eyeExpression && previousAnswer.endsWith(firstAssessment)) return eyeAssessmentRoute(fields);
+function invitedRoute(fields,previousAnswer) {
   return catalogueRoutes(fields).find(row => previousAnswer.includes('La clínica ofrece '+row.name+' para ') ||
     previousAnswer.includes(row.name+' es la opción que figura en la ficha'));
 }

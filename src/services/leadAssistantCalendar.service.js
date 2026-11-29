@@ -310,6 +310,7 @@ async function available({
   const seen = new Set(),
     candidates = [];
   for (const slot of result.slots) {
+    if (professionalId && Number(slot.doctor_id) !== Number(professionalId)) continue;
     const hour = Number(slot.start_local.slice(11, 13));
     const minutes = hour * 60 + Number(slot.start_local.slice(14, 16));
     const time = calendar.hourMinute;

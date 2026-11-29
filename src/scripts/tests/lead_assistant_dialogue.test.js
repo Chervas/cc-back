@@ -292,12 +292,14 @@ test('a request for the offer price can be answered while deferring the booking'
 
 test('an assent takes the latest offer of a consultation to the calendar, including natural invitations', () => {
   const {acceptsOfferedTimes} = require('../../services/leadAssistantDialogue.service');
-  for (const invitation of ['¿Te gustaría solicitar una consulta para más información?', '¿Quieres que te ayude a concertar una primera visita?', '¿Te va bien que miremos horarios?', '¿Te gustaría una consulta?'])
+  for (const invitation of ['¿Te gustaría solicitar una consulta para más información?', '¿Quieres que te ayude a concertar una primera visita?', '¿Te va bien que miremos horarios?', '¿Te gustaría una consulta?',
+    'Si quieres, te busco una primera valoración para patas de gallo.', '¿Quieres que te busque una valoración con la doctora?'])
     for (const yes of ['vale','perfecto, gracias','sí, por favor'])
       assert(acceptsOfferedTimes(yes, invitation), invitation);
   for (const previous of ['¿Quieres que te explique cómo solicitar una consulta?', '¿Quieres más información sobre la consulta?', 'Puedo buscar horarios. ¿Qué zona te interesa?', 'No hay disponibilidad.', '¿Quieres que te llame el equipo?'])
     assert(!acceptsOfferedTimes('vale', previous), previous);
   assert(!acceptsOfferedTimes('vale, pero no reserves', '¿Te gustaría solicitar una consulta?'));
+  assert(!acceptsOfferedTimes('vale, pero espera, ¿usáis bótox?', 'Si quieres, te busco una primera valoración.'));
 });
 
 test('a change from a facial cleaning resolves the actual filler technique and only the requested area', () => {

@@ -30,10 +30,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.5';
+const policyVersion = '2026.11.29.6';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Al aceptar una valoración, Cleo consulta la agenda del profesional configurado para el tema de la conversación y guarda el motivo en la cita confirmada.',
       'El tratamiento mencionado en el chat guía las respuestas y sus seguimientos de precio. El anuncio se conserva como origen.',
       'Cleo reconoce erratas habituales al pedir una cita, mantiene el tratamiento cuando piden que lo explique y consulta las alternativas de la clínica al cambiar de zona.',
       'Las dudas sobre un tratamiento mantienen el tema. Si se propone consultar horarios, indicar un día lleva a la agenda de ese tratamiento.',
@@ -154,7 +155,8 @@ function acceptsOfferedTimes(message, previous) {
   if (/\b(?:por telefono|llamada|correo|recordatorio|prefieres|o prefieres|no (?:puedo|podemos|hay)|sin disponibilidad)\b/.test(last)) return false;
   if (/\b(?:te explique|te cuente|quieres (?:mas )?informacion|saber como)\b/.test(last)) return false;
   if (/\b(?:quieres|gustaria|apetece) (?:una |la primera |una primera )(?:cita|consulta|valoracion|visita)\b/.test(last)) return true;
-  return /\b(?:horarios?|huecos?|disponibilidad|opciones de cita|(?:pedir|reservar|solicitar|agendar|concertar|programar|organizar|buscar|mirar|agendamos|concertamos|reservamos) (?:tu |la |un[ao]? |una primera |la primera )?(?:cita|valoracion|consulta|visita))\b/.test(last);
+  if (/\b(?:horarios?|huecos?|disponibilidad|opciones de cita)\b/.test(last)) return true;
+  return /\b(?:pedir|pida|reservar|reserve|solicitar|agendar|agende|concertar|programar|organizar|organice|buscar|busco|busque|buscamos|busquemos|mirar|miro|mire|miramos|miremos|conseguir|consigo|consiga|agendamos|concertamos|reservamos) (?:tu |la |un[ao]? |una primera |la primera )?(?:cita|valoracion|consulta|visita)\b/.test(last);
 }
 
 // Use the clinic's explicit benefits section when a contact asks about an

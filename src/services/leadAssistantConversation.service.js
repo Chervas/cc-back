@@ -259,21 +259,24 @@ async function respondToLead({
       (calendar.asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
-      let bookingEntry = entry;
+      let bookingEntry = {...entry, subjectArea:subjectArea?.name};
       const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|por la (?:manana|tarde)|por favor))?$/.test(question);
       const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
-      if (answersInvitation || dialogue.acceptsOfferedTimes(raw, previousAnswer)) {
-        const suggestedRoute = options.invitedRoute(fields,previousAnswer,subjectArea);
+      const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer);
+      const eyeAssessment = !offer && subjectArea === eyeExpression && (acceptsInvitation || explicitBooking);
+      const assessmentRoute = eyeAssessment && options.eyeAssessmentRoute(fields);
+      if (eyeAssessment && !assessmentRoute)
+        return handoff('assistant_handoff_recorded','una valoración para las patas de gallo');
+      if (acceptsInvitation) {
+        const suggestedRoute = assessmentRoute || options.invitedRoute(fields,previousAnswer);
         const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
-        bookingEntry = {...entry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
-          assessmentOnly: previousAnswer.endsWith(invitations.bookingQuestion) ||
+        bookingEntry = {...bookingEntry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
+          assessmentOnly: eyeAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
-      } else if (!offer && subjectArea === eyeExpression && explicitBooking) {
-        const suggestedRoute = options.eyeAssessmentRoute(fields);
-        if (!suggestedRoute) return handoff('assistant_handoff_recorded','una valoración para las patas de gallo');
-        bookingEntry = {...entry,suggestedRoute,assessmentOnly:true};
+      } else if (assessmentRoute) {
+        bookingEntry = {...bookingEntry,suggestedRoute:assessmentRoute,assessmentOnly:true};
       }
       appointment = await book(bookingEntry,history);
     } catch (error) {

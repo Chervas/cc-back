@@ -6,6 +6,7 @@ const { addDays } = require('../lib/personal-schedule-recurring');
 const { normalizePhoneE164 } = require('../lib/phone');
 const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
+const { areaByName, areaIn, goal } = require('./leadAssistantConversationPolicy.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
 function readContact(text) {
@@ -98,14 +99,14 @@ async function localProfessional(db, clinicId, text) {
       (name) => name && request.includes(' ' + cal.normalize(name) + ' ')
     )
   );
-  return matches.length === 1 ? { id: matches[0].doctor_id } : { unclear: true };
+  return matches.length === 1 ? { id: matches[0].doctor_id, name:matches[0].doctor.nombre } : { unclear: true };
 }
 
 // Only controlled topic and stage labels leave the booking state for the commercial
 // model. Names, phone numbers, addresses, appointment identifiers and times stay local.
 function bookingHistory(state) {
   if (!state) return [];
-  const area = require('./leadAssistantConversationPolicy.service').areaIn(state.area || '');
+  const area = areaByName(state.area) || areaIn(state.area);
   const history = area ? [{role:'user',text:'Consulta sobre '+(state.volume ? 'volumen en ' : '')+area.label+'.'}] : [];
   if (state.stage === 'offered') history.push({role:'assistant',text:'Se ofrecieron horarios. Aún no se ha confirmado la cita.'});
   return history;
@@ -158,7 +159,7 @@ async function processTurn({
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
   const resumeContact = waitingOnContact && /^(?:si|que si(?: cone)?|(?:si )?(?:quiero (?:la cita|reservar|seguir)|vamos a reservar|sigamos|continuemos|reservamela)|que (?:falta|datos (?:faltan|necesitas)))$/.test(replyWords);
   const unclear = resumeContact || affirmative || /^(?:so|la que hemos dicho)$/.test(replyWords) ||
-    (replyWords.split(' ').length === 1 && offer && require('./leadAssistantConversationPolicy.service').areaIn(raw)?.words.test(cal.normalize(offer.title)));
+    (replyWords.split(' ').length === 1 && offer && areaIn(raw)?.words.test(cal.normalize(offer.title)));
   if (waitingOnContact && unclear && !resumeContact) {
     return { stop:'assistant_waiting_for_contact' };
   }
@@ -217,9 +218,13 @@ async function processTurn({
   });
   const timezone = cal.resolveClinicTimezone(clinic);
   const historical = await readHistory();
-  const { goal } = require('./leadAssistantConversationPolicy.service');
   const earlier = bookingHistory(pending);
   const subject = goal([...earlier,...historical],raw);
+  const activeArea = areaByName(entry.subjectArea);
+  if (activeArea && activeArea !== subject.area) {
+    subject.area = activeArea;
+    subject.reducing = false;
+  }
   async function materialize(build) {
     if (preview) {
       const state = await build({ current:thread });
@@ -411,6 +416,8 @@ async function processTurn({
     return materialize(async () => ({
       stage: 'service',
       treatment,
+      ...(assessmentOnly ? {assessmentOnly:true} : {}),
+      ...(suggested ? {suggestedRoute:suggested} : {}),
       reply: '¿Qué día futuro te vendría bien para la cita?',
     }));
   async function propose({ range = calendar, prefix = '', afterConflict = false } = {}) {
@@ -445,7 +452,10 @@ async function processTurn({
     const slots = /\b(?:dos|2) (?:alternativas|opciones|huecos)\b/i.test(fields.booking) ? available.slice(0, 2) : available;
     const repeated = currentOffer && !afterConflict;
     const assessment = !offer && /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name));
-    const introduction = assessmentOnly ? 'Para una primera valoración puedo ofrecerte ' : repeated ? 'Las horas que tengo disponibles son ' : assessment && subject.area
+    const assessmentIntroduction = suggested && subject.area
+      ? 'Para valorar '+subject.area.label+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
+      : 'Para una primera valoración puedo ofrecerte ';
+    const introduction = assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment && subject.area
       ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
     return materialize(async () =>
       slots.length
@@ -471,7 +481,7 @@ async function processTurn({
             treatment,
             reply:
               prefix +
-              'No tengo hueco para tu tratamiento en esas fechas. ¿Qué otro día te iría bien?',
+              'No tengo hueco para '+(assessmentOnly ? 'esa valoración' : 'tu tratamiento')+' en esas fechas. ¿Qué otro día te iría bien?',
           }
     );
   }
@@ -649,6 +659,7 @@ async function processTurn({
         chosen: selected,
         allowLeadPair: !!allowLeadPair,
         contact,
+        assessmentArea: original.assessmentOnly ? original.area : null,
         requestKey: pending.requestKey,
         transaction,
         capabilities,

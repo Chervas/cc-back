@@ -7,6 +7,7 @@ const { normalizeHumanName } = require('../lib/name');
 const { loadScopedTreatment, requireOperationalProfile } = require('./treatmentBookingProfile.service');
 const { mutateAppointmentBooking } = require('./appointmentBookingCommand.service');
 const { lockPatientHistoryCounter } = require('./patientHistoryNumber.service');
+const { areaByName } = require('./leadAssistantConversationPolicy.service');
 const {
   persistedLeadPatientId,
   assertAppointmentLeadPatientConsistency,
@@ -96,6 +97,7 @@ async function reserve({
   scope,
   actorId,
   contact,
+  assessmentArea,
   allowLeadPair = false,
   requestKey,
   transaction,
@@ -124,6 +126,7 @@ async function reserve({
   let newPatient = false;
   const patientId = await getPatient({ db, thread, lead, contact, transaction, audience: scope.audience,
     onNewPatient: () => { newPatient = true; } });
+  const area = areaByName(assessmentArea);
   const values = {
     clinica_id: cid,
     paciente_id: patientId,
@@ -137,6 +140,7 @@ async function reserve({
     created_by: actorId,
     updated_by: actorId,
     tipo_cita: 'primera_con_trat',
+    ...(area ? {nota:'Valorar '+area.label+'.'} : {}),
     estado: 'pendiente',
     es_provisional: false,
   };

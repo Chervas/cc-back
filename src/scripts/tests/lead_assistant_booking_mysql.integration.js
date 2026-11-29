@@ -530,7 +530,50 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const repeat = await enter(statusThread,'vale dímelos',{version:7});
   assert.deepEqual((await repeat.booking()).slots,(await choicesAfterStatus.booking()).slots);
   assert.equal(await db.CitaPaciente.count(),beforeStatus);
+  // A side question can change the wording of the invitation. The confirmed
+  // slot must still use the professional and reason from the offered assessment.
+  const eyeFields = {
+    ...fields,
+    context:[
+      '| Tratamiento | Casos | Servicio de primera cita | Profesional |',
+      '| --- | --- | --- | --- |',
+      '| Neuromoduladores · Líneas de expresión | Valoración de las líneas de expresión | Valoración de prueba | Irene |',
+    ].join('\n'),
+    booking:fields.booking+'\nServicio de agenda: Tratamiento sintético 4',
+    promotions:'C01-01 · Contorno de ejemplo\n40 €\n\nC01-02 · Higiene facial de ejemplo\n80 €',
+  };
+  await db.Usuario.update({nombre:'Irene'},{where:{id_usuario:1}});
+  await db.LeadAssistantPublication.create({clinic_id:100,version:8,approved_by:1,approved_at:new Date(),fields:eyeFields});
+  const expressionThread = await thread('instagram','qa-valoracion-expresion');
+  const expression = (message, options = {}) => enter(expressionThread,message,{version:8,...options});
+  await expression('hola',{ad:{title:'C01-01'}});
+  await expression('algo para el cutis?');
+  await expression('vale para patas de gallo?');
+  await expression('pero tenéis alguna promo?');
+  const aside = await expression('vale, pero espera, usais botox?',{analyze:async () => ({
+    reply:'En la clínica se valoran neuromoduladores. Si quieres, te busco una primera valoración para patas de gallo.',
+  })});
+  assert.equal(await aside.booking(),undefined,'a question is not an acceptance');
+  const proposed = await expression('si');
+  const eyeOffer = await proposed.booking();
+  assert.equal(eyeOffer?.stage,'offered',JSON.stringify(proposed.result));
+  assert.equal(eyeOffer.professionalId,1);
+  assert(eyeOffer.slots.length && eyeOffer.slots.every(slot=>slot.doctorId===1));
+  assert.match(eyeOffer.reply,/valorar las patas de gallo con Irene/);
+  await expression('La primera');
+  await expression('Ana Prueba, +34600223997, ana@example.invalid');
+  assert.equal(await db.CitaPaciente.count(),beforeStatus,'offering a slot and providing details do not make a booking');
+  const eyeConfirmed = await expression('Confirmo la cita');
+  const eyeReceipt = await eyeConfirmed.booking();
+  assert.equal(eyeReceipt.stage,'booked');
+  await eyeConfirmed.run();
+  const eyeAppointment = await db.CitaPaciente.findByPk(eyeReceipt.appointmentId);
+  assert.equal(eyeAppointment.doctor_id,1);
+  assert.equal(eyeAppointment.tratamiento_id,treatment.id_tratamiento);
+  assert.equal(eyeAppointment.nota,'Valorar las patas de gallo.');
+  assert.equal(await db.CitaPaciente.count(),beforeStatus+1);
   report.assertions = [
+    'La aceptación tras una pregunta sobre la técnica conserva la agenda profesional y la nota de la valoración hasta la confirmación única.',
     'El simulador y el worker de QuickChat ofrecen los mismos mensajes, imagen, huecos, recogida de contacto, confirmación y traspaso para el mismo lead ficticio.',
     'Una compra fuera de promoción no ofrece la tarifa, la foto ni la cita. El canje de un bono ya adquirido conserva sus propias condiciones.',
     'Dos leads por hora solo con autorización publicada, incluidas citas manuales y confirmaciones concurrentes. Un paciente bloquea todo el intervalo.',
