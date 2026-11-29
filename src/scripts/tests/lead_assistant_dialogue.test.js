@@ -26,10 +26,30 @@ test('the channel introduces the assistant once and handoff needs a recorded res
   const params = { clinicName:'Clínica Nube', draft:'La visita incluye 25 minutos.' };
   assert.equal(formatCommercialReply({ ...params, firstTurn:true }), 'Hola, soy el asistente de IA de Clínica Nube. La visita incluye 25 minutos.');
   assert.equal(formatCommercialReply({ ...params, firstTurn:false }), params.draft);
+  assert.equal(formatCommercialReply({...params,firstTurn:true,
+    draft:'Puedo cometer errores, así que revisa los datos antes de confirmar. ¿Para qué tratamiento te gustaría pedir cita?'}),
+  'Hola, soy el asistente de IA de Clínica Nube. ¿Para qué tratamiento te gustaría pedir cita?');
   assert.throws(() => formatHandoffReceipt({recorded:false}), /not_recorded/);
   assert.match(formatHandoffReceipt({recorded:true,requestedCallback:true,destination:'reception'}), /plazo confirmado/);
   assert.match(formatHandoffReceipt({recorded:true,destination:'designated_staff'}), /persona responsable del equipo/);
   assert(!formatHandoffReceipt({recorded:true,requestedCallback:false,destination:'patient_director'}).includes('llamada'));
+});
+
+test('an ambiguous ingredient in a booking chat triggers one treatment question', async () => {
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const {choseFacialOffer}=require('../../services/leadAssistantOfferDiscovery.service');
+  const fields={tone:'Breve',context:'Valoraciones',booking:'Consulta de primera visita',guardrails:'',promotions:''};
+  const offer={title:'Higiene facial Aura',guide:'Se aplica un sérum con ácido hialurónico por electroporación. El equipo confirma el cosmético exacto si preguntan.',terms:[]};
+  const history=[{role:'user',text:'hola querría cita'},{role:'assistant',text:'¿Para qué tratamiento te gustaría pedir cita?'}];
+  const ask=userText=>generateAnswer({fields,offer,clinicName:'Centro de prueba',userText,readHistory:async()=>history,
+    analyze:()=>assert.fail('a booking clarification does not need model generation')});
+  const clarification=await ask('acido hualurionic');
+  assert.equal(clarification.reply,'¿Buscas una valoración para un relleno con ácido hialurónico o quieres reservar la sesión de Higiene facial Aura?');
+  assert(choseFacialOffer(offer,clarification.reply,'la del anuncio'));
+  assert(choseFacialOffer(offer,clarification.reply,'Aura'));
+  assert(!choseFacialOffer(offer,clarification.reply,'sí'));
+  history.push({role:'user',text:'acido hualurionic'},{role:'assistant',text:clarification.reply});
+  assert.equal((await ask('para que zona es?')).reply,'Higiene facial Aura es para el rostro. Si buscas un relleno, ¿qué zona te gustaría valorar?');
 });
 
 test('a request for reception or a call hands over before generation, while an explicit refusal does not', () => {

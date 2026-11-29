@@ -94,9 +94,15 @@ test('a contact can resume a chosen hour after a silent acknowledgement and comp
   assert.equal(confirmation.event,'booked');
   assert.equal(confirmation.canContinue,true);
   assert.match(confirmation.reply,/queda confirmada.*Si quieres.*correo/);
+  for (const incomplete of ['respaldo@.example','Mi correo es ojos@example..invalid']) {
+    const retry=await ask(incomplete);
+    assert.equal(retry.event,'reply');assert.equal(retry.canContinue,true);
+    assert.match(retry.reply,/correo parece estar mal escrito.*de nuevo/);
+  }
   const email=await ask('Mi correo es ojos@example.invalid');
   assert.equal(email.canContinue,false);
   assert.match(email.reply,/correo como contacto de respaldo/);
+  assert.match(email.reply,/¡Nos vemos el lunes 7 de enero a las 16:00!/);
 });
 
 test('the simulated WhatsApp sender already supplies the phone number and cannot change channel mid-thread', async () => {
@@ -116,7 +122,7 @@ test('the simulated WhatsApp sender already supplies the phone number and cannot
       assert.equal((await ask('Confirmo')).canContinue,true);
       const declined=await ask('No, gracias');
       assert.equal(declined.canContinue,false);
-      assert.match(declined.reply,/cita queda confirmada/);
+      assert.match(declined.reply,/¡Nos vemos el lunes 7 de enero/);
     } else {
       assert.match(next.reply,/tu número de móvil/);
       assert.doesNotMatch(next.reply,/correo/);

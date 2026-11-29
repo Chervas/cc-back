@@ -138,7 +138,8 @@ function offerForKey(key, sections, images, options, includeUnavailable) {
 
 function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   // A contact address is not a treatment change, even if it includes a catalogue word.
-  if (backupEmailAnswer(entry.text)?.email) entry = {...entry,text:''};
+  const contact = backupEmailAnswer(entry.text);
+  if (contact?.email || contact?.invalid) entry = {...entry,text:''};
   const currentPost = postReference(entry);
   const samePublication = !!currentPost && currentPost === previous?.postReference;
   let chosen = !currentPost && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
@@ -258,9 +259,11 @@ async function respondToLead({
     }
   }
   const explicitBooking = calendar.bookingRequest(raw);
+  const askBookingService = firstTurn && entry.type === 'dm' && explicitBooking &&
+    /^(?:hola|buenas|buenos dias|buenas tardes) (?:querria|queria|quiero|quisiera|me gustaria|necesito) (?:pedir |coger )?(?:una )?cita(?: por favor)?$/.test(question);
   const browsesInformation = discovery.asksWhichOffers(raw) ||
     (!explicitBooking && (discovery.browsesWholeArea(raw,areaIn(raw)) || discovery.definitionSubject(raw)));
-  if (entry.type === 'dm' && !human && !offer?.restriction && !offer?.selectedFromList && !browsesInformation &&
+  if (entry.type === 'dm' && !human && !askBookingService && !offer?.restriction && !offer?.selectedFromList && !browsesInformation &&
       (calendar.asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
@@ -268,7 +271,8 @@ async function respondToLead({
       const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|por la (?:manana|tarde)|por favor))?$/.test(question);
       const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
-      const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer);
+      const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer) ||
+        discovery.choseFacialOffer(offer,previousAnswer,raw);
       const expressionAssessment = !offer && isExpressionArea(subjectArea) && (acceptsInvitation || explicitBooking);
       const assessmentRoute = expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea);
       if (expressionAssessment && !assessmentRoute)
@@ -316,8 +320,10 @@ async function respondToLead({
 
   let answer = cachedAnswer;
   if (!answer) {
-    const generated = await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,
-      askPromotion:!!(!offer && !subjectArea && post && genericInfoRequest(raw)), analyze, clinicId, groupId, beforeDispatch, readHistory:history, readClinicFact });
+    const generated = askBookingService
+      ? {reply:'¿Para qué tratamiento te gustaría pedir cita?',imageId:null,source:'rules'}
+      : await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,
+        askPromotion:!!(!offer && !subjectArea && post && genericInfoRequest(raw)), analyze, clinicId, groupId, beforeDispatch, readHistory:history, readClinicFact });
     if (!generated) return handoff('assistant_reply_requires_review');
     answer = await saveAnswer(generated, userText);
   }

@@ -73,6 +73,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       s.booking = null;
       s.contextStartId = index;
     }
+    const alreadyBooked = s.booking?.stage === 'booked';
     s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey };
     let exchange = [];
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
@@ -123,7 +124,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       })) : [];
       const stage = s.booking?.stage;
       const canContinue = stage === 'backup_email_done' ? false : s.booking?.awaitingBackupEmail ? true : undefined;
-      return {trace,...reminder,reply:plan.text,event:stage==='booked' ? 'booked' : 'reply',
+      return {trace,...reminder,reply:plan.text,event:stage==='booked' && !alreadyBooked ? 'booked' : 'reply',
         ...(canContinue === undefined ? {} : {canContinue}), ...(options.length ? {slots:options} : {})};
     }
     return {trace,...reminder,reply:plan.text,event:'reply', ...(plan.image ? {image:{label:plan.image.label,url:plan.image.url}} : {})};

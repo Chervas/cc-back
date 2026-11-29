@@ -33,7 +33,7 @@ function bookingCorrection(text) {
 
 function bookingRequest(text) {
   if (/^(?:cita|una cita|las alternativas de cita)$/.test(normalize(text))) return true;
-  const value = withoutBookingAside(text);
+  const value = withoutBookingAside(text).replace(/\bquerria\b/g, 'queria');
   if (defersBooking(text)) return false;
   if (bookingCorrection(text)) return true;
   // Only resolve a neighboring-key typo inside an unambiguous request form.

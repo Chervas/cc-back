@@ -585,9 +585,16 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await expressionThread.reload();
   assert.equal((await db.Paciente.findByPk(eyeReceipt.patientId)).email,null);
   const bookingJobs=await db.JobRequest.count({where:{type:'lead_assistant_appointment_created'}});
+  const misspelled=await expression('Mi correo es ojos@.example');
+  assert.equal(misspelled.result.outcome,'sent');
+  assert.match(questions.at(-1),/correo parece estar mal escrito.*cita sigue confirmada/);
+  assert.equal(await misspelled.booking(),undefined);
+  assert.equal((await db.Paciente.findByPk(eyeReceipt.patientId)).email,null);
   const backup=await expression('Mi correo es ojos@example.invalid');
   assert.equal((await backup.booking()).stage,'backup_email_done');
   assert.match(questions.at(-1),/guardado tu correo/);
+  const appointmentTime=require('../../services/leadAssistantCalendar.service').display({start:eyeAppointment.inicio},'Europe/Madrid');
+  assert(questions.at(-1).endsWith('¡Nos vemos el '+appointmentTime+'!'));
   await backup.run();
   assert.equal((await db.Paciente.findByPk(eyeReceipt.patientId)).email,'ojos@example.invalid');
   assert.equal((await db.LeadIntake.findByPk(expressionThread.lead_id)).email,'ojos@example.invalid');

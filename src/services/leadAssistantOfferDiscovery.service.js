@@ -172,6 +172,43 @@ function asksFillerOffer(text) {
   return filler.test(words(text)) && (promotion.test(words(text)) || tariff.test(words(text)));
 }
 
+const bareHyaluronicAcid = /^(?:(?:el|un) )?(?:acido )?h?[iauy]{2}lur[io]{1,2}nic[oa]?$/;
+const asksTreatmentArea = /^(?:(?:y|pero) )?(?:(?:eso|esto) )?(?:para que (?:zona|parte)(?: es)?|en que zona(?: se (?:hace|aplica))?|que zona (?:trata|trabaja))$/;
+
+function facialSerumWithHyaluronicAcid(offer) {
+  if (!offer || !facial.test(words(offer.title))) return false;
+  const description = words([offer.description,offer.guide].filter(Boolean).join(' '));
+  return /\bserum\b/.test(description) && /\bacido hialuronico\b/.test(description) &&
+    !isFillerOffer({...offer,lines:offer.terms});
+}
+
+function hyaluronicBookingQuestion(offer) {
+  return '¿Buscas una valoración para un relleno con ácido hialurónico o quieres reservar la sesión de '+offer.title+'?';
+}
+
+function hyaluronicClarification({offer, userText, history}) {
+  const text = words(userText);
+  const latest = history.at(-1);
+  const asksAboutArea = asksTreatmentArea.test(text) &&
+    latest?.role === 'assistant' && offer && latest.text.endsWith(hyaluronicBookingQuestion(offer));
+  if (!bareHyaluronicAcid.test(text) && !asksAboutArea) return null;
+  if (!facialSerumWithHyaluronicAcid(offer)) return null;
+  if (asksAboutArea)
+    return offer.title+' es para el rostro. Si buscas un relleno, ¿qué zona te gustaría valorar?';
+  const waitingForService = history.slice(-4).some(turn => turn.role === 'user' &&
+    require('./leadAssistantCalendar.service').bookingRequest(turn.text));
+  return waitingForService ? hyaluronicBookingQuestion(offer) :
+    '¿Te refieres a un relleno con ácido hialurónico o a la sesión de '+offer.title+'?';
+}
+
+function choseFacialOffer(offer, previousAnswer, message) {
+  if (!offer || !previousAnswer?.endsWith(hyaluronicBookingQuestion(offer))) return false;
+  const choice = words(message).replace(/^(?:si|vale|pues|prefiero|quiero) /,'');
+  const title = words(offer.title);
+  return choice === title || /^(?:la del anuncio|la (?:higiene|limpieza) facial)$/.test(choice) ||
+    (/^[a-z]{3,12}$/.test(choice) && title.split(' ').at(-1) === choice);
+}
+
 function configuredTreatments(fields) {
   return require('../lib/lead-assistant-tables').tableRows(fields.context || '',
     [/^(?:tratamiento|servicio)s?$/, /explicar|descripci[oó]n|en que consiste/], {includeHeading:true})
@@ -633,4 +670,4 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
 }
 
-module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice };
+module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer };

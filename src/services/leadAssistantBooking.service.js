@@ -7,15 +7,16 @@ const { normalizePhoneE164 } = require('../lib/phone');
 const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { areaByName, areaIn, goal } = require('./leadAssistantConversationPolicy.service');
-const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt } = require('./leadAssistantBookingContact.service');
+const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
 function readContact(text) {
   const value = String(text || '').trim();
   if (!value || value.length > 300 || /[<>\n]/.test(value)) return null;
   const emailText = value.match(/(?:^|[\s,;])([A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,63})(?=$|[\s,;])/i);
-  const email = emailText?.[1] || null;
-  const withoutEmail = email ? value.replace(email, '') : value;
+  const address = emailText?.[1];
+  const email = validContactEmail(address) ? address : null;
+  const withoutEmail = address ? value.replace(address, '') : value;
   if (withoutEmail.includes('@')) return null;
   const phoneText = withoutEmail.match(/(?:\+\d{1,3}[ -]?)?(?:\d[ -]?){8,14}\d/);
   const phone = phoneText ? normalizePhoneE164(phoneText[0].trim()) : null;
@@ -232,6 +233,7 @@ async function processTurn({
   async function materialize(build) {
     if (preview) {
       const state = await build({ current:thread });
+      if (!state?.stage || state.review || state.stop) return state;
       preview.booking = {...state, area:subject.area?.name || null, volume:subject.reducing};
       return { reply:state.reply };
     }
@@ -270,7 +272,7 @@ async function processTurn({
       )
         return { stop: unavailable || 'assistant_turn_unavailable' };
       const state = await build({ current, transaction });
-      if (!state || state.review || state.stop) return state;
+      if (!state?.stage || state.review || state.stop) return state;
       const complete = { ...state, area:subject.area?.name || null, volume:subject.reducing, executionId: execution.id, createdAt: now.toISOString() };
       const visible =
         complete.stage === 'booked'
@@ -293,15 +295,23 @@ async function processTurn({
   if (backupEmail) {
     if (!(await allowed(execution.created_by, thread.clinic_id))) return { stop:'assistant_turn_unavailable' };
     return materialize(async ({ current, transaction }) => {
-      let reply = 'De acuerdo. Tu cita queda confirmada.';
+      let start = pending.slots[pending.selected].start;
+      let appointment;
       if (!preview) {
-        const appointment = current.patient_id === pending.patientId &&
+        appointment = current.patient_id === pending.patientId &&
           await db.CitaPaciente.findOne({where:{id_cita:pending.appointmentId,clinica_id:current.clinic_id,
             paciente_id:pending.patientId,inicio:{[db.Sequelize.Op.gt]:now},
-            estado:{[db.Sequelize.Op.ne]:'cancelada'}},attributes:['import_metadata','lead_intake_id'],transaction});
+            estado:{[db.Sequelize.Op.ne]:'cancelada'}},attributes:['import_metadata','lead_intake_id','inicio'],transaction});
         if (appointment?.import_metadata?.source_quickchat_assistant?.request_key !== pending.requestKey ||
             !await hasDelivered(db,current,pending,transaction)) return {stop:'assistant_turn_unavailable'};
-        if (backupEmail.email) {
+        start = appointment.inicio;
+      }
+      if (backupEmail.invalid) return {reply:invalidBackupEmail};
+      let reply = 'De acuerdo.';
+      if (backupEmail.email) {
+        if (preview) {
+          reply = 'Gracias. He guardado tu correo como contacto de respaldo.';
+        } else {
           const empty = {[db.Sequelize.Op.or]:[{email:null},{email:''}]};
           const [updated] = await db.Paciente.update({email:backupEmail.email}, {where:{...empty,id_paciente:pending.patientId,
             clinica_id:current.clinic_id},transaction});
@@ -310,10 +320,9 @@ async function processTurn({
               clinica_id:current.clinic_id,archived_at:null,es_paciente:true},transaction});
           reply = updated ? 'Gracias. He guardado tu correo como contacto de respaldo.' : 'Gracias. Ya tenemos un correo de contacto para tu cita.';
         }
-      } else if (backupEmail.email) {
-        reply = 'Gracias. He guardado tu correo como contacto de respaldo.';
       }
-      return {...pending,stage:'backup_email_done',awaitingBackupEmail:false,reply};
+      return {...pending,stage:'backup_email_done',awaitingBackupEmail:false,
+        reply:reply+' ¡Nos vemos el '+cal.display({start},timezone)+'!'};
     });
   }
   if (postponed) {
@@ -621,7 +630,7 @@ async function processTurn({
     const time = cal.display(selected, timezone);
     return askEmail
       ? {awaitingBackupEmail:true,reply:'Tu cita queda confirmada para el '+time+'.'+backupEmailPrompt}
-      : {reply:'Tu cita ha quedado reservada para el '+time+'. Gracias.'};
+      : {reply:'Tu cita ha quedado reservada. ¡Nos vemos el '+time+'!'};
   }
   // A test can confirm only a slot offered in its own in-memory conversation.
   // Re-read availability, then finish the preview before entering the real reservation transaction.
