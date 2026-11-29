@@ -78,6 +78,13 @@ test('appointment requests in ordinary Spanish, scoped status and informational 
  assert(!asksSessionAppointment('Quiero cancelar mi cita'));
 });
 
+test('a short booking typo or correction needs the context of a request', () => {
+  for (const message of ['Quería vita', 'Quisiera una citra', 'No, cita', 'No, quería una cita', 'Digo cita'])
+    assert(bookingRequest(message), message);
+  for (const message of ['Vita', 'Quería vitaminas', 'No quiero cita', 'No, cita, no quiero', 'No quiero una citta'])
+    assert(!bookingRequest(message), message);
+});
+
 test('commercial results, ambiguous acceptances and opening hours are distinct from appointment consent',()=>{
   const calendar=require('../../services/leadAssistantCalendar.service');
   assert(!calendar.bookingRequest('Tengo un hueco oscuro. ¿Me garantizas que desaparecerá en una sesión si pago hoy?'));

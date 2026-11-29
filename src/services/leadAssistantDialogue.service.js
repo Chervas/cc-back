@@ -30,10 +30,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.3';
+const policyVersion = '2026.11.29.4';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Cleo reconoce erratas habituales al pedir una cita, mantiene el tratamiento cuando piden que lo explique y consulta las alternativas de la clínica al cambiar de zona.',
       'Las dudas sobre un tratamiento mantienen el tema. Si se propone consultar horarios, indicar un día lleva a la agenda de ese tratamiento.',
       'Las dificultades para respirar, las consultas sobre cambios de medicación y las solicitudes de menores sobre consentimiento se atienden antes de consultar promociones o buscar citas.',
       'Cleo aclara cuándo estás hablando con la IA y consulta las ofertas de la zona antes de proponer horarios si preguntas ambas cosas.',
@@ -406,7 +407,7 @@ function introduction(clinicName, tone = '') {
 }
 
 function formatCommercialReply({ firstTurn, clinicName, tone, draft }) {
-  const clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola[!., ]*|buen[oa]s (?:días|tardes)[., ]*))?(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
+  const clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola|buen[oa]s(?: (?:días|tardes|noches))?|(?:muy )?bien(?:,? gracias)?)[!.,\s]+)*(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
   const content = firstTurn && clean.startsWith('Te responde la asistente de inteligencia artificial de ')
     ? 'Puedes seguir hablando conmigo por aquí.' : clean || '¿En qué puedo ayudarte?';
   if (!firstTurn) return content;

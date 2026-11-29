@@ -86,7 +86,7 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   }
   if (!offer && /\bcicatriz\b/.test(words) && !history.some(m=>m.role==='user' && /cirug|operaci[oó]n|lifting/i.test(m.text)))
     return 'Con lo que me has contado aún no sé qué tratamiento viste. ¿Qué aparecía en el anuncio?';
-  if (/^(?:hola|buenas|buenos dias|buenas tardes|buenas noches|hey|holi)$/.test(words))
+  if (/^(?:(?:hola+|buenas|buenos dias|buenas tardes|buenas noches|hey|holi)(?: (?:que tal|como estas|como va|todo bien))?|que tal|como estas)$/.test(words))
     return '¿En qué puedo ayudarte?';
   if (!offer && /\b(?:a (?:cual|que) te referias|lo dijiste tu|lo has dicho tu|a que te refieres tu)\b/.test(words) &&
       history.some(m=>m.role==='user' && /anuncio|publicaci[oó]n/i.test(m.text)))

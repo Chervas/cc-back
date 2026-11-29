@@ -127,6 +127,9 @@ test('callback consent, greeting and acceptance of real scheduling work independ
   const hello=formatCommercialReply({firstTurn:true,clinicName:'Clínica ficticia',tone:'Identifícate como «Cleo».',
     draft:'Hola, soy Cleo, tu asistente de Clínica ficticia. ¿En qué puedo ayudarte?'});
   assert.equal((hello.match(/soy Cleo/g)||[]).length,1);
+  const generatedHello=formatCommercialReply({firstTurn:true,clinicName:'Clínica ficticia',tone:'Identifícate como «Cleo».',
+    draft:'¡Hola! Bien, gracias. Soy Cleo, asistente de IA de Clínica ficticia. ¿En qué puedo ayudarte?'});
+  assert.equal(generatedHello,'Hola, soy Cleo, asistente de IA de Clínica ficticia. ¿En qué puedo ayudarte?');
   assert(acceptsOfferedTimes('vale dímelos','¿Quieres que mire horarios?'));
   assert(!acceptsOfferedTimes('sí','¿Lo que te preocupa es el volumen?'));
 });
@@ -599,6 +602,17 @@ test('a definition with transposed letters and a repeated question stay on the n
   const next=explanation({userText:'pero qué son',fields,history:[{role:'user',text:message},{role:'assistant',text:reply}]});
   assert.match(next,/luz suave/i);
   assert.doesNotMatch(next,/precio|horarios|identifico/);
+});
+
+test('an informal repeated definition with spacing errors uses the clinic’s documented benefit', () => {
+  const {explanation}=require('../../services/leadAssistantTreatmentExplanation.service');
+  const fields={context:'',promotions:'# Polinucleótidos para rostro\nBeneficios. El objetivo es cuidar la textura de la piel.\nQué se hace. Se valora la zona.\n\n# Polinucleótidos para ojos\nBeneficios. Se trabaja el aspecto de la piel fina.'};
+  const previous='qué son los polinucletordos';
+  const reply=explanation({fields, userText:'mejor explicam eque´son los polinucleoditos',history:[
+    {role:'user',text:previous},{role:'assistant',text:'¿Quieres saber cómo es la sesión?'},
+  ]});
+  assert.match(reply,/textura de la piel.*personal sanitario.*composición/);
+  assert.doesNotMatch(reply,/€|mire horarios|no identifico/i);
 });
 
 test('a short description after offering a visit keeps the area without listing unrelated services', async () => {

@@ -11,6 +11,7 @@ const capabilities = 'Puedo explicarte los tratamientos y promociones de la clí
 const roleQuestion = /\b(?:como (?:asistente|bot|ia)|tu (?:como (?:asistente|bot|ia) |para (?:que|q) sirves|que (?:haces|puedes hacer))|(?:que haces|para (?:que|q) sirves) tu)\b/;
 const benefitHeading = /^(?:en que lo puedes notar|objetivos?(?: del tratamiento)?|beneficios?|para que sirve)$/;
 const procedureHeading = /^(?:que se hace\b.*|en que consiste(?: el tratamiento)?|procedimiento)$/;
+const definitionHeading = /^(?:que es|que son|descripcion|definicion|composicion|ingredientes?)(?: del (?:producto|tratamiento))?$/;
 
 function guideSentences(offer, heading) {
   const lines=[...(offer?.guide || '').split('\n'),...(offer?.terms || offer?.lines || [])];
@@ -36,7 +37,8 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
   if (!current && !continuing && !comparison && !mechanism && !reasks) return null;
   const previous = history.filter(m => m.role === 'user' && !acceptance.test(normalize(m.text))).at(-1);
   const sections = offerSections(fields.promotions);
-  let subject = current || definitionSubject(previous?.text);
+  const previousSubject = definitionSubject(previous?.text);
+  let subject = current || previousSubject;
   if (reasks && !subject) {
     const named = treatmentFamily(sections,previous?.text || '',{timezone});
     const listed = listedOffers(fields,prior,{timezone}).map(item=>[item.key,item.section]);
@@ -49,7 +51,8 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
   if (/\s[yo] (?:el|la|los|las) /.test(subject) && !subject.includes(' para ')) {
     return '¿Cuál de los dos tratamientos quieres que te explique primero?';
   }
-  let items = definitionOffers(sections,subject,{timezone}).map(([,s]) => s);
+  const selectedEntries = definitionOffers(sections,subject,{timezone});
+  let items = selectedEntries.map(([,s]) => s);
   const selected = items.find(s => s.title === offer?.title);
   if (selected) items = [selected];
   if (!items.length) {
@@ -64,11 +67,16 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
     return '¿De cuál quieres saber más? '+new Intl.ListFormat('es',{type:'disjunction'}).format(titles.slice(0,4).map(t=>'«'+t+'»'))+'.';
   }
   const contrasts = items.map(fillerComparison).filter(Boolean);
-  if (reasks) {
-    const definitions = items.map(item=>guideSentences(item,/^(?:que es|que son|composicion|ingredientes?|definicion)(?: del (?:producto|tratamiento))?$/)[0]);
+  const previouslyAsked = current && previousSubject && definitionOffers(sections,previousSubject,{timezone});
+  const sameDefinition = previouslyAsked && previouslyAsked.length === selectedEntries.length &&
+    previouslyAsked.every(([key],i)=>selectedEntries[i][0]===key);
+  if (reasks || sameDefinition) {
+    const definitions = items.map(item=>guideSentences(item,definitionHeading)[0]);
     if (definitions[0] && definitions.every(value=>value===definitions[0])) return definitions[0];
     const name = family ? variants[0][1] : titles[0];
-    return 'Te referías al producto en sí. Sobre «'+name+'», la información de la clínica describe su uso, pero no detalla su composición. El personal sanitario te puede explicar de qué está hecho en la valoración.';
+    const documentedUse = guideSentences(items[0],benefitHeading)[0];
+    const confirmed = documentedUse && !prior.includes(documentedUse) ? documentedUse+' ' : '';
+    return confirmed+'El personal sanitario te puede confirmar la composición exacta del preparado de «'+name+'» en la valoración.';
   }
   const oldFillerClaim = continuing && /\b(?:son|es) (?:un tipo de |un |unos )?relleno/i.test(prior);
   if (((comparison && !current) || oldFillerClaim) && contrasts.length) {
@@ -85,7 +93,7 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
   const details = items.map(section => {
     const steps = guideSentences(section,procedureHeading);
     const benefit = guideSentences(section,benefitHeading)[0];
-    const definition = guideSentences(section,/^(?:que es|que son|descripcion|definicion)(?: del tratamiento)?$/)[0];
+    const definition = guideSentences(section,definitionHeading)[0];
     const step = steps.find(sentence => /\b(?:sesión|sesiones)\b/iu.test(sentence)) || steps[0];
     return {fact:continuing ? step : definition || benefit || step, step, benefit};
   });

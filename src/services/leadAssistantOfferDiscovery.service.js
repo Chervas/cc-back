@@ -19,7 +19,11 @@ function words(value) {
 
 function asksWhichOffers(message) {
   const text = words(message);
-  return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco|(?:quiero|quisiera|puedo) (?:ver|comparar|conocer|consultar)) (?:las |ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
+  return promotion.test(text) && /\b(?:que (?:ofertas?|promos?|promociones|descuentos?)|(?:tienes|teneis|hay|ofreceis|busco|quiero|quisiera|puedo (?:ver|comparar|conocer|consultar)) (?:ver |comparar |conocer |consultar )?(?:las |ahora |alguna?s? |otras? |mas )?(?:ofertas?|promos?|promociones|descuentos?))\b/.test(text);
+}
+
+function browsesUnspecifiedOffers(text) {
+  return /^(?:(?:hola|buenas|y|pero|entonces) )*(?:(?:quiero|quisiera|busco|me interesan|(?:a )?ver|ensename|mostrame|cuales son|que|teneis|tienes|hay) )?(?:ver )?(?:(?:las|algunas|otras|mas) )?(?:promos|promociones|ofertas|descuentos)(?: (?:vigentes|activ[oa]s|ahora|hay|tienes|teneis|por favor)){0,2}$/.test(text);
 }
 
 function matchesArea(section, area) {
@@ -59,11 +63,12 @@ function sameCatalogueWord(typed, word) {
 function treatmentFamily(sections, message, options) {
   const tokens = words(message).split(' ');
   if (tokens.length > 9) return [];
+  const joined = tokens.slice(0, -1).map((token,i)=>token+tokens[i+1]).filter(token=>token.length>=10);
   const area = areaIn(message);
   const candidates = [...sections].filter(([,section]) => {
     const first = words(section.title).split(' ')[0];
     if (first.length < 7 || /^(?:tratamiento|programa|promocion|valoracion|consulta|diagnostico|servicio|oferta)s?$/.test(first)) return false;
-    return tokens.some(token => token.length >= 6 && sameCatalogueWord(token,first)) &&
+    return [...tokens,...joined].some(token => token.length >= 6 && sameCatalogueWord(token,first)) &&
       (!area || matchesArea(section,area)) && isOfferActive(section,options);
   });
   const exact = candidates.filter(([,section]) => tokens.includes(words(section.title).split(' ')[0]));
@@ -71,13 +76,14 @@ function treatmentFamily(sections, message, options) {
 }
 
 function definitionSubject(message) {
-  const text = words(message);
-  const enquiry = text.replace(/^(?:(?:hola|buenas|oye|y|pero|entonces|una pregunta) )+/, '')
-    .replace(/^(que|q) (?:osn|sno)\b/, '$1 son');
+  const enquiry = words(message).replace(/\bexplicam e\s*(?=que\b)|\bexplica me(?= que\b)/g, 'explicame ')
+    .replace(/\bque (?:osn|sno)\b/g, 'que son')
+    .replace(/^(?:(?:hola|buenas|oye|y|pero|entonces|mejor|primero|una pregunta) )+/, '')
+    .replace(/\s+/g,' ');
   if (/^(?:que|q) (?:son|es)(?: (?:eso|esto|exactamente|en realidad))?$/.test(enquiry)) return null;
-  const match = enquiry.match(/^(?:(?:me puedes explicar|me podrias explicar|queria saber|me explicas) )?(?:(?:que|q) (?:es|son)|en que consisten?) (.+)$/) ||
+  const match = enquiry.match(/^(?:(?:me puedes explicar|me podrias explicar|queria saber|quiero saber|me explicas|explicame) )?(?:(?:que|q) (?:es|son)|en que consisten?) (.+)$/) ||
     enquiry.match(/^(.+?) (?:que|q) (?:es|son)(?: exactamente)?$/) ||
-    enquiry.match(/^(?:me (?:puedes |podrias )?explica[rs]|cuentame (?:un poco )?sobre) (.+)$/);
+    enquiry.match(/^(?:explicame|me (?:puedes |podrias )?explica[rs]|cuentame (?:un poco )?sobre) (.+)$/);
   if (!match) return null;
   const subject = match[1].replace(/^(?:exactamente |realmente )?(?:(?:el|la|los|las|un|una) )?(?:tratamiento (?:de|con) )?/, '');
   if (subject.length > 100 || /\b(?:promo|promocion|oferta|programa|proceso|cita|valoracion|consulta|sesion|tratamiento|precio|eso|esto|lo que|mejor|diferencia|drenajes?)\b/.test(subject)) return null;
@@ -553,7 +559,7 @@ function catalogueReply({ fields, offer, history, userText, timezone }) {
       return 'Puedes elegir entre '+treatmentAlternatives(family.map(([,section])=>section))+'. ¿Quieres que mire horarios para una valoración?';
   }
   if ((asksOffer || (foreheadLines && listed.length) || browsing.test(text) || browsesWholeArea(userText,area) || (asksFiller && pricing)) &&
-      (!offer || (asksFiller && !filler.test(words(offer.title)))) && (!/\b(?:anuncio|publicacion|reel)\b/.test(text) || (area && asksOffer))) {
+      (!offer || browsesUnspecifiedOffers(text) || (asksFiller && !filler.test(words(offer.title)))) && (!/\b(?:anuncio|publicacion|reel)\b/.test(text) || (area && asksOffer))) {
     const entries = activeInArea(offerSections(fields.promotions), contextArea, { timezone }).map(([, section]) => section);
     const forLines = (asksOffer || (foreheadLines && listed.length)) && !asksFiller && linesOffer(fields,entries,text);
     if (forLines) return forLines;

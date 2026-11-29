@@ -26,10 +26,18 @@ function withoutBookingAside(text) {
   return normalize(text).replace(/\b(?:(?:antes de|sin) (?:decidir si )?(?:pedir|reservar|agendar|coger|confirmar)(?: (?:una|la|mi))? (?:cita|hora|consulta|valoracion)|(?:para|antes de) (?:decidir|ver|saber) si (?:pido|reservo|cojo) (?:una )?(?:cita|hora))\b/g,' ').replace(/\s+/g,' ').trim();
 }
 
+function bookingCorrection(text) {
+  return /^no,\s*(?:(?:quer[ií]a|quiero)\s+)?(?:una\s+)?cita(?:\s+(?:por favor|para [^,.!?]+))?[.!?]*$/iu.test(String(text || '').trim()) ||
+    /^(?:era|decia|digo|me refiero a) (?:una |la )?cita$/.test(normalize(text));
+}
+
 function bookingRequest(text) {
   if (/^(?:cita|una cita|las alternativas de cita)$/.test(normalize(text))) return true;
   const value = withoutBookingAside(text);
   if (defersBooking(text)) return false;
+  if (bookingCorrection(text)) return true;
+  // Only resolve a neighboring-key typo inside an unambiguous request form.
+  if (/^(?:hola )?(?:queria|quiero|quisiera|necesito|me gustaria) (?:pedir )?(?:una )?(?:vita|cira|citta|citra)(?: por favor)?$/.test(value)) return true;
   if (/\bhuecos? (?:muy |bastante )?(?:oscur|hundid|marcad|que hace sombra|debajo|en la ojera|bajo (?:el|los) ojo)/.test(value) &&
       !/\b(?:cita|horarios?|agenda|hora disponible|valoracion|hueco (?:libre|para una valoracion))\b/.test(value)) return false;
   return (
@@ -344,6 +352,7 @@ module.exports = {
   withoutBookingAside,
   normalize,
   bookingRequest,
+  bookingCorrection,
   asksSessionAppointment,
   selection,
   requestedCalendar,

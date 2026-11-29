@@ -138,3 +138,43 @@ test('a requested assessment follows the clinic’s unique area mapping and neve
   assert.match((await ask('Ana Prueba, +34600000001, ana@example.invalid')).reply,/Confirmas/);
   assert.equal((await ask('Confirmo')).event,'booked');
 });
+
+test('the same simulator carries an ad into browsing, a new concern and an actual calendar request', async () => {
+  const fields={
+    tone:'Identifícate como «Cleo».', guardrails:'Información comercial.',
+    promotions:'# Bono corporal\n35 € por sesión.\n\n# Higiene facial de ejemplo\n40 € por sesión.',
+    booking:'Servicio de agenda: Valoración corporal\nServicio de agenda: Valoración facial\nPide el correo electrónico para el recordatorio.',
+    context:[
+      '| Tratamiento | Casos | Servicio de primera cita | Profesional |',
+      '|---|---|---|---|',
+      '| Radiofrecuencia sin agujas | Firmeza de la piel de los brazos. | Valoración corporal | Marta |',
+      '| Consulta de líneas de expresión | Valoración facial. | Valoración facial | Irene |',
+    ].join('\n'),
+  };
+  const db={Sequelize:require('sequelize').Sequelize,LeadAssistantDraft:{findByPk:async()=>({version:1,fields})},
+    LeadAssistantPublication:{findOne:async()=>null},Clinica:{findByPk:async()=>({id_clinica:1,nombre_clinica:'Ejemplo'})},
+    Tratamiento:{findAll:async()=>[{id_tratamiento:1,nombre:'Valoración corporal'},{id_tratamiento:2,nombre:'Valoración facial'}]},
+    DoctorClinica:{findAll:async()=>[{doctor_id:1,doctor:{nombre:'Marta'}},{doctor_id:2,doctor:{nombre:'Irene'}}]},
+  };
+  const routes=[];
+  const sim=create({db,recipients:()=>assert.fail('These enquiries can be resolved in the conversation'),
+    analyze:()=>assert.fail('The clinic provides these explanations and routes'),
+    booking:args=>{
+      if(args.entry.suggestedRoute)routes.push(args.entry.suggestedRoute.name);
+      return require('../../services/leadAssistantBooking.service').processTurn({...args,mayBook:async()=>true});
+    }});
+  const session=await sim.start(1,42);
+  const askAd=message=>sim.turn(1,42,session.id,{id:randomUUID(),calendar:'demo',promotion:session.promotions[0].key,message});
+  assert.equal(((await askAd('Hola, qué tal')).reply.match(/Hola/gu)||[]).length,1);
+  assert.match((await askAd('quiero promos')).reply,/Bono corporal.*Higiene facial/);
+  assert.match((await askAd('¿Qué más tenéis para brazos caídos?')).reply,/Radiofrecuencia sin agujas.*firmeza/);
+  assert.equal((await askAd('vale')).slots.length,2);
+  const {id}=await sim.start(1,42);
+  const ask=message=>sim.turn(1,42,id,{id:randomUUID(),calendar:'demo',promotion:'',message});
+  assert.match((await ask('quería vita')).reply,/qué zona/i);
+  assert.match((await ask('no, cita')).reply,/Claro, una cita/);
+  assert.match((await ask('algo para mejorar el cutis')).reply,/Higiene facial/);
+  assert.match((await ask('las patas de gayo')).reply,/patas de gallo.*ojos.*horarios/);
+  assert.equal((await ask('vale')).slots.length,2);
+  assert.deepEqual(routes,['Radiofrecuencia sin agujas','Consulta de líneas de expresión']);
+});

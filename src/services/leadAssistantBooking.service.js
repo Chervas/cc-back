@@ -370,8 +370,9 @@ async function processTurn({
   if (!treatment)
     return materialize(async () => ({
       stage: 'service',
-      reply:
-        '¿Qué zona o tratamiento te gustaría valorar? Así puedo buscar la agenda adecuada.',
+      reply: cal.bookingCorrection(raw)
+        ? 'Claro, una cita. ¿Qué te gustaría tratar?'
+        : '¿Qué zona o tratamiento te gustaría valorar? Así puedo buscar la agenda adecuada.',
     }));
   const lead = preview ? { es_paciente:false } :
     thread.lead_id &&
