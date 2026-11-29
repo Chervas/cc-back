@@ -174,6 +174,34 @@ function volumeClarification(offer, question, previous, repair) {
   return 'Si buscas reducir '+target+', ese resultado no se indica para esta promoción. ' + benefit + clarification;
 }
 
+function appointmentStaffReply(fields, offer, spoken, history) {
+  const staffTerm = /\b(?:medic[oa]|doctor[a]?|profesional|sanitari[oa])\b/;
+  const generalQuestion = /\bsiempre\b/.test(spoken) && /\b(?:consulta|primera cita|primera visita)\b/.test(spoken) && staffTerm.test(spoken);
+  const followup = spoken.match(/^(?:hasta|incluso|tambien|y) para (.{3,80})$/)?.[1];
+  if (!generalQuestion && !followup) return null;
+
+  const normalize = require('./leadAssistantCalendar.service').normalize;
+  const lastReply = history.filter(turn => turn.role === 'assistant').at(-1)?.text || '';
+  const lastQuestion = history.filter(turn => turn.role === 'user').at(-1)?.text || '';
+  // These two replies acknowledge an explicit service switch, including when
+  // that service has no staff assignment in the clinic's instructions.
+  const lastSubject = lastReply.match(/^Para (.{1,100}?)(?:, la primera cita está asignada a | no tengo confirmado (?:quién atiende la primera cita|si te verá un médico)\.)/u)?.[1];
+  if (followup && !generalQuestion && !lastSubject && !staffTerm.test(normalize(lastQuestion))) return null;
+  const explicitSubject = generalQuestion && spoken.match(/\bpara (.{3,80})$/)?.[1];
+  const subject = explicitSubject || followup || lastSubject;
+  const treatment = subject || offer?.title;
+  const routes = require('../lib/lead-assistant-tables').tableRows(fields.booking || '', [/promocion|servicio|tratamiento/, /profesional|persona/]);
+  const key = value => normalize(value).replace(/^(?:el|la|los|las) /, '');
+  const names = [...new Set(routes.filter(([name]) => treatment && key(name) === key(treatment)).map(row => row[1]).filter(Boolean))];
+  if (subject) {
+    if (names.length === 1) return 'Para '+subject+', la primera cita está asignada a '+names[0]+'.';
+    if (generalQuestion && lastSubject) return 'Para '+subject+' no tengo confirmado si te verá un médico. El equipo puede confirmarte quién te atenderá antes de reservar.';
+    return 'Para '+subject+' no tengo confirmado quién atiende la primera cita. El equipo te puede aclarar ese dato.';
+  }
+  return names.length === 1 ? 'Depende del servicio. Para «'+treatment+'», la clínica indica que la primera cita es con '+names[0]+'.'
+    : 'Depende del servicio y de cómo organice la clínica esa primera visita. ¿Para qué tratamiento quieres comprobarlo?';
+}
+
 async function generateAnswer({ fields, clinicName, timezone, offer, userText, askPromotion, readHistory,
   analyze, clinicId, groupId, beforeDispatch, readClinicFact }) {
   const approvedContext = fields.context.replace(/https?:\/\/\S+/gi, '').trim();
@@ -191,12 +219,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
   }
   if (spoken === 'que valoracion' || spoken === 'a que valoracion te refieres')
     return {reply:'Me refiero a la primera visita para hablar de lo que buscas y de las opciones que puede valorar el equipo.',imageId:null,source:'rules'};
-  if (/\bsiempre\b/.test(spoken) && /\b(?:consulta|primera cita|primera visita)\b/.test(spoken) && /\b(?:medico|medica|doctor|doctora)\b/.test(spoken)) {
-    const routes = require('../lib/lead-assistant-tables').tableRows(fields.booking || '',[/promocion|servicio|tratamiento/,/profesional|persona/]);
-    const names = [...new Set(routes.filter(([name])=>normalize(name)===normalize(offer?.title || '')).map(row=>row[1]).filter(Boolean))];
-    return {reply:names.length===1 ? 'Depende del servicio. Para «'+offer.title+'», la clínica indica que la primera cita es con '+names[0]+'.'
-      : 'Depende del servicio y de cómo organice la clínica esa primera visita. ¿Para qué tratamiento quieres comprobarlo?',imageId:null,source:'rules'};
-  }
+  const staffReply = appointmentStaffReply(fields, offer, spoken, history);
+  if (staffReply) return {reply:staffReply,imageId:null,source:'rules'};
   if (/\b(?:elegir|decidirme) entre .{3,100} y .{3,100}/.test(spoken)) {
     const options = [...require('./leadAssistantPromotionImages.service').offerSections(fields.promotions || '').values()]
       .filter(s=>require('./leadAssistantPromotionImages.service').isOfferActive(s,{timezone}));
@@ -212,17 +236,6 @@ async function generateAnswer({ fields, clinicName, timezone, offer, userText, a
       return 'Para '+family+' figuran '+require('./leadAssistantOfferDiscovery.service').treatmentAlternatives(same,false)+'.';
     });
     if (descriptions.length===2 && descriptions.every(Boolean)) return {reply:descriptions.join(' '),imageId:null,source:'catalog'};
-  }
-  const staffFollowup = spoken.match(/^(?:hasta|incluso|tambien|y) para (.{3,80})$/);
-  const priorStaff = history.filter(m=>m.role==='user').at(-1)?.text || '';
-  if (staffFollowup && /\b(?:medic[oa]|doctor[a]?|profesional|sanitari[oa])\b/.test(normalize(priorStaff))) {
-    const subject = staffFollowup[1].replace(/^(?:(?:el|la|los|las) )/,'');
-    const routes = require('../lib/lead-assistant-tables').tableRows(fields.booking || '',[/promocion|servicio|tratamiento/,/profesional|persona/]);
-    const direct = routes.filter(([name])=>normalize(name)===subject);
-    const staff = [...new Set(direct.map(row=>row[1]).filter(Boolean))];
-    const reply = staff.length===1 ? 'Para '+staffFollowup[1]+', la primera cita está asignada a '+staff[0]+'.'
-      : 'Para '+staffFollowup[1]+' no tengo confirmado quién atiende la primera cita. El equipo te puede aclarar ese dato.';
-    return {reply,imageId:null,source:'rules'};
   }
   const kind = clinicFacts.intent(userText);
   const ordinaryPrice = kind === 'price' && clinicFacts.regular.test(require('./leadAssistantCalendar.service').normalize(userText));

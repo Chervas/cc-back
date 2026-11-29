@@ -527,6 +527,27 @@ test('distinguishes a question about the chatbot from the equipment or staff of 
   assert.match((await ask('¿Hasta para la carboxiterapia?',prior)).reply,/no tengo confirmado quién/);
 });
 
+test('staff questions follow the most recently discussed treatment in campaigns and direct messages', async () => {
+  const {generateAnswer} = require('../../services/leadAssistantDialogue.service');
+  const fields = {context:'Centro', guardrails:'Atender consultas', booking:'| Servicio | Profesional |\n|---|---|\n| Facial | Equipo facial |\n| Consulta corporal | Equipo corporal |'};
+  const general = '¿En la primera cita me va a ver siempre un médico?';
+  for (const offer of [null, {title:'Facial'}]) {
+    const history = [];
+    const ask = async userText => {
+      const {reply} = await generateAnswer({fields, offer, userText, clinicName:'Centro', readHistory:async () => history,
+        analyze:() => assert.fail('Staff assignments can be checked in the clinic instructions')});
+      history.push({role:'user',text:userText}, {role:'assistant',text:reply});
+      return reply;
+    };
+    await ask(general);
+    assert.match(await ask('¿Hasta para la carboxiterapia?'), /carboxiterapia no tengo confirmado/);
+    assert.match(await ask(general), /carboxiterapia no tengo confirmado/);
+    assert.match(await ask('¿Y para la consulta corporal?'), /Equipo corporal/);
+    assert.match(await ask(general), /Equipo corporal/);
+    assert.match(await ask('¿En la primera cita me va a ver siempre un médico para el facial?'), /Equipo facial/);
+  }
+});
+
 test('recognises promotion discovery inside an appointment request without intercepting a chosen promotion',()=>{
   const {asksWhichOffers}=require('../../services/leadAssistantOfferDiscovery.service');
   assert(asksWhichOffers('Quiero una cita para algún tratamiento facial, ¿tenéis ofertas activas?'));
