@@ -163,7 +163,7 @@ async function analyzeStructured({
     }],
     inferenceConfig: {
       maxTokens: Math.max(32, Math.min(4096, Number(maxTokens) || 700)),
-      temperature: Math.max(0, Math.min(1, Number(temperature) || 0)),
+      ...(modelId === 'eu.anthropic.claude-haiku-5-5' ? {} : {temperature: Math.max(0, Math.min(1, Number(temperature) || 0))}),
     },
     toolConfig: {
       tools: [{

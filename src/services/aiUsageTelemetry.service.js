@@ -5,6 +5,7 @@ const db = require('../../models');
 const PRICE_PER_MILLION_USD = Object.freeze({
   'eu.amazon.nova-micro-v1:0': { input: 0.039, output: 0.156 },
   'eu.amazon.nova-lite-v1:0': { input: 0.066, output: 0.264 },
+  'eu.anthropic.claude-haiku-5-5': { input: 0.11, output: 0.55, longContextThreshold: 100000, longContextMultiplier: 5 },
   'eu.amazon.nova-pro-v1:0': { input: 0.88, output: 3.52 },
 });
 
@@ -20,7 +21,8 @@ function nonNegativeInteger(value) {
 function estimateCostUsd(model, inputTokens, outputTokens) {
   const price = PRICE_PER_MILLION_USD[clean(model)] || null;
   if (!price) return 0;
-  return Number((((inputTokens * price.input) + (outputTokens * price.output)) / 1_000_000).toFixed(8));
+  const multiplier = inputTokens > price.longContextThreshold ? price.longContextMultiplier : 1;
+  return Number((((inputTokens * price.input) + (outputTokens * price.output)) * multiplier / 1_000_000).toFixed(8));
 }
 
 function publicErrorCode(error) {

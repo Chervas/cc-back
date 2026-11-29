@@ -30,7 +30,7 @@ function normalizeMode(value) {
 
 function routeFor({ useCase, analysisMode, prompt, inputText, outputFormat } = {}) {
   if (useCase === 'lead_assistant_reply') return {
-    use_case: useCase, mode: 'assistant', tier: 'assistant', primary: DEFAULT_MODELS.assistant, fallback: null,
+    use_case: useCase, mode: 'assistant', tier: 'assistant', primary: 'eu.anthropic.claude-haiku-5-5', fallback: null,
   };
   const configured = models();
   const mode = normalizeMode(analysisMode);

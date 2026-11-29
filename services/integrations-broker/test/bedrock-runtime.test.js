@@ -147,7 +147,7 @@ test('four occupied audio/OCR slots cannot starve a separate Bedrock runtime', {
   assert.deepEqual(await Promise.all(requests), [200, 200, 200, 200]);
 });
 
-test('the commercial assistant grant authorizes only its European Nova Pro profile', () => {
+test('the commercial assistant grant authorizes its European production profiles and confines Haiku to Cleo', () => {
   const {authorize}=require('../src/bedrock-contract');
   const input=payload();
   input.useCase='lead_assistant_reply';
@@ -155,7 +155,14 @@ test('the commercial assistant grant authorizes only its European Nova Pro profi
   const binding={provider:'aws_bedrock',bedrock:{region:'eu-south-2',models:MODELS}};
   for(const modelId of MODELS) {
     input.body.modelId=modelId;
-    if(modelId==='eu.amazon.nova-pro-v1:0')assert.doesNotThrow(()=>authorize({request,binding}));
+    if(['eu.amazon.nova-pro-v1:0','eu.anthropic.claude-haiku-5-5'].includes(modelId))assert.doesNotThrow(()=>authorize({request,binding}));
     else assert.throws(()=>authorize({request,binding}),e=>e.code==='scope_denied');
   }
+  const {validate}=require('../src/bedrock-contract');
+  input.body.modelId='eu.anthropic.claude-haiku-5-5';
+  assert.throws(()=>validate(input),e=>e.code==='invalid_request');
+  delete input.body.inferenceConfig.temperature;
+  assert.doesNotThrow(()=>validate(input));
+  input.useCase='custom';
+  assert.throws(()=>authorize({request:{...request,assetRef:'ai:custom'},binding}),e=>e.code==='scope_denied');
 });

@@ -7,6 +7,7 @@ const seeds=[
   ['bedrock','eu.amazon.nova-micro-v1:0',.039,null,.156,BEDROCK_SOURCE],
   ['bedrock','eu.amazon.nova-lite-v1:0',.066,null,.264,BEDROCK_SOURCE],
   ['bedrock','eu.amazon.nova-pro-v1:0',.88,null,3.52,BEDROCK_SOURCE],
+  ['bedrock','eu.anthropic.claude-haiku-5-5',.11,.011,.55,'https://assets.claude.com/5633dc848caa431115468f31c7085d695bbfb9cc.pdf'],
   ['openai','gpt-5.4-nano',.20,.02,1.25,'https://developers.openai.com/api/docs/models/gpt-5.4-nano'],
   ['openai','gpt-5.6',4,.4,20,'https://developers.openai.com/api/docs/models/gpt-5.6-sol'],
   ['openai','gpt-5.6-sol',4,.4,20,'https://developers.openai.com/api/docs/models/gpt-5.6-sol'],
@@ -17,6 +18,7 @@ const defaults=seeds.map(([provider,model,input,cached,output,source])=>({provid
   ...(provider==='openai'?{search_usd_thousand:10}:{}),
   ...(provider==='gemini'?{search_usd_thousand:14}:{}),
   ...(provider==='groq'?{audio_usd_hour:.04}:{}),
+  ...(model==='eu.anthropic.claude-haiku-5-5'?{long_context_threshold:100000,long_input_multiplier:5,long_output_multiplier:5}:{}),
   ...(model.startsWith('gpt-5.6')?{long_context_threshold:272000,long_input_multiplier:2,long_output_multiplier:1.5}:{})}));
 const fail=(code,status=400)=>{throw Object.assign(Error(code),{code,status});};
 const modelName=v=>String(v||'').trim().replace(/-\d{4}-\d{2}-\d{2}$/,'');

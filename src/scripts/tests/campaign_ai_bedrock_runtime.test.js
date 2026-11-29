@@ -64,6 +64,23 @@ async function withRuntime(mockClient, callback) {
   }
 }
 
+test('Cleo invokes EU Haiku without sampling parameters and records its model', async () => {
+  const haiku = 'eu.anthropic.claude-haiku-5-5';
+  await withRuntime({send:async command=>{
+    assert.equal(command.input.modelId,haiku);
+    assert.deepEqual(command.input.inferenceConfig,{maxTokens:700});
+    return response({reply:'De acuerdo.'});
+  }}, async usage=>{
+    const result=await orchestrator.analyzeStructured({
+      useCase:'lead_assistant_reply', prompt:'Responde a la consulta.', inputText:'Gracias.', outputFormat:{reply:'string'},
+    });
+    assert.equal(result._ai_model,haiku);
+    assert.equal(result._ai_fallback_used,false);
+    assert.equal(usage[0].model,haiku);
+    assert.equal(telemetry.estimateCostUsd(haiku,10000,100),0.001155);
+  });
+});
+
 test('Bedrock fuerza una salida estructurada con el contrato del nodo V2', async () => {
   let commandInput = null;
   await withRuntime({
