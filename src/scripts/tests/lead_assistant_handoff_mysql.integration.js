@@ -15,7 +15,7 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   db.UsuarioClinica.belongsTo(db.Usuario, { as: 'Usuario', foreignKey: 'id_usuario' });
   db.Conversation = sql.define('Conversation', { clinic_id: D.INTEGER, channel: D.STRING, patient_id: D.INTEGER, contact_id: D.STRING, social_account_id: D.STRING }, { timestamps: false });
   db.Message = sql.define('Message', { conversation_id: D.INTEGER, direction: D.STRING, status: D.STRING,
-    sender_id: D.INTEGER, message_type: D.STRING, metadata: D.JSON }, { timestamps: false });
+    sender_id: D.INTEGER, message_type: {type:D.STRING,allowNull:false,defaultValue:'text'}, metadata: D.JSON }, { timestamps: false });
   db.Clinica = sql.define('Clinica', { id_clinica: { type:D.INTEGER,primaryKey:true }, nombre_clinica:D.STRING, configuracion:D.JSON }, { timestamps:false });
   await sql.sync();
   await db.Clinica.bulkCreate([7,8,9,10].map(id => ({id_clinica:id, configuracion:id===9 ? {} : {leadAssistantHandoffUserId:id===10 ? 5 : 6}})));
@@ -93,7 +93,8 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   try { claimed = await Promise.all([take(db,thread,2),take(db,thread,3)]); }
   finally { socket.getIO = original; }
   assert.deepEqual(packets, [{room:'clinic:7',event:'message:updated',
-    body:{id:manualTurn.messageId,conversation_id:thread.id}}]);
+    body:{id:manualTurn.messageId,conversation_id:thread.id}}, {room:'clinic:7',event:'conversation:updated',
+    body:{id:String(thread.id),clinic_id:7,realtime_refresh:true}}]);
   assert.deepEqual(claimed, ['operator','operator']);
   assert([2,3].includes((await db.Message.findByPk(manualTurn.messageId)).metadata.assistantOperator.actorId));
   assert.equal((await db.LeadAssistantSession.findByPk(thread.id)).state, 'operator');
@@ -181,6 +182,8 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
     return {scope,monitor,payload,run:()=>attend(payload),take:()=>take(db,current,6)};
   }
   const sale = await conversationAttempt({channel:'instagram',type:'comment',text:'Quiero comprar el Bono de ejemplo'});
+  await db.Message.create({conversation_id:sale.scope.conversationId,direction:'outbound',message_type:'event',
+    content:'Se ha asignado la solicitud',status:'sent',metadata:{source:'temporary_patient_direction'}});
   sale.monitor.beforeDelivery=async()=>{throw Error('simulated_worker_restart')};
   await assert.rejects(sale.run(),/simulated_worker_restart/);
   const notifications = () => db.Notification.findAll({where:{'data.quickChatResponseMessageId':sale.scope.messageId},raw:true});

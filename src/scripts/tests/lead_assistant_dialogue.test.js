@@ -328,10 +328,39 @@ test('a verified bulk reply answers with the offered categories and follows a ch
   };
   const first=await replyTo('Info');
   assert.match(first.text,/rostro, cuerpo, escote o cirugía/);
-  assert.doesNotMatch(first.text,/qué promoción has visto|CLIENTE|299/);
+  assert.match(first.text,/Programa BS 10 por 299 €/);
+  assert.doesNotMatch(first.text,/qué promoción has visto|CLIENTE|BAJA/);
   const category=await replyTo('rostro');
   assert.match(category.text,/Higiene facial INDIBA.*Polinucleótidos para rostro y cuello/);
   assert.doesNotMatch(category.text,/INDIBA corporal/);
+});
+
+test('accepted ads and named treatments use only the current clinic’s public description and price and invite a booking', async () => {
+  const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
+  for (const [clinicName, service, benefit, fee] of [
+    ['Centro Nube','Limpieza dental','Limpieza profesional en una visita.',74],
+    ['Clínica Río','Revisión visual','Incluye una revisión de la visión.',46],
+  ]) {
+    const fields = {context:'',booking:'',tone:'',guardrails:'',
+      promotions:'## '+service+'\n'+fee+' € por sesión.\nObjetivo: '+benefit};
+    const base = {fields,clinicName,timezone:'Europe/Madrid',decisionKind:'interest',book:async()=>null,
+      readHistory:async()=>[],checkWindow:async()=>null,saveAnswer:async value=>value,analyze:()=>assert.fail('approved catalogue answers locally')};
+    for (const entry of [
+      {channel:'whatsapp',type:'dm',text:'Sí, por aquí',ad:{id:'12345',title:service},formAccepted:true},
+      {channel:'instagram',type:'dm',text:service},
+    ]) {
+      const ctx = exchangeContext(fields,entry,null,base.timezone);
+      const result = await respondToLead({...base,...ctx,entry,firstTurn:true});
+      assert(result.text.includes(service) && result.text.includes(benefit) && result.text.includes(fee+' €'));
+      assert.match(result.text,/mire horarios para una valoración\?/);
+      assert.doesNotMatch(result.text,/BS Medical|labios|230 €/);
+    }
+    const entry = {channel:'whatsapp',type:'dm',text:'Sí, por aquí',formAccepted:true,ad:{id:'12345',title:'R22 | variante'}};
+    const opaque = await respondToLead({...base,entry});
+    assert.match(opaque.text,/qué tratamiento te interesó del anuncio/iu);
+    assert.doesNotMatch(opaque.text,/R22|€|dental|visual/iu);
+    assert.equal((await respondToLead({...base,entry,checkWindow:async()=>'closed'})).kind,'silent');
+  }
 });
 
 test('a facial subject change drops the eye promotion and an informal appointment request uses the new subject', async()=>{

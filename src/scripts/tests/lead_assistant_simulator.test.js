@@ -23,13 +23,13 @@ test('saved unapproved version, real commercial request contract, retained conte
   await assert.rejects(simulator.turn(42,3,s.id,command),{code:'assistant_simulator_expired'});
   await assert.rejects(simulator.turn(41,4,s.id,command),{code:'assistant_simulator_expired'});
   const answer=await simulator.turn(41,3,s.id,command);
-  assert.match(answer.reply,/asistente de IA/);assert.equal(answer.event,'reply');assert.equal(calls.length,1);
+  assert.match(answer.reply,/asistente de IA/);assert.match(answer.reply,/35 €/);assert.equal(answer.event,'reply');
+  assert.deepEqual(await simulator.turn(41,3,s.id,command),answer);assert.equal(calls.length,0);
+  const next=await simulator.turn(41,3,s.id,{...command,id:randomUUID(),message:'¿Y cuántas sesiones son?'});
+  assert(!next.reply.includes('asistente de IA'));assert.equal(calls.length,1);
   const body=JSON.parse(calls[0].inputText);
   assert.equal(calls[0].useCase,'lead_assistant_reply');assert(calls[0].requireBroker);assert.equal(calls[0].clinicId,41);
-  assert.match(body.promotion.description,/35 €/);
-  assert.deepEqual(await simulator.turn(41,3,s.id,command),answer);assert.equal(calls.length,1);
-  const next=await simulator.turn(41,3,s.id,{...command,id:randomUUID(),message:'¿Y cuántas sesiones son?'});
-  assert(!next.reply.includes('asistente de IA'));assert.equal(JSON.parse(calls[1].inputText).commercialHistory.length,2);
+  assert.match(body.promotion.description,/35 €/);assert.equal(body.commercialHistory.length,2);
   draft.version++;await assert.rejects(simulator.turn(41,3,s.id,{...command,id:randomUUID()}),{code:'assistant_simulator_changed'});
 });
 test('handoff, clinical follow-up and opt-out finish the test locally',async()=>{

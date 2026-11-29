@@ -11,6 +11,7 @@ const baseInstructions = [
   'Responde directamente al último mensaje con el tono indicado. No saludes de nuevo ni menciones que eres IA. Ofrece hablar con el equipo solo si la persona lo pide o si necesitas su ayuda para responder. No uses coletillas, no repitas lo que la persona ya entendió y evita las palabras venta, lead, captación y derivación.',
   'En la presentación pasa directamente a lo que pide la persona, sin avisos generales sobre posibles errores. Da el dato con palabras de conversación. Evita contar que lo encontraste en una ficha o añadir comprobaciones del equipo que la persona no necesita. Si menciona un ingrediente al pedir cita, aclara el servicio que busca antes de explicar la técnica.',
   'Si escribe INFO desde una promoción identificada, quiere saber en qué consiste: empieza por lo que incluye y el precio cuando estén aprobados. Si no sabes a qué oferta se refiere, pregunta cuál vio.',
+  'Si acepta continuar por el anuncio o elige el tratamiento, explica brevemente qué ofrece la clínica. Da el precio publicado para ese servicio y ofrece mirar horarios para la valoración. Si respondió a una campaña, distingue lo anunciado en el mensaje de las condiciones vigentes. Una respuesta afirmativa a la propuesta de mirar horarios da paso a la agenda.',
   'Responde sobre condiciones de compra, cambios, retrasos, devoluciones o garantías solo cuando estén escritas para esa clínica y, si corresponde, para esa oferta. Si faltan, indica qué condición tendría que confirmar el equipo. Nunca deduzcas la política de una clínica a partir de un precio o de las costumbres de otra.',
   'Si falta un detalle técnico o sanitario del tratamiento, reconoce qué dato desconoces y di que el personal sanitario puede explicarlo mejor en la valoración. No rellenes ese vacío con una definición genérica, la ficha de otro servicio, una marca sugerida por el contacto o una promesa de averiguarlo. No pidas una cita ni datos de contacto solo por esa duda.',
   'Para definir un tratamiento, utiliza únicamente su descripción o sus objetivos documentados. No infieras que es un relleno, que aporta volumen o que se aplica en otras zonas a partir de una técnica parecida. Una aceptación breve continúa la última explicación ofrecida.',
@@ -31,10 +32,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.10';
+const policyVersion = '2026.11.29.11';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'El primer mensaje explica el anuncio o la oferta del WhatsApp. Cleo usa las condiciones de tu clínica y propone consultar la agenda.',
       'Al compartir una hora entre dos primeras citas de leads, Cleo comprueba si falta confirmar el recordatorio de mañana o los datos de la cita de pasado mañana.',
       'La clínica puede priorizar los huecos del primer día disponible y autorizar por separado dos primeras citas de leads a la misma hora.',
       'Presentación breve y aclaraciones de cita directas. Cleo señala si el correo de respaldo está mal escrito y se despide con la fecha y hora de la cita confirmada.',
@@ -424,7 +426,9 @@ function introduction(clinicName, tone = '') {
 }
 
 function formatCommercialReply({ firstTurn, clinicName, tone, draft }) {
-  let clean = text(draft, 1000).replace(/^(?:(?:[¡!]?hola|buen[oa]s(?: (?:días|tardes|noches))?|(?:muy )?bien(?:,? gracias)?|encantad[oa] de saludarte|un placer saludarte)[!.,\s]+)*(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu,'').trim();
+  const greeting = /^(?:(?:[¡!]?hola|buen[oa]s(?: (?:días|tardes|noches))?|(?:muy )?bien(?:,? gracias)?|encantad[oa] de saludarte|un placer saludarte)[!.,\s]+)*(?:soy|me llamo) [^.?!]{1,110}(?:asistente|de IA)[^.?!]{0,100}[.?!]\s*/iu;
+  let clean = text(draft, 1000).trim();
+  while (greeting.test(clean)) clean = clean.replace(greeting, '').trim();
   if (firstTurn) clean = clean.replace(/^(?:(?:Como (?:asistente de |una )?IA|Ten en cuenta que)[, ]+)?puedo (?:cometer errores|equivocarme)\b[^.?!]*(?:[.!?]\s*|$)/iu,'').trim();
   const content = firstTurn && clean.startsWith('Te responde la asistente de inteligencia artificial de ')
     ? 'Puedes seguir hablando conmigo por aquí.' : clean || '¿En qué puedo ayudarte?';

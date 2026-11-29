@@ -98,6 +98,7 @@ async function attend({
       where: {
         conversation_id: c.id,
         direction: 'outbound',
+        message_type: { [db.Sequelize.Op.ne]: 'event' },
         id: { [db.Sequelize.Op.gt]: humanBoundary },
         status: { [db.Sequelize.Op.ne]: 'failed' },
         [db.Sequelize.Op.and]: [
@@ -122,7 +123,7 @@ async function attend({
       transaction,
     });
     if (humanMessage) {
-      await session.update({ state: 'human', updated_at: new Date() }, { transaction });
+      await session.update({ state: 'operator', updated_at: new Date() }, { transaction });
       refreshAfterCommit(transaction, c.clinic_id, c.id, message.id);
       return null;
     }
@@ -147,7 +148,7 @@ async function attend({
     const campaign = entry.campaign?.followsSend || campaignFromLegacyTurn ||
       (entry.campaign && priorTurn?.postReference === postReference(entry)) ? entry.campaign : null;
     const replyEntry = { ...entry, campaign };
-    const { offer, changed, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, replyEntry, {
+    const { offer, changed, correctedArea, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:priorTurn?.promotionKey,
       originPromotionKey:priorTurn?.originPromotionKey,
       subjectArea:priorTurn?.subjectArea,
@@ -177,7 +178,7 @@ async function attend({
       transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
     }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
-    return { turn, offer, replyEntry, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+    return { turn, offer, replyEntry, correctedArea, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
@@ -230,7 +231,7 @@ async function attend({
   const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
-    offer, subjectArea:lockTurn.subjectArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
+    offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,
     beforeDispatch:async () => { if (await stillOwnsTurn()) throw Error('assistant_turn_unavailable'); },

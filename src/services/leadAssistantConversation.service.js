@@ -24,7 +24,7 @@ function postReference(entry) {
   return JSON.stringify([media || null, !!entry.ad, entry.ad?.id || null]);
 }
 
-function matchingKeys(sections, text, artwork) {
+function matchingKeys(sections, text, artwork, adOnly = false) {
   const byCode = [...sections.keys()].filter(key => new RegExp('\\b' + key + '\\b', 'i').test(text));
   if (byCode.length) return byCode;
   const title = section => calendar.normalize(section.title.split(' · ')[0]);
@@ -38,6 +38,19 @@ function matchingKeys(sections, text, artwork) {
   const shortNames = [...sections].filter(([, section]) => abbreviations.some(code =>
     (' ' + title(section) + ' ').includes(' ' + calendar.normalize(code) + ' ')));
   if (shortNames.length) return shortNames.map(([key]) => key);
+
+  // Internal ad names often share production labels such as "Caso Instagram"
+  // with unrelated artwork. An area on its own is also insufficient. If the
+  // ad has only a short name, corroborate it with that offer's published price.
+  if (adOnly) {
+    const area = areaIn(text);
+    const money = value => [...String(value || '').matchAll(/(?:^|\D)(\d+(?:[.,]\d+)?)\s*(€|euros?|£|\$)/giu)]
+      .map(match => match[1].replace(',','.')+' '+match[2].toLowerCase().replace(/^euros?$/u,'€'));
+    const amounts = money(text);
+    if (!area || amounts.length !== 1) return [];
+    return [...sections].filter(([,section]) => discovery.matchesArea(section,area) &&
+      money(discovery.currentPrice(section.lines))[0] === amounts[0]).map(([key]) => key);
+  }
 
   const common = new Set(['una','del','para','con','por','promo','promocion','imagen','foto','cartel','creatividad','figma']);
   const meaningful = value => calendar.normalize(value).replace(/\blimpieza facial\b/g, 'higiene facial')
@@ -61,8 +74,8 @@ function selectOffer(fields, entry, previous, options) {
   const sections = offerSections(fields.promotions);
   const images = catalog(fields.promotions, dates, sections);
   const campaignText = entry.campaign && !entry.campaign.options.length ? entry.campaign.offerText : null;
-  const origin = [entry.post?.caption, entry.ad?.title, entry.postId, campaignText].filter(Boolean).join(' ');
-  const originMatches = origin ? matchingKeys(sections, origin, images) : [];
+  const origin = [entry.post?.caption, entry.ad?.headline, entry.ad?.title, entry.postId, campaignText].filter(Boolean).join(' ');
+  const originMatches = origin ? matchingKeys(sections, origin, images, !!entry.ad && !entry.post?.caption && !campaignText) : [];
   const originKey = originMatches.length === 1 ? originMatches[0] : previous?.originPromotionKey;
   const area = areaIn(entry.text);
   const applicable = key => sections.has(key) && discovery.matchesArea(sections.get(key),area) &&
@@ -183,13 +196,29 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
     (!offer && priorArea && currentArea && currentArea !== priorArea));
   const subjectArea = currentArea || areaIn(offer?.title) || (rejectsUnderEye ? areaByName('rostro')
     : (!changed || priorOffer !== previous?.promotionKey) && priorArea) || null;
-  return { offer, changed: changed || rejectsUnderEye, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
+  const namedArea = calendar.normalize(entry.text).replace(/^(?:(?:no|pues|solo|me refiero a|en|para|los|las|la|el|mis) )+/, '');
+  const correctedArea = !offer && priorArea && currentArea && priorArea !== currentArea &&
+    currentArea.words.exec(namedArea)?.[0] === namedArea;
+  return { offer, changed: changed || rejectsUnderEye, correctedArea:!!correctedArea, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
 }
 
 // Decide one turn for a lead that has reached Cleo. Callers provide the conversation's
 // version, its recent messages and its calendar. Delivery and recording a handoff happen afterwards.
-async function respondToLead({
-  entry, fields, clinicName, timezone, offer, subjectArea, firstTurn, previousAnswer, post, decisionKind,
+async function respondToLead(input) {
+  const plan = await planLeadReply(input);
+  if (!input.entry.unansweredAddress || clinicFacts.ownLocality(input.entry.text) || !['reply','booking'].includes(plan.kind)) return plan;
+  const {fields,offer,readClinicFact} = input;
+  const address = clinicFacts.writtenAnswer('address', fields, offer) ||
+    (fields.useClinicData === true && readClinicFact && await readClinicFact('address','direccion',[],fields,offer));
+  if (!address || plan.text.includes(address) || address.length + plan.text.length >= 998) return plan;
+  const lastQuestion = plan.text.lastIndexOf('¿');
+  const text = lastQuestion < 0 ? plan.text+' '+address :
+    [plan.text.slice(0,lastQuestion).trimEnd(), address, plan.text.slice(lastQuestion)].filter(Boolean).join(' ');
+  return {...plan,text};
+}
+
+async function planLeadReply({
+  entry, fields, clinicName, timezone, offer, subjectArea, correctedArea, firstTurn, previousAnswer, post, decisionKind,
   analyze, clinicId, groupId, beforeDispatch, readHistory, readClinicFact, book, checkWindow, cachedAnswer, saveAnswer,
 }) {
   const raw = String(entry.text || '').trim();
@@ -235,12 +264,41 @@ async function respondToLead({
   if (existingChange || patientRequest.postTreatmentFollowUp(raw) || invitations.pregnancy.test(question))
     return handoff('assistant_handoff_recorded');
 
-  if (entry.formAccepted) {
+  if (!human && ((entry.unansweredAddress && clinicFacts.ownLocality(raw)) ||
+      (offer && !offer.restriction && clinicFacts.locationQuestion(raw)))) {
+    const blocked = await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const address = clinicFacts.writtenAnswer('address', fields, offer) ||
+      (fields.useClinicData === true && readClinicFact && await readClinicFact('address','direccion',[],fields,offer));
+    const reply = (address || 'El equipo te puede confirmar la dirección de esta sede.') +
+      (offer && !offer.restriction ? ' ¿Quieres que mire horarios para la valoración de «'+offer.title.split(' · ')[0]+'»?' : '');
+    const answer = cachedAnswer || await saveAnswer({reply,imageId:null,source:'rules'}, 'Dirección de la clínica');
+    return {kind:'reply',text:format(answer.reply),source:answer.source,reason:'assistant_reply'};
+  }
+
+  const adSubject = [entry.ad?.headline, entry.ad?.title].filter(Boolean).join(' ');
+  const reopensAd = entry.formAccepted || (entry.ad && genericInfoRequest(raw) && firstTurn);
+  const adService = !offer && adSubject && discovery.advertisedTreatment(fields, adSubject);
+  const priceFollowup = adService && previousAnswer?.includes('«'+adService.name+'»') &&
+    /^(?:(?:y|pero) )?(?:(?:el |que )?precio|cuanto (?:vale|cuesta|sale)|que precio tiene)(?: (?:la sesion|el tratamiento))?$/.test(question);
+  if (!human && !offer?.restriction && (entry.formAccepted || (reopensAd && (offer || adService)) || priceFollowup)) {
     const blocked = await checkWindow();
     if (blocked) return { kind:'silent', reason:blocked };
-    const subject = offer?.title ? `Sobre «${offer.title}»` : 'Sobre la solicitud que nos dejaste';
-    const reply = `Gracias. ${subject}, ¿quieres que te cuente qué incluye, te diga el precio o mire horarios para una valoración?`;
-    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:'rules' }, userText);
+    let reply;
+    if (offer) {
+      reply = discovery.introduceOffer(fields, offer, previousAnswer);
+    } else if (adService) {
+      const price = adService.price ? ' El precio es de '+adService.price+'.' : '';
+      reply = priceFollowup && price ? 'Para «'+adService.name+'», el precio es de '+adService.price+'.' :
+        'Nos escribiste por «'+adService.name+'». '+adService.description.replace(/[.\s]+$/u,'')+'.'+price;
+      if (priceFollowup && !adService.price) reply = 'El equipo puede darte el presupuesto de «'+adService.name+'» en la valoración.';
+      reply += ' ¿Quieres que mire horarios para una valoración?';
+    } else {
+      const alternatives = discovery.advertisedAlternatives(fields, adSubject);
+      reply = alternatives || (entry.ad ? '¿Qué tratamiento te interesó del anuncio? Así puedo explicártelo y mirar horarios.' :
+        '¿Sobre qué tratamiento pediste información en el formulario?');
+    }
+    const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:offer || adService ? 'catalog' : 'rules' }, userText);
     return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
   }
 
@@ -269,10 +327,8 @@ async function respondToLead({
   if (!human && decisionKind !== 'review' && entry.campaign && !offer && (asksAboutCampaign(raw) || campaignChoice)) {
     const blocked = await checkWindow();
     if (blocked) return { kind:'silent', reason:blocked };
-    const topics = new Intl.ListFormat('es', { type: 'disjunction' }).format(entry.campaign.options);
     const reply = campaignChoice ? discovery.campaignOptionReply(fields, campaignChoice, timezone)
-      : topics ? `Gracias por responder al WhatsApp. ¿Te interesan las promociones de ${topics}?`
-        : 'Gracias por responder al WhatsApp. ¿Qué te gustaría saber sobre la promoción que te enviamos?';
+      : discovery.campaignOverview(entry.campaign);
     const answer = cachedAnswer || await saveAnswer({ reply, imageId:null, source:'rules' }, userText);
     return { kind:'reply', text:format(answer.reply), source:answer.source, reason:'assistant_reply' };
   }
@@ -332,7 +388,7 @@ async function respondToLead({
         return handoff('assistant_handoff_recorded','una valoración para '+subjectArea.label);
       if (acceptsInvitation) {
         const suggestedRoute = assessmentRoute || options.invitedRoute(fields,previousAnswer);
-        const offeredName = previousAnswer.match(/la clínica ofrece «([^»]+)»/iu)?.[1];
+        const offeredName = previousAnswer.match(/(?:la clínica ofrece|nos escribiste por|para) «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
         bookingEntry = {...bookingEntry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: expressionAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
@@ -375,6 +431,8 @@ async function respondToLead({
   if (!answer) {
     const generated = askBookingService
       ? {reply:'¿Para qué tratamiento te gustaría pedir cita?',imageId:null,source:'rules'}
+      : correctedArea && !offer && entry.type === 'dm'
+      ? {reply:'Podemos valorar '+subjectArea.label+'. ¿Quieres que mire horarios para una primera valoración?',imageId:null,source:'rules'}
       : await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,
         askPromotion:!!(!offer && !subjectArea && post && genericInfoRequest(raw)), analyze, clinicId, groupId, beforeDispatch, readHistory:history, readClinicFact });
     if (!generated) return handoff('assistant_reply_requires_review');

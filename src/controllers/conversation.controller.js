@@ -1383,7 +1383,10 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
       ],
       raw: true,
     }) : [];
-  const [directors, assignments] = await Promise.all([activeDirectorProfiles, db.PatientDirectionAssignment.findAll({
+  const assistantSessions = externalClinicIds.length && db.LeadAssistantSession
+    ? db.LeadAssistantSession.findAll({ where: { conversation_id:conversationIds, clinic_id:externalClinicIds },
+      attributes:['conversation_id','clinic_id','state'],raw:true }) : [];
+  const [directors, sessions, assignments] = await Promise.all([activeDirectorProfiles, assistantSessions, db.PatientDirectionAssignment.findAll({
     where: {
       conversation_id: { [Op.in]: conversationIds },
       status: { [Op.in]: patientDirectionService.ACTIVE_STATUSES },
@@ -1397,6 +1400,8 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
     order: [['updated_at', 'DESC']],
   })]);
   const clinicsWithDirector = new Set(directors.map(row => Number(row['clinicSettings.clinic_id'])));
+  const sessionStates = new Map(sessions.filter(session => session.state !== 'closed')
+    .map(session => [session.clinic_id+':'+session.conversation_id, session.state]));
   const byConversation = new Map();
   for (const row of assignments) {
     if (!byConversation.has(Number(row.conversation_id))) {
@@ -1417,6 +1422,7 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
   return enrichLeadPatientAttention(await require('../services/temporaryPatientDirection.service').enrich(rows.map((row) => ({
     ...row,
     patient_direction: byConversation.get(Number(row.id)) || null,
+    lead_assistant_state: row.channel !== 'internal' ? sessionStates.get(row.clinic_id+':'+row.id) || null : null,
     clinic_has_patient_director: row.channel !== 'internal' && clinicsWithDirector.has(Number(row.clinic_id)),
   }))), actorId);
 }
@@ -1782,11 +1788,7 @@ exports.getMessages = async (req, res) => {
     const [focusedPayload] = await attachTemporaryQuickChatEligibility([withRouting], req.userData, CitaPaciente);
     const [identified]=await contactIdentity.enrich([focusedPayload]);
     if (['instagram', 'whatsapp', 'messenger'].includes(conversation.channel)) {
-      const session = await db.LeadAssistantSession.findOne({
-        where: { conversation_id: conversation.id, clinic_id: conversation.clinic_id }, attributes: ['state'], raw: true,
-      });
-      identified.lead_assistant_state = session?.state || null;
-      if (session?.state === 'active') Object.assign(identified, leadAssistantProcessing.presentation(messages));
+      if (identified.lead_assistant_state === 'active') Object.assign(identified, leadAssistantProcessing.presentation(messages));
     }
     if (['instagram','messenger'].includes(conversation.channel)) {
       identified.social_replies=await require('../services/socialInbox.service').service().availability(conversation, messages, { historyView: true });

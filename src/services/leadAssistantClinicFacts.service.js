@@ -7,18 +7,21 @@ const { bookingVisibility } = require('../lib/treatment-booking-visibility');
 
 const week = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
 const opening = /\b(?:horario(?:s)? (?:de (?:la |vuestra )?(?:clinica|sede|apertura|recepcion|atencion)|de cierre)|horario de atencion al publico|(?:a que hora|cuando|que dias?) (?:abri[rs]|abre[ns]?|cerr[aá]is|cierr[ae]n?|estais abiertos)|(?:estais|esta|teneis) abiert[oa]s?|abr[ií]s (?:los|el|hoy|manana)|horari[oa] (?:de lunes|los sabados))\b/;
-const address = /\b(?:direccion|donde (?:esta(?:is|n)?|se encuentra|queda) (?:la |vuestra )?(?:clinica|sede)|donde estais|como (?:llego|llegar) (?:a|hasta) (?:la )?(?:sede|clinica)|ubicacion de (?:la )?(?:sede|clinica))\b/;
+const address = /\b(?:direccion|donde (?:esta(?:is|n)?|se encuentra|queda) (?:la |vuestra )?(?:clinica|sede)|donde estais|como (?:llego|llegar) (?:a|hasta) (?:la )?(?:sede|clinica)|ubicacion de (?:la )?(?:sede|clinica))\b|^(?:hola )?donde (?:estan|se encuentran)(?: ustedes)?$/;
 const services = /\b(?:que (?:tratamientos|servicios) (?:haceis|teneis|ofreceis|hay|prestais)|(?:lista|listado|catalogo) de (?:servicios|tratamientos))\b/;
 const price = /\b(?:precio|tarifa|cuanto (?:vale|cuesta|sale|es)|que (?:vale|cuesta)|coste|cuesta (?:algo|dinero))\b/;
 const promotion = /\b(?:promo\w*|ofertas?|descuentos?)\b/;
 const regular = /\b(?:habitual|normal|ordinari[oa]|sin (?:la )?(?:promo\w*|oferta|descuento)|fuera de (?:la )?(?:promo\w*|oferta))\b/;
 const currency = /(?:[€$£]|\b(?:euros?|gratis|gratuit[oa]|sin coste)\b)/iu;
 
+const locationQuestion = text => /^(?:(?:si|vale|hola|oye|por favor) )*(?:donde (?:estan|estais|esta|se encuentra|se encuentran|queda)(?: la (?:clinica|sede)| ustedes)?|(?:cual es |me das )?(?:la |vuestra )?(?:direccion|ubicacion))(?: por favor)?$/u.test(normalize(text));
+const ownLocality = text => /^(?:(?:si|vale|pues) )?(?:yo )?(?:vivo en|soy de) [a-z][a-z ]{1,55}$/u.test(normalize(text));
+
 function intent(text) {
   const q = normalize(text).replace(/\bdonde desta\b/g,'donde esta');
   if (/\b(?:horarios?|horas?)\b/.test(q) && /\b(?:para (?:una |la )?(?:cita|valoracion|consulta)|tienes disponible|teneis disponible|puedo ir|me puedes dar)\b/.test(q)) return null;
   if (opening.test(q) || /^(?:(?:hola|buenas) )?(?:que|cual es (?:el|vuestro)) horarios?(?: teneis)?$/.test(q)) return 'hours';
-  if (address.test(q)) return 'address';
+  if (address.test(q) || locationQuestion(q)) return 'address';
   if (services.test(q)) return 'services';
   if (price.test(q) && (!promotion.test(q) || regular.test(q))) return 'price';
   return null;
@@ -182,4 +185,4 @@ async function read(db, clinicId, kind, question, history, fields, offer) {
   return null;
 }
 
-module.exports = {intent, regular, namedTariff, switchesPricedService, regularPriceLines, labelledRegularPrice, writtenAnswer, relevantManual, read};
+module.exports = { locationQuestion, ownLocality,intent, regular, namedTariff, switchesPricedService, regularPriceLines, labelledRegularPrice, writtenAnswer, relevantManual, read};

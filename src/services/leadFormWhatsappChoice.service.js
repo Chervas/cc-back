@@ -36,13 +36,24 @@ async function recent(db, thread, entry, transaction) {
   const message = await db.Message.findOne({ where: {
     conversation_id: thread.id, direction: 'inbound', id: { [Op.lt]: entry.messageId },
     sent_at: { [Op.between]: [new Date(entry.at - DEFAULT_WINDOW_MS), new Date(entry.at)] },
-    'metadata.leadFormResponse.leadId': Number(thread.lead_id), 'metadata.leadFormResponse.applied': true,
-  }, attributes: ['sent_at', 'metadata'], order: [['id', 'DESC']], raw: true, transaction });
+    [Op.or]: [
+      { 'metadata.leadFormResponse.leadId':{[Op.ne]:null} },
+      { 'metadata.provider_type':'button','metadata.button.payload':{[Op.in]:Object.keys(FORM_CHOICES).map(optionPayload)} },
+    ],
+  }, attributes: ['id','content','sent_at', 'metadata'], order: [['id', 'DESC']], raw: true, transaction });
   const meta = message?.metadata;
   if (!sameAccount(meta?.waba_id || meta?.wabaId, entry.wabaId) ||
       !sameAccount(extractWhatsappPhoneNumberId(meta), entry.accountId)) return null;
-  const response = meta.leadFormResponse;
-  return ['accept', 'later'].includes(response.choice) ? { ...response, at: +new Date(message.sent_at) } : null;
+  // Buttons received before form attribution was stored still quote the exact
+  // delivered template. A subsequent refusal or a different form supersedes it.
+  if (meta.historical || meta.recovery_without_automation || meta.automatic_actions_allowed === false ||
+      (meta.passive_recovery && !meta.fresh_inbound_authorization_id)) return null;
+  const response = meta.leadFormResponse || await resolve(db, thread, {
+    messageId:message.id, text:message.content, buttonPayload:meta.button?.payload, replyTo:meta.context?.id,
+    wabaId:entry.wabaId,accountId:entry.accountId,
+  }, transaction);
+  return response?.applied !== false && response?.leadId === Number(thread.lead_id) && ['accept', 'later'].includes(response.choice)
+    ? { ...response, at: +new Date(message.sent_at) } : null;
 }
 
 function asksAboutFormTreatment(text) {
@@ -112,10 +123,25 @@ async function apply(db, conversation, entry) {
       response.applied = true;
     }
     if (response.applied && !continues) {
-      await db.LeadAssistantSession.update({ state: 'human', updated_at: new Date() }, { where: {
-        conversation_id: thread.id, clinic_id: thread.clinic_id, state: 'active',
-        origin_message_id: { [db.Sequelize.Op.lte]: inbound.id },
-      }, transaction });
+      const where = { conversation_id:thread.id, clinic_id:thread.clinic_id };
+      const session = await db.LeadAssistantSession.findOne({ where, ...locked });
+      if (choice === 'callback') {
+        const state = response.destination === 'unassigned' ? 'unassigned' : 'human';
+        if (session && session.origin_message_id <= inbound.id && session.state !== 'operator') {
+          await session.update({ state, updated_at:new Date() }, { transaction });
+        } else if (!session) {
+          // A caller can request a person on the very first button, even
+          // before a model is assigned. This session only records human ownership.
+          const flow = await db.AutomationFlowTemplateV2.findOne({ where:{ clinic_id:thread.clinic_id,
+            template_key:'lead_auto_reply_system__clinic_'+thread.clinic_id, published_at:{[db.Sequelize.Op.ne]:null} },
+            order:[['version','DESC']], attributes:['id','trigger_config'], raw:true,transaction });
+          if (flow) await db.LeadAssistantSession.create({ ...where, template_id:flow.id,
+            publication_version:flow.trigger_config?.social_entries?.whatsapp_dm?.version || 0,
+            origin_message_id:inbound.id, origin_input:'whatsapp_form_callback', state, updated_at:new Date() }, {transaction});
+        }
+      } else if (session && session.origin_message_id <= inbound.id && session.state !== 'operator') {
+        await session.update({ state:'closed', updated_at:new Date() }, { transaction });
+      }
     }
     await inbound.update({ metadata: { ...inbound.metadata, leadFormResponse: response } }, { transaction });
     refreshAfterCommit(transaction, thread.clinic_id, thread.id, inbound.id);

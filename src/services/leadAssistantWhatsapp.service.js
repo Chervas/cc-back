@@ -281,6 +281,23 @@ async function readCampaignContext(db, thread, entry, initial, configured) {
   };
 }
 
+async function followsLocationQuestion(db, thread, entry) {
+  const facts = require('./leadAssistantClinicFacts.service');
+  if (entry.text.length > 100 || !entry.wabaId ||
+      (!facts.ownLocality(entry.text) && !require('./leadAssistantConversationPolicy.service').areaIn(entry.text))) return false;
+  const { Op } = db.Sequelize;
+  const previous = await db.Message.findOne({ where: {
+    conversation_id:thread.id, id:{[Op.lt]:entry.messageId}, message_type:{[Op.ne]:'event'},
+    sent_at:{[Op.between]:[new Date(entry.at - 90_000),new Date(entry.at)]},
+  }, attributes:['direction','message_type','content','metadata'],order:[['id','DESC']],raw:true });
+  const meta = previous?.metadata;
+  if (previous?.direction !== 'inbound' || previous.message_type !== 'text' || !meta?.wamid ||
+      meta.historical || meta.recovery_without_automation || meta.automatic_actions_allowed === false ||
+      (meta.passive_recovery && !meta.fresh_inbound_authorization_id) ||
+      (meta.waba_id || meta.wabaId) !== entry.wabaId || extractWhatsappPhoneNumberId(meta) !== entry.accountId) return false;
+  return facts.locationQuestion(previous.content);
+}
+
 async function contactRestrictions(thread, transaction) {
   return require('./marketingOptOut.service').getActiveContactRestrictionsForPatient({
     clinicIds:[thread.clinic_id], patientId:thread.patient_id, phone:phone(thread.contact_id),
@@ -303,6 +320,7 @@ async function supersedingReply(db, conversationId, messageId, executionId, tran
     where: {
       conversation_id: conversationId,
       direction: 'outbound',
+      message_type: { [db.Sequelize.Op.ne]: 'event' },
       id: { [db.Sequelize.Op.gt]: messageId },
       status: { [db.Sequelize.Op.ne]: 'failed' },
       [db.Sequelize.Op.and]: db.sequelize.where(
@@ -498,7 +516,7 @@ function create({
       if (Date.parse(entry.expiresAt) <= Date.now()) return 'dm_window_closed';
       if (!(await replyHours(db, c, entry, active, pending)).allowed) return 'assistant_outside_reply_hours';
       const session = await db.LeadAssistantSession.findOne({where:{conversation_id:c.id, clinic_id:c.clinic_id}, attributes:['state'], raw:true, transaction});
-      if (session?.state === 'operator' || (rule.action === 'message' && ['human','unassigned'].includes(session?.state))) return 'human_takeover';
+      if (['operator','closed'].includes(session?.state) || (rule.action === 'message' && ['human','unassigned'].includes(session?.state))) return 'human_takeover';
       const held = await restrictions(c, transaction);
       if (held.marketing_opt_out || held.whatsapp_number_invalid || held.whatsapp_channel_opt_out)
         return 'marketing_opt_out';
@@ -672,7 +690,8 @@ function create({
       db,
       social: transport,
       execution,
-      entry: { ...entry, campaign, ad, formAccepted: !!form && entry.buttonPayload === 'lead_form:accept' },
+      entry: { ...entry, campaign, ad, formAccepted: !!form && entry.buttonPayload === 'lead_form:accept',
+        unansweredAddress:await followsLocationQuestion(db, thread, entry) },
       thread,
       saved,
       rule,

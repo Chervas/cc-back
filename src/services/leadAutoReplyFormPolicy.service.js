@@ -111,7 +111,16 @@ async function adContext(db, thread, form) {
   const reference = lead && await adReference(db, lead);
   if (!reference || (form.adId && reference.ad_id !== form.adId)) return null;
   const ad = await findAd(db, thread.clinic_id, reference);
-  return ad ? { id: reference.ad_id, title: typeof ad.name === 'string' ? ad.name.slice(0, 250) : null } : null;
+  if (!ad) return null;
+  const creative = require('./adSharing.service').creativeFromSnapshot(ad.creative_payload,
+    { ...reference, group_id: ad.parent_id }, new Date());
+  // A lead form identifies the ad, not necessarily which variant was shown.
+  // Use only a common headline across its verified alternatives.
+  const choices = creative?.alternatives?.length ? creative.alternatives : [creative];
+  const headlines = new Set(choices.map(item => item?.headline?.trim() || ''));
+  const headline = headlines.size === 1 && [...headlines][0];
+  return { id: reference.ad_id, title: typeof ad.name === 'string' ? ad.name.slice(0, 250) : null,
+    ...(headline && {headline:headline.slice(0,250)}) };
 }
 
 async function adImage(db, clinicId, reference, now = new Date()) {

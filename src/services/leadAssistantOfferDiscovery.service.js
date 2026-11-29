@@ -349,6 +349,66 @@ function currentPrice(lines) {
   return current && current.length <= 320 ? current : null;
 }
 
+// Use a single patient-facing fact approved for this offer. An ad name can
+// identify a service, but cannot supply its price or clinical description.
+function introduceOffer(fields, offer, previous = '') {
+  const title = offer.title.split(' · ')[0];
+  const { guideSentences, benefitHeading, procedureHeading } = require('./leadAssistantTreatmentExplanation.service');
+  const price = currentPrice(offer.terms);
+  const details = [
+    guideSentences(offer, benefitHeading)[0],
+    guideSentences(offer, procedureHeading)[0],
+    namedClinicTreatment(fields, title)?.description,
+  ];
+  const detail = details.find(line => line && line.length <= 230 && !previous?.includes(line) &&
+    !/[€$£]|https?:|\b(?:ficha|argumentario|lead|si (?:pregunta|la persona))\b/iu.test(line) && !price?.includes(line));
+  const headline = 'La promoción de «' + title + '»' + (price ? ' es de ' + price : '');
+  if (detail && price && previous?.includes(title) && previous.includes(price))
+    return detail.replace(/[.\s]+$/u,'') + '.' + appointmentInvitation;
+  return [price ? headline + '.' : 'Te cuento sobre «' + title + '».', detail && detail.replace(/[.\s]+$/u,'')+'.']
+    .filter(Boolean).join(' ') + appointmentInvitation;
+}
+
+function advertisedTreatment(fields, reference) {
+  if (!reference) return null;
+  const treatment = namedClinicTreatment(fields, reference);
+  if (!treatment) return null;
+  const tariffs = tableRows(fields.context || '', [/^(?:tratamiento|servicio)s?$/, /precio|tarifa|importe/])
+    .filter(([name]) => words(name) === words(treatment.name)).map(([, line]) => line);
+  const price = tariffs.length === 1 && !/pendiente|por confirmar|caducad|hasta el|https?:/iu.test(tariffs[0])
+    ? tariffs[0].split(/(?<=[.!?])\s+/u)[0] : null;
+  return { ...treatment, price: price && price.length <= 170 && /\d\s*(?:€|euros?|£|\$)/iu.test(price) ? price.replace(/[.\s]+$/u,'') : null };
+}
+
+function advertisedAlternatives(fields, reference) {
+  const area = areaIn(reference);
+  if (!area) return null;
+  const adWords = words(reference).split(' ');
+  const routes = require('./leadAssistantTreatmentOptions.service').catalogueRoutes(fields);
+  const matches = routes.filter(row => {
+    const brand = words(row.name).split(' ')[0];
+    return brand.length >= 4 && adWords.includes(brand) &&
+      !/^(?:tratamiento|servicio|consulta|valoracion|medicina|programa|bono|pack|sesion|facial|corporal|clinica|promo|oferta)/u.test(brand) &&
+      matchesArea({title:row.name+' '+row.indication},area);
+  });
+  const names = [...new Set(matches.map(row=>row.name))];
+  if (names.length < 2 || names.length > 3 || new Set(names.map(name=>words(name).split(' ')[0])).size !== 1) return null;
+  return 'Para '+area.label+' tenemos '+new Intl.ListFormat('es',{type:'disjunction'}).format(names.map(name=>'«'+name+'»'))+'. ¿Sobre cuál quieres información?';
+}
+
+function campaignOverview(campaign) {
+  // Refer to what was actually sent. Audience-specific mailings can use a
+  // different name or terms from the current catalogue.
+  const statements = String(campaign.offerText || '').split(/\n|(?<=[.!?])\s+/u)
+    .map(line => line.replace(/\*/g,'').trim())
+    .filter(line => line.length >= 12 && line.length <= 250 && /\d\s*(?:€|euros?|£|\$)/iu.test(line) &&
+      /\p{L}{3}/u.test(line) && !/^(?:antes|normalmente|precio anterior|ahorro|en vez de|hola|buen[oa]s?|querid[oa])\b|https?:|@|\d[\s.-]*(?:\d[\s.-]*){8}|[¿?{}<>]|\b(?:baja|responde|escr[íi]be|contacta|llama|historia|diagnóstico personal)\b/iu.test(line));
+  const fact = statements.length === 1 ? 'El WhatsApp que recibiste decía «'+statements[0].replace(/[.\s]+$/u,'')+'».' : '';
+  const topics = new Intl.ListFormat('es', { type:'disjunction' }).format(campaign.options || []);
+  if (topics) return [fact, '¿Quieres ver las promociones de '+topics+'?'].filter(Boolean).join(' ');
+  return fact ? fact + appointmentInvitation : '¿Qué te gustaría saber sobre la promoción del WhatsApp que recibiste?';
+}
+
 // A comparison is usable only when it is an actual question and answer in this offer's guide.
 function fillerComparison(offer) {
   const line = offer.guide?.split('\n').find(item => {
@@ -684,6 +744,10 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
       new Intl.ListFormat('es').format(names) + '. ¿Cuál te gustaría ver?';
   }
   if (!offer) return null;
+  const selectedName = text.replace(/^(?:hola |buenas )?/u,'')
+    .replace(/^(?:(?:quiero|quisiera|queria|me gustaria) )?(?:mas )?(?:info(?:rmacion)?|consultar|saber mas)(?: (?:de|del|sobre|para))? |^me interesa(?: el tratamiento de)? /u,'')
+    .replace(/^(?:el|la|los|las) /u,'');
+  if (promotionNames(offer.title).includes(selectedName)) return introduceOffer(fields, offer, previous);
   const comparing = asksFiller || /\b(?:recomiendas de los dos|diferencia entre (?:los|las) dos)\b/.test(text);
   if (comparing && !filler.test(words(offer.title))) {
     const comparison = fillerComparison(offer);
@@ -714,7 +778,7 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
     return 'La de «' + offer.title + '», por ' + price + '.' + appointmentInvitation;
   if (reference.test(text) || (asksOffer && previous.includes(offer.title)))
     return 'Sí, la que está en promoción es «' + offer.title + '». Son ' + price + '.' + appointmentInvitation;
-  return 'Para esa zona está la promoción «' + offer.title + '». ' + price + '.' + (asksOffer ? appointmentInvitation : '');
+  return introduceOffer(fields, offer, previous);
 }
 
-module.exports = { asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };
+module.exports = { introduceOffer, advertisedTreatment, advertisedAlternatives, campaignOverview, asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };

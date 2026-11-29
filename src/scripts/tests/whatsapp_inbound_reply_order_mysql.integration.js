@@ -246,6 +246,10 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   const notice = await db.Notification.findOne({where:{userId:17}});
   assert.equal(notice.title,'Llamada solicitada');
   assert.equal(notice.data.quickChatConversationId, callback.c.id);
+  const callbackSession = await db.LeadAssistantSession.findByPk(callback.c.id);
+  assert.equal(callbackSession.state,'human');
+  assert.equal(callbackSession.origin_message_id,callback.m.id);
+  assert.equal(callbackSession.origin_input,'whatsapp_form_callback');
   assert.equal(await db.Notification.count(),1);
   assert.equal((await db.LeadIntake.findByPk(callback.c.lead_id)).status_lead,'nuevo');
 
@@ -269,11 +273,19 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   assert.equal((await accepted.c.reload()).lead_id,accepted.formLeadId);
   assert.deepEqual((await accepted.m.reload()).metadata.leadFormResponse,
     {choice:'accept',quotedId:accepted.m.id-1,leadId:accepted.formLeadId,adId:'1000123',applied:true});
+  const {leadFormResponse, ...legacyButton} = accepted.m.metadata;
+  await accepted.m.update({metadata:legacyButton});
+  const legacyEntry = {at:Date.now()+1000,messageId:accepted.m.id+1,wabaId:'20041',accountId:binding.phoneId};
+  const formHistory = services('leadFormWhatsappChoice');
+  assert.equal((await formHistory.recent(db,accepted.c,legacyEntry)).adId,leadFormResponse.adId);
+  assert.equal(await formHistory.recent(db,accepted.c,{...legacyEntry,accountId:'other-number'}),null);
   const detail = await incoming({existing:accepted.c,text:'¿Sería un vial de ácido hilauronico?',brokerReceipt:true});
   const continued = await detail.run();
   assert.equal(continued.result.owner,'whatsapp_inbound_reply');
   const detailsExecution = await db.FlowExecutionV2.findByPk(continued.result.execution_id);
   assert.equal(detailsExecution.context.trigger.data.reply_origin,'meta_ads');
+  await db.Message.create({conversation_id:accepted.c.id,direction:'outbound',message_type:'event',
+    content:'Se ha asignado la solicitud',status:'sent',metadata:{source:'temporary_patient_direction'}});
   services('leadAutoReplyFormPolicy').adContext = async (_db,thread,form) => {
     assert.equal(thread.lead_id, accepted.formLeadId);
     assert.equal(form.adId,'1000123');

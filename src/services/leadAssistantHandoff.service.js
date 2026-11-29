@@ -48,9 +48,9 @@ async function recipients(db, clinicId, transaction, {
 // Open QuickChat threads reload their authorized state after a committed transition.
 function refreshAfterCommit(transaction, clinicId, conversationId, messageId) {
   transaction.afterCommit(() => {
-    require('./socket.service').getIO()?.to('clinic:' + clinicId).emit('message:updated', {
-      id: Number(messageId), conversation_id: Number(conversationId),
-    });
+    const clients = require('./socket.service').getIO()?.to('clinic:' + clinicId);
+    clients?.emit('message:updated', { id: Number(messageId), conversation_id: Number(conversationId) });
+    clients?.emit('conversation:updated', { id: String(conversationId), clinic_id: Number(clinicId), realtime_refresh: true });
   });
 }
 
