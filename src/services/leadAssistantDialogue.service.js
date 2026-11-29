@@ -31,10 +31,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.29.8';
+const policyVersion = '2026.11.29.9';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'La clínica puede priorizar los huecos del primer día disponible y autorizar por separado dos primeras citas de leads a la misma hora.',
       'Presentación breve y aclaraciones de cita directas. Cleo señala si el correo de respaldo está mal escrito y se despide con la fecha y hora de la cita confirmada.',
       'La reserva solicita un dato por turno y permite dejar el correo como respaldo después de confirmar. Si dos personas quieren la misma valoración, Cleo conserva el tratamiento y gestiona cada cita por separado.',
       'Al aceptar una valoración, Cleo consulta la agenda del profesional configurado para el tema de la conversación y guarda el motivo en la cita confirmada.',

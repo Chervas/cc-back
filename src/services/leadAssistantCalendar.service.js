@@ -114,7 +114,7 @@ function selection(text, slots, selected) {
   return matches.length === 1 ? { index: matches[0], confirmed: false } : null;
 }
 
-function requestedCalendar(text, timezone, now) {
+function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
   const raw = String(text || '');
   const value = normalize(raw);
   const today = formatDateLocal(now, timezone);
@@ -140,6 +140,7 @@ function requestedCalendar(text, timezone, now) {
   const weekday = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'].findIndex(
     (day) => contains(value, day)
   );
+  const nextWeek = /\b(?:proxima semana|semana que viene)\b/.test(value);
   const currentYear = Number(today.slice(0, 4));
   let date = today,
     days = 7;
@@ -174,7 +175,7 @@ function requestedCalendar(text, timezone, now) {
   else if (weekday >= 0) {
     date = addDays(today, (7 + weekday - new Date(today + 'T12:00:00Z').getUTCDay()) % 7);
     days = 1;
-  } else if (/\b(?:proxima semana|semana que viene)\b/.test(value)) {
+  } else if (nextWeek) {
     const current = new Date(today + 'T12:00:00Z').getUTCDay();
     date = addDays(today, current === 0 ? 1 : 8 - current);
   } else if (/\b(?:mes que viene|proximo mes|fin de semana|en \d+ dias|dia \d+)\b/.test(value)) return null;
@@ -191,7 +192,8 @@ function requestedCalendar(text, timezone, now) {
       kind: time[1] === 'a' ? 'at' : ['antes de', 'hasta'].includes(time[1]) ? 'before' : 'after',
     };
   }
-  return { date, days, period: period?.[1] || null, hourMinute };
+  const earliestDay = prioritizeEarliest && days === 7 && !nextWeek && !period && !hourMinute;
+  return { date, days, period: period?.[1] || null, hourMinute, ...(earliestDay ? { earliestDay } : {}) };
 }
 
 function authorizedNames(booking) {

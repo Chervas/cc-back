@@ -44,17 +44,35 @@ test('handoff, clinical follow-up and opt-out finish the test locally',async()=>
   assert.equal(calls.length,0);
 });
 
-function bookingSimulator({services = [{id_tratamiento:1,nombre:'Valoración',codigo:'VAL'}],allowed = true}={}) {
+function bookingSimulator({services = [{id_tratamiento:1,nombre:'Valoración',codigo:'VAL'}],allowed = true, options = {}, now}={}) {
   const fields = {tone:'Breve',context:'Valoraciones',guardrails:'Solo información comercial',
-    booking:'Servicio de agenda: VAL\nPide el correo electrónico para el recordatorio.',promotions:''};
+    booking:'Servicio de agenda: VAL\nPide el correo electrónico para el recordatorio.',promotions:'',...options};
   const db = {
     Sequelize:require('sequelize').Sequelize, Tratamiento:{findAll:async()=>services},
     LeadAssistantDraft:{findByPk:async()=>({version:1,fields})}, LeadAssistantPublication:{findOne:async()=>null},
     Clinica:{findByPk:async()=>({id_clinica:1,nombre_clinica:'Prueba'})},
   };
   return create({db,analyze:()=>assert.fail('booking is local'),recipients:async()=>({destination:'unassigned'}),
-    booking:args=>require('../../services/leadAssistantBooking.service').processTurn({...args,mayBook:async()=>allowed})});
+    booking:args=>require('../../services/leadAssistantBooking.service').processTurn({...args,now,mayBook:async()=>allowed})});
 }
+
+test('earliest booking suggests one remaining slot first and can offer another day without a date', async () => {
+  for (const prioritizeEarliestBooking of [false, true]) {
+    const sim = bookingSimulator({options: {prioritizeEarliestBooking}, now: new Date('2030-01-07T15:30:00Z')});
+    const {id} = await sim.start(1,42);
+    const ask = message => sim.turn(1,42,id,{id:randomUUID(),message,promotion:'',calendar:'demo'});
+    const offered = await ask('Quiero reservar');
+    assert.match(offered.slots[0].label,/lunes 7 de enero.*17:30/);
+    assert.equal(offered.slots.length, prioritizeEarliestBooking ? 1 : 2);
+    if (prioritizeEarliestBooking) {
+      const alternative = await ask('¿Y otro día?');
+      assert.equal(alternative.slots.length,2);
+      assert(alternative.slots.every(slot=>/martes 8 de enero/.test(slot.label)));
+    }
+    const specific = await ask('jueves por la tarde');
+    assert(specific.slots.every(slot=>/jueves 10 de enero/.test(slot.label)));
+  }
+});
 
 test('the sample calendar completes a booking with the authorised catalogue and no patient, appointment or transport models', async()=>{
   const sim = bookingSimulator();

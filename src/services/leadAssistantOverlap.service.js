@@ -8,9 +8,9 @@ const firstVisits = ['primera_sin_trat', 'primera_con_trat'];
 const activeStates = ['pendiente', 'info_enviada', 'info_confirmada', 'recordatorio_enviado',
   'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada'];
 
-// Only the clinic's published booking field is passed here. A lead's message,
-// an advert or a model response cannot grant permission to share an appointment.
-function allowsLeadPair(booking) {
+// Only the clinic's published booking settings can enable sharing.
+function allowsLeadPair(booking, configured) {
+  if (typeof configured === 'boolean') return configured;
   const sentences = String(booking || '').normalize('NFD').replace(/\p{M}/gu, '').toLowerCase()
     .split(/[.!;\n]/);
   const operation = /\b(?:dobl|mont|solap|superpon)\w*|\b(?:dos|2)\s+leads?\s+(?:a la (?:vez|misma hora)|por (?:hora|hueco))\b/;

@@ -159,6 +159,8 @@ async function processTurn({
   // booking prompt can select or confirm it implicitly.
   const lastBooking = !!pending?.reply && (previousAnswer?.endsWith(pending.reply) ||
     (pending.stage === 'offered' && previousAnswer === require('./leadAssistantBookingInvitation.service').offeredSlotsReminder));
+  const asksForAnotherDay = pending?.stage === 'offered' && pending.calendar?.earliestDay && lastBooking &&
+    /^(?:y |pero )?(?:(?:(?:puede|podria) ser |(?:hay|tienes|teneis) (?:huecos? (?:para |en )?)?)?otro dia|que otros dias (?:hay|tienes|teneis))$/.test(replyWords);
   const awaitingAnswer = lastBooking && (pending.stage === 'contact' || /[?¿]/u.test(pending.reply));
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
@@ -193,7 +195,7 @@ async function processTurn({
   const unspecifiedYes =
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
-    !postponed && !feeQuestion && !statusRequest && !requestBooking && !backupEmail && !companion && !sameForCompanion &&
+    !postponed && !feeQuestion && !statusRequest && !requestBooking && !asksForAnotherDay && !backupEmail && !companion && !sameForCompanion &&
     !choice &&
     !contactTurn &&
     !statedTime && !revisesDate &&
@@ -447,7 +449,7 @@ async function processTurn({
     }));
   const allowLeadPair = !thread.patient_id && !lead?.es_paciente
     && (lead || thread.channel === 'whatsapp')
-    && require('./leadAssistantOverlap.service').allowsLeadPair(fields.booking);
+    && require('./leadAssistantOverlap.service').allowsLeadPair(fields.booking, fields.allowLeadAppointmentOverlap);
   const currentOffer =
     pending?.treatment?.id === treatment.id && (!pending.area || !subject.area || pending.area === subject.area.name) && pending.stage !== 'booked' && pending.slots?.length;
   const professional = await localProfessional(db, thread.clinic_id, raw);
@@ -455,11 +457,13 @@ async function processTurn({
   const assigned = mapping ? await localProfessional(db, thread.clinic_id, 'Profesional de agenda: ' + mapping[2]) : null;
   if (mapping && (!assigned?.id || (professional.id && professional.id !== assigned.id))) return { review: true };
   const professionalId = assigned?.id || professional.id || (currentOffer ? pending.professionalId : null);
-  const calendar = cal.requestedCalendar(statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : raw, timezone, now);
+  const calendar = cal.requestedCalendar(statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : raw, timezone, now,
+    fields.prioritizeEarliestBooking === true);
   if (calendar && statedTime && pending.calendar) {
     calendar.date = pending.calendar.date;
     calendar.days = pending.calendar.days;
   }
+  if (calendar?.earliestDay && asksForAnotherDay) calendar.date = addDays(pending.slots[0].local.slice(0, 10), 1);
   if (!calendar)
     return materialize(async () => ({
       stage: 'service',
@@ -496,6 +500,10 @@ async function processTurn({
         range = nearby;
         prefix += 'A esa hora no tengo disponibilidad. ';
       }
+    }
+    if (range.earliestDay && available.length) {
+      const firstDay = available[0].local.slice(0, 10);
+      available = available.filter(slot => slot.local.startsWith(firstDay));
     }
     const slots = /\b(?:dos|2) (?:alternativas|opciones|huecos)\b/i.test(fields.booking) ? available.slice(0, 2) : available;
     const repeated = currentOffer && !afterConflict;

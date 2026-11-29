@@ -42,15 +42,24 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   assert.deepEqual((await service.read(1)).openingHours, {source:null,hours:[]});
   await assert.rejects(service.approve(1, 81, 1), {status:409});
   await assert.rejects(service.save(1,81,{version:1,fields:{...next.fields,useClinicData:'sí'}}),{status:400});
-  const fields = {useClinicData:true,tone:'Cercano',context:'Primera visita 35 €',guardrails:'Consultar a recepción',booking:'Pide confirmación',promotions:''};
+  const fields = {useClinicData:true,prioritizeEarliestBooking:true,allowLeadAppointmentOverlap:false,tone:'Cercano',context:'Primera visita 35 €',
+    guardrails:'Consultar a recepción',booking:'Pide confirmación. Se pueden citar dos leads a la misma hora.',promotions:''};
+  await assert.rejects(service.save(1,81,{version:1,fields:{...fields,allowLeadAppointmentOverlap:'no'}}),{status:400});
   await service.save(1, 81, {version:1, fields});
   await Promise.all([service.approve(1, 81, 2), service.approve(1, 82, 2)]);
   assert.equal(await LeadAssistantPublication.count(), 1);
   assert.equal(await service.approvedVersion(2), null);
-  const legacy = {...fields, context:'Cambio en revisión'}; delete legacy.useClinicData;
+  const legacy = {...fields, context:'Cambio en revisión'};
+  delete legacy.useClinicData;
+  delete legacy.prioritizeEarliestBooking;
+  delete legacy.allowLeadAppointmentOverlap;
   await service.save(1, 83, {version:2, fields:legacy});
-  assert.equal((await service.read(1)).fields.useClinicData,true);
-  assert.equal((await LeadAssistantPublication.findOne({where:{clinic_id:1,version:2}})).fields.useClinicData,true);
+  const settings = await service.read(1);
+  assert.equal(settings.allowLeadOverlapFromInstructions,true);
+  for (const key of ['useClinicData','prioritizeEarliestBooking','allowLeadAppointmentOverlap']) {
+    assert.equal(settings.fields[key],fields[key]);
+    assert.equal((await LeadAssistantPublication.findOne({where:{clinic_id:1,version:2}})).fields[key],fields[key]);
+  }
   await assert.rejects(service.approve(1, 81, 2), {status:409});
   assert.equal((await LeadAssistantPublication.findOne({where:{clinic_id:1,version:2}})).fields.context, fields.context);
   report.checks.push('Aprobación explícita e inmutable, repetición concurrente, fichas locales aisladas y horario de agenda alternativo.');

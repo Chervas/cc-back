@@ -27,6 +27,13 @@ test('understands booking requests, a preferred local date and morning versus to
   assert.equal(date('Martes 7 de enero'), null);
   assert.equal(date('El 30/02/2030'), null);
 });
+
+test('earliest appointment preference applies when the lead leaves the date and time open', () => {
+  const date = text => requestedCalendar(text, 'Europe/Madrid', new Date('2030-01-06T10:00:00Z'), true);
+  assert.equal(date('Lo antes posible, por favor').earliestDay, true);
+  for (const text of ['mañana', 'lunes', '7 de enero', 'la semana que viene', 'por la tarde', 'a las 16'])
+    assert.equal(date(text).earliestDay, undefined, text);
+});
 test('needs unambiguous consent to one offered option', () => {
   const slots = ['09:00', '09:15', '09:30'].map((t) => ({ local: '2030-01-07T' + t }));
   for (const q of ['La segunda', 'Sí, la segunda me viene bien', 'No, espera, mejor la segunda', 'A las 9:15'])
@@ -57,6 +64,8 @@ test('only explicit booking instructions allow two first visits for leads', () =
     '¿Se pueden montar dos leads a la vez?',
     'No está permitido citar dos leads a la misma hora',
   ]) assert.equal(allowsLeadPair(text), false, text);
+  assert.equal(allowsLeadPair('Se pueden citar dos leads a la misma hora', false), false);
+  assert.equal(allowsLeadPair('', true), true);
 });
 
 test('offers agenda times in spoken order and collects email and phone together', () => {

@@ -339,7 +339,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   for (const text of ['', '¿Podemos doblar los leads?', 'Nunca se permite doblar leads.', 'No se puede montar otra cita con un lead.', 'Explica a los leads que buscaremos hora.']) assert.equal(allowsLeadPair(text), false, text);
   const originalPub = await db.LeadAssistantPublication.findOne({ where: { clinic_id: 100, version: 3 } });
   await db.LeadAssistantPublication.create({ clinic_id: 100, version: 4, approved_by: 1, approved_at: new Date(),
-    fields: { ...originalPub.fields, booking: originalPub.fields.booking + '\n' + policy } });
+    fields: { ...originalPub.fields, allowLeadAppointmentOverlap: true } });
   const withPair = (c, text, options) => enter(c, text, { version: 4, ...options });
   const extra = await Promise.all(Array.from({ length: 11 }, (_, i) => thread('whatsapp', '+3460012350' + i)));
   const ask = date => 'Quiero reservar el ' + date + ' a las 09:00';
