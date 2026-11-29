@@ -30,6 +30,7 @@ test('real SQL revalidates a delivered reminder, contact identity and intervenin
       for (const [name, file] of [['CitaPaciente', 'citapaciente'], ['FlowExecutionV2', 'flowexecutionv2'],
         ['Message', 'message'], ['AutomationFlowTemplateV2', 'automationflowtemplatev2'],
         ['WhatsappTemplate', 'whatsapptemplate'], ['WhatsappTemplateCatalog', 'whatsapptemplatecatalog'],
+        ['WhatsappTemplateCatalogDiscipline', 'whatsapptemplatecatalogdiscipline'],
         ['AutomationFlowCatalog', 'automationflowcatalog'], ['AutomationFlowCatalogDiscipline', 'automationflowcatalogdiscipline'],
         ['AppointmentReminderSequence', 'appointmentremindersequence']]) db[name] = require('../../../models/' + file)(sql, D);
       db.WhatsappTemplate.associate(db);
@@ -55,7 +56,7 @@ test('real SQL revalidates a delivered reminder, contact identity and intervenin
       const patient = await db.Paciente.create({ id_paciente: patientId, telefono_movil: '+34 600 000 001' });
       const appointment = await db.CitaPaciente.create({ clinica_id: clinicId, paciente_id: patientId,
         estado: 'recordatorio_enviado', inicio: '2030-11-13T09:00:00Z', fin: '2030-11-13T09:30:00Z' });
-      const catalog = await db.WhatsappTemplateCatalog.create(followup.catalogDraft());
+      const catalog = await db.WhatsappTemplateCatalog.create({ ...followup.catalogDraft(), is_generic: false });
       const draft = followup.templateDraft(catalog.id);
       // The validator needs no scheduler. Avoid registering unrelated application jobs.
       const scheduler = require.resolve('../../services/jobScheduler.service');
@@ -160,6 +161,9 @@ test('real SQL revalidates a delivered reminder, contact identity and intervenin
         const initial = await applyInactivePublication(connection, { publish: true });
         assert.equal(initial.clinics, 1);
         assert.equal(initial.active + initial.jobs + initial.executions + initial.meta_instances, 0);
+        await catalog.reload();
+        assert.equal(catalog.is_generic, true);
+        assert.equal(catalog.is_active, false);
         assert.equal(initial.inserted, 2);
         assert.equal((await applyInactivePublication(connection, { publish: true })).inserted, 0);
         assert.equal((await applyInactivePublication(connection)).catalogId, initial.catalogId);

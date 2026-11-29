@@ -28,7 +28,7 @@ function catalogDraft() {
     name: TEMPLATE, family_key: TEMPLATE, locale: 'es', display_name: NAME,
     category: 'UTILITY', body_text: BODY, variables,
     components: [{ type: 'BODY', text: BODY, example: { body_text: [variables.map(item => item.example)] } }],
-    is_generic: false, is_active: false,
+    is_generic: true, is_active: false,
   };
 }
 
