@@ -45,18 +45,16 @@ function createLeadPatientAttentionService(db, dependencies = {}) {
 
   async function directorFor(lead, { transaction = null } = {}) {
     const clinicId = Number(lead.clinica_id);
-    const setting = db.PatientDirectionSetting && plain(await db.PatientDirectionSetting.findOne({
-      where: { clinic_id: clinicId, is_enabled: true }, transaction,
-    }));
-    const temporary = !setting && TEMPORARY_DIRECTOR_CLINICS.includes(clinicId);
-    const id = setting?.director_user_id || (temporary ? TEMPORARY_FOCUSED_ACCOUNT.userId : null);
-    if (!positive(id) || !db.Usuario) return null;
-    const user = plain(await db.Usuario.findByPk(id, {
-      attributes: ['id_usuario', 'nombre', 'email_usuario'], transaction,
-    }));
-    if (!user || temporary && String(user.email_usuario || '').toLowerCase() !== TEMPORARY_FOCUSED_ACCOUNT.email) return null;
-    return { id: Number(id), name: user.nombre || 'Director de pacientes', temporary,
-      successorId: Number(setting?.default_successor_user_id) || null };
+    const setting = plain(await db.PatientDirectionSetting.findOne({ where: { clinic_id: clinicId }, transaction }));
+    const id = Number(setting?.director_user_id);
+    if (!positive(id)) return null;
+    const [profile, user] = await Promise.all([
+      db.PatientDirectionProfile.findOne({ where: { user_id: id, is_active: true }, attributes: ['user_id'], raw: true, transaction }),
+      db.Usuario.findByPk(id, { attributes: ['id_usuario', 'nombre', 'estado_cuenta'], raw: true, transaction }),
+    ]);
+    if (!profile || !user || user.estado_cuenta !== 'activo') return null;
+    return { id, name: user.nombre || 'Dirección de pacientes', phoneWorkflow: !!setting.is_enabled,
+      successorId: Number(setting.default_successor_user_id) || null };
   }
 
   async function completedRequests(leads, transaction) {
@@ -114,7 +112,7 @@ function createLeadPatientAttentionService(db, dependencies = {}) {
       const otherOwner = positive(lead.asignado_a) && Number(lead.asignado_a) !== director?.id
         || !campaignRule && !decision && contacts.some(row => Number(row.lead_intake_id) === Number(lead.id)
           && positive(row.usuario_id) && Number(row.usuario_id) !== director?.id);
-      if (otherOwner && !finished) state = 'clinic';
+      if (!finished && (otherOwner || (state === 'director' && !director))) state = 'clinic';
       if (!permissions.has(clinicId)) permissions.set(clinicId, positive(actorId) && configuredDirector
         && (Number(actorId) === configuredDirector.id || isAdmin(actorId)) && await authorize(actorId, clinicId));
       const canDecide = !!director && !!permissions.get(clinicId) && reviewable(context) && !finished && !otherOwner && state !== 'clinic';
@@ -186,7 +184,7 @@ function createLeadPatientAttentionService(db, dependencies = {}) {
         attribution_steps: { type: KEY, [KEY]: record } }, { transaction });
       await instance.update({ asignado_a: decision === 'director' ? director.id : director.successorId }, { transaction });
 
-      if (decision === 'director' && !director.temporary && dependencies.activateFormal !== false) {
+      if (decision === 'director' && director.phoneWorkflow && dependencies.activateFormal !== false) {
         const activate = dependencies.activateFormal || require('./patientDirection.service').ensureAssignment;
         await activate({ clinicId: lead.clinica_id, phone: lead.telefono, leadId: lead.id,
           conversationId: conversations[0]?.id || null,

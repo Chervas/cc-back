@@ -30,9 +30,10 @@ function fixture({ relationship = 'existing_patient', status = 'nuevo', assigned
   lead.update = async patch => Object.assign(lead, patch);
   const db = { LeadIntake: model([lead]), LeadAttributionAudit: model(audits), Message: model(messages),
     Conversation: model([{ id: 5, clinic_id: 72, lead_id: 10, channel: 'whatsapp' }]),
-    Usuario: model([{ id_usuario: 44, nombre: 'Directora QA', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario'),
+    Usuario: model([{ id_usuario: 44, nombre: 'Directora QA', estado_cuenta:'activo', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario'),
     sequelize: { transaction: async work => work({ LOCK: { UPDATE: 'UPDATE' } }) } };
-  if (formal) db.PatientDirectionSetting = model([{ clinic_id: 72, is_enabled: true, director_user_id: 44 }]);
+  db.PatientDirectionSetting = model([{ clinic_id: 72, is_enabled: formal, director_user_id: 44 }]);
+  db.PatientDirectionProfile = model([{user_id:44,is_active:true}]);
   const context = { relationship, patient_id: relationship === 'existing_patient' ? 100 : null,
     request_kind: 'commercial', captured_at: '2026-10-29T19:35:00Z' };
   const service = createLeadPatientAttentionService(db, {

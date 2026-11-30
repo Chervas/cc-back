@@ -2,7 +2,7 @@
 
 const { Op, QueryTypes } = require('sequelize');
 const { resolveClinicTimezone } = require('../lib/availability-calendar');
-const { TEMPORARY_FOCUSED_ACCOUNT, TEMPORARY_DIRECTOR_CLINICS } = require('../lib/temporary-quickchat-focus');
+const { clinicPatientDirectors } = require('../lib/clinic-patient-directors');
 const positive = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const date = value => {
   if (value instanceof Date) return value;
@@ -134,19 +134,15 @@ async function loadHumanInteraction({ models, leads, now = new Date() }) {
   }]));
   const userIds = [...new Set([...endpoints.values()].flatMap(value => [value.first, value.last])
     .filter(Boolean).map(row => Number(row.user_id)))];
-  const [users, settings, clinics] = await Promise.all([
+  const [users, directors, clinics] = await Promise.all([
     userIds.length ? models.Usuario.findAll({ where: { id_usuario: { [Op.in]: userIds } },
       attributes: ['id_usuario', 'nombre', 'apellidos'], raw: true }) : [],
-    models.PatientDirectionSetting ? models.PatientDirectionSetting.findAll({ where: {
-      clinic_id: { [Op.in]: replacements.clinicIds }, is_enabled: true,
-    }, attributes: ['clinic_id', 'director_user_id'], raw: true }) : [],
+    clinicPatientDirectors(models, replacements.clinicIds),
     models.Clinica ? models.Clinica.findAll({ where: { id_clinica: { [Op.in]: replacements.clinicIds } },
       attributes: ['id_clinica', 'configuracion'], raw: true }) : [],
   ]);
   const byUser = new Map(users.map(user => [Number(user.id_usuario), user]));
-  const directors = new Map(settings.map(setting => [Number(setting.clinic_id), Number(setting.director_user_id)]));
   const zones = new Map(clinics.map(clinic => [Number(clinic.id_clinica), resolveClinicTimezone(clinic)]));
-  for (const clinicId of TEMPORARY_DIRECTOR_CLINICS) if (!directors.has(clinicId)) directors.set(clinicId, TEMPORARY_FOCUSED_ACCOUNT.userId);
   function dto(item, lead) {
     const user = item && byUser.get(Number(item.user_id));
     const name = user && [user.nombre, user.apellidos].filter(Boolean).join(' ').trim();

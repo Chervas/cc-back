@@ -8,9 +8,12 @@ test('actual MySQL8 ranks scoped human work and keeps legacy, automation, privac
  {skip:process.env.LEAD_HUMAN_INTERACTION_MYSQL_TEST!=='1',timeout:180000},async t=>{
  await withIsolatedCampaignMysql(async({sql,models,report})=>{
   const define=(name,fields,tableName)=>sql.define(name,fields,{tableName,timestamps:false});
-  models.Usuario=define('Usuario',{id_usuario:{type:DataTypes.INTEGER,primaryKey:true},nombre:DataTypes.STRING,apellidos:DataTypes.STRING},'Usuarios');
+  models.Usuario=define('Usuario',{id_usuario:{type:DataTypes.INTEGER,primaryKey:true},nombre:DataTypes.STRING,apellidos:DataTypes.STRING,estado_cuenta:{type:DataTypes.STRING,defaultValue:'activo'}},'Usuarios');
   models.Clinica=define('Clinica',{id_clinica:{type:DataTypes.INTEGER,primaryKey:true},configuracion:DataTypes.JSON},'Clinicas');
   models.PatientDirectionSetting=define('PatientDirectionSetting',{id:{type:DataTypes.INTEGER,primaryKey:true},clinic_id:DataTypes.INTEGER,is_enabled:DataTypes.BOOLEAN,director_user_id:DataTypes.INTEGER},'PatientDirectionSettings');
+  models.PatientDirectionProfile=define('PatientDirectionProfile',{user_id:{type:DataTypes.INTEGER,primaryKey:true},is_active:DataTypes.BOOLEAN},'PatientDirectionProfiles');
+  models.PatientDirectionProfile.belongsTo(models.Usuario,{as:'user',foreignKey:'user_id',targetKey:'id_usuario'});
+  models.PatientDirectionProfile.hasMany(models.PatientDirectionSetting,{as:'clinicSettings',foreignKey:'director_user_id',sourceKey:'user_id'});
   await sql.sync();
   await sql.query('CREATE TABLE LeadIntakes(id INT PRIMARY KEY,clinica_id INT NOT NULL,created_at DATETIME NOT NULL)');
   await sql.query('CREATE TABLE LeadContactAttempts(id INT PRIMARY KEY,lead_intake_id INT NOT NULL,usuario_id INT,created_at DATETIME NOT NULL,canal VARCHAR(40),motivo VARCHAR(128))');
@@ -19,6 +22,8 @@ test('actual MySQL8 ranks scoped human work and keeps legacy, automation, privac
   await sql.query('CREATE TABLE CitasPacientes(id_cita INT PRIMARY KEY,clinica_id INT,lead_intake_id INT,created_by INT,created_at DATETIME,source_system VARCHAR(80),import_metadata JSON,updated_by INT,updated_at DATETIME)');
   await sql.query('CREATE TABLE LeadAttributionAudits(id INT PRIMARY KEY,lead_intake_id INT,raw_payload JSON,attribution_steps JSON,created_at DATETIME)');
   await models.Usuario.bulkCreate([{id_usuario:44,nombre:'Directora',apellidos:'Ficticia'},{id_usuario:12,nombre:'Equipo',apellidos:'Prueba'},{id_usuario:13,nombre:'Legacy'}]);
+  await models.PatientDirectionProfile.bulkCreate([44,12].map(user_id=>({user_id,is_active:true})));
+  await models.PatientDirectionSetting.create({id:1,clinic_id:66,is_enabled:false,director_user_id:44});
   await models.Clinica.bulkCreate([{id_clinica:66,configuracion:{timezone:'Europe/Madrid'}},{id_clinica:72,configuracion:{timezone:'Europe/Madrid'}}]);
   const leads=Array.from({length:40},(_,i)=>({id:i+7,clinica_id:66,created_at:'2026-11-17T00:00:00Z'}));
   for(const lead of leads)await sql.query('INSERT INTO LeadIntakes VALUES(:id,:clinic,:created)',{replacements:{id:lead.id,clinic:lead.clinica_id,created:'2026-11-17 00:00:00'}});
@@ -145,7 +150,7 @@ test('actual MySQL8 ranks scoped human work and keeps legacy, automation, privac
     assert.equal(row.last_human_interaction.user_id,12);assert.equal(row.last_human_interaction.kind,'contact_attempt');assert.equal(row.last_human_interaction.outcome,'no_answer');}
    assert.equal(result.find(r=>r.id===44).first_human_interaction.kind,'appointment');
   });
-  await models.PatientDirectionSetting.create({id:1,clinic_id:66,is_enabled:true,director_user_id:12});
+  await models.PatientDirectionSetting.update({director_user_id:12},{where:{clinic_id:66}});
   const changed=await enrichHumanInteraction({models,leads,now:new Date('2026-11-18T12:00:00Z')});
   await t.test('configured clinic director uses the actual actor, not the temporary default',()=>{assert.equal(changed[0].last_human_interaction.is_patient_director,true);assert.equal(changed[1].last_human_interaction.is_patient_director,false);});
   report.checks.push('lead-human-interaction: actual SQL first+last ranking/JSON/clinic isolation/legacy/director/privacy/authenticated discard+take/native booking/manual phone outcomes without ledger/automatic and call-initiation exclusions');

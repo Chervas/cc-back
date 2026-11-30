@@ -2,10 +2,34 @@
 
 const { canUserAccessFeature } = require('../lib/access-policy');
 const { isGlobalAdmin } = require('../lib/role-helpers');
-const { TEMPORARY_DIRECTOR_CLINICS, isTemporaryQuickChatFocusUser } = require('../lib/temporary-quickchat-focus');
 const { refreshAfterCommit } = require('./leadAssistantHandoff.service');
 const fail = (code, status) => { throw Object.assign(new Error(code), { code, status }); };
 const openStates = ['active', 'human', 'unassigned', 'operator'];
+
+function holderUserId(state, operator, destination, firstRecipient) {
+  if (state === 'operator') return Number(operator) || null;
+  if (state === 'human' && ['patient_director','designated_staff'].includes(destination)) return Number(firstRecipient) || null;
+  return null;
+}
+
+// Only routing fields leave the database. One indexed lookup per page also
+// covers old sessions whose owner lives in the original inbound message.
+async function listSessions(db, conversationIds, clinicIds) {
+  return db.sequelize.query(`SELECT s.conversation_id, s.clinic_id, s.state,
+    JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.assistantOperator.actorId')) AS operatorId,
+    JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.conversationAttention.destination')) AS destination,
+    JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.conversationAttention.recipientIds[0]')) AS recipientId
+    FROM LeadAssistantSessions s
+    LEFT JOIN Messages m ON s.state IN ('operator','human') AND m.id=s.origin_message_id
+      AND m.conversation_id=s.conversation_id AND m.direction='inbound'
+    WHERE s.conversation_id IN (:conversationIds) AND s.clinic_id IN (:clinicIds) AND s.state IN (:states)`,
+    { replacements: { conversationIds, clinicIds, states: openStates }, type:db.Sequelize.QueryTypes.SELECT });
+}
+
+function directorBadge(session, nativeDirectorId) {
+  const owner = holderUserId(session.state, session.operatorId, session.destination, session.recipientId);
+  return !!owner && owner === Number(nativeDirectorId);
+}
 
 async function directory(db, clinicId, transaction) {
   const activeUser = alias => ({ model: db.Usuario, as: alias, required: true,
@@ -26,13 +50,11 @@ async function directory(db, clinicId, transaction) {
 
 // Use the clinic role to distinguish namesakes. Staff with the same name and
 // role also need a surname (or their account number if the full names match).
-function attentionParticipants(rows, people, clinicId) {
+function attentionParticipants(rows, people) {
   const groups = new Map();
   for (const row of rows) {
     const id = Number(row.id_usuario);
-    const temporaryDirector = !people.director && TEMPORARY_DIRECTOR_CLINICS.includes(Number(clinicId))
-      && isTemporaryQuickChatFocusUser({ userId: id, email: row.email_usuario });
-    const role = id === people.director || temporaryDirector ? 'director'
+    const role = id === people.director ? 'director'
       : people.reception.includes(id) ? 'reception' : isGlobalAdmin(id) ? 'admin' : 'team';
     const name = row.nombre.trim();
     const key = name.toLocaleLowerCase('es');
@@ -64,28 +86,22 @@ function present(session, data, people, participants, actor, canManage) {
   const holder = session.state === 'active' ? 'assistant' : pending ? 'pending' :
     assigned ? 'person' : 'reception';
   const isMine = !!assigned && assigned === actor;
-  const requester = session.state === 'operator' && Number(attention.requester) || null;
   const label = id => participants.get(id)?.name || null;
-  const recipient = pending && attention.recipientIds?.length ? Number(attention.recipientIds[0]) : director;
   const namedRecipient = ['patient_director','designated_staff'].includes(directed);
-  const ownerId = pending ? (namedRecipient ? recipient : null) : assigned;
-  const acceptor = director && namedRecipient ? recipient === actor :
-    (directed === 'unassigned' || people.reception.includes(actor) || !people.reception.length);
+  const ownerId = holderUserId(session.state, assigned, attention.destination, attention.recipientIds?.[0]);
   const actions = [];
   if (canManage) {
-    if (holder === 'assistant' || (holder === 'pending' && acceptor) ||
-        (holder === 'reception' && (!people.reception.length || people.reception.includes(actor)))) actions.push('take');
-    else if (isMine) {
-      if (requester && label(requester)) actions.push('accept');
-      else if (assigned !== director && director) actions.push('director');
+    if (!isMine) actions.push('take');
+    else {
+      if (assigned !== director && director) actions.push('director');
       else if (people.reception.some(id => id !== actor)) actions.push('reception');
-    } else if (assigned && !requester) actions.push('request');
+    }
   }
   return { state: session.state, holder, mine: isMine, director: participants.get(ownerId)?.role === 'director',
     name: label(ownerId), nameRole: participants.get(ownerId)?.qualifier || null,
     directorName: label(director), directorNameRole: participants.get(director)?.qualifier || null,
-    unassigned: pending && directed === 'unassigned', reason: pending ? attention.reason || 'help' : null, requestedBy: label(requester),
-    requestedByRole: participants.get(requester)?.qualifier || null, requestMine: !!requester && requester === actor, actions,
+    unassigned: pending && (session.state === 'unassigned' || directed === 'unassigned' || (namedRecipient && !label(ownerId))),
+    reason: pending ? attention.reason || 'help' : null, actions,
     revision: [session.origin_message_id, session.state, attention.revision || 0].join('.') };
 }
 
@@ -100,16 +116,15 @@ async function inspect(db, thread, actor, transaction, lock = false, canAccess =
   const data = origin.metadata || {};
   const [people, manager] = await Promise.all([directory(db, thread.clinic_id, transaction),
     canAccess({ actorId: actor, clinicId: thread.clinic_id, featureKey: 'leads.manage', transaction })]);
-  const ids = [actor, people.director, people.designated, data.assistantOperator?.actorId, data.conversationAttention?.requester, ...(data.conversationAttention?.recipientIds || [])]
+  const ids = [actor, people.director, people.designated, data.assistantOperator?.actorId, ...(data.conversationAttention?.recipientIds || [])]
     .map(Number).filter(id=>id>0);
   const rows = ids.length ? await db.Usuario.findAll({ where: { id_usuario: [...new Set(ids)], estado_cuenta: 'activo' },
-    attributes: ['id_usuario','nombre','apellidos','email_usuario'], raw: true, transaction }) : [];
-  const participants = attentionParticipants(rows, people, thread.clinic_id);
+    attributes: ['id_usuario','nombre','apellidos'], raw: true, transaction }) : [];
+  const participants = attentionParticipants(rows, people);
   return { view: present(session,data,people,participants,actor,manager || people.director === actor || people.reception.includes(actor) || (!people.director && !people.reception.length && participants.has(people.designated) && people.designated === actor)), session, origin, data, people };
 }
 
 async function view(db, thread, actor) {
-  if (!thread.lead_assistant_state) return null;
   return (await inspect(db,thread,Number(actor)))?.view || null;
 }
 
@@ -119,28 +134,26 @@ async function act(db, thread, actor, action, revision, canAccess = canUserAcces
       attributes: ['id','clinic_id','patient_id'], transaction, lock: transaction.LOCK.UPDATE });
     const item = row && await inspect(db,row,actor,transaction,true,canAccess);
     if (!item || (revision !== undefined && revision !== item.view.revision)) fail('attention_changed',409);
+    // Previously open clients can submit their old transfer request. A cached
+    // acceptance can never take the conversation back from its new holder.
+    if (action === 'request') action = 'take';
+    if (action === 'accept') fail('attention_changed',409);
     if (revision === undefined && action === 'take' && item.view.mine) return item.view;
+    if (revision === undefined && item.view.holder === 'person') fail('attention_changed',409);
     if (!item.view.actions.includes(action)) fail('attention_action_unavailable',409);
     const now = new Date();
     const { data, people, origin, session } = item;
     const old = data.conversationAttention || {};
-    const next = { ...old, revision: (old.revision || 0) + 1, updatedBy: actor, updatedAt: now.toISOString() };
-    let owner = data.assistantOperator || null;
-    if (action === 'request') next.requester = actor;
-    else {
-      const recipient = action === 'take' ? actor : action === 'accept' ? Number(old.requester) :
-        action === 'director' ? people.director || people.designated : null;
-      if (recipient && recipient !== actor) {
-        const read = row.patient_id ? 'quickchat.read_patients' : 'quickchat.read_leads';
-        for (const featureKey of [read, ...([people.director, people.designated, ...people.reception].includes(recipient) ? [] : ['leads.manage'])]) {
-          if (!await canAccess({actorId:recipient,clinicId:row.clinic_id,featureKey,transaction}))
-            fail('attention_recipient_unavailable',409);
-        }
-      }
-      owner = recipient ? { actorId:recipient, at:now.toISOString() } : null;
-      Object.assign(next,{ requester:null, destination:recipient ? null : 'reception', reason:null });
-      await session.update({state:'operator',updated_at:now},{transaction});
+    const recipient = action === 'take' ? actor : action === 'director' ? people.director || people.designated : null;
+    if (recipient && recipient !== actor) {
+      const read = row.patient_id ? 'quickchat.read_patients' : 'quickchat.read_leads';
+      if (!await canAccess({actorId:recipient,clinicId:row.clinic_id,featureKey:read,transaction}))
+        fail('attention_recipient_unavailable',409);
     }
+    const owner = recipient ? { actorId:recipient, at:now.toISOString() } : null;
+    const next = { ...old, revision:Number(old.revision || 0)+1, updatedBy:actor, updatedAt:now.toISOString(),
+      requester:null, recipientIds:[], destination:recipient ? null : 'reception', reason:null };
+    await session.update({state:'operator',updated_at:now},{transaction});
     await origin.update({metadata:{...data, assistantOperator:owner, conversationAttention:next}},{transaction});
     refreshAfterCommit(transaction,thread.clinic_id,thread.id,origin.id);
     return (await inspect(db,row,actor,transaction,false,canAccess)).view;
@@ -161,4 +174,4 @@ async function assertManualSender(db, thread, actor, transaction) {
     attributes:['metadata'],raw:true,transaction,lock:transaction.LOCK.UPDATE });
   if (Number(origin?.metadata?.assistantOperator?.actorId) !== Number(actor)) fail('attention_take_first',409);
 }
-module.exports = { view, act, present, attentionParticipants, assertManualSender };
+module.exports = { view, act, present, attentionParticipants, listSessions, directorBadge, assertManualSender };

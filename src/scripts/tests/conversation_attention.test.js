@@ -2,8 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { present, attentionParticipants } = require('../../services/conversationAttention.service');
-const { TEMPORARY_FOCUSED_ACCOUNT, TEMPORARY_DIRECTOR_CLINICS } = require('../../lib/temporary-quickchat-focus');
+const { present, attentionParticipants, directorBadge } = require('../../services/conversationAttention.service');
 const { events } = require('../../services/socialInboxEvents');
 const { dmDeadline, startsFromDirectAd } = require('../../services/instagramMessagingWindow.service');
 const { windowCheck } = require('../../services/socialInbox.service');
@@ -17,38 +16,28 @@ test('one current owner and role-specific interventions',()=>{
   assert.deepEqual(view('active',{},3,false).actions,[]);
   assert.equal(view('operator',owner,1).mine,true);
   assert.equal(view('operator',owner,2).name,'Dirección');
-  assert.deepEqual(view('operator',owner,2).actions,['request']);
+  assert.deepEqual(view('operator',owner,2).actions,['take']);
   assert.deepEqual(view('operator',owner,1).actions,['reception']);
-  assert.deepEqual(view('operator',{...owner,conversationAttention:{requester:2}},1).actions,['accept']);
+  assert.deepEqual(view('operator',{...owner,conversationAttention:{requester:2}},1).actions,['reception']);
   assert.deepEqual(view('operator',{},2).actions,['take']);
-  assert.deepEqual(view('human',{conversationAttention:{destination:'patient_director',reason:'patient'}},2).actions,[]);
+  assert.deepEqual(view('human',{conversationAttention:{destination:'patient_director',reason:'patient'}},2).actions,['take']);
   assert.deepEqual(view('human',{conversationAttention:{destination:'reception',reason:'help'}},2).actions,['take']);
   assert.deepEqual(view('unassigned',{conversationAttention:{destination:'unassigned'}},3,false).actions,[]);
   assert.equal(view('active',owner,1).mine,false);
 });
 
-test('two accounts with the same display name see one owner until that owner accepts', () => {
-  const staff = { director: 35, reception: [20], designated: null };
-  const users = attentionParticipants([{id_usuario:1,nombre:'Alex'}, {id_usuario:35,nombre:'Alex'}, {id_usuario:20,nombre:'Luz'}],staff,7);
-  const project = (data, actor, manage = true) => present({state:'operator',origin_message_id:9},data,staff,users,actor,manage);
-  const requested = {assistantOperator:{actorId:1},conversationAttention:{requester:35,revision:1}};
-  const owner = project(requested,1), applicant = project(requested,35), observer = project(requested,20,false);
-  assert.equal(owner.mine,true);
-  assert.equal(owner.requestedByRole,'director');
-  assert.deepEqual(owner.actions,['accept']);
-  assert.equal(applicant.name,'Alex');
-  assert.equal(applicant.nameRole,'admin');
-  assert.equal(applicant.director,false);
-  assert.equal(applicant.requestMine,true);
-  assert.deepEqual(applicant.actions,[]);
-  assert.equal(observer.mine,false); assert.equal(observer.requestMine,false);
-  assert.equal(observer.requestedByRole,'director'); assert.deepEqual(observer.actions,[]);
-  const accepted = {assistantOperator:{actorId:35},conversationAttention:{requester:null,revision:2}};
-  assert.equal(project(accepted,35).mine,true);
-  assert.equal(project(accepted,1).director,true);
-  assert.equal(project(accepted,1).nameRole,'director');
-  assert.equal(project(accepted,1).requestedBy,null);
-  assert.deepEqual(project(accepted,1).actions,['request']);
+test('two people named Alex can identify the actual holder; an old pending receipt never adds an approval action', () => {
+  const staff = {director:35, reception:[20], designated:null};
+  const users = attentionParticipants([{id_usuario:1,nombre:'Alex'}, {id_usuario:35,nombre:'Alex'}, {id_usuario:20,nombre:'Luz'}], staff);
+  const project = (owner, actor, canManage = true) => present({state:'operator',origin_message_id:9},
+    {assistantOperator:{actorId:owner},conversationAttention:{requester:35}}, staff, users, actor, canManage);
+  assert.deepEqual(project(1,35).actions,['take']);
+  assert.deepEqual(project(1,1).actions,['director']);
+  assert.equal(project(1,35).nameRole,'admin');
+  assert.deepEqual(project(35,20,false).actions,[]);
+  assert.equal(project(35,35).mine,true);
+  assert.equal(project(35,1).nameRole,'director');
+  assert.equal(project(35,1).director,true);
 });
 
 test('people sharing both a name and a role can still be told apart', () => {
@@ -61,16 +50,20 @@ test('people sharing both a name and a role can still be told apart', () => {
   assert.equal(users.get(24).qualifier,null);
 });
 
-test('the director badge follows the named recipient, including a verified temporary director', () => {
-  const { userId, email } = TEMPORARY_FOCUSED_ACCOUNT;
-  const staff = {director:null,reception:[],designated:userId};
-  const row = {id_usuario:userId,nombre:'Alex',email_usuario:email};
-  const project = (clinic, staffRow) => present({state:'human',origin_message_id:9},
-    {conversationAttention:{destination:'designated_staff',recipientIds:[userId]}},staff,
-    attentionParticipants([staffRow],staff,clinic),userId,true);
-  assert.equal(project(TEMPORARY_DIRECTOR_CLINICS[0],row).director,true);
-  for (const state of [project(9,row),project(TEMPORARY_DIRECTOR_CLINICS[0],{...row,email_usuario:'test@example.invalid'})]) {
-    assert.equal(state.name,'Alex'); assert.equal(state.director,false); assert.deepEqual(state.actions,['take']);
+test('list and detail color only the actual clinic director or named recipient', () => {
+  const people = {director:44, reception:[2], designated:3};
+  const participants = attentionParticipants([44,2,3].map(id => ({id_usuario:id,nombre:'Person '+id})),people);
+  for (const [state,destination,id,expected] of [
+    ['human','patient_director',44,true], ['human','designated_staff',44,true], ['human','designated_staff',3,false],
+    ['human','reception',44,false], ['human','patient_director',null,false], ['unassigned','unassigned',null,false],
+    ['operator',null,44,true], ['operator',null,2,false], ['active',null,44,false],
+  ]) {
+    const record = {state,destination,operatorId:id,recipientId:id};
+    const detail = present({state,origin_message_id:17}, {assistantOperator:{actorId:id},
+      conversationAttention:{destination,recipientIds:id ? [id] : []}},people,participants,2,true);
+    assert.equal(directorBadge(record,44),expected);
+    assert.equal(detail.director,expected);
+    assert.equal(directorBadge(record,null),false);
   }
 });
 

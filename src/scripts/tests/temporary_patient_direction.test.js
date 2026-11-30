@@ -64,7 +64,9 @@ function fixture({ clinicId = 72, patientId = null, leadId = 10, assigned = null
   const db = { Conversation: model(conversations), Message: model(messages), LeadIntake: model(leads),
     LeadContactAttempt: model(attempts), LeadAttributionAudit: model(audits),
     CitaPaciente: model(appointments, 'id_cita'), PatientOperationalEvent: model(events),
-    Usuario: model([{ id_usuario: 44, nombre: 'Graci', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario'),
+    PatientDirectionSetting: model([66,72,77].map(clinic_id=>({clinic_id,is_enabled:false,director_user_id:44}))),
+    PatientDirectionProfile: {findOne:async()=>({user_id:44}),findAll:async()=>[66,72,77].map(id=>({'clinicSettings.clinic_id':id,user_id:44}))},
+    Usuario: model([{ id_usuario: 44, nombre: 'Graci', estado_cuenta:'activo', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario'),
     sequelize: { transaction(work) {
       const result = queue.then(() => work({ LOCK: { UPDATE: 'UPDATE' } }));
       queue = result.catch(() => {}); return result;
@@ -180,6 +182,15 @@ test('does not take another staff member lead or a discarded/attended lead', asy
     else f.leads[0].status_lead = status;
     await f.service.observeConversation(f.conversations[0]); assert.equal(f.messages.length, 0, status);
   }
+});
+
+test('a clinic that removes its director immediately stops creating or showing historical director marks', async () => {
+  const f = fixture();
+  f.db.PatientDirectionProfile.findAll = async () => [];
+  await f.service.observeConversation(f.conversations[0]);
+  assert.equal(f.messages.length,0); assert.equal(f.notifications.length,0);
+  const [chat] = await f.service.enrich(f.conversations);
+  assert.equal(chat.patient_direction ?? null,null);
 });
 
 test('wrong director identity cannot activate the workaround', async () => {

@@ -7,7 +7,6 @@ const { DataTypes: D } = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
 const { campaignResponsibilitySql, createLeadCampaignResponsibilityService } = require('../../services/leadCampaignResponsibility.service');
 const { createLeadPatientAttentionService, KEY } = require('../../services/leadPatientAttention.service');
-const { temporaryQuickChatEligibilitySql } = require('../../lib/temporary-quickchat-focus');
 const { nativeMetaProof } = require('../../services/metaLeadAttributionView.service');
 const { resolveLeadContactMethod } = require('../../lib/lead-attribution-view');
 
@@ -16,20 +15,26 @@ const H = text => crypto.createHash('sha256').update(text).digest('hex');
 test('independent campaign responsibility: persisted native proofs, exact clinic and list/attention SQL parity', {
   skip: process.env.CAMPAIGN_OPTIMIZATION_MYSQL_TEST !== '1', timeout: 120000,
 }, async () => withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
+  db.Sequelize = require('sequelize');
+  db.sequelize = sql;
   sql.define('Clinica', { id_clinica: { type: D.INTEGER, primaryKey: true }, grupoClinicaId: D.INTEGER }, { tableName: 'Clinicas', timestamps: false });
   sql.define('Paciente', { id_paciente: { type: D.INTEGER, primaryKey: true } }, { tableName: 'Pacientes', timestamps: false });
   for (const file of ['usuario', 'campana', 'leadintake', 'leadattributionaudit', 'leadcontactattempt', 'citapaciente',
-    'conversation', 'message', 'patientoperationalevent', 'PatientDirectionSetting', 'PatientDirectionAssignment',
+    'conversation', 'message', 'patientoperationalevent', 'PatientDirectionSetting', 'PatientDirectionProfile', 'PatientDirectionAssignment',
     'externalcampaigninventory', 'externalcampaignassignment', 'clinicgoogleadsaccount', 'googleadsadinventory',
     'marketingpatientlist']) {
     const model = require('../../../models/' + file)(sql, D); db[model.name] = model;
   }
   db.PatientOperationalEvent.options.indexes.forEach((index, i) => { index.name = 'campaign_responsibility_event_' + i; });
   db.LeadAssistantSession = require('../../../models/leadassistantsession')(sql, D);
+  db.PatientDirectionProfile.belongsTo(db.Usuario,{as:'user',foreignKey:'user_id',targetKey:'id_usuario'});
+  db.PatientDirectionProfile.hasMany(db.PatientDirectionSetting,{as:'clinicSettings',foreignKey:'director_user_id',sourceKey:'user_id'});
   await sql.sync();
   await sql.models.Clinica.bulkCreate([66, 72].map(id_clinica => ({ id_clinica, grupoClinicaId: 48 })));
   await sql.models.Paciente.create({ id_paciente: 100 });
   await db.Usuario.create({ id_usuario: 44, nombre: 'Synthetic director', email_usuario: 'maria.gonzalez@modmarketing.net' });
+  await db.PatientDirectionProfile.create({user_id:44,is_active:true});
+  await db.PatientDirectionSetting.bulkCreate([66,72,77].map(clinic_id=>({clinic_id,is_enabled:false,director_user_id:44})));
   const localCampaign = await db.Campana.create({ clinica_id: 72, nombre: 'Synthetic clinic72 campaign' });
   const foreignCampaign = await db.Campana.create({ clinica_id: 66, nombre: 'Synthetic foreign campaign' });
   const localGoogleAccount = await db.ClinicGoogleAdsAccount.create({ clinicaId: 72, assignmentScope: 'clinic',
@@ -235,15 +240,13 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   for (const item of [cases.find(row => /native paid/.test(row.label)), cases.find(row => /organic form/.test(row.label))]) {
     conversations.push(await db.Conversation.create({ clinic_id: 72, lead_id: item.row.id, patient_id: 100, channel: 'whatsapp' }));
   }
-  const [eligibleChats] = await sql.query(`SELECT Conversation.id, (${temporaryQuickChatEligibilitySql()}) AS eligible
-    FROM Conversations AS Conversation WHERE Conversation.id IN (:ids) ORDER BY Conversation.id`,
-    { replacements: { ids: conversations.map(row => row.id) } });
-  // The paid request above was explicitly transferred; neither it nor organic
-  // may remain in the director's habitual list.
-  assert.deepEqual(eligibleChats.map(row => Number(row.eligible)), [0, 0]);
+  const {buildQuickChatCategoryWhere} = require('../../controllers/conversation.controller').__testing;
+  const visible = await db.Conversation.findAll({where:{id:conversations.map(row=>row.id),
+    [db.Sequelize.Op.and]:[buildQuickChatCategoryWhere({patients:[72]})]},attributes:['id'],order:[['id','ASC']],raw:true});
+  assert.deepEqual(visible.map(row=>row.id),conversations.map(row=>row.id));
   assert.equal(await db.Message.count(), 0, 'all projections leave messages/events absent');
   assert.equal(await db.PatientDirectionAssignment.count(), 0, 'all projections leave assignment storage absent');
-  report.checks.push('Independent real QuickChat predicate agrees with explicit clinic transfer and organic responsibility; projections create no message, assignment, provider operation or data repair.');
+  report.checks.push('Paid and organic chats remain visible after a transfer; projections create no message, assignment, provider operation or data repair.');
 
   const reused = await db.Conversation.create({
     clinic_id: 72, lead_id: existingMailingLead.id, patient_id: 100, channel: 'whatsapp',

@@ -4,6 +4,7 @@ const { Op } = require('sequelize');
 const { careState } = require('../lib/appointment-care');
 const { TEMPORARY_FOCUSED_ACCOUNT, TEMPORARY_DIRECTOR_CLINICS } = require('../lib/temporary-quickchat-focus');
 
+const { clinicPatientDirectors } = require('../lib/clinic-patient-directors');
 const SOURCE = 'temporary_patient_direction';
 const KEY_PREFIX = 'temporary-patient-direction:';
 const plain = row => row?.get ? row.get({ plain: true }) : row;
@@ -185,14 +186,14 @@ function createTemporaryPatientDirectionService(db, {
 
   async function ensure(conversationId, actorUserId = null) {
     if (!db.Conversation || !db.Message || !db.Usuario || !db.CitaPaciente) return null;
-    const user = await director();
+    const [user, assigned] = await Promise.all([director(), clinicPatientDirectors(db, TEMPORARY_DIRECTOR_CLINICS)]);
     if (!user) return null;
     const changed = [];
     const result = await db.sequelize.transaction(async transaction => {
       // Match decide(): chat before lead, with no snapshot reads before both
       // locks. The subsequent audit read sees the decision that just committed.
       const conversation = plain(await db.Conversation.findByPk(conversationId, { transaction, lock: transaction.LOCK.UPDATE }));
-      if (!scoped(conversation)
+      if (!scoped(conversation) || assigned.get(Number(conversation.clinic_id)) !== TEMPORARY_FOCUSED_ACCOUNT.userId
           || (conversation.assignee_id && Number(conversation.assignee_id) !== TEMPORARY_FOCUSED_ACCOUNT.userId)) return null;
       const lead = positive(conversation.lead_id) && db.LeadIntake
         ? plain(await db.LeadIntake.findByPk(conversation.lead_id, { transaction, lock: transaction.LOCK.UPDATE })) : null;
@@ -297,9 +298,16 @@ function createTemporaryPatientDirectionService(db, {
   }
 
   async function enrich(conversations) {
-    const rows = conversations.map(plain), scopedRows = rows.filter(scoped);
+    const rows = conversations.map(plain);
+    let scopedRows = rows.filter(scoped);
     if (!scopedRows.length || !db.Message || !db.Usuario) return rows;
     const result = await safe(async () => {
+      const missingClinics = [...new Set(scopedRows.filter(row => row.clinic_patient_director_id === undefined).map(row => Number(row.clinic_id)))];
+      const assigned = await clinicPatientDirectors(db, missingClinics);
+      scopedRows = scopedRows.filter(row => Number(row.clinic_patient_director_id === undefined
+        ? assigned.get(Number(row.clinic_id)) : row.clinic_patient_director_id) === TEMPORARY_FOCUSED_ACCOUNT.userId);
+      if (!scopedRows.length) return rows;
+      const scopedIds = new Set(scopedRows.map(row => Number(row.id)));
       const user = await director();
       if (!user) return rows;
       const events = (await db.Message.findAll({ where: eventWhere(scopedRows.map(row => row.id),
@@ -308,7 +316,7 @@ function createTemporaryPatientDirectionService(db, {
       const requests = await requestContexts(scopedRows);
       const enriched = [];
       for (const row of rows) {
-        if (!scoped(row)) { enriched.push(row); continue; }
+        if (!scopedIds.has(Number(row.id))) { enriched.push(row); continue; }
         let request = positive(row.lead_id) ? requests.get(Number(row.lead_id)) : null;
         if (positive(row.lead_id) && (!request || Number(request.lead.clinica_id) !== Number(row.clinic_id))) request = { blocked: true };
         const state = stateFrom(events, row, request?.lead);

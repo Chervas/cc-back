@@ -14,12 +14,12 @@ for (const [name, patch] of Object.entries({ no_actor: { user_id: null }, other_
   auto_reply: { reason: 'lead_auto_reply:welcome' }, automation: { reason: 'automation_flow' },
   invalid_date: { occurred_at: 'invalid' } })) test(`rejects ${name}`, () => assert.equal(selectLatestInteraction(lead, [candidate(patch)], now), null));
 
-function fixture({ attempts = [], messages = [], appointments = [], actions = [], users = [{ id_usuario: 44, nombre: 'Directora', apellidos: 'Ficticia' }], settings = [] } = {}) {
+function fixture({ attempts = [], messages = [], appointments = [], actions = [], users = [{ id_usuario: 44, nombre: 'Directora', apellidos: 'Ficticia' }], settings = [{clinic_id:66,director_user_id:44}] } = {}) {
   const calls = [];
   return { calls, models: {
     sequelize: { query: async (sql, options) => { calls.push({sql,options});return sql.includes('LeadContactAttempts a') ? attempts : sql.includes('CitasPacientes a') ? appointments : sql.includes('LeadAttributionAudits a') ? actions : messages; } },
     Usuario: { findAll: async options => { calls.push({users:options});return users; } },
-    PatientDirectionSetting: { findAll: async () => settings },
+    PatientDirectionProfile: { findAll: async () => settings.map(r=>({user_id:r.director_user_id,'clinicSettings.clinic_id':r.clinic_id})) },
     Clinica: { findAll: async () => [{id_clinica:66,configuracion:{timezone:'Europe/Madrid'}}] },
   } };
 }

@@ -55,7 +55,8 @@ test('the socket rechecks the actual clinic, permissions and expected director o
       LeadIntake: { findByPk: async () => savedLead },
       Clinica: { findByPk: async id => ({ id_clinica: id }) },
       PatientDirectionSetting: { findOne: async () => expectedDirector ? { director_user_id: expectedDirector } : null },
-      Usuario: { findByPk: async id => ({ id_usuario: id, email_usuario: temporary.email }) },
+      PatientDirectionProfile: {findOne: async ({where}) => where.user_id === expectedDirector ? {user_id:expectedDirector} : null},
+      Usuario: { findByPk: async id => ({ id_usuario: id, estado_cuenta:'activo' }) },
     },
     isAdmin: () => false,
     canAccess: async ({ featureKey }) => featureKey !== 'leads.sensitive.view' || allowSensitive,
@@ -65,6 +66,8 @@ test('the socket rechecks the actual clinic, permissions and expected director o
   assert.equal(await policy.authorize(502, await policy.resolve(packet)), false);
   expectedDirector = null;
   assert.equal(await policy.authorize(501, await policy.resolve(packet)), false);
+  assert.equal(await policy.authorize(temporary.userId, await policy.resolve(packet)), false);
+  expectedDirector = temporary.userId;
   assert.equal(await policy.authorize(temporary.userId, await policy.resolve(packet)), true);
   allowSensitive = false;
   assert.equal(await policy.authorize(temporary.userId, await policy.resolve(packet)), false);

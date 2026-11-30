@@ -8,11 +8,12 @@ const { createTemporaryPatientDirectionService } = require('../../services/tempo
 const { createLeadPatientAttentionService } = require('../../services/leadPatientAttention.service');
 const { createLeadPatientContextService } = require('../../services/leadPatientContext.service');
 const { LEAD_PATIENT_CONTEXT_TYPE, LEAD_PATIENT_ATTENTION_TYPE, leadPatientContextSql } = require('../../lib/lead-patient-context');
-const { temporaryQuickChatEligibilitySql, attachTemporaryQuickChatEligibility } = require('../../lib/temporary-quickchat-focus');
 
 test('temporary attention: actual models, SQL locks, commit/rollback and list projection without provider access', {
   skip: process.env.CAMPAIGN_OPTIMIZATION_MYSQL_TEST !== '1', timeout: 120000,
 }, async () => withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
+  db.Sequelize = require('sequelize');
+  db.sequelize = sql;
   sql.define('Clinica', { id_clinica: { type: D.INTEGER, primaryKey: true }, grupoClinicaId: D.INTEGER }, { tableName: 'Clinicas', timestamps: false });
   sql.define('Paciente', { id_paciente: { type: D.INTEGER, primaryKey: true } }, { tableName: 'Pacientes', timestamps: false });
   db.Campana = sql.define('Campana', { id_campana: { type: D.INTEGER, primaryKey: true }, clinica_id: { type: D.INTEGER } }, { tableName: 'Campanas', timestamps: false });
@@ -23,18 +24,21 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
     director_user_id: { type: D.INTEGER, allowNull: true },
     default_successor_user_id: { type: D.INTEGER, allowNull: true },
   }, { tableName: 'PatientDirectionSettings', timestamps: false });
-  for (const file of ['usuario', 'leadintake', 'leadattributionaudit', 'leadcontactattempt', 'citapaciente', 'conversation', 'message', 'patientoperationalevent',
+  for (const file of ['PatientDirectionProfile','usuario', 'leadintake', 'leadattributionaudit', 'leadcontactattempt', 'citapaciente', 'conversation', 'message', 'patientoperationalevent',
     'clinicgoogleadsaccount', 'externalcampaigninventory', 'externalcampaignassignment', 'googleadsadinventory', 'marketingpatientlist']) {
     const model = require('../../../models/' + file)(sql, D); db[model.name] = model;
   }
   db.PatientOperationalEvent.options.indexes.forEach((index, i) => { index.name = 'temporary_attention_poe_' + i; });
   db.LeadAssistantSession = require('../../../models/leadassistantsession')(sql, D);
+  db.PatientDirectionProfile.belongsTo(db.Usuario,{as:'user',foreignKey:'user_id',targetKey:'id_usuario'});
+  db.PatientDirectionProfile.hasMany(db.PatientDirectionSetting,{as:'clinicSettings',foreignKey:'director_user_id',sourceKey:'user_id'});
   await sql.sync();
   await sql.models.Clinica.bulkCreate([66, 72, 77, 35].map(id_clinica => ({ id_clinica })));
   await db.Campana.bulkCreate([66, 72, 77].map(id => ({ id_campana: id, clinica_id: id })));
   await sql.models.Paciente.bulkCreate([100, 101, 102].map(id_paciente => ({ id_paciente })));
   await db.Usuario.create({ id_usuario: 44, nombre: 'Graci', email_usuario: 'maria.gonzalez@modmarketing.net' });
-  await db.PatientDirectionSetting.create({ clinic_id: 72, is_enabled: false, director_user_id: 44 });
+  await db.PatientDirectionProfile.create({user_id:44,is_active:true});
+  await db.PatientDirectionSetting.bulkCreate([66,72,77].map(clinic_id=>({clinic_id,is_enabled:false,director_user_id:44})));
   // This fixture seeds explicit snapshots below; intake classification is tested
   // by the context suite, not against these deliberately minimal patient tables.
   const lead = await db.LeadIntake.create({ campana_id: 72, clinica_id: 72 }, { hooks: false });
@@ -67,10 +71,6 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
     inicio: new Date(+tomorrow - 1000), fin: tomorrow, estado: 'completada' });
   await service.observeAppointment(appointment);
   assert.equal(await db.Message.count(), 1, 'same lead does not override the exact patient identity');
-  const predicate = temporaryQuickChatEligibilitySql();
-  const [[before]] = await sql.query('SELECT ' + predicate + ' AS eligible FROM Conversations AS Conversation WHERE id=:id',
-    { replacements: { id: conversation.id } });
-  assert.equal(before.eligible, 1);
   const marker = await db.Message.findOne();
   assert.equal(marker.sender_id, null);
   assert.equal(marker.message_type, 'event');
@@ -89,23 +89,15 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   });
   assert.equal(await db.Message.count(), 2);
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  const [eligibility] = await attachTemporaryQuickChatEligibility([conversation.toJSON()],
-    { userId: 44, email: 'maria.gonzalez@modmarketing.net' }, db.CitaPaciente);
-  assert.equal(eligibility.quickchat_list_eligible, false);
   await service.observeAppointment(appointment);
   assert.equal(await db.Message.count(), 2);
   assert.equal(notifications.length, 2);
-  report.checks.push('After-commit only, rollback leaves no marker; first actual completion writes one handoff and removes the conversation from Graci habitual list, not clinic ACLs.');
+  report.checks.push('After-commit only, rollback leaves no marker; first actual completion writes one handoff and closes commercial follow-up.');
 
   const unrelated = await db.Conversation.create({ clinic_id: 77, patient_id: 102, channel: 'whatsapp' });
   await service.observeConversation(unrelated);
   assert.equal(await db.Message.count({ where: { conversation_id: unrelated.id } }), 0, 'reading does not claim an unrelated patient');
 
-  const eligible = async () => {
-    const [[row]] = await sql.query('SELECT ' + predicate + ' AS eligible FROM Conversations AS Conversation WHERE id=:id',
-      { replacements: { id: conversation.id } });
-    return Number(row.eligible);
-  };
   const existingContext = { relationship: 'existing_patient', patient_id: 100, clinic_id: 72,
     clinic_name: 'Synthetic clinic', same_clinic: true, captured_at: new Date().toISOString(),
     reason: 'synthetic_existing_patient', request_kind: 'commercial' };
@@ -117,7 +109,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   assert.equal((await request.reload()).asignado_a, null);
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'pending_review');
   assert.equal(await db.Message.count(), oldCount, 'review does not assert active care or claim a lead');
-  assert.equal(await eligible(), 1, 'the previous lead handoff does not hide the new request');
+
   await attention.decide({ leadId: request.id, actorId: 44, decision: 'director', requestKind: 'patient_care' });
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'active');
   for (const leadAlias of ['LeadIntake', 'request_alias']) {
@@ -143,11 +135,11 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   }
   await service.observeAppointment(own);
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'active');
-  assert.equal(await eligible(), 1, 'unrelated attendance does not close the request');
+
   await own.update({ estado: 'completada' });
   await service.observeAppointment(own);
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0);
+
   await service.observeConversation(conversation, { actorUserId: 44 });
   assert.equal(await db.Message.count({ where: {
     automation_delivery_key: `temporary-patient-direction:handoff:lead:72:${request.id}`,
@@ -166,7 +158,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   await service.observeConversation(conversation, { actorUserId: 44 });
   assert.equal((await transferred.reload()).asignado_a, null, 'observation does not reclaim a transferred lead');
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0, 'clinic decision wins over an existing active marker');
+
   assert.equal(await db.Message.count(), afterTransfer);
   const selected = (await attention.decisions([transferred.id])).get(transferred.id);
   assert.equal(selected.version, 1); assert.equal(selected.decision, 'clinic');
@@ -179,17 +171,17 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   ]) {
     await db.LeadAttributionAudit.create({ lead_intake_id: transferred.id, attribution_steps: malformed });
     assert.equal((await attention.decisions([transferred.id])).get(transferred.id).decision, 'clinic');
-    assert.equal(await eligible(), 0, 'SQL and decision service ignore the same invalid or unrelated audit rows');
+
   }
   const pending = await db.LeadIntake.create({ campana_id: 72, clinica_id: 72 }, { hooks: false });
   await snapshot(pending.id, { ...existingContext, relationship: 'possible_patient' });
   await conversation.update({ lead_id: pending.id });
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'pending_review');
-  assert.equal(await eligible(), 1);
+
   await pending.update({ asignado_a: 99 });
   await service.observeConversation(conversation, { actorUserId: 44 });
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0, 'the list also respects human ownership');
+
   assert.equal((await pending.reload()).asignado_a, 99);
   report.checks.push('A versioned clinic decision excludes even marked chats; unrelated audits do not erase it, a new lead receives its own review, and human ownership is preserved.');
 
@@ -199,11 +191,11 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   await attention.decide({ leadId: discarded.id, actorId: 44, decision: 'director' });
   await service.observeConversation(conversation);
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'active');
-  assert.equal(await eligible(), 1);
+
   await discarded.update({ status_lead: 'descartado' });
   await service.observeConversation(conversation);
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0, 'discard closes the active projection even though its start marker is retained');
+
   report.checks.push('A discarded lead loses the active marker in both the DTO and list SQL without deleting its request audit history.');
 
   const arrivalLead = await db.LeadIntake.create({ campana_id: 72, clinica_id: 72, status_lead: 'citado' }, { hooks: false });
@@ -247,7 +239,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   assert.equal(await handoffCount(), 0);
   assert.equal(notifications.length, beforeArrivalNotifications);
   assert.equal((await service.enrich([conversation]))[0].patient_direction.status, 'active');
-  assert.equal(await eligible(), 1);
+
   await sql.transaction(async transaction => {
     await arrival.update({ estado: 'ha_acudido', care_schedule_start: arrival.inicio }, { transaction });
     await service.observeAppointment(arrival, { transaction });
@@ -256,7 +248,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   assert.equal(await handoffCount(), 1);
   assert.equal(notifications.length, beforeArrivalNotifications + 1);
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0);
+
   const [rootAttention] = await attention.enrich(await contexts.enrich([await arrivalLead.reload()]), { actorId: 44 });
   assert.equal(arrivalLead.status_lead, 'citado', 'the handoff guard must not depend on an asynchronous lead status update');
   assert.equal(rootAttention.patient_attention.state, 'completed');
@@ -324,7 +316,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   }
   assert.equal((await racingLead.reload()).asignado_a, null);
   assert.equal((await service.enrich([conversation]))[0].patient_direction, null);
-  assert.equal(await eligible(), 0);
+
   assert.equal(notifications.length, beforeRaceNotifications);
   assert.equal(await db.Message.count({ where: {
     automation_delivery_key: `temporary-patient-direction:start:lead:72:${racingLead.id}`,
@@ -350,7 +342,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
     const setting = await db.PatientDirectionSetting.findOne({ where: { clinic_id: 72 },
       transaction: t2, lock: t2.LOCK.UPDATE });
     assert.equal(setting.is_enabled, false);
-    assert.equal((await attention.directorFor(activationLead)).temporary, true);
+    assert.equal((await attention.directorFor(activationLead)).phoneWorkflow, false);
     t1 = attention.decide({ leadId: activationLead.id, actorId: 44, decision: 'director' });
     t1.catch(() => {});
     await bounded(requestingSetting);
@@ -449,70 +441,27 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
     automation_delivery_key: `temporary-patient-direction:handoff:lead:77:${navaeHandedOff.id}`,
     metadata: { source: 'temporary_patient_direction', kind: 'temporary_patient_direction_handoff',
       clinic_id: 77, lead_intake_id: navaeHandedOff.id, director_user_id: 44 } });
-  const excludedRows = await db.Conversation.bulkCreate([
+  const additionalRows = await db.Conversation.bulkCreate([
     { clinic_id: 66, channel: 'whatsapp', patient_id: 100 },
     { clinic_id: 72, channel: 'whatsapp', patient_id: 100 },
     { clinic_id: 77, channel: 'instagram', patient_id: 100 },
   ]);
-  const visibilityIds = [...navaeRows, ...excludedRows].map(row => row.id);
+  const visibilityIds = [...navaeRows, ...additionalRows].map(row => row.id);
   const tracked = [db.LeadIntake, db.Conversation, db.Message, db.LeadAttributionAudit, db.CitaPaciente];
   const beforeVisibility = await Promise.all(tracked.map(model => model.findAll({ order: [['id' in model.rawAttributes ? 'id' : 'id_cita', 'ASC']], raw: true })));
-  const [[visibilityCount]] = await sql.query(`SELECT COUNT(*) AS total FROM Conversations AS Conversation
-    WHERE Conversation.id IN (:ids) AND ${predicate}`, { replacements: { ids: visibilityIds } });
-  assert.equal(Number(visibilityCount.total), 168, 'only Navae WhatsApp is added; BS and Instagram retain their old filter');
-  const visiblePages = [];
-  for (const offset of [0, 50, 100, 150]) {
-    const [page] = await sql.query(`SELECT Conversation.* FROM Conversations AS Conversation
-      WHERE Conversation.id IN (:ids) AND ${predicate} ORDER BY Conversation.id LIMIT 50 OFFSET :offset`,
-    { replacements: { ids: visibilityIds, offset } });
-    const annotated = await attachTemporaryQuickChatEligibility(page,
-      { userId: 44, email: 'maria.gonzalez@modmarketing.net' }, db.CitaPaciente);
-    assert(annotated.every(row => row.quickchat_list_eligible === true));
-    visiblePages.push(...annotated.map(row => row.id));
-  }
-  assert.deepEqual(visiblePages, navaeRows.map(row => row.id), 'COUNT, paginated WHERE and DTO expose exactly the same 168 chats');
-  const [restrictedScope] = await sql.query(`SELECT Conversation.id FROM Conversations AS Conversation
-    WHERE Conversation.id IN (:ids) AND Conversation.clinic_id IN (66,72) AND ${predicate}`,
-  { replacements: { ids: visibilityIds } });
-  assert.deepEqual(restrictedScope, [], 'the visibility exception cannot bypass an existing clinic/category WHERE');
+  const { buildQuickChatCategoryWhere } = require('../../controllers/conversation.controller').__testing;
+  const sharedPage = (allowed, offset=0) => db.Conversation.findAll({where:{id:visibilityIds,
+    [db.Sequelize.Op.and]:[buildQuickChatCategoryWhere(allowed)]},attributes:['id'],order:[['id','ASC']],limit:50,offset,raw:true});
+  const allowed = {patients:[66,72,77],leads:[66,72,77]};
+  const pages = [];
+  for (const offset of [0,50,100,150]) pages.push(...await sharedPage(allowed,offset));
+  assert.deepEqual(pages.map(row=>row.id), visibilityIds);
+  assert.deepEqual((await sharedPage({patients:[66,72]})).map(row=>row.id),additionalRows.slice(0,2).map(row=>row.id));
   const navaeDirections = await service.enrich(navaeRows.slice(0, 2).map(row => row.toJSON()));
   assert(navaeDirections.every(row => row.patient_direction == null), 'closed and handed-off requests remain outside director responsibility');
   const afterVisibility = await Promise.all(tracked.map(model => model.findAll({ order: [['id' in model.rawAttributes ? 'id' : 'id_cita', 'ASC']], raw: true })));
   assert.deepEqual(afterVisibility, beforeVisibility, 'list, DTO and responsibility reads change no lead, conversation, audit, message or appointment');
-  report.checks.push('Navae WhatsApp visibility only: real COUNT=168, four ordered pages and batched DTO agree; BS66/72 and Navae Instagram excluded, normal scope remains restrictive, closed/handoff responsibility and all stored rows unchanged.');
-
-  // Replay an inbound handoff before capture has created a lead. The list
-  // and badge must agree by account ID, including after another actor takes it.
-  const orphan = await db.Conversation.create({clinic_id:72,channel:'whatsapp',contact_id:'31000000123'});
-  const origin = await db.Message.create({conversation_id:orphan.id,direction:'inbound',message_type:'text',content:'Solicitud de prueba',
-    metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[44]}}});
-  const session = await db.LeadAssistantSession.create({conversation_id:orphan.id,clinic_id:72,origin_message_id:origin.id,
-    template_id:1,publication_version:1,origin_input:'whatsapp_dm',state:'human',updated_at:new Date()});
-  const listed = async () => {
-    const [[row]] = await sql.query('SELECT ' + predicate + ' AS eligible FROM Conversations AS Conversation WHERE id=:id',
-      {replacements:{id:orphan.id}});
-    const [dto] = await attachTemporaryQuickChatEligibility([orphan.toJSON()],
-      {userId:44,email:'maria.gonzalez@modmarketing.net'}, db.CitaPaciente);
-    assert.equal(dto.quickchat_list_eligible, Boolean(row.eligible));
-    return dto.quickchat_list_eligible;
-  };
-  assert.equal(await listed(), true);
-  await origin.update({metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[1]}}});
-  assert.equal(await listed(), false);
-  await session.update({state:'operator'});
-  await origin.update({metadata:{assistantOperator:{actorId:44}}}); assert.equal(await listed(), true);
-  await origin.update({metadata:{assistantOperator:{actorId:1}}}); assert.equal(await listed(), false);
-  await session.update({state:'active'});
-  await origin.update({metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[44]}}});
-  assert.equal(await listed(), false);
-  const capturedDirect = await db.LeadIntake.create({clinica_id:72,grupo_clinica_id:48,asignado_a:44,external_source:'quickchat_whatsapp',
-    channel:'unknown',source:'whatsapp',status_lead:'nuevo'});
-  await orphan.update({lead_id:capturedDirect.id});
-  await db.LeadAttributionAudit.create({lead_intake_id:capturedDirect.id,raw_payload:{message_id:origin.id},
-    attribution_steps:{inbound_capture:{lead_id:capturedDirect.id,clinic_id:72,director_user_id:44,execution_id:33}}});
-  assert.equal(await listed(),true);
-  await capturedDirect.update({asignado_a:1}); assert.equal(await listed(),false);
-  report.checks.push('Named assistant handoff and actual operator visible without a lead, with no access for a different recipient or stale session.');
+  report.checks.push('Shared inbox: all 171 synthetic threads across channels and four pages; clinic/category ACLs and commercial follow-up remain independent.');
   await db.LeadAttributionAudit.drop();
   await sql.transaction(async transaction => {
     await appointment.update({ nota: 'Synthetic clinical operation committed' }, { transaction });

@@ -58,8 +58,9 @@ function fixture() {
   const db = { Conversation: model('conversation', conversations), Message: model('message', messages),
     CitaPaciente: model('appointment', appointments, 'id_cita'), LeadAttributionAudit: model('audit', audits),
     LeadContactAttempt: model('contact', contacts), PatientDirectionAssignment: model('assignment', assignments),
-    PatientDirectionSetting: model('setting', []),
-    Usuario: model('user', [{ id_usuario: 44, nombre: 'Synthetic director', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario') };
+    PatientDirectionSetting: model('setting', [{clinic_id:72,is_enabled:false,director_user_id:44}]),
+    PatientDirectionProfile: model('profile', [{user_id:44,is_active:true}]),
+    Usuario: model('user', [{ id_usuario: 44, nombre: 'Synthetic director', estado_cuenta:'activo', email_usuario: 'maria.gonzalez@modmarketing.net' }], 'id_usuario') };
   const service = createLeadPatientAttentionService(db, { contexts: { get: async lead => lead.patient_context },
     campaignResponsibility: { forLeads: async rows => new Map(rows.map(row => [Number(row.id), row.campaign_eligible !== false])) },
     authorize: async () => true, isAdmin: () => false });
