@@ -108,3 +108,14 @@ test('a hypothetical visit is separate from an independent request for actual av
     assert.equal(bookingRequest(message),false,message);
   assert(bookingRequest('Antes de pedir cita, ¿qué huecos hay el viernes?'));
 });
+
+test('an explicit acceptance of an offered time books only an unambiguous matching option', () => {
+  const slots = [{local:'2030-01-11T16:45'},{local:'2030-01-11T17:00'}];
+  assert.deepEqual(selection('A las 17 sería perfecto',slots,null,true),{index:1,confirmed:true});
+  assert.deepEqual(selection('a las 16:45 me viene bien',slots,null,true),{index:0,confirmed:true});
+  assert.deepEqual(selection('A las 17',slots,null,true),{index:1,confirmed:false});
+  for (const text of ['¿A las 17 sería perfecto?','A las 17 sería perfecto pero el lunes','No a las 17','A las 19 sería perfecto'])
+    assert.equal(selection(text,slots,null,true),null);
+  assert.equal(selection('A las 17 sería perfecto',slots,null,false),null);
+  assert.equal(selection('A las 17 sería perfecto',[...slots,{local:'2030-01-18T17:00'}],null,true),null);
+});

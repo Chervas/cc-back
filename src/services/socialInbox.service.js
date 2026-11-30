@@ -363,7 +363,8 @@ function create({
           metadata: {
             ...(image ? { promotionImage: { url: image.url, label: image.label, key: image.key } } : {}),
             socialAttempt: attemptId,
-              ...(automation ? {source: 'automations_v2', execution_id: automation.executionId} : {}),
+            ...(automation ? {source:'automations_v2', execution_id:automation.executionId} : {}),
+            ...(automation?.assistant ? {leadAssistantReply:{action:'assistant'}} : {}),
             outcome: 'sending',
             ...(origin
               ? { commentId: origin.commentId, postId: origin.postId, permalink: origin.permalink }

@@ -75,7 +75,7 @@ async function resume({db,thread,scope,marker,social,blockReason,actorId}) {
     current?.attemptId !== marker.attemptId ? null : current.state === 'pending' ? {...current,state:'dispatching'} : current);
   if (claimed?.state !== 'dispatching') return {reason:'assistant_booking_invitation_finished'};
   const result = await social.reply(thread,{actorId,attemptId:marker.attemptId,text:marker.text,bookingInvitation:true},
-    {executionId:scope.executionId,blockReason:guard});
+    {executionId:scope.executionId,assistant:true,blockReason:guard});
   await record(db,thread,scope,async current => current?.state !== 'dispatching' ? current :
     {...current,state:result.outcome==='sent' ? 'sent' : 'unconfirmed'});
   return {reason:result.reason || 'assistant_booking_invitation',outcome:result.outcome,attention:result.outcome!=='sent'};

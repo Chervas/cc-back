@@ -46,6 +46,49 @@ function offeredOptions(campaignText) {
   return [...options.values()];
 }
 
+function packagePrices(text) {
+  return [...text.matchAll(/(?<![\d.,])(\d+(?:[.,]\d+)*)\s*(€|euros?\b|£|\$)/giu)]
+    .map(([, amount, unit]) => {
+      // Keep the full amount: the last three digits of 1.299 € cannot mean 299 €.
+      const value = /^\d{1,3}(?:\.\d{3})+(?:,\d{1,2})?$/.test(amount)
+        ? amount.replace(/\./g, '').replace(',', '.') : amount.replace(',', '.');
+      return (/^\d+(?:\.\d{1,2})?$/.test(value) ? Number(value) : amount) + unit.replace(/^euros?$/iu, '€');
+    });
+}
+
+function packageTerms(text) {
+  const conditions = normalize(String(text || '')).split(/\b(?:antes|normalmente|anteriormente|por separado)\b/u)[0];
+  const prices = new Set(packagePrices(conditions));
+  const counts = new Set([...conditions.matchAll(/\b([1-9]\d{0,2})\s+(?:sesiones|citas|visitas)\b/gu)].map(match => match[1]));
+  return prices.size === 1 && counts.size === 1 ? { price:[...prices][0], count:[...counts][0] } : null;
+}
+
+// A reply may repeat the package name printed in the send, even when the
+// closing question lists several other interests. Keep its price and quantity
+// together in the same sentence and never use a quoted previous price.
+function selectedCampaignPackage(reply, copy) {
+  if (!reply || !copy || reply.length > 180) return null;
+  const words = text => normalize(text).replace(/[^\p{L}\p{N}]+/gu, ' ').trim();
+  const namePattern = /\b(?:programa|pack|bono|plan)\s+([\p{L}][\p{L}-]{1,25}\s+([1-9]\d{0,2}))\b/giu;
+  const choice = words(reply).replace(/^(?:hola |buenas )/, '').replace(/^(?:me interesa |quiero |quisiera |prefiero )/, '')
+    .replace(/^(?:pedir |reservar |agendar )?(?:una |la )?(?:cita|valoracion) (?:de |para |por )/, '');
+  if (/\b(?:no|otro|otra|mejor|cambiar|cancelar)\b/u.test(choice)) return null;
+  const requestedPrices = packagePrices(reply);
+  const packages = [];
+  for (const line of normalize(copy.slice(0, 12000)).split(/[\n!?]|\.(?=\s|$)/u)) {
+    const names = [...line.matchAll(namePattern)];
+    if (names.length !== 1) continue;
+    const [, alias, number] = names[0];
+    if (!(' ' + choice + ' ').includes(' ' + words(alias) + ' ')) continue;
+    const commercial = line.split(/\b(?:antes|normalmente|anteriormente|por separado)\b/u)[0];
+    const terms = packageTerms(commercial);
+    if (!terms || requestedPrices.some(price => price !== terms.price)) continue;
+    const allowed = new Set((words(commercial) + ' el la los las del de un una por euros euro').split(' '));
+    if (choice.split(' ').every(word => allowed.has(word))) packages.push({number, ...terms});
+  }
+  return packages.length === 1 ? packages[0] : null;
+}
+
 function selectsOfferedOption(reply, campaignText) {
   if (!reply || reply.length > 120 || !campaignText) return false;
   const body = normalize(reply).replace(/\s+/gu, ' ').replace(/^¡/u,'').replace(greeting, '')
@@ -65,7 +108,7 @@ function contextPreserved(messages, allowShortInterest = false) {
 }
 
 function eligibleChoice(decision, text, offer) {
-  return !decision.reason && ['review', 'ignore'].includes(decision.kind) && selectsOfferedOption(text, offer);
+  return !decision.reason && ['review', 'ignore'].includes(decision.kind) && (selectsOfferedOption(text, offer) || !!selectedCampaignPackage(text, offer));
 }
 
 function selectedDecision() {
@@ -84,4 +127,4 @@ async function simulate({ campaignText, message, history, optedOut }, scope) {
   return { kind:decision.kind, reason:decision.reason || (decision.campaignChoice ? 'campaign_choice' : reasons[decision.kind]) };
 }
 
-module.exports = { simpleDecision, classifyDecision, eligibleChoice, selectedDecision, contextPreserved, simulate, offeredOptions, asksAboutCampaign };
+module.exports = { simpleDecision, classifyDecision, eligibleChoice, selectedDecision, contextPreserved, simulate, offeredOptions, asksAboutCampaign, selectedCampaignPackage, packageTerms };

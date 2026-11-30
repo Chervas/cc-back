@@ -135,7 +135,7 @@ async function attend({
         'metadata.leadAssistantTurn.templateId': scope.templateId,
         'metadata.leadAssistantTurn.publicationVersion': scope.version,
       },
-      attributes: ['id','metadata'],
+      attributes: ['id','metadata','content'],
       order: [['id', 'DESC']],
       transaction,
     });
@@ -146,17 +146,27 @@ async function attend({
     if (humanBoundary > session.origin_message_id && (!previous || previous.id < humanBoundary)) {
       const manual = await db.Message.findOne({where:{id:humanBoundary,conversation_id:c.id,direction:'outbound',message_type:'text',
         status:{[db.Sequelize.Op.in]:['delivered','read']}},attributes:['content'],raw:true,transaction});
-      if (manual?.content && require('./leadAssistantDialogue.service').acceptsOfferedTimes('sí',manual.content)) {
-        // Only carry a published offer explicitly named by the operator. The private
-        // text of the correction is not part of the model's conversation history.
+      const priorBooking = previous?.metadata?.assistantBooking;
+      const offeredSlots = priorBooking?.stage === 'offered' && priorBooking.slots?.length && manual?.content &&
+        manual.content.includes(require('./leadAssistantCalendar.service').displayOptions(priorBooking.slots, timezone));
+      if (manual?.content && (offeredSlots || require('./leadAssistantDialogue.service').acceptsOfferedTimes('sí', manual.content))) {
+        // Recover only the documented offer and booking step. The operator's
+        // message and contact details stay out of model history.
         const normalized = ' '+require('./leadAssistantCalendar.service').normalize(manual.content)+' ';
         const sections = require('./leadAssistantPromotionImages.service').offerSections(publication.fields.promotions);
         const names = require('./leadAssistantOfferDiscovery.service').promotionNames;
         const matches = [...sections].filter(([,section])=>names(section.title).some(name=>normalized.includes(' '+name+' ')));
-        if (matches.length===1) {
-          correctedOffer=matches[0][0];
-          previousReply='¿Quieres que mire horarios para una valoración?';
+        if (matches.length === 1) correctedOffer = matches[0][0];
+        if (!matches.length && entry.campaign && priorTurn?.postReference === postReference(entry)) {
+          const campaignOffer = commercialOffer(publication.fields, {...entry,text:previous.content}, null, {timezone});
+          // The operator and the verified campaign must agree on the same package terms.
+          const {packageTerms} = require('./inboundLeadCaptureDecision.service');
+          const approved = campaignOffer?.selectedFromCampaign && packageTerms(require('./leadAssistantOfferDiscovery.service').currentPrice(campaignOffer.terms));
+          const confirmed = packageTerms(manual.content);
+          if (confirmed && approved && confirmed.price === approved.price && confirmed.count === approved.count) correctedOffer = campaignOffer.key;
         }
+        if (offeredSlots) previousReply = priorBooking.reply;
+        else if (correctedOffer) previousReply = '¿Quieres que mire horarios para una valoración?';
       }
     }
     const priorCapture = previous?.metadata?.inboundLeadCapture;
@@ -221,7 +231,7 @@ async function attend({
     const sent = await social.reply(thread, {
       actorId: execution.created_by, attemptId: receipt.attemptId,
       text: receipt.text, commentMessageId: receipt.commentMessageId,
-    }, { executionId: execution.id, blockReason: (transaction) => sessionBlockReason(receipt.state, transaction) });
+    }, { executionId: execution.id, assistant:true, blockReason: (transaction) => sessionBlockReason(receipt.state, transaction) });
     return { outcome: sent.outcome, reason: sent.reason || receipt.reason, attention: receipt.attention || sent.outcome !== 'sent' };
   }
   function stillOwnsTurn(transaction) { return sessionBlockReason('active', transaction); }
@@ -334,7 +344,7 @@ async function attend({
     const delivered = await social.replyWithPromotionImage(
       thread,
       { actorId: execution.created_by, attemptId: turn.imageAttemptId, text, selection },
-      { executionId: execution.id, blockReason: stillOwnsTurn }
+      { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
     );
     return followUp({
       outcome: delivered.outcome,
@@ -345,7 +355,7 @@ async function attend({
   const result = await social.reply(
     thread,
     { actorId: execution.created_by, attemptId: saved.attemptId, text, commentMessageId: commentId },
-    { executionId: execution.id, blockReason: stillOwnsTurn }
+    { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
   );
   if (result.outcome !== 'sent' || !image || entry.type !== 'dm')
     return followUp({
@@ -356,7 +366,7 @@ async function attend({
   const attachment = await social.replyWithPromotionImage(
     thread,
     { actorId: execution.created_by, attemptId: turn.imageAttemptId, selection },
-    { executionId: execution.id, blockReason: stillOwnsTurn }
+    { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
   );
   return followUp({
     outcome: result.outcome,

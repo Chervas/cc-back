@@ -62,7 +62,7 @@ function asksSessionAppointment(text) {
     !/\b(?:cambiar|anular|cancelar|otra cita|ayer|anterior|llamar|me llamen)\b/.test(words);
 }
 
-function selection(text, slots, selected) {
+function selection(text, slots, selected, answeringOffer = false) {
   // An explicit correction selects an offered slot. It never confirms the booking.
   const value = normalize(text).replace(/^(?:(?:volviendo|volvamos) a la cita|(?:para|sobre) la cita|de (?:las horas|los horarios|los huecos)(?: que me (?:diste|ofreciste))?) /,'').replace(/^(?:(?:no )?espera |no )?(?:mejor|cambio a) (la (?:primera|segunda|tercera))$/, '$1');
   if (
@@ -108,13 +108,17 @@ function selection(text, slots, selected) {
   ) {
     return { index: selected, confirmed: true };
   }
-  // A clock time can identify an option but never grants consent on its own.
-  const time = value.match(/^(?:la de |a las |a la |me va bien a las )?(\d{1,2})(?::(\d{2}))?$/);
+  // When answering a concrete offer a time plus an unambiguous acceptance
+  // confirms it. A bare time or a question only selects an option.
+  const acceptsTime = answeringOffer && !/[¿?]/u.test(text) && value.match(
+    /^(?:(?:si |vale )?(?:a las? |las? ))(\d{1,2})(?::(\d{2}))? (?:seria perfect[oa]|perfect[oa]|me (?:va|viene) (?:bien|perfect[oa])|me parece (?:bien|perfect[oa]))(?: gracias)?$/
+  );
+  const time = acceptsTime || value.match(/^(?:la de |a las |a la |me va bien a las )?(\d{1,2})(?::(\d{2}))?$/);
   if (!time) return null;
   const matches = slots
     .map((s, i) => (s.local.slice(11, 16) === time[1].padStart(2, '0') + ':' + (time[2] || '00') ? i : -1))
     .filter((i) => i >= 0);
-  return matches.length === 1 ? { index: matches[0], confirmed: false } : null;
+  return matches.length === 1 ? { index: matches[0], confirmed: !!acceptsTime } : null;
 }
 
 function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {

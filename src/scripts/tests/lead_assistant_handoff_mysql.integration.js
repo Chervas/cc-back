@@ -14,7 +14,7 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   db.PatientDirectionSetting.belongsTo(db.Usuario, { as: 'director', foreignKey: 'director_user_id' });
   db.UsuarioClinica.belongsTo(db.Usuario, { as: 'Usuario', foreignKey: 'id_usuario' });
   db.Conversation = sql.define('Conversation', { clinic_id: D.INTEGER, channel: D.STRING, patient_id: D.INTEGER, contact_id: D.STRING, social_account_id: D.STRING }, { timestamps: false });
-  db.Message = sql.define('Message', { conversation_id: D.INTEGER, direction: D.STRING, status: D.STRING,
+  db.Message = sql.define('Message', { conversation_id: D.INTEGER, direction: D.STRING, status: D.STRING, content: D.TEXT,
     sender_id: D.INTEGER, message_type: {type:D.STRING,allowNull:false,defaultValue:'text'}, metadata: D.JSON }, { timestamps: false });
   db.Clinica = sql.define('Clinica', { id_clinica: { type:D.INTEGER,primaryKey:true }, nombre_clinica:D.STRING, configuracion:D.JSON }, { timestamps:false });
   await sql.sync();

@@ -378,6 +378,49 @@ test('a verified bulk reply answers with the offered categories and follows a ch
   assert.doesNotMatch(category.text,/INDIBA corporal/);
 });
 
+test('a contact can name the numbered package from their verified send and accept the appointment with thanks', async () => {
+  const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
+  const {eligibleChoice, packageTerms, selectedCampaignPackage} = require('../../services/inboundLeadCaptureDecision.service');
+  const timezone = 'Europe/Madrid';
+  for (const [code, title, sessions, price] of [['BS 10','Contorno 10',10,299], ['Nube 6','Bienestar 6',6,124]]) {
+    const copy = 'Nuestro programa '+code+' para reducir volumen localizado incluye '+sessions+' citas por '+price+' € en total. Normalmente son 920 €. ¿Quieres ver las promos de rostro y cuerpo?';
+    const campaign = {messageId:501, campaignId:88, offerText:copy, options:['rostro','cuerpo']};
+    const text = 'El programa '+code+' para reducir volumen por '+price+'€';
+    const fields = {booking:'Servicio de agenda: Consulta corporal',tone:'',context:'',guardrails:'',
+      promotions:'## '+title+'\n'+price+' € por '+sessions+' citas.\n## Otro programa 4\n120 € por 4 sesiones.'};
+    const entry = {channel:'whatsapp',type:'dm',text,campaign};
+    const context = exchangeContext(fields,entry,null,timezone);
+    assert.equal(context.offer.title,title);
+    assert.equal(eligibleChoice({kind:'review'},text,copy),true);
+    const base = {fields,timezone,clinicName:'Clínica de prueba',decisionKind:'interest',firstTurn:false,analyze:()=>assert.fail('the sent offer is known'),
+      readHistory:async()=>[],checkWindow:async()=>null,saveAnswer:async answer=>answer,book:async()=>null};
+    const answer=await respondToLead({...base,...context,entry});
+    assert.equal(answer.kind,'reply');assert(answer.text.includes(price+' €'));assert.match(answer.text,/horarios para una valoración/);
+    const yes={...entry,text:'Si gracias'}, next=exchangeContext(fields,yes,{postReference:context.post,promotionKey:context.offer.key},timezone,answer.text);
+    assert.equal(next.offer.key,context.offer.key);
+    let calendarCalls=0;
+    const booked=await respondToLead({...base,...next,entry:yes,previousAnswer:answer.text,book:async item=>{
+      assert.match(item.text,/consultar horarios/);calendarCalls++;return {reply:'El martes a las 09:30 o a las 09:45. ¿Cuál te va mejor?'};
+    }});
+    assert.equal(booked.kind,'booking');assert.equal(calendarCalls,1);
+    const direct = {...entry,text:'Quiero cita para el programa '+code};
+    const directContext = exchangeContext(fields,direct,null,timezone);
+    assert.equal(directContext.offer?.key,context.offer.key);
+    const appointment = await respondToLead({...base,...directContext,entry:direct,book:async () => ({reply:'El jueves a las 12:00 o a las 12:30.'})});
+    assert.equal(appointment.kind,'booking');
+    assert.equal(exchangeContext(fields,{...entry,campaign:null},null,timezone).offer,null);
+    for (const bad of ['No quiero el programa '+code, 'El programa '+code+' por 9 €','Prefiero otro programa que '+code,'Me llamáis por el programa '+code])
+      assert.equal(selectedCampaignPackage(bad,copy),null);
+    const ambiguous={...fields,promotions:fields.promotions+'\n## Diferente '+sessions+'\n'+price+' € por '+sessions+' sesiones.'};
+    assert.equal(exchangeContext(ambiguous,entry,null,timezone).offer,null);
+    assert.equal(packageTerms('10 citas por 299 € o 2999 €'),null);
+    assert.deepEqual(packageTerms('10 citas por 1.299,50 €'),{price:'1299.5€',count:'10'});
+    assert.equal(selectedCampaignPackage('El programa '+code+' por 1.'+price+' €',copy),null);
+    const revised={...fields,promotions:fields.promotions.replace(price+' €','790 €')};
+    assert.equal(exchangeContext(revised,entry,null,timezone).offer,null);
+  }
+});
+
 test('accepted ads and named treatments use only the current clinic’s public description and price and invite a booking', async () => {
   const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
   for (const [clinicName, service, benefit, fee] of [

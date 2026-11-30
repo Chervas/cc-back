@@ -79,7 +79,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   async function enter(
     c,
     text,
-    { open = true, send = true, canManage = true, audience = 'leads', version = 3, beforeCheck, expiresAt, ad, analyze, imageDelivery,
+    { open = true, send = true, canManage = true, audience = 'leads', version = 3, beforeCheck, expiresAt, ad, campaign, analyze, imageDelivery,
       bookingNow = new Date('2030-01-06T12:00:00Z') } = {}
   ) {
     const execution = { id: ++sequence, template_version_id: 51, group_id: 50, created_by: 1 };
@@ -101,6 +101,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       entry: {
         messageId: initial.id,
         ...(ad ? {ad} : {}),
+        ...(campaign ? {campaign} : {}),
         senderId: c.contact_id,
         accountId: c.social_account_id,
         type: 'dm',
@@ -544,6 +545,44 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await control.resumeAfterManualReply(db,{clinicId:100,conversationId:returning.id,messageId:operatorReply.id,actorId:1},{canAccess:async()=>true});
   const acceptedInvite=await enter(returning,'Sí',{version:7});
   assert.equal((await acceptedInvite.booking()).stage,'offered');
+  {
+    const bundleFields = {...fields, booking:'Servicio de agenda: VAL\nOfrece dos alternativas.',prioritizeEarliestBooking:true,
+      promotions:'## Contorno 10\n299 € por 10 citas.\n## Bienestar 4\n120 € por 4 sesiones.'};
+    await db.LeadAssistantPublication.create({clinic_id:100,version:9,approved_by:1,approved_at:new Date(),fields:bundleFields});
+    const campaign = {campaignId:17,messageId:7001,followsSend:true,options:['rostro','cuerpo'],
+      offerText:'Nuestro Programa BS 10 para reducir volumen localizado incluye 10 citas por 299 € en total. ¿Quieres ver las promos de rostro y cuerpo?'};
+    const scoped = {version:9,campaign,audience:'all'};
+    const caller = await thread('whatsapp','+34600223991');
+    await enter(caller,'El programa BS 10 para reducir volumen por 299€',scoped);
+    assert.match(questions.at(-1),/299 €.*horarios/);
+    const firstTimes=await enter(caller,'Si gracias',scoped);
+    assert.equal((await firstTimes.booking()).stage,'offered');
+    const friday=await enter(caller,'Sería para grasa localizada en el abdomen y solo puedo viernes por la tarde debido a mis horarios de trabajo',scoped);
+    const proposal=await friday.booking();
+    assert.equal(proposal?.stage,'offered',questions.at(-1));
+    assert.equal(proposal.slots.length,2);
+    assert(proposal.slots.every(slot=>slot.local.startsWith('2030-01-11') && slot.local.slice(11,13)>='14'));
+    const time=proposal.slots[1].local.slice(11,16);
+    const beforeChoice=await db.CitaPaciente.count();
+    const chosen=await enter(caller,'A las '+time+' sería perfecto',scoped);
+    assert.equal((await chosen.booking())?.stage,'booked',questions.at(-1));
+    assert.equal((await chosen.booking()).selected,1);
+    await chosen.run();
+    assert.equal(await db.CitaPaciente.count(),beforeChoice+1);
+    // Supervised offers operate on the same persisted slots. Only the delivered
+    // text of the verified operator can resume automatic selection.
+    const supervised=await thread('whatsapp','+34600223992');
+    await enter(supervised,'BS 10',scoped);
+    const unsent=await enter(supervised,'Sí, gracias',{...scoped,send:false});
+    const pending=await unsent.booking();assert.equal(pending.stage,'offered');
+    await control.takeConversation(db,supervised,1);
+    const localTimes=require('../../services/leadAssistantCalendar.service').displayOptions(pending.slots,'Europe/Madrid');
+    const manualOffer=await db.Message.create({conversation_id:supervised.id,direction:'outbound',message_type:'text',sender_id:1,status:'delivered',
+      content:'Para la valoración de Contorno 10 tengo hueco '+localTimes+'. ¿Qué hora te viene mejor?',sent_at:new Date()});
+    await control.resumeAfterManualReply(db,{clinicId:100,conversationId:supervised.id,messageId:manualOffer.id,actorId:1},{canAccess:async()=>true});
+    const resumedChoice=await enter(supervised,'A las '+pending.slots[0].local.slice(11,16)+' sería perfecto',scoped);
+    assert.equal((await resumedChoice.booking())?.stage,'booked',questions.at(-1));
+  }
   const handoffTrial = await simulator.start(100,1);
   const handoffText = 'Quiero hablar con una persona';
   const route = await simulator.turn(100,1,handoffTrial.id,{id:randomUUID(),message:handoffText,promotion:''});
@@ -631,6 +670,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(await db.CitaPaciente.count(),beforeStatus+1);
   assert.equal(await db.JobRequest.count({where:{type:'lead_assistant_appointment_created'}}),bookingJobs);
   report.assertions = [
+    'Un bono del envío se reconoce con el tarifario. Un sí abre la agenda, se respeta el viernes por la tarde y una hora aceptada reserva una sola cita, incluso tras una propuesta supervisada.',
     'Identidad y móvil en turnos separados. El correo opcional se guarda tras la reserva en el contacto vinculado, sin duplicar la cita ni su automatización.',
     'La aceptación tras una pregunta sobre la técnica conserva la agenda profesional y la nota de la valoración hasta la confirmación única.',
     'El simulador y el worker de QuickChat ofrecen los mismos mensajes, imagen, huecos, recogida de contacto, confirmación y traspaso para el mismo lead ficticio.',

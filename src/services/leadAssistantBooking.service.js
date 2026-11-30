@@ -68,19 +68,32 @@ async function previous(db, scope, transaction) {
 }
 
 async function hasDelivered(db, thread, prior, transaction) {
-  return !!(
-    prior?.executionId &&
-    (await db.Message.count({
-      where: {
-        conversation_id: thread.id,
-        direction: 'outbound',
-        status: { [db.Sequelize.Op.in]: ['sent', 'delivered', 'read'] },
-        'metadata.execution_id': prior.executionId,
-        'metadata.source': 'automations_v2',
-      },
-      transaction,
-    }))
-  );
+  if (!prior?.executionId) return false;
+  const delivered = { [db.Sequelize.Op.in]: ['sent', 'delivered', 'read'] };
+  const automated = await db.Message.count({
+    where: {
+      conversation_id: thread.id, direction: 'outbound', status: delivered,
+      'metadata.execution_id': prior.executionId, 'metadata.source': 'automations_v2',
+    },
+    transaction,
+  });
+  if (automated) return true;
+  if (prior.stage !== 'offered' || !prior.slots?.length || !prior.offerMessageId || thread.channel !== 'whatsapp') return false;
+  const session = await db.LeadAssistantSession.findOne({
+    where: {conversation_id: thread.id, clinic_id: thread.clinic_id},
+    attributes: ['conversation_id', 'origin_message_id', 'origin_input', 'state'], raw: true, transaction,
+  });
+  if (session?.state !== 'active' || session.origin_input !== 'whatsapp_operator_resume') return false;
+  const boundary = await require('./leadAssistantHandoff.service').humanReplyBoundary(db,session,transaction);
+  if (boundary <= prior.offerMessageId) return false;
+  const manual = await db.Message.findOne({
+    where: {id: boundary, conversation_id: thread.id, direction: 'outbound', message_type: 'text',
+      status: {[db.Sequelize.Op.in]: ['delivered', 'read']}},
+    attributes: ['content'], raw: true, transaction,
+  });
+  if (!manual?.content) return false;
+  const clinic = await db.Clinica.findByPk(thread.clinic_id,{attributes:['id_clinica','configuracion'],raw:true,transaction});
+  return manual.content.includes(cal.displayOptions(prior.slots,cal.resolveClinicTimezone(clinic)));
 }
 
 async function localProfessional(db, clinicId, text) {
@@ -182,7 +195,7 @@ async function processTurn({
   const explicitlyConfirms = /^(?:si )?confirmo (?:la |mi )?cita$/.test(replyWords) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const choice =
     pending?.slots?.length &&
-    (cal.selection(explicitlyConfirms ? 'confirmo' : raw, pending.slots, pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null) ||
+    (cal.selection(explicitlyConfirms ? 'confirmo' : raw, pending.slots, pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null, lastBooking && ['offered','confirm'].includes(pending.stage)) ||
       (pending.stage === 'offered' && (pending.slots.length === 1 || pending.askedAboutFirst) && awaitingAnswer && affirmative
         ? { index: 0, confirmed: false } : null));
   const again = pending?.treatment && /^(?:(?:si|vale) )?(?:(?:y )?las al(?:t)?ernativas|(?:y )?las opciones|las de cita|las horas|dimel[oa]s|dime las horas|(?:me )?(?:recuerdas|repites) (?:las horas|los huecos|los horarios)(?: que me (?:diste|ofreciste))?)$/.test(cal.normalize(raw));
@@ -502,7 +515,19 @@ async function processTurn({
       capabilities,
     });
     let available = await search(range);
-    if (!available.length && (afterConflict || (range.days === 1 && !range.hourMinute))) {
+    if (range.days === 1 && /\b(?:solo|solamente|unicamente|exclusivamente)\b/.test(replyWords) &&
+        /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/.test(replyWords)) {
+      range = {...range, onlyWeekday:true};
+    }
+    if (!available.length && range.onlyWeekday) {
+      const firstDate = range.date;
+      for (let weeks = 1; !available.length && weeks <= 4; weeks++) {
+        const later = { ...range, date:addDays(firstDate, weeks * 7) };
+        available = await search(later);
+        if (available.length) range = later;
+      }
+    }
+    if (!available.length && !range.onlyWeekday && (afterConflict || (range.days === 1 && !range.hourMinute))) {
       const next = { ...range, date: addDays(range.date, range.days), days: 7 };
       available = await search(next);
       if (available.length) {
@@ -740,7 +765,7 @@ async function processTurn({
         chosen: selected,
         allowLeadPair: !!allowLeadPair,
         contact,
-        assessmentArea: original.assessmentOnly ? original.area : null,
+        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.area : null,
         requestKey: pending.requestKey,
         transaction,
         now,

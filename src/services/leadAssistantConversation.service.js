@@ -11,7 +11,7 @@ const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { restrictionReply, reservationPromotionReply, salesRestriction } = require('../lib/lead-assistant-promotion-validity');
-const { asksAboutCampaign } = require('./inboundLeadCaptureDecision.service');
+const { asksAboutCampaign, selectedCampaignPackage, packageTerms } = require('./inboundLeadCaptureDecision.service');
 
 // Meta may supply only a media ID for an advertisement. Two separate posts
 // from the same account still share a QuickChat thread and a virtual assistant.
@@ -68,6 +68,16 @@ function matchingKeys(sections, text, artwork, adOnly = false) {
   }).map(([key]) => key);
 }
 
+function packageOfferKey(sections, selected) {
+  if (!selected) return null;
+  const matches = [...sections].filter(([, section]) => {
+    if (!calendar.normalize(section.title).split(' ').includes(selected.number)) return false;
+    const terms = packageTerms(discovery.currentPrice(section.lines));
+    return terms?.count === selected.count && terms.price === selected.price;
+  });
+  return matches.length === 1 ? matches[0][0] : null;
+}
+
 function selectOffer(fields, entry, previous, options) {
   const {samePublication, includeUnavailable} = options;
   const dates = { ...options, today:clinicDate(options) };
@@ -88,8 +98,15 @@ function selectOffer(fields, entry, previous, options) {
   const area = areaIn(entry.text);
   const applicable = key => sections.has(key) && discovery.matchesArea(sections.get(key),area) &&
     !clinicFacts.switchesPricedService(entry.text,sections.get(key).title);
-  const result = key => ({offer:offerForKey(key, sections, images, dates, includeUnavailable), originKey});
+  const packageKey = entry.campaign && packageOfferKey(sections,
+    selectedCampaignPackage(entry.text, entry.campaign.offerText));
+  const result = key => {
+    const offer = offerForKey(key, sections, images, dates, includeUnavailable);
+    if (offer && key === packageKey) offer.selectedFromCampaign = true;
+    return {offer, originKey};
+  };
   let matches = matchingKeys(sections, entry.text || '');
+  if (!matches.length && packageKey) matches = [packageKey];
   if (isExpressionArea(area)) matches = matches.filter(applicable);
   if (discovery.browsesWholeArea(entry.text, area) &&
       (!postReference(entry) || ![...matches,...originMatches].some(applicable))) return result(null);
@@ -131,6 +148,7 @@ function selectOffer(fields, entry, previous, options) {
     const picked = discovery.areaSelection(sections,entry,dates);
     if (picked) matches = [picked];
   }
+  if (!matches.length && options.repliesWithAvailability && priorKey && sections.has(priorKey)) return result(priorKey);
   if (!matches.length && (!postReference(entry) || samePublication) && applicable(priorKey)) {
     matches = [priorKey];
   }
@@ -197,11 +215,15 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer) {
   const priorOffer = rejectsUnderEye || (!mentioned && priorArea === eyeExpression && !previous?.subjectArea) ? null : previous?.promotionKey;
   const recoverOrigin = samePublication && entry.ad?.groupTitle && !priorOffer && !priorArea &&
     /(?:qué (?:promoción|tratamiento)|qué te gustaría tratar).*(?:anuncio|interesa|viste)/iu.test(previousAnswer || '');
+  const availabilityText = calendar.normalize(entry.text);
+  const repliesWithAvailability = /\b\d{1,2}:\d{2}\b/u.test(previousAnswer || '') &&
+    /\b(?:puedo|podria|prefiero|me (?:va|viene) bien|tengo libre|estoy disponible)\b/u.test(availabilityText) &&
+    /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|tarde|a las? \d{1,2})\b/u.test(availabilityText);
   const { offer, originKey } = rejectsUnderEye ? { offer:null, originKey:previous?.originPromotionKey }
     : selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
       promotionKey:priorOffer,
       originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
-    }, {timezone, samePublication, recoverOrigin, includeUnavailable:true});
+    }, {timezone, samePublication, recoverOrigin, repliesWithAvailability, includeUnavailable:true});
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   const requestedArea = areaIn(positive || entry.text);
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
@@ -311,7 +333,7 @@ async function planLeadReply({
   }
   const priceFollowup = adService && previousAnswer?.includes('«'+adService.name+'»') &&
     /^(?:(?:y|pero) )?(?:(?:el |que )?precio|cuanto (?:vale|cuesta|sale)|que precio tiene)(?: (?:la sesion|el tratamiento))?$/.test(question);
-  if (!human && !offer?.restriction && (entry.formAccepted || (reopensAd && (offer || adService)) || priceFollowup)) {
+  if (!human && !offer?.restriction && (entry.formAccepted || (offer?.selectedFromCampaign && !calendar.bookingRequest(raw)) || (reopensAd && (offer || adService)) || priceFollowup)) {
     const blocked = await checkWindow();
     if (blocked) return { kind:'silent', reason:blocked };
     let reply;
