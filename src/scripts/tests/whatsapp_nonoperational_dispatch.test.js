@@ -53,10 +53,12 @@ function fixture({ clinicId = 66, broker = false, template = null, catalog = nul
     require: name => { assert.equal(name, '../../models'); return db; } }, { filename: 'googleLocalLinks.service.js' });
   const modules = {
     '../../models': db, sequelize: { Op: require('sequelize').Op }, '../lib/phone': require('../../lib/phone'), '../lib/whatsapp-channel-role': {},
+    '../lib/whatsapp-contact-identity': require('../../lib/whatsapp-contact-identity'),
+    './whatsappContactIdentity.service': { assertPhoneEndpointCurrent: async () => {} },
     './whatsappAccountHealth.service': {}, './whatsappChannelBindings.service': {},
     '../lib/whatsappAppointmentEligibility': eligibility, '../lib/whatsapp-template-workflow': workflow,
     './googleLocalLinks.service': localLinksModule.exports,
-    './marketingOptOut.service': { isMarketingOutboundMessage: value => value?.metadata?.communication_scope === 'marketing' },
+    './marketingOptOut.service': { assertStoredCommunicationAllowed: async () => {}, isMarketingOutboundMessage: value => value?.metadata?.communication_scope === 'marketing' },
     '../lib/bs-privacy-commercial-preferences': { assertCommercialAllowed: async options => {
       state.privacyChecks++;
       state.reads.push(['privacy_commercial', options]);

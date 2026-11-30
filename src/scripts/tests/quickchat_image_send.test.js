@@ -10,6 +10,7 @@ function fixture({access=true,open=true,existing=null,unknown=false}={}){
   const metadata=[];
   const context={exports:{},console,Buffer,Op:{and:Symbol('and')},
     require:name=>{
+      if(name==='../services/conversationMessageAuthors.service')return require('../../services/conversationMessageAuthors.service');
       if(name==='../services/conversationAttention.service')return{assertManualSender:async()=>{}};
       if(name==='../services/patientIncidents.service')return{unwantedRecipient:async()=>false};
       if(name==='../lib/quickchat-image')return image;
@@ -17,7 +18,7 @@ function fixture({access=true,open=true,existing=null,unknown=false}={}){
       if(name==='../services/temporaryPatientDirection.service')return{observeConversation:async()=>{}};
       throw Error('Forbidden module '+name);
     },
-    db:{sequelize:{transaction:async()=>transaction,where:()=>({}),json:()=>({})}},
+    db:{Usuario:{findAll:async()=>[{id_usuario:1,nombre:'Alex',apellidos:'Prueba'}]},sequelize:{transaction:async()=>transaction,where:()=>({}),json:()=>({})}},
     Conversation:{findByPk:async()=>conversation}, Message:{findOne:async()=>existing,create:async values=>{calls.rows.push(structuredClone(values));return{...values,id:77,save:async()=>{}};}},
     getUserClinics:async()=>({clinicIds:[123]}),ensureAccess:()=>access,ensureQuickChatConversationReadAccess:async()=>{},sendQuickChatCategoryForbidden:()=>{},
     findCanonicalWhatsappConversation:async()=>null,getIO:()=>null,
@@ -55,7 +56,8 @@ test('reading a sent photo streams the broker receipt without calling legacy med
     STREAMABLE_MEDIA_KINDS:new Set(['image']),INLINE_MEDIA_KINDS:new Set(['image']),
     normalizeMediaMimeType:v=>v,getDefaultMimeTypeForKind:()=> 'image/png',extensionForMediaMimeType:()=> 'png',
     whatsappService:{getClinicConfig:()=>{throw Error('Legacy token forbidden');}},
-    require:name=>{if(name==='../lib/quickchat-image')return image;if(name==='../lib/whatsapp-contact-identity')return require('../../lib/whatsapp-contact-identity');if(name==='../lib/whatsappAuthorizedBrokerClient')return{configuration:()=>({}),media:async id=>{assert.equal(id,77);reads++;return{buffer:bytes,contentType:'image/png'};}};throw Error('Forbidden module '+name);},
+    require:name=>{
+      if(name==='../services/conversationMessageAuthors.service')return require('../../services/conversationMessageAuthors.service');if(name==='../lib/quickchat-image')return image;if(name==='../lib/whatsapp-contact-identity')return require('../../lib/whatsapp-contact-identity');if(name==='../lib/whatsappAuthorizedBrokerClient')return{configuration:()=>({}),media:async id=>{assert.equal(id,77);reads++;return{buffer:bytes,contentType:'image/png'};}};throw Error('Forbidden module '+name);},
   };
   const source=fs.readFileSync(require.resolve('../../controllers/conversation.controller'),'utf8');
   vm.runInNewContext(source.slice(source.indexOf('exports.streamMessageMedia ='),source.indexOf('exports.getConversationByPatient =')),context);

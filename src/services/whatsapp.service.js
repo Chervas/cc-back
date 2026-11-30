@@ -707,6 +707,9 @@ class WhatsAppService {
         await require('./marketingOptOut.service').assertStoredCommunicationAllowed({
             clinicId, patientId, phone: payload.to, scope: 'marketing',
             ...(verifiedWhatsappReview ? { reviewRequest: true, includeChannel: true } : {}),
+            ...(message?.metadata?.manual_promotion_request && payload.type === 'template' ? { manualRequest: {
+                message, phoneId: clinicConfig.phoneNumberId, template: payload.template.name, language: payload.template.language.code,
+            } } : {}),
         });
     }
 

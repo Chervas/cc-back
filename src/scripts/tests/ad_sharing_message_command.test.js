@@ -9,7 +9,7 @@ const { resolveAdSharingMessage, resolveExistingPatientLeadConversation } = requ
 const { templateDigest, validateMessage, verifyTemplate } = require('../../../services/integrations-broker/src/whatsapp-authorized-contract');
 
 function fixture({ unavailable = false, stale = false, omitSelection = false, repeatLead = false, variant = false,
-  blocked = false, marketingRefused = false, video = false, limited = false, socketFailed = false } = {}) {
+  blocked = false, marketingRefused = false, storedRefusal = false, video = false, limited = false, socketFailed = false } = {}) {
   const calls = { rows: [], queued: [], contacts: [], realtime: [], marketingChecks: [], committed: 0, rolledBack: 0 };
   const baseFamily = repeatLead ? 'clinicaclick_enviar_anuncio' : 'clinicaclick_compartir_promocion';
   const family = video ? baseFamily + '_video' : baseFamily;
@@ -30,7 +30,10 @@ function fixture({ unavailable = false, stale = false, omitSelection = false, re
   if (variant) Object.assign(canonical.creative, { variant_id: 'b'.repeat(64), snapshot_sha256: 'c'.repeat(64),
     provenance: { source: 'asset_feed_spec', path: 'images[1]' } });
   const context = { exports: {}, console, Buffer, Op,
-    db: { sequelize: { transaction: async () => transaction }, LeadIntake: { findOne: async () => ({ id: 10, clinica_id: 66, telefono: conversation.contact_id }) }, WhatsappTemplateCatalog: {
+    db: { MarketingContactOptOut: { findAll: async () => [{ id: 8, scope: 'marketing', opted_out_at: new Date(1000), updated_at: new Date(1000) }] },
+      Conversation: { findByPk: async () => conversation },
+      Message: { findOne: async ({where}) => calls.rows.find(row => row.automation_delivery_key === where.automation_delivery_key) },
+      Usuario: { findAll: async () => [{ id_usuario: 1, nombre: 'Alex', apellidos: 'Prueba' }] }, sequelize: { transaction: async () => transaction }, LeadIntake: { findOne: async () => ({ id: 10, clinica_id: 66, telefono: conversation.contact_id }) }, WhatsappTemplateCatalog: {
       findByPk: async () => ({ family_key: family, category: 'MARKETING', is_active: true }) } },
     Conversation: { findByPk: async () => conversation },
     Paciente: { findByPk: async () => ({ telefono_movil: conversation.contact_id }) },
@@ -54,6 +57,8 @@ function fixture({ unavailable = false, stale = false, omitSelection = false, re
     markBufferedResponseExecutionsForHumanReply: async () => {}, completeAutomationStateAfterHumanReplyForConversation: async () => ({}),
     resolveAutomationAttentionForConversation: async () => ({}), process: { env: {} },
     require: name => {
+      if (name === '../services/manualPromotionRequest.service') return require('../../services/manualPromotionRequest.service');
+      if (name === '../services/conversationMessageAuthors.service') return require('../../services/conversationMessageAuthors.service');
       if (name === '../services/patientIncidents.service') return { unwantedRecipient: async () => false };
       if (name === '../services/conversationAttention.service') return { assertManualSender: async () => {} };
       if (name === '../lib/whatsapp-contact-identity') return require('../../lib/whatsapp-contact-identity');
@@ -63,6 +68,7 @@ function fixture({ unavailable = false, stale = false, omitSelection = false, re
       if (name === '../services/leadPatientContext.service') return { get: async () => ({ relationship: 'existing_patient', patient_id: 5, clinic_id: 66, same_clinic: true }) };
       if (name === '../services/marketingOptOut.service') return { assertAutomationCommunicationAllowed: async options => {
         calls.marketingChecks.push({ ...options, alreadyQueued: calls.queued.length > 0 });
+        if (storedRefusal) throw Object.assign(Error('opt_out'), {code:'AUTOMATION_COMMUNICATIONS_RESTRICTED',details:{scope:'marketing',restriction_id:8}});
         if (marketingRefused) throw Object.assign(new Error('marketing refused'), { code: 'AUTOMATION_COMMUNICATIONS_RESTRICTED' });
       } };
       if (name === '../services/adSharingMessage.service') return { resolveAdSharingMessage: options => resolveAdSharingMessage({ ...options,
@@ -194,4 +200,28 @@ test('a socket outage after commit leaves the sent ad template queued exactly on
   assert.equal(f.calls.rolledBack, 0);
   assert.equal(f.calls.queued.length, 1);
   assert.equal(f.res.body.message.metadata.templateComponents[0].parameters[0].image.link, f.link);
+});
+
+test('the real composer queues one requested ad only after confirmation and preserves the verified author', async t => {
+  const prior = process.env.JWT_SECRET;
+  process.env.JWT_SECRET='isolated-fictitious-manual-test';
+  t.after(() => { if (prior === undefined) delete process.env.JWT_SECRET; else process.env.JWT_SECRET=prior; });
+  const f=fixture({storedRefusal:true});
+  f.req.body.metadata={manual_promotion_request:{id:'made-up'}};
+  await f.run();
+  assert.equal(f.res.statusCode,409);
+  assert.equal(f.calls.rows.length,0);
+  assert.equal(f.calls.queued.length,0);
+  assert.equal(f.res.body.code,'manual_promotion_confirmation_required');
+  f.req.body.manualPromotionConfirmation={challenge:f.res.body.challenge,requestedByContact:true};
+  f.res.statusCode=200;
+  await f.run();
+  assert.equal(f.res.statusCode,200);
+  assert.equal(f.res.body.message.sender_name,'Alex Prueba');
+  assert.equal(f.calls.rows.length,1);
+  assert.equal(f.calls.rows[0].metadata.manual_promotion_request.actor_id,1);
+  assert.match(f.calls.rows[0].automation_delivery_key,/^manual-promo:/);
+  await f.run();
+  assert.equal(f.res.body.replayed,true);
+  assert.equal(f.calls.queued.length,1);
 });

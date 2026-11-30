@@ -46,8 +46,9 @@ async function defer(error, { transaction: existingTransaction = null } = {}) {
     const message = await models.Message.findByPk(Number(intent.messageId), { transaction, lock: transaction.LOCK.UPDATE });
     if (!message || W.accepted(message)) return;
     const previous = message.metadata?.dispatch_wait;
+    if (previous?.auto_resume === false) return;
     const now = Date.now();
-    const wait = { version: 1, state: error.delivery_unknown ? 'reconciling' : 'waiting', reason: error.code,
+    const wait = { ...previous, version: 1, state: error.delivery_unknown ? 'reconciling' : 'waiting', reason: error.code,
       lane: error.dispatchPayload.dispatchLane || 'clinical', created_at: previous?.created_at || new Date(now).toISOString(),
       expires_at: previous?.expires_at || new Date(now + (isPaymentProbe(message) ? PROBE_MAX_AGE_MS : 86400000)).toISOString(),
       intent: previous?.intent || intent, send: previous?.send || error.dispatchPayload,
@@ -74,10 +75,33 @@ async function terminal(message, claim, state, reason, status = 'failed') {
     const fresh = await models.Message.findByPk(message.id, { transaction, lock: transaction.LOCK.UPDATE });
     if (!fresh || W.accepted(fresh)) return;
     await fresh.update({ status, metadata: { ...fresh.metadata, error: reason,
-      dispatch_wait: { ...fresh.metadata.dispatch_wait, state, auto_resume: false } } }, { transaction });
+      dispatch_wait: { ...fresh.metadata.dispatch_wait, state, terminal_reason: reason, finished_at: new Date().toISOString(), next_attempt_at: null, auto_resume: false } } }, { transaction });
   });
   await message.reload();
 }
+
+// Checking a lost acknowledgement is read-only. Back off and retain the original dispatch identity.
+async function reconcileLater(message, claim, reason) {
+  const wait = message.metadata.dispatch_wait;
+  const now = Date.now(), deadline = Date.parse(wait.expires_at);
+  if (now >= deadline) {
+    await terminal(message, claim, 'review', 'whatsapp_delivery_unknown', 'pending');
+    return { status: 'failed', retryable: false, error_message: 'whatsapp_delivery_unknown' };
+  }
+  const checks = (Number(wait.receipt_checks) || 0) + 1;
+  const delay = Math.min(30 * 60, 30 * 2 ** Math.min(checks - 1, 6)) * 1000;
+  const next = new Date(Math.min(deadline, now + delay + (message.id % 17) * 1000));
+  const models = db();
+  await models.sequelize.transaction(async transaction => {
+    await claim.assert({ transaction });
+    const fresh = await models.Message.findByPk(message.id, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!fresh || W.accepted(fresh) || fresh.metadata.dispatch_wait?.state !== 'reconciling') return;
+    await fresh.update({ metadata: { ...fresh.metadata, dispatch_wait: { ...fresh.metadata.dispatch_wait,
+      receipt_checks: checks, checked_at: new Date(now).toISOString(), last_check_reason: reason, next_attempt_at: next.toISOString() } } }, { transaction });
+  });
+  return { ...waiting(message, reason), nextAllowedAt: next };
+}
+
 async function run(payload, _job, claim) {
   const models = db();
   let message = await models.Message.findByPk(Number(payload.message_id));
@@ -89,11 +113,14 @@ async function run(payload, _job, claim) {
     return { status: 'completed', result: { already_accepted: !!message } };
   }
   const wait = message.metadata?.dispatch_wait;
-  if (!wait || wait.version !== 1 || !['waiting', 'reconciling'].includes(wait.state)
+  if (!wait || wait.version !== 1
     || !Number.isFinite(Date.parse(wait.expires_at))
     || String(message.id) !== wait.intent?.messageId || Number(payload.clinicId) !== wait.intent.clinicId) {
     return { status: 'failed', retryable: false, error_message: 'whatsapp_dispatch_wait_invalid' };
   }
+  if (['review', 'expired'].includes(wait.state)) return { status: 'failed', retryable: false,
+    error_message: wait.terminal_reason || (message.metadata.delivery_unknown ? 'whatsapp_delivery_unknown' : 'whatsapp_dispatch_expired') };
+  if (!['waiting', 'reconciling'].includes(wait.state)) return { status: 'failed', retryable: false, error_message: 'whatsapp_dispatch_wait_invalid' };
   const broker = require('../lib/whatsappAuthorizedBrokerClient');
   const stop = require('../lib/automation-runtime-stop');
   const diagnostic = isPaymentProbe(message);
@@ -101,13 +128,11 @@ async function run(payload, _job, claim) {
     if (!require('./jobClaim.service').isJobClaim(claim)) throw Object.assign(Error('job_claim_lost'), { code: 'job_claim_lost' });
     await claim?.assert({});
     await stop.assertMessageCanDispatch(message.id);
-    if (Date.now() >= Date.parse(wait.expires_at)) {
-      await terminal(message, claim, wait.state === 'reconciling' ? 'review' : 'expired',
-        wait.state === 'reconciling' ? 'whatsapp_delivery_unknown' : 'whatsapp_dispatch_expired',
-        wait.state === 'reconciling' ? 'pending' : 'failed');
+    if (wait.state === 'waiting' && Date.now() >= Date.parse(wait.expires_at)) {
+      await terminal(message, claim, 'expired', 'whatsapp_dispatch_expired');
       return { status: 'failed', retryable: false, error_message: 'whatsapp_dispatch_expired' };
     }
-    if (message.metadata?.source === 'marketing_bulk_sends' && !diagnostic) {
+    if (wait.state === 'waiting' && message.metadata?.source === 'marketing_bulk_sends' && !diagnostic) {
       const list = await models.MarketingPatientList.findByPk(Number(message.metadata.list_id));
       if (!list || ['archived', 'paused'].includes(list.status) || list.criteria?.dispatch?.cancel_requested
         || list.criteria?.dispatch?.requires_admin_review) {
@@ -122,9 +147,20 @@ async function run(payload, _job, claim) {
     }
     let result;
     if (wait.state === 'reconciling') {
-      const receipt = await broker.sendReceipt(wait.intent, wait.send);
-      if (receipt.state === 'unknown') return waiting(message, 'outcome_unknown');
+      let receipt;
+      try {
+        receipt = await broker.sendReceipt(wait.intent, wait.send);
+      } catch (error) {
+        if (error.code === 'job_claim_lost') throw error;
+        if (['scope_denied', 'asset_revoked', 'credential_revoked', 'operation_denied', 'invalid_signature',
+          'whatsapp_authorized_binding_changed', 'whatsapp_authorized_scope_blocked'].includes(error.code)) {
+          await terminal(message, claim, 'review', error.code, 'pending');
+          return { status: 'failed', retryable: false, error_message: error.code };
+        }
+        return reconcileLater(message, claim, 'receipt_unavailable');
+      }
       if (receipt.state === 'accepted') result = receipt.result;
+      else if (receipt.state !== 'absent') return reconcileLater(message, claim, 'outcome_unknown');
       else {
         // Only a scoped, authenticated ledger lookup can release an unknown
         // outcome. Reusing the UUID keeps a race with the first POST idempotent.
@@ -175,9 +211,15 @@ async function run(payload, _job, claim) {
           source: 'whatsapp_dispatch_retry', messageId: message.id, jobId: claim.id });
       }
       await whatsapp.assertRecipientCanReceive({ to: wait.intent.message.to, clinicConfig: config });
+      if (wait.intent.message.type === 'template' && !diagnostic) {
+        await whatsapp.assertPrivacyCommercialAllowed(wait.intent.message, config, message);
+      }
       if (message.metadata.communication_scope) await require('./marketingOptOut.service').assertAutomationCommunicationAllowed({
         clinicId: wait.intent.clinicId, patientId: message.metadata.recipient_patient_id || null,
-        phone: wait.intent.message.to, scope: message.metadata.communication_scope });
+        phone: wait.intent.message.to, scope: message.metadata.communication_scope,
+        ...(message.metadata.manual_promotion_request && wait.intent.message.type === 'template' ? { manualRequest: {
+          message, phoneId: binding.phoneId, template: wait.intent.message.template.name, language: wait.intent.message.template.language.code,
+        } } : {}) });
       if (wait.intent.message.type === 'template') {
         await require('./whatsappTemplateScope.service').assertTemplateInWaba({ wabaId: binding.wabaId,
           clinicId: wait.intent.clinicId, name: wait.intent.message.template.name, language: wait.intent.message.template.language.code });
@@ -189,18 +231,23 @@ async function run(payload, _job, claim) {
       }
       if (message.metadata?.source === 'marketing_bulk_sends' && !diagnostic) {
         const list = await models.MarketingPatientList.findByPk(Number(message.metadata.list_id));
+        await require('./marketingOptOut.service').assertAutomationCommunicationAllowed({ clinicId: wait.intent.clinicId,
+          patientId: Number(message.metadata.recipient_patient_id) || null, phone: wait.intent.message.to,
+          scope: message.metadata.communication_scope || 'marketing' });
         const nextAllowed = list && await require('./marketingBulkSends.service').deferredDispatchAllowedAt(list);
         if (!list || ['archived', 'paused'].includes(list.status) || list.criteria?.dispatch?.cancel_requested
           || list.criteria?.dispatch?.requires_admin_review) return waiting(message, 'campaign_paused');
         if (nextAllowed) return { ...waiting(message, 'outside_business_hours'), nextAllowedAt: nextAllowed };
       }
-      await models.sequelize.transaction(async transaction => {
+      const canDispatch = await models.sequelize.transaction(async transaction => {
         await claim.assert({ transaction });
         const fresh = await models.Message.findByPk(message.id, { transaction, lock: transaction.LOCK.UPDATE });
-        if (W.accepted(fresh)) return;
+        if (!fresh || W.accepted(fresh) || fresh.metadata.dispatch_wait?.state !== 'waiting') return false;
         await fresh.update({ metadata: { ...fresh.metadata,
           dispatch_wait: { ...fresh.metadata.dispatch_wait, post_attempt_at: new Date().toISOString() } } }, { transaction });
+        return true;
       });
+      if (!canDispatch) return { status: 'completed', result: { skipped: true, reason: 'dispatch_state_changed' } };
       await claim.assert({}); await stop.assertMessageCanDispatch(message.id); result = await broker.send(wait.intent);
     }
     await models.sequelize.transaction(async transaction => {

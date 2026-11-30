@@ -802,6 +802,9 @@ createBusinessWorker('outbound_whatsapp', async (job) => {
                 patientId: Number(messageMetadata.recipient_patient_id || 0) || null,
                 phone: to,
                 scope: messageMetadata.communication_scope,
+                ...(useTemplate && messageMetadata.manual_promotion_request ? { manualRequest: {
+                    message: msg, phoneId: messageMetadata.phoneNumberId, template: templateName, language: templateLanguage,
+                } } : {}),
             });
         }
         const effectiveClinicConfig = await resolveOutboundSender({

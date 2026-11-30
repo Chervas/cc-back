@@ -17,7 +17,7 @@ function retryMetadata(message, userId, now) {
   const metadata = structuredClone(message.metadata || {});
   // A confirmed rejection permits a NEW identity, never replaying the broker
   // receipt of the failed send. Keep scope, sender, template and execution pins.
-  const discard = ['wamid', 'providerMessageId', 'provider_message_id', 'provider_acceptance_status', 'provider_acceptance_at',
+  const discard = ['manual_promotion_request', 'dispatch_wait', 'wamid', 'providerMessageId', 'provider_message_id', 'provider_acceptance_status', 'provider_acceptance_at',
     'wa_response', 'wa_error', 'wa_status', 'wa_status_history', 'wa_status_timestamps', 'error', 'error_code',
     'delivery_failed', 'delivery_unknown', 'outcome_unknown', 'outbound_retry', 'sender_health_blocked', 'sender_health',
     'manual_retry_message_id', 'automation_delivery_key', 'enqueue_error', 'forced_send_at', 'forced_send_by',

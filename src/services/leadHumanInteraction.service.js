@@ -58,7 +58,7 @@ async function loadHumanInteraction({ models, leads, now = new Date() }) {
       JOIN Messages m ON m.conversation_id = c.id
     WHERE l.id IN (:leadIds) AND l.clinica_id IN (:clinicIds) AND m.sender_id > 0
       AND c.channel <> 'internal' AND m.direction = 'outbound' AND m.message_type <> 'event'
-      AND m.status IN ('sent','delivered','read') AND COALESCE(m.automation_delivery_key,'') = ''
+      AND m.status IN ('sent','delivered','read') AND (COALESCE(m.automation_delivery_key,'') = '' OR m.automation_delivery_key LIKE 'manual-promo:%')
       AND COALESCE(m.sent_at,m.createdAt) >= l.created_at AND COALESCE(m.sent_at,m.createdAt) <= :now
       AND ${metadata('source')} NOT REGEXP 'automation|auto_reply|^ai(_|$)'
       AND ${metadata('origin')} NOT REGEXP 'automation|auto_reply|^ai(_|$)'

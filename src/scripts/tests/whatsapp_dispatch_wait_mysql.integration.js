@@ -62,7 +62,11 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
   stub('../../services/jobScheduler.service', { triggerImmediate: async () => {} });
   stub('../../services/conversationPendingReply.service', { emitAutomationResponseProcessing: () => {} });
   stub('../../services/conversationAutomationState.service', { setState: async () => ({}), emitState: () => {} });
-  stub('../../services/marketingOptOut.service', { applyInboundOptOutIfNeeded: async () => ({ applied: false }) });
+  stub('../../services/marketingOptOut.service', { applyBulkWhatsappOptOut: async () => ({ applied: false }),
+    applyInboundOptOutIfNeeded: async () => ({ applied: false }) });
+  for (const owner of ['patientProgramBookingNotice', 'patientMobileVerification']) {
+    stub('../../services/' + owner + '.service', { current: () => ({ inbound: async () => ({ handled: false }) }) });
+  }
   stub('../../services/marketingBulkSends.service', { materializeInboundReply() { throw Error('EARLY_REPLY_MUST_NOT_START_GENERIC_OR_COMMERCIAL_FLOW'); } });
   stub('../../services/automationAttentionReconciliation.service', { reconcilePendingAutomationAttentionForInboundMessage() { throw Error('EARLY_REPLY_MUST_WAIT_FOR_NATIVE_BUFFER'); } });
   stub('../../services/clinicOpeningHours.service', {});

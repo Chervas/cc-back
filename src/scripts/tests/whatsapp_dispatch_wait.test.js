@@ -3,7 +3,7 @@ const test = require('node:test'); const assert = require('node:assert/strict');
 const { createJobClaim } = require('../../services/jobClaim.service');
 const W = require('../../lib/whatsapp-dispatch-wait');
 const service = require('../../services/whatsappDispatchWait.service');
-function fixture(t, { receipt = 'absent', expired = false, disabled = false, blocked = false, brokerDown = false, testSend = false, outsideHours = false, receiptLimited = false, reviewAllowed = true, mobileDecision = null } = {}) {
+function fixture(t, { receipt = 'absent', expired = false, disabled = false, blocked = false, brokerDown = false, testSend = false, outsideHours = false, receiptLimited = false, receiptError = null, reviewAllowed = true, mobileDecision = null } = {}) {
   const original = Module._load; const now = Date.now(); const sent = [], queued = new Map();
   const intent = { messageId: '91', clinicId: 2, assetId: 3, expectedBinding: { phoneId: '123', wabaId: '456' },
     message: { messaging_product: 'whatsapp', to: '34000000123', type: 'text', text: { body: 'FICTITIOUS_ONLY' } } };
@@ -25,12 +25,12 @@ function fixture(t, { receipt = 'absent', expired = false, disabled = false, blo
     [require.resolve('../../services/jobRequests.service'), { enqueueUniqueJobRequest: async value => { queued.set(value.dedupeScope, value); } }],
     [require.resolve('../../lib/automation-runtime-stop'), stop],
     [require.resolve('../../lib/whatsappAuthorizedBrokerClient'), {
-      sendReceipt: async () => { if (receiptLimited) throw Object.assign(Error('limited'), { code: 'rate_limited' });
+      sendReceipt: async () => { if (receiptError) throw receiptError; if (receiptLimited) throw Object.assign(Error('limited'), { code: 'rate_limited' });
         return { state: receipt, result: receipt === 'accepted' ? result : null }; },
       send: async value => { sent.push(structuredClone(value)); if (brokerDown) throw Object.assign(Error('capacity'), { code: 'whatsapp_capacity_concurrency', dispatchDeferred: true, dispatchIntent: intent, dispatchPayload: send }); return result; },
     }],
     [require.resolve('../../services/whatsappAccountHealth.service'), { assertCanSend: async () => { if (blocked) throw Object.assign(Error('scope_blocked'), { code: 'scope_blocked' }); } }],
-    [require.resolve('../../services/whatsapp.service'), { assertRecipientCanReceive: async () => {} }],
+    [require.resolve('../../services/whatsapp.service'), { assertRecipientCanReceive: async () => {}, assertPrivacyCommercialAllowed: async () => {} }],
     [require.resolve('../../services/marketingOptOut.service'), { assertAutomationCommunicationAllowed: async () => {} }],
     [require.resolve('../../services/marketingBulkSends.service'), { deferredDispatchAllowedAt: async () => outsideHours ? new Date(Date.now() + 3600000) : null }],
     [require.resolve('../../services/socket.service'), { getIO: () => null }],
@@ -89,7 +89,7 @@ test('deactivated automations, expired transport waits and blocked scopes never 
   }
 });
 test('expired unknown delivery retains its hold for manual review', async t => {
-  const f = fixture(t, { expired: true }); await f.defer(true); await f.run();
+  const f = fixture(t, { expired: true, receipt: 'unknown' }); await f.defer(true); await f.run();
   assert.equal(f.sent.length, 0); assert.equal(f.message.status, 'pending'); assert.equal(f.message.metadata.dispatch_wait.state, 'review');
   assert.equal(f.message.metadata.delivery_unknown, true);
 });
@@ -151,4 +151,33 @@ test('mobile verification reconciles a lost accepted receipt even if the source 
   await f.defer(true); const result = await f.run();
   assert.equal(result.result.provider_accepted, true); assert.equal(f.sent.length, 0);
   assert.equal(f.message.metadata.wamid, 'wamid.FICTITIOUS');
+});
+
+test('a read outage backs off on the same receipt and a repeated terminal job retains the reason', async t => {
+  const f = fixture(t, {receiptError: Error('connection interrupted')});
+  await f.defer(true);
+  const first = await f.run(), second = await f.run();
+  assert.equal(first.status, 'waiting');
+  assert.ok(second.nextAllowedAt > first.nextAllowedAt);
+  assert.equal(f.message.metadata.dispatch_wait.receipt_checks, 2);
+  f.message.metadata.dispatch_wait.expires_at = new Date(Date.now() - 1).toISOString();
+  for (let i = 0; i < 2; i++) assert.equal((await f.run()).error_message, 'whatsapp_delivery_unknown');
+  assert.equal(f.message.metadata.dispatch_wait.auto_resume, false);
+  assert.ok(f.message.metadata.dispatch_wait.finished_at);
+  assert.equal(f.sent.length, 0);
+});
+
+test('acceptance on the final read closes the original attempt without another send', async t => {
+  const f = fixture(t, {receipt:'accepted', expired:true});
+  await f.defer(true);
+  assert.equal((await f.run()).result.provider_accepted, true);
+  assert.equal(f.sent.length, 0);
+});
+
+test('a revoked right to read a receipt is terminal and never becomes a send', async t => {
+  const f = fixture(t, {receiptError: Object.assign(Error(), {code:'scope_denied'})});
+  await f.defer(true);
+  assert.equal((await f.run()).error_message, 'scope_denied');
+  assert.equal(f.message.metadata.delivery_unknown, true);
+  assert.equal(f.sent.length, 0);
 });

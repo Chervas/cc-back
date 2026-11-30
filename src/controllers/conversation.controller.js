@@ -382,9 +382,10 @@ async function getConversationMessagePage(conversation, query = {}, transaction 
     { clinicId: conversation.clinic_id }
   );
 
+  const authored = await require('../services/conversationMessageAuthors.service').withAuthors(db, visibleMessages, transaction);
   return {
     messages: await capturePresentation.presentMessages(conversation.channel === 'whatsapp'
-      ? require('../services/whatsappServiceWindow.service').withRecordedReplyRoles(visibleMessages) : visibleMessages, {
+      ? require('../services/whatsappServiceWindow.service').withRecordedReplyRoles(authored) : authored, {
       db, actorId, clinicId: Number(conversation.clinic_id), transaction, canSeeLeads: canUserAccessFeature,
     }),
     messagesPage: {
@@ -2359,6 +2360,7 @@ exports.postMessage = async (req, res) => {
     let templateParams = requestedTemplateParams;
     let templateComponents = requestedTemplateComponents;
     let canonicalAdSharing = null;
+    let promotionRequest = null;
     let outboundJobPayload = null;
 
     let conversation = await Conversation.findByPk(conversationId, { transaction });
@@ -2443,7 +2445,7 @@ exports.postMessage = async (req, res) => {
         await transaction.rollback();
         if (Number(existing.sender_id) !== Number(userId) || existing.metadata?.outbound_attachment?.sha256 !== attachment.image.sha256
           || String(existing.content || '') !== attachment.caption) return res.status(409).json({ error: 'quickchat_image_request_conflict' });
-        return res.status(existing.status === 'failed' ? 409 : 200).json({ message: existing, replayed: true,
+        return res.status(existing.status === 'failed' ? 409 : 200).json({ message: await require('../services/conversationMessageAuthors.service').withAuthor(db, existing), replayed: true,
           ...(existing.status === 'failed' ? { error: existing.metadata?.error || 'quickchat_image_previous_attempt_failed' } : {}) });
       }
     }
@@ -2618,18 +2620,23 @@ exports.postMessage = async (req, res) => {
             resolvePhone: resolveLeadWhatsappPhone, findCanonical: findCanonicalWhatsappConversation,
           }),
         });
+        const clinicId = Number(conversation.clinic_id), patientId = Number(conversation.patient_id) || null;
+        const requestContext = { clinicId, patientId, conversationId: conversation.id, actorId: userId, phone: to,
+          phoneId: clinicConfig.phoneNumberId, template: canonicalTemplateName, language: canonicalTemplateLanguage };
+        promotionRequest = await require('../services/manualPromotionRequest.service').prepare({
+          models: db, ctx: requestContext, inputs: [Number(templateJson.id), requestedMessage, requestedTemplateParams,
+            requestedTemplateComponents, adSharing], confirmation: req.body.manualPromotionConfirmation, transaction,
+          check: () => canonicalAdSharing
+            ? require('../services/marketingOptOut.service').assertAutomationCommunicationAllowed({ clinicId, patientId, phone: to, scope: 'marketing' })
+            : whatsappService.assertPrivacyCommercialAllowed({ to, type: 'template',
+              template: { name: canonicalTemplateName, language: { code: canonicalTemplateLanguage } } },
+              { ...clinicConfig, clinicId }, { conversation_id: conversation.id }),
+        });
+        if (promotionRequest?.existing) {
+          await transaction.commit();
+          return res.json({ message: await require('../services/conversationMessageAuthors.service').withAuthor(db, promotionRequest.existing), replayed: true });
+        }
         if (canonicalAdSharing) {
-          try {
-            await require('../services/marketingOptOut.service').assertAutomationCommunicationAllowed({
-              clinicId: Number(conversation.clinic_id),
-              patientId: Number(conversation.patient_id) || null,
-              phone: to,
-              scope: 'marketing',
-            });
-          } catch (error) {
-            if (error.code !== 'AUTOMATION_COMMUNICATIONS_RESTRICTED') throw error;
-            throw Object.assign(new Error('ad_sharing_marketing_refused'), { code: 'ad_sharing_marketing_refused', status: 409 });
-          }
           templateParams = canonicalAdSharing.templateParams;
           templateComponents = canonicalAdSharing.templateComponents;
           message = canonicalAdSharing.message;
@@ -2641,6 +2648,10 @@ exports.postMessage = async (req, res) => {
       });
     }
 
+    const [author] = await require('../services/conversationMessageAuthors.service').withAuthors(db, [{
+      direction: 'outbound', message_type: isTemplate ? 'template' : message_type, sender_id: userId,
+    }], transaction);
+    const display = row => ({ ...(row.toJSON ? row.toJSON() : row), ...(author.sender_name ? { sender_name: author.sender_name } : {}) });
     const baseMetadata = {
       ...(attachment ? require('../lib/quickchat-image').metadata(attachment) : (metadata || {})),
       ...(templateParams ? { templateParams } : {}),
@@ -2672,6 +2683,9 @@ exports.postMessage = async (req, res) => {
         : {}),
     };
 
+    // These records are issued by the server only after the operator confirms the contact's new request.
+    delete baseMetadata.manual_promotion_request;
+    if (promotionRequest?.proof) baseMetadata.manual_promotion_request = promotionRequest.proof;
     // Si el numero esta en modo limitado y se alcanzo el cupo, cortamos el envio
     if (limitStatus?.limitReached) {
       const limitMeta = {
@@ -2688,6 +2702,7 @@ exports.postMessage = async (req, res) => {
           message_type: attachment ? 'image' : isTemplate ? 'template' : 'text',
           status: 'failed',
           sent_at: new Date(),
+          ...(promotionRequest?.deliveryKey ? { automation_delivery_key: promotionRequest.deliveryKey } : {}),
           metadata: limitMeta,
         },
         { transaction }
@@ -2728,7 +2743,7 @@ exports.postMessage = async (req, res) => {
       return res.status(429).json({
         error: 'limit_reached',
         limit: limitStatus,
-        message: limitedMsg,
+        message: display(limitedMsg),
       });
     }
 
@@ -2742,6 +2757,7 @@ exports.postMessage = async (req, res) => {
         message_type: attachment ? 'image' : isTemplate ? 'template' : 'text',
         status: conversation.channel === 'whatsapp' ? 'pending' : 'sent',
         sent_at: new Date(),
+        ...(promotionRequest?.deliveryKey ? { automation_delivery_key: promotionRequest.deliveryKey } : {}),
         metadata: baseMetadata,
       },
       { transaction }
@@ -2830,7 +2846,7 @@ exports.postMessage = async (req, res) => {
       if (io) io.to(`clinic:${conversation.clinic_id}`).emit('message:updated', {
         id: msg.id, conversation_id: String(conversation.id), status: msg.status, metadata: msg.metadata, message_type: 'image', content: msg.content,
       });
-      if (msg.status === 'failed') return res.status(502).json({ error: msg.metadata.error, message: msg });
+      if (msg.status === 'failed') return res.status(502).json({ error: msg.metadata.error, message: display(msg) });
     }
     if (outboundJobPayload) {
       try {
@@ -2920,9 +2936,16 @@ exports.postMessage = async (req, res) => {
       }
     }
 
-    return res.json({ message: msg });
+    return res.json({ message: display(msg) });
   } catch (err) {
     if (!transaction.finished) await transaction.rollback();
+    if (err.code === 'manual_promotion_confirmation_required' || err.code === 'manual_promotion_confirmation_changed') {
+      return res.status(409).json({ code: err.code, ...(err.challenge ? { challenge: err.challenge } : {}) });
+    }
+    if (err.code === 'AUTOMATION_COMMUNICATIONS_RESTRICTED') {
+      return res.status(409).json({ code: err.details?.reason_code || 'ad_sharing_marketing_refused',
+        error: err.details?.reason_code || 'ad_sharing_marketing_refused' });
+    }
     if (String(err.code || '').startsWith('quickchat_image_')) return res.status(err.status || 400).json({ error: err.code });
     if (String(err.code || '').startsWith('ad_sharing_')) return res.status(err.status || 409).json({ error: err.code });
     if (['WHATSAPP_CHANNEL_REFUSED', 'WHATSAPP_RECIPIENT_NUMBER_RESTRICTED'].includes(err.code)) return res.status(409).json({ code: err.code, error: err.code, message: err.message });
@@ -3143,6 +3166,7 @@ exports.createInternalMessage = async (req, res) => {
     conversation.last_message_at = new Date();
     await conversation.save({ transaction });
 
+    const authoredMessage = await require('../services/conversationMessageAuthors.service').withAuthor(db, msg, transaction);
     await transaction.commit();
     const io = getIO();
     if (io) {
@@ -3158,7 +3182,7 @@ exports.createInternalMessage = async (req, res) => {
         sent_at: msg.sent_at,
       });
     }
-    return res.json({ conversation, message: msg });
+    return res.json({ conversation, message: authoredMessage });
   } catch (err) {
     await transaction.rollback();
     console.error('Error createInternalMessage', err);

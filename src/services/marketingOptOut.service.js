@@ -1071,7 +1071,7 @@ async function getBlockedWhatsappNumbersForScope(scope, transaction = null) {
   return new Set(rows.map(row => `${row.clinica_id}:${row.phone_digits}`));
 }
 
-async function assertAutomationCommunicationAllowed({ clinicId, patientId = null, phone, scope = 'care' }) {
+async function assertAutomationCommunicationAllowed({ clinicId, patientId = null, phone, scope = 'care', manualRequest = null }) {
   if (!MarketingContactOptOut) return;
   const normalizedClinicId = Number(clinicId || 0);
   const phoneDigits = normalizePhoneDigits(phone);
@@ -1092,10 +1092,10 @@ async function assertAutomationCommunicationAllowed({ clinicId, patientId = null
     db, clinicIds: [normalizedClinicId], patientIds: normalizedPatientId > 0 ? [normalizedPatientId] : null, phone, channel: 'whatsapp',
   });
   await assertStoredCommunicationAllowed({ clinicId: normalizedClinicId, patientId: normalizedPatientId,
-    phone, scope: normalizedScope, includeChannel: true });
+    phone, scope: normalizedScope, includeChannel: true, manualRequest });
 }
 
-async function assertStoredCommunicationAllowed({ clinicId, patientId, phone, scope, includeChannel = false, reviewRequest = false }) {
+async function assertStoredCommunicationAllowed({ clinicId, patientId, phone, scope, includeChannel = false, reviewRequest = false, manualRequest = null }) {
   if (scope === 'marketing') {
     await require('./patientIncidents.service').assertCommercialAllowed({ db, clinicId, patientId, phone });
   }
@@ -1123,6 +1123,10 @@ async function assertStoredCommunicationAllowed({ clinicId, patientId, phone, sc
   error.status = 409;
   error.retryable = false;
   error.details = { restriction_id: restriction.id, scope: restriction.scope || scope };
+  if (manualRequest && scope === 'marketing' && await require('./manualPromotionRequest.service').permits({
+    models: db, message: manualRequest.message, error,
+    ctx: { clinicId, patientId, phone, phoneId: manualRequest.phoneId, template: manualRequest.template, language: manualRequest.language },
+  })) return;
   throw error;
 }
 
