@@ -270,11 +270,13 @@ async function processTurn({
     subject.area = activeArea;
     subject.reducing = false;
   }
+  const assessmentAreas = (entry.assessmentAreas || []).map(areaByName).filter(Boolean).map(area => area.name);
+  const assessmentDetails = assessmentAreas.length ? {assessmentAreas} : {};
   async function materialize(build) {
     if (preview) {
       const state = await build({ current:thread });
       if (!state?.stage || state.review || state.stop) return state;
-      preview.booking = {...state, area:subject.area?.name || null, volume:subject.reducing};
+      preview.booking = {...state, ...assessmentDetails, area:subject.area?.name || null, volume:subject.reducing};
       return { reply:state.reply };
     }
     return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async (transaction) => {
@@ -313,7 +315,7 @@ async function processTurn({
         return { stop: unavailable || 'assistant_turn_unavailable' };
       const state = await build({ current, transaction });
       if (!state?.stage || state.review || state.stop) return state;
-      const complete = { ...state, area:subject.area?.name || null, volume:subject.reducing, executionId: execution.id, createdAt: now.toISOString() };
+      const complete = { ...state, ...assessmentDetails, area:subject.area?.name || null, volume:subject.reducing, executionId: execution.id, createdAt: now.toISOString() };
       const visible =
         complete.stage === 'booked'
           ? {
@@ -572,8 +574,11 @@ async function processTurn({
     const assessmentIntroduction = suggested && subject.area
       ? 'Para valorar '+(suggested.areas?.length ? suggested.name : subject.area.label)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : 'Para una primera valoración puedo ofrecerte ';
-    const introduction = assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment
-      ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
+    const requestedAreas = assessmentAreas.map(name => areaByName(name).label);
+    const introduction = assessment && requestedAreas.length && !repeated
+      ? 'Para valorar '+new Intl.ListFormat('es').format(requestedAreas)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
+      : assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment
+        ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
     return materialize(async () =>
       slots.length
         ? {
@@ -789,7 +794,7 @@ async function processTurn({
         chosen: selected,
         allowLeadPair: !!allowLeadPair,
         contact,
-        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.suggestedRoute?.areas || original.area : null,
+        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.suggestedRoute?.areas || original.assessmentAreas || original.area : null,
         requestKey: pending.requestKey,
         transaction,
         now,

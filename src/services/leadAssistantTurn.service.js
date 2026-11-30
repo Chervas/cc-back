@@ -175,14 +175,21 @@ async function attend({
     const campaign = entry.campaign?.followsSend || campaignFromLegacyTurn ||
       (entry.campaign && priorTurn?.postReference === postReference(entry)) ? entry.campaign : null;
     const replyEntry = { ...entry, campaign };
-    const { offer, changed, correctedArea, post, subjectArea, originPromotionKey } = exchangeContext(publication.fields, replyEntry, {
+    let turn = message.metadata.leadAssistantTurn;
+    // Retries finish the selection that was persisted before sending.
+    const trackPackage = !turn || Object.hasOwn(turn,'packageChoice');
+    const { offer, changed, newSource, correctedArea, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:correctedOffer || priorTurn?.promotionKey,
       originPromotionKey:priorTurn?.originPromotionKey,
       subjectArea:correctedOffer ? null : priorTurn?.subjectArea,
+      packageChoice:previous?.id >= humanBoundary && !correctedOffer ? priorTurn?.packageChoice : null,
       postReference:priorTurn?.postReference || (campaignFromLegacyTurn ? postReference(entry) : postReference(previous?.metadata?.social)),
-    }, timezone, previousReply);
+    }, timezone, previousReply, {trackPackage});
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
-    let turn = message.metadata.leadAssistantTurn;
+    // A different offer invalidates its booking steps. The commercial dialogue
+    // still belongs to this enquiry until another referral or operator takes over.
+    const dialogueStartId = newSource ? message.id : Math.max(humanBoundary,
+      priorTurn?.dialogueStartId || priorTurn?.contextStartId || session.origin_message_id);
     if (!turn) {
       turn = {
         templateId: scope.templateId,
@@ -193,6 +200,8 @@ async function attend({
         subjectArea: subjectArea?.name || null,
         postReference: post,
         contextStartId,
+        dialogueStartId,
+        packageChoice,
         timezone,
         imageAttemptId: randomUUID(),
         firstTurn: session.origin_message_id === message.id,
@@ -205,7 +214,8 @@ async function attend({
       transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
     }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
-    return { turn, offer, replyEntry, correctedArea, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+    return { turn, offer, replyEntry, correctedArea, choiceReply, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+      dialogueStartId:turn.dialogueStartId || turn.contextStartId || dialogueStartId,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
@@ -252,6 +262,24 @@ async function attend({
     });
     return active ? null : 'assistant_turn_unavailable';
   }
+  let historyRows;
+  async function commercialHistory(from, limit) {
+    if (!historyRows) historyRows = db.Message.findAll({
+      where: {
+        conversation_id: thread.id, direction: 'inbound',
+        id: { [db.Sequelize.Op.lt]: scope.messageId, [db.Sequelize.Op.gte]: Math.min(lockTurn.originMessageId,lockTurn.dialogueStartId) },
+        'metadata.leadAssistantTurn.templateId': scope.templateId,
+        'metadata.leadAssistantTurn.publicationVersion': scope.version,
+      },
+      attributes: ['id','metadata'], order: [['id','DESC']], limit: 8,
+    });
+    return (await historyRows).filter(row=>row.id>=from).slice(0,limit).reverse().flatMap(row=>{
+      const item=row.metadata?.leadAssistantTurn;
+      return item?.answer?.reply && item?.commercialQuestion
+        ? [{role:'user',text:item.commercialQuestion},{role:'assistant',text:item.answer.reply}]
+        : require('./leadAssistantBooking.service').bookingHistory(row.metadata?.assistantBooking);
+    }).slice(-16);
+  }
   const reminderScope = {...scope,executionId:execution.id,originMessageId:lockTurn.sessionStartId};
   if (turn.reminder) return idleReminder.resume({db,thread,scope:reminderScope,marker:turn.reminder,
     actorId:execution.created_by,social,blockReason:stillOwnsTurn});
@@ -259,6 +287,7 @@ async function attend({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
     offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
+    choiceReply:lockTurn.choiceReply, packageChoice:turn.packageChoice,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,
     beforeDispatch:async () => { if (await stillOwnsTurn()) throw Error('assistant_turn_unavailable'); },
@@ -278,29 +307,8 @@ async function attend({
         ...bookingOptions,
       });
     },
-    readHistory:async () => {
-      const historyRows = await db.Message.findAll({
-        where: {
-          conversation_id: thread.id,
-          direction: 'inbound',
-          id: { [db.Sequelize.Op.lt]: scope.messageId, [db.Sequelize.Op.gte]: lockTurn.originMessageId },
-          'metadata.leadAssistantTurn.templateId': scope.templateId,
-          'metadata.leadAssistantTurn.publicationVersion': scope.version,
-        },
-        attributes: ['metadata'],
-        order: [['id', 'DESC']],
-        limit: 6,
-      });
-      return historyRows.reverse().flatMap((row) => {
-        const item = row.metadata?.leadAssistantTurn;
-        return item?.answer?.reply && item?.commercialQuestion
-          ? [
-              { role: 'user', text: item.commercialQuestion },
-              { role: 'assistant', text: item.answer.reply },
-            ]
-          : require('./leadAssistantBooking.service').bookingHistory(row.metadata?.assistantBooking);
-      });
-    },
+    readHistory:()=>commercialHistory(Math.max(lockTurn.originMessageId,lockTurn.dialogueStartId),6),
+    readDialogueHistory:()=>commercialHistory(lockTurn.dialogueStartId,8),
     saveAnswer:(answer, userText) => db.sequelize.transaction(async (transaction) => {
       const message = await db.Message.findByPk(scope.messageId, {
         transaction,

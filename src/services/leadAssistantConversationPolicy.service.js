@@ -25,6 +25,10 @@ const areas = [
   {name:'abdomen',words:/\b(?:abdomen|barriga|abdominal)\b/,label:'el abdomen'},
   {name:'brazos',words:/\bbrazos?\b/,label:'los brazos'},
   {name:'muslos',words:/\bmuslos?\b/,label:'los muslos'},
+  {name:'caderas',words:/\b(?:caderas?|cartucheras?)\b/,label:'las caderas'},
+  {name:'gluteos',words:/\bgluteos?\b/,label:'los glúteos'},
+  {name:'piernas',words:/\bpiernas?\b/,label:'las piernas'},
+  {name:'cintura',words:/\b(?:cintura|flancos?)\b/,label:'la cintura'},
   {name:'pecho',words:/\b(?:pecho|mamas?)\b/,label:'el pecho'},
   {name:'labios',words:/\blabios?\b/,label:'los labios'},
   {name:'cabello',words:/\b(?:capilar|cabello|pelo)\b/,label:'el cabello'},
@@ -58,13 +62,23 @@ const alternative = /\b(?:otra cosa|algo (?:distinto|diferente)|que mas (?:hacei
 const promoPrice = /\b(?:promos?|promocion\w*|ofertas?|cuanto (?:vale|cuesta)|precios?|descuentos?)\b/;
 const unsupported = /\b(?:no (?:esta |se )?(?:indic\w*|recomiend\w*|aplic\w*|reduce)|sin indicacion|exclusivamente corporal)\b/;
 
+function correctsVolumeGoal(message) {
+  return /\b(?:(?:no (?:quiero |busco )?(?:reducir|perder|bajar)|aumentar|dar|aportar|ganar) (?:el |la |mas )?(?:volumen|grasa)|no (?:es |me preocupa )?(?:el |la )?(?:volumen|grasa)|solo (?:la )?flacidez)\b/.test(normalize(message)) ||
+    /\b(?:no (?:es |era )?(?:la )?grasa|(?:no es (?:eso|volumen)|en realidad|me refiero a|me preocupa mas|lo que me preocupa es) (?:la )?flacidez)\b/.test(normalize(message));
+}
+
 function goal(history, current) {
   const utterances = [...history.filter(m => m.role === 'user').map(m => m.text),current];
   let area, reducing = false;
   for (const message of utterances) {
     const mentioned = areaIn(message);
-    if (mentioned && mentioned !== area) { area = mentioned; reducing = false; }
-    if (volume.test(normalize(message))) reducing = true;
+    if (mentioned && mentioned !== area) {
+      if (area) reducing = false;
+      area = mentioned;
+    }
+    const words = normalize(message);
+    if (correctsVolumeGoal(message)) reducing = false;
+    else if (volume.test(words)) reducing = true;
   }
   return {area,reducing};
 }
@@ -197,4 +211,4 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   return 'Para reducir '+target+', el equipo tendría que valorar qué opción encaja contigo antes de recomendarte un tratamiento.'+propose;
 }
 
-module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, wantsVolumeReduction, groundedFollowup, unresolvedAd, declines, sameVisit };
+module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, wantsVolumeReduction, correctsVolumeGoal, groundedFollowup, unresolvedAd, declines, sameVisit };

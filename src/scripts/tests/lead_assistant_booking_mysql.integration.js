@@ -769,7 +769,79 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       }
     }
   }
+  {
+    const packs = {...fields, promotions:[
+      'C02-04 · Brisa corporal · Tratamiento para reducir volumen localizado',
+      'Precio: 119 € por 4 citas · 1 zona.',
+      'C02-05 · Doble contorno · Hasta dos zonas',
+      'Precio: 249 € por 8 citas · hasta 2 zonas.',
+      'Otra opción de una zona es Brisa corporal.',
+    ].join('\n')};
+    await db.LeadAssistantPublication.create({clinic_id:100,version:12,approved_by:1,approved_at:new Date(),fields:packs});
+    await db.LeadAssistantDraft.update({version:12,fields:packs},{where:{clinic_id:100}});
+    const contact = await thread('instagram','qa-comparacion-de-bonos');
+    await db.LeadIntake.update({external_source:'quickchat_social',nombre:contact.contact_id},{where:{id:contact.lead_id}});
+    await contact.update({social_alias:contact.contact_id});
+    const sample = await simulator.start(100,1);
+    let firstId;
+    let originalRoom;
+    const before = await db.CitaPaciente.count();
+    for (const [index,message] of ['info','algo para volumen tenéis?','1','abdomen','sí','La primera'].entries()) {
+      const simulation = await simulator.turn(100,1,sample.id,{id:randomUUID(),promotion:'C02-05',channel:'instagram',calendar:'clinic',message});
+      const actual = await enter(contact,message,{version:12,ad:index===0 ? {id:'origen-doble',title:'Doble contorno'} : null});
+      assert.equal(actual.result.outcome,'sent');
+      assert.equal(simulation.reply,questions.at(-1));
+      assert.equal(simulation.trace.calls.length,0);
+      const turn = (await actual.initial.reload()).metadata.leadAssistantTurn;
+      firstId ??= actual.initial.id;
+      assert.equal(turn.dialogueStartId,firstId);
+      assert.equal(turn.originPromotionKey,'C02-05');
+      if (index===1) {
+        assert.match(questions.at(-1),/Brisa corporal.*119 €.*Doble contorno.*249 €/);
+      }
+      if (index>=2) {
+        assert.equal(turn.promotionKey,'C02-04');
+        assert.equal(turn.packageChoice.count,1);
+        assert.equal(turn.packageChoice.goal,'volume');
+      }
+      if (index===3) {
+        assert.deepEqual(turn.packageChoice.areas,['abdomen']);
+        assert.match(simulation.reply,/volumen en el abdomen.*Brisa corporal.*horarios/);
+      }
+      if (index===4) {
+        originalRoom = await actual.booking();
+        assert.equal(originalRoom.stage,'offered');
+        assert.deepEqual(originalRoom.assessmentAreas,['abdomen']);
+        assert.equal(simulation.slots.length,2);
+        const calendar = require('../../services/leadAssistantCalendar.service');
+        assert.deepEqual(simulation.slots.map(s=>s.label),originalRoom.slots.map(s=>calendar.display(s,'Europe/Madrid')));
+      }
+      if (index===5) assert.match(simulation.reply,/móvil|teléfono|nombre/i);
+    }
+    assert.equal(await db.CitaPaciente.count(),before);
+    const probe = [];
+    const askModel = async request => {
+      probe.push(JSON.parse(request.inputText));
+      return {reply:'Puedes comentar en la primera visita qué esperas del programa.'};
+    };
+    const other = await enter(contact,'¿Cómo me preparo para Doble contorno?',{version:12,analyze:askModel});
+    const switched = (await other.initial.reload()).metadata.leadAssistantTurn;
+    assert.equal(switched.contextStartId,other.initial.id);
+    assert.equal(switched.dialogueStartId,firstId);
+    assert.equal(switched.promotionKey,'C02-05');
+    assert.equal(switched.packageChoice,null);
+    assert(probe.at(-1).commercialHistory.some(m=>m.role==='user' && m.text==='abdomen'));
+    assert(probe.at(-1).commercialHistory.some(m=>m.role==='assistant' && m.text.includes('119 €')));
+    const ad = {id:'otro-anuncio',title:'Doble contorno'};
+    const reset = await enter(contact,'¿Hay algo que deba llevar a mi primera visita?',{version:12,ad,analyze:askModel});
+    const next = (await reset.initial.reload()).metadata.leadAssistantTurn;
+    assert.equal(next.dialogueStartId,reset.initial.id);
+    assert.equal(next.contextStartId,reset.initial.id);
+    assert.deepEqual(probe.at(-1).commercialHistory,[]);
+    assert.equal(await db.CitaPaciente.count(),before);
+  }
   report.assertions = [
+    'La selección del programa y la zona persisten en QuickChat y en el simulador. Un cambio de oferta conserva la conversación comercial y otro anuncio inicia un contexto independiente.',
     'Un asentimiento coloquial tras preguntar por el resultado muestra los mismos dos huecos en QuickChat y en el simulador, sin reservar ni llamar al modelo.',
     'Una solicitud de cita sin anuncio conserva el objetivo y la zona hasta una reserva única. QuickChat y el simulador ofrecen los mismos huecos.',
     'Un bono del envío se reconoce con el tarifario. Un sí abre la agenda, se respeta el viernes por la tarde y una hora aceptada reserva una sola cita, incluso tras una propuesta supervisada.',

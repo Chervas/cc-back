@@ -980,3 +980,58 @@ test('a short description after offering a visit keeps the area without listing 
   assert.match(reply.reply,/valorar el volumen del cuello/);
   assert.doesNotMatch(reply.reply,/abdomen|programa corporal|mire horarios/i);
 });
+
+test('package choices use the question and the active clinic catalogue, including older conversations',()=>{
+  const {offerChoice} = require('../../services/leadAssistantPackageChoice.service');
+  const fields = {promotions:[
+    '## Luz corporal · Tratamiento para reducir volumen localizado','Precio: 83 € por 3 sesiones · 1 zona.',
+    '## Brisa corporal · Hasta dos zonas','Precio: 179 € por 8 sesiones · hasta 2 zonas.','Compara con Luz corporal.',
+    '## Otro bono · Reducir volumen localizado','Precio: 90 € por 3 citas · 1 zona.','Oferta retirada.',
+    '## Suave para los ojos · Hasta dos zonas','Precio: 60 € por 2 sesiones · hasta 2 zonas.',
+  ].join('\n')};
+  const choose = (raw,state,previousKey,reply) => offerChoice(fields,raw,state,previousKey,reply,'Europe/Madrid');
+  const ad = 'brisa-corporal-hasta-dos-zonas';
+  const options = choose('¿Tenéis algo para reducir volumen?',null,ad);
+  assert.equal(options.state.keys.length,2);
+  assert.match(options.reply,/83 €.*179 €/);assert.doesNotMatch(options.reply,/retirada|90 €|60 €/);
+  const one = choose('una',null,ad,'Tenemos Luz corporal y Brisa corporal. ¿Prefieres una zona o varias?');
+  assert.match(one.reply,/Luz corporal.*83 €/);
+  const abdomen = choose('la barriga',null,ad,'Luz corporal tiene tres sesiones. ¿Qué zona te gustaría tratar?');
+  assert.equal(abdomen.select,one.select);assert.match(abdomen.reply,/volumen en el abdomen.*Luz corporal/);
+  assert.equal(choose('los labios',options.state,ad,'¿Qué zona te gustaría tratar?'),null);
+  const together = choose('solo una, en el abdomen',options.state,ad,options.reply);
+  assert.equal(together.select,one.select);
+  assert.deepEqual(together.state.areas,['abdomen']);
+  assert.match(together.reply,/volumen en el abdomen.*horarios/);
+  assert.equal(choose('El programa XY 12 para reducir volumen por 179 €',null,ad,options.reply),null);
+  const two = choose('el de ocho sesiones',options.state,ad,options.reply);
+  assert.match(two.reply,/Brisa corporal.*179 €/);
+  const regions = choose('dos zonas',options.state,ad,options.reply);
+  const first = choose('la barriga',regions.state,regions.select,regions.reply);
+  assert.deepEqual(first.state.areas,['abdomen']);assert.match(first.reply,/otra zona/);
+  const both = choose('los muslos',first.state,first.select,first.reply);
+  assert.deepEqual(both.state.areas,['abdomen','muslos']);
+  const revised = choose('perdón, las caderas',abdomen.state,abdomen.select,abdomen.reply);
+  assert.deepEqual(revised.state.areas,['caderas']);
+  const {exchangeContext} = require('../../services/leadAssistantConversation.service');
+  const selected = {promotionKey:one.select,originPromotionKey:ad,packageChoice:{...abdomen.state,selectedZones:1},subjectArea:'abdomen'};
+  const explain = exchangeContext(fields,{type:'dm',text:'¿Por qué me hablas de este programa si el del anuncio era diferente?'},selected,'Europe/Madrid',abdomen.reply);
+  assert.equal(explain.offer.key,one.select);assert.equal(explain.changed,false);
+  assert.match(explain.choiceReply,/anuncio era de «Brisa corporal».*una zona.*Luz corporal/);
+  const returnToAd = exchangeContext(fields,{type:'dm',text:'¿Y cuánto era la del anuncio?'},selected,'Europe/Madrid',abdomen.reply);
+  assert.equal(returnToAd.offer.key,ad);assert.equal(returnToAd.offer.recalledOrigin,true);
+  const eyes = 'suave-para-los-ojos-hasta-dos-zonas';
+  assert.equal(choose('abdomen',{keys:[eyes],key:eyes,count:1,areas:[],goal:null},eyes,'¿Qué zona quieres valorar?'),null);
+  assert.equal(choose('2',regions.state,ad,'A las 10:00 o a las 11:00. ¿Cuál prefieres?'),null);
+  const otherClinic = {promotions:'## Oferta propia · Reducir volumen localizado\nPrecio: 39 € por 4 citas · 1 zona.'};
+  assert.equal(offerChoice(otherClinic,'abdomen',one.state,one.select,one.reply,'Europe/Madrid'),null);
+});
+
+test('a first area qualifies the stated goal and an explicit change supersedes it',()=>{
+  const {goal} = require('../../services/leadAssistantConversationPolicy.service');
+  const history = [{role:'user',text:'¿Tenéis algo para el volumen?'}];
+  assert.equal(goal(history,'abdomen').reducing,true);
+  history.push({role:'user',text:'abdomen'});
+  assert.equal(goal(history,'Quiero aumentar el volumen de los labios').reducing,false);
+  assert.equal(goal(history,'No quiero reducir volumen, solo la flacidez').reducing,false);
+});

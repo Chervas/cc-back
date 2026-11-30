@@ -575,17 +575,23 @@ function linesOffer(fields, entries, text) {
   return [topic,service,options.length && service && fine ? '¿Te preocupan más las que se marcan al gesticular o las líneas finas de la piel?' : '¿Qué te gustaría saber?'].filter(Boolean).join(' ');
 }
 
-function offerClarification(fields,offer,question,history,timezone) {
+function offerClarification(fields,offer,question,history,timezone,selectedPackage) {
   const text = words(question);
-  if (/\b(?:comparar|comparame|compara|diferencias?)\b/.test(text) && /\b(?:cantidad|precio|importe|ml)\b/.test(text)) {
+  const asksToCompare = /\b(?:comparar|comparame|compara|diferencias?)\b/.test(text) && /\b(?:cantidad|precio|importe|ml)\b/.test(text);
+  const asksForBoth = /\b(?:teneis|tienes|hay|ofreceis)\b/.test(text) && /\bpara .+ y (?:para )?.+/.test(text) &&
+    !/\b(?:no|solo|en vez de|sirve|riesgo|podria|puedo|reduce|mejora)\b/.test(text);
+  if (asksToCompare || asksForBoth) {
     const sections = [...offerSections(fields.promotions).values()].filter(s=>isOfferActive(s,{timezone}));
     const family = sections.filter(s=>{
       const parts = words(s.title).match(/^(.+?) para (.+)$/);
       return parts && parts[1].length>=7 && text.includes(parts[1]) &&
         parts[2].split(' ').some(w=>w.length>=4 && (' '+text+' ').includes(' '+w+' '));
     });
-    if (family.length===2 && family.every(s=>currentPrice(s.lines)))
+    if (family.length===2 && family.every(s=>currentPrice(s.lines)) &&
+        (!asksForBoth || words(family[0].title).split(' para ')[0]===words(family[1].title).split(' para ')[0])) {
+      if (asksForBoth && !asksToCompare) return 'Sí, tenemos '+treatmentAlternatives(family)+'. ¿Sobre cuál quieres saber más?';
       return family.map(s=>'«'+s.title+'». '+currentPrice(s.lines)+'.').join(' ');
+    }
   }
   if (!offer) return null;
   const previous = words(history.filter(m => m.role === 'user').at(-1)?.text);
@@ -599,6 +605,10 @@ function offerClarification(fields,offer,question,history,timezone) {
   }
   const content = [...(offer.terms || []),offer.guide || ''].join('\n').replace(/\*\*/g,'');
   const price = currentPrice(offer.terms);
+  const packagePrice = selectedPackage && /^(?:(?:y|pero|entonces) )?(?:cuanto (?:sale|cuesta|vale|es)|(?:que |el )?(?:precio|importe)(?: tiene)?)(?: (?:el |la )?(?:programa|pack|bono|promocion|oferta))?$/.test(text);
+  const adPrice = offer.recalledOrigin && /\b(?:precio|importe|cuanto (?:era|eran|cuesta|sale|vale|costaba))\b/.test(text) &&
+    !/\b(?:antes|usual|habitual|sin oferta|por sesion|valoracion|consulta)\b/.test(text);
+  if (price && (packagePrice || adPrice)) return 'El precio de «'+offer.title.split(' · ')[0]+'» es '+price.split(/[.!?](?:\s|$)/u)[0]+'.';
   if (price && /precio.{0,20}por sesion.{0,32}bono/.test(text))
     return 'La oferta de «'+offer.title+'» figura como '+price+'.';
   if (price && /\b(?:cuanto cuesta|precio|importe)\b/.test(text) && /\b(?:de la oferta publicada|a la segunda y no|a la primera y no)\b/.test(text))

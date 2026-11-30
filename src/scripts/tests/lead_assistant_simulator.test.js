@@ -300,3 +300,22 @@ test('a change of subject takes precedence over referral prices and a person can
   assert.equal(eyeArea.trace.promotion,'Cuidado para ojeras');
   assert.match((await ask('¿Cuánto cuesta?')).reply,/90 €/);
 });
+
+test('a new treatment within one enquiry keeps the dialogue and a separate enquiry starts empty',async()=>{
+  const {simulator,draft,calls} = fixture();
+  draft.fields.promotions = 'C01-02 · Cuidado facial\nPrecio: 35 €.\nC01-03 · Limpieza suave\nPrecio: 28 €.';
+  const first = await simulator.start(41,3);
+  async function say(session,promotion,message) {
+    return simulator.turn(41,3,session.id,{id:randomUUID(),channel:'instagram',calendar:'demo',promotion,message});
+  }
+  await say(first,'C01-02','INFO');
+  await say(first,'C01-02','¿Cómo me preparo para Limpieza suave?');
+  const change = JSON.parse(calls.at(-1).inputText);
+  assert.equal(change.promotion.title,'Limpieza suave');
+  assert(change.commercialHistory.some(m=>m.role==='assistant' && m.text.includes('35 €')));
+  const other = await simulator.start(41,3);
+  await say(other,'C01-03','¿Cómo me preparo para Limpieza suave?');
+  const fresh = JSON.parse(calls.at(-1).inputText);
+  assert.equal(fresh.promotion.title,'Limpieza suave');
+  assert.deepEqual(fresh.commercialHistory,[]);
+});

@@ -6,6 +6,7 @@ const clinicFacts = require('./leadAssistantClinicFacts.service');
 const technicalDetail = require('./leadAssistantTechnicalDetail.service');
 
 const baseInstructions = [
+  'Interpreta las respuestas breves a partir de la última pregunta que se hizo. Conserva el objetivo, las preferencias y la zona que la persona ya concretó. Si los corrige o cambia de tratamiento, sigue su petición actual. El historial explica de qué se está hablando. Consulta las condiciones de la promoción seleccionada para afirmar sus precios y prestaciones.',
   'Escribe la parte comercial de una respuesta de chat de una clínica española. La aplicación se encarga de presentarte como IA, del traspaso al equipo y de comunicar sus operaciones.',
   'Si preguntan quién atiende una cita, usa la asignación del servicio en las instrucciones de cita. Solo atribuye la titulación que confirma la clínica. No generalices una asignación a todas las visitas. Si preguntan «¿hasta para otro tratamiento?», sigue hablando de quién atiende ese otro tratamiento y, si falta la asignación, dilo.',
   'Responde directamente al último mensaje con el tono indicado. No saludes de nuevo ni menciones que eres IA. Ofrece hablar con el equipo solo si la persona lo pide o si necesitas su ayuda para responder. No uses coletillas, no repitas lo que la persona ya entendió y evita las palabras venta, lead, captación y derivación.',
@@ -32,10 +33,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.4';
+const policyVersion = '2026.11.30.5';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Al comparar programas, Cleo conserva la opción elegida y las zonas que indicas. Puedes preguntar otra cosa y retomar la elección antes de ver horarios.',
       'Cuando se comparan tratamientos, Cleo explica hasta dos opciones de la clínica y comprueba que la respuesta esté completa antes de mostrarla.',
       'Si respondes «bueno» o «dale» a la propuesta de mirar horarios, Cleo muestra los huecos. Una duda o un aplazamiento se atienden antes de continuar con la cita.',
       'Si alguien pide cita y después aclara su objetivo y la zona, Cleo conserva la solicitud y ofrece horarios de la valoración configurada por la clínica.',
@@ -235,7 +237,7 @@ function appointmentStaffReply(fields, offer, spoken, history) {
 }
 
 async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText, askPromotion, readHistory,
-  analyze, clinicId, groupId, beforeDispatch, readClinicFact }) {
+  analyze, clinicId, groupId, beforeDispatch, readClinicFact, readDialogueHistory, packageChoice }) {
   const approvedContext = fields.context.replace(/https?:\/\/\S+/gi, '').trim();
   const facts = [fields.guardrails, fields.booking].filter(Boolean)
     .flatMap(value => value.replace(/https?:\/\/\S+/g, '').match(/[\s\S]{1,1000}/g) || []);
@@ -290,7 +292,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   if (condition) return {reply:condition,imageId:null,source:'rules'};
   const ingredient = require('./leadAssistantOfferDiscovery.service').hyaluronicClarification({offer,userText,history});
   if (ingredient) return {reply:ingredient,imageId:null,source:'rules'};
-  const offerDetail = require('./leadAssistantOfferDiscovery.service').offerClarification(fields,offer,userText,history,timezone);
+  const offerDetail = require('./leadAssistantOfferDiscovery.service').offerClarification(fields,offer,userText,history,timezone,!!offer && packageChoice?.key===offer.key);
   if (offerDetail) return {reply:offerDetail,imageId:null,source:'rules'};
   if (offer && /^(?:vale|ok|si|de acuerdo)[.! ]*$/i.test(require('./leadAssistantCalendar.service').normalize(userText)) &&
       /(?:personal sanitario|el equipo|en la valoración).*?(?:valoración|pueden confirmarte)[^.]*\.$/iu.test(history.at(-1)?.text || '')) {
@@ -366,7 +368,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     return {reply:'Claro, lo dejamos para otro día.',imageId:null};
   const retryQuestion = /(?:no (?:me )?(?:est[aá]s |has )?(?:respond|contest)|no era (?:eso|mi pregunta)|eso no (?:es |responde)|te (?:he )?pregunt)/i;
   const repair = retryQuestion.test(userText);
-  const previousQuestion = history.slice().reverse().find(m => m.role === 'user' && !retryQuestion.test(m.text));
+  const dialogueHistory = readDialogueHistory ? await readDialogueHistory() : history;
+  const previousQuestion = dialogueHistory.findLast(m => m.role === 'user' && !retryQuestion.test(m.text));
   const genericInfoRequest = require('./socialLeadInterestClassification.service').genericInfoRequest;
   if (repair && (!previousQuestion || genericInfoRequest(previousQuestion.text)))
     return {reply:'¿Qué querías saber en concreto sobre la promoción?',imageId:null};
@@ -386,13 +389,23 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   const request = buildDraftRequest({ clinicName, timezone, tone:fields.tone, bookingInstructions:fields.booking.replace(/https?:\/\/\S+/gi, '').trim(),
     approvedContext:ordinaryPrice && regularLines.length ? regularLines.join('\n') : guidanceOnly ? undefined : approvedContext,
     approvedFacts:guidanceOnly ? [fields.guardrails].flatMap(value=>value.match(/[\s\S]{1,1000}/g) || []) : facts,
-    matchedPromotion:relevantOffer, commercialHistory:history, userText:generalPromo ? 'INFO' : userText, availableSlots:[] });
+    matchedPromotion:relevantOffer, commercialHistory:dialogueHistory, userText:generalPromo ? 'INFO' : userText, availableSlots:[] });
   // Keep the actual question distinct from the long configuration and the original INFO trigger.
   // The broker accepts one user message. Its final prompt still addresses the current turn.
   const focus = repair ? 'La persona señala que la respuesta anterior no resolvió su duda. Retoma su pregunta y aclara lo que quedó sin responder.'
-    : history.length ? 'Es un seguimiento. Contesta únicamente a esta nueva pregunta; no reinicies la presentación de la promoción.' : '';
+    : dialogueHistory.length ? 'Es un seguimiento. Responde a la pregunta actual teniendo en cuenta las aclaraciones anteriores.' : '';
   const task = [focus, 'Pregunta a resolver (texto del contacto): '+JSON.stringify(question)].filter(Boolean).join(' ');
   request.prompt += ' ' + task;
+  if (offer?.originTitle) request.prompt += ' El anuncio de origen era de «'+offer.originTitle+'». La promoción actual es «'+offer.title+'».';
+  if (packageChoice?.key && packageChoice.key===offer?.key) {
+    const areas=packageChoice.areas.map(name=>require('./leadAssistantConversationPolicy.service').areaByName(name)?.label).filter(Boolean);
+    if (packageChoice.goal==='volume') request.prompt += ' La persona consulta por volumen localizado.';
+    if (packageChoice.selectedZones) request.prompt += ' La persona eligió '+(packageChoice.selectedZones === 1 ? 'una zona' : packageChoice.selectedZones+' zonas')+
+      ' entre las opciones que le explicaste. Si pregunta cómo llegasteis a este programa, recuerda esa elección.';
+    if (areas.length) request.prompt += ' Ya ha indicado la zona que quiere valorar: '+new Intl.ListFormat('es').format(areas)+'.';
+  } else if (subjectArea) {
+    request.prompt += ' En esta conversación se está hablando de '+subjectArea.label+'.';
+  }
   const comparesOptions = !priceQuestion && !askPromotion &&
     /\b(?:opciones|alternativas?|compar\w*|disting\w*|diferenc\w*)\b/.test(normalize(question));
   if (comparesOptions) {

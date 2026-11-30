@@ -58,7 +58,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       if (reply) {
         s.reminded = true;
         s.lastReply = reply;
-        s.history = [...s.history,[{role:'assistant',text:reply}]].slice(-6);
+        s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}].slice(-8);
       }
       return {event:'reply',reply:reply || 'Cleo no enviaría un seguimiento en este punto.',
         trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'rules',calls:[]}};
@@ -67,19 +67,19 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
-    const { offer, changed, correctedArea, post, subjectArea, originPromotionKey } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
+    const { offer, changed, newSource, correctedArea, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
+    if (newSource) s.history = [];
     if (changed) {
-      s.history = [];
       s.booking = null;
       s.contextStartId = index;
     }
     const alreadyBooked = s.booking?.stage === 'booked';
-    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey };
+    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice };
     let exchange = [];
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
     const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,s.clinicId,kind,question,history,fields,offer),
-      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post,
+      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, packageChoice,
       previousAnswer:changed ? null : s.lastReply, analyze:async request => {
         const result = await analyze(request);
         trace.calls.push({model:result?._ai_model || require('./aiOrchestrator.service').routeFor({useCase:request.useCase}).primary,
@@ -88,7 +88,8 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       }, clinicId:s.clinicId, groupId:s.groupId,
       beforeDispatch:async () => { if (s.until <= now()) throw fail(410,'assistant_simulator_expired'); },
       checkWindow:async () => null,
-      readHistory:async () => s.history.flat(),
+      readHistory:async () => s.history.filter(turn=>turn.id>=s.contextStartId).slice(-6).flatMap(turn=>turn.messages).slice(-16),
+      readDialogueHistory:async () => s.history.flatMap(turn=>turn.messages).slice(-16),
       saveAnswer:async (answer,userText) => {
         exchange = [{role:'user',text:userText}, {role:'assistant',text:answer.reply}];
         return answer;
@@ -103,7 +104,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     });
     if (plan.kind === 'booking') exchange = require('./leadAssistantBooking.service').bookingHistory(s.booking);
     s.lastReply = plan.kind === 'booking' ? plan.text : exchange.at(-1)?.text;
-    s.history = [...s.history,exchange].slice(-6);
+    s.history = [...s.history,{id:index,messages:exchange}].slice(-8);
     trace.source = ({booking:'calendar',handoff:'handoff',silent:'opt_out'})[plan.kind] || plan.source || 'rules';
     if (plan.kind === 'silent') {
       if (plan.reason === 'contact_will_reconnect')
