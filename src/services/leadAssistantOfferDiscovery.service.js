@@ -408,11 +408,12 @@ function assessmentQuote(offer, message, history = []) {
   const recent = history.filter(m=>m.role==='assistant').slice(-3);
   const repeat = recent.some(m=>m.text.includes(estimate));
   const alreadyOffered = recent.at(-1)?.text.endsWith(appointmentInvitation.trim());
-  if (visit) return fee+(alreadyOffered ? '' : appointmentInvitation);
+  const invitation = alreadyOffered ? ' ¿Te miro horarios?' : appointmentInvitation;
+  if (visit) return fee+invitation;
   const conditions = fee && !recent.some(m=>m.text.includes(fee)) ? fee : null;
   const explicitProcedure = ['operacion','cirugia','intervencion'].includes(named);
   const treatment = repeat && explicitProcedure ? 'Para la intervención, el equipo te dará un presupuesto en la valoración.' : estimate;
-  return [treatment,conditions].filter(Boolean).join(' ')+(repeat && alreadyOffered ? '' : appointmentInvitation);
+  return [treatment,conditions].filter(Boolean).join(' ')+invitation;
 }
 
 function introduceOffer(fields, offer, previous = '', fromAd = false) {

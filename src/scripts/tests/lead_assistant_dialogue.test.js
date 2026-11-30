@@ -1078,3 +1078,16 @@ test('a first area qualifies the stated goal and an explicit change supersedes i
   assert.equal(goal(history,'Quiero aumentar el volumen de los labios').reducing,false);
   assert.equal(goal(history,'No quiero reducir volumen, solo la flacidez').reducing,false);
 });
+
+test('asking the price of the first visit keeps the offer to check the calendar actionable', () => {
+  const {assessmentQuote}=require('../../services/leadAssistantOfferDiscovery.service');
+  const {acceptsOfferedTimes}=require('../../services/leadAssistantDialogue.service');
+  const offer={title:'Técnica Ámbar',terms:['Presupuesto tras valoración.'],saleTerms:{valuationText:'La primera visita cuesta 25 €.'}};
+  const history=[];
+  for(const message of ['precio','¿y la primera visita?','¿y cuánto cuesta la operación?']) {
+    const reply=assessmentQuote(offer,message,history);
+    assert(acceptsOfferedTimes('sí',reply),reply);
+    if(message.includes('visita')) assert.match(reply,/primera visita cuesta 25 €/);
+    history.push({role:'user',text:message},{role:'assistant',text:reply});
+  }
+});
