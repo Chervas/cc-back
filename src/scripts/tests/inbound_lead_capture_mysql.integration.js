@@ -3,11 +3,11 @@
 const assert = require('node:assert/strict');
 const D = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
-const config = require('../../services/inboundLeadCaptureConfig.service');
-const { create } = require('../../services/inboundLeadCapture.service');
-const { eventKey } = require('../../services/socialInboxEvents');
 
 withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
+  const config = require('../../services/inboundLeadCaptureConfig.service');
+  const { create } = require('../../services/inboundLeadCapture.service');
+  const { eventKey } = require('../../services/socialInboxEvents');
   db.Sequelize = D;
   db.Clinica = sql.define(
     'Clinica',
@@ -126,6 +126,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     restrictions: async () => ({}),
     classify: async (entry) => {
       classified++;
+      if (entry.type === 'comment') return require('../../services/socialLeadInterestClassification.service').classifyInterest(entry);
       return { kind: entry.text === 'INFO' ? 'interest' : 'ignore', privateRequested: false };
     },
   });
@@ -335,6 +336,13 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(active.result.origin, 'instagram');
   assert.ok(active.result.leadId);
   assert.equal((await capture.run(active.execution)).leadId, active.result.leadId);
+  for (const [postId, text] of [['8801', 'Precio porfi?'], ['8802', 'Cuánto es😍💗']]) {
+    const question = await inbound(profile, text, { type: 'comment', postId, post: { caption: 'Nuestro tratamiento.' } });
+    const reply = await engine(question);
+    assert.equal(reply.result.leadId, active.result.leadId);
+    assert.equal(reply.result.outcome, 'linked');
+    assert.deepEqual((await question.message.reload()).metadata.inboundLeadCapture.decision, { kind: 'interest', privateRequested: false });
+  }
   const messenger = await contact('messenger', '779');
   const messengerDm = await engine(await inbound(messenger, 'Gracias'));
   assert.equal(messengerDm.result.origin, 'messenger');

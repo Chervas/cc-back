@@ -14,10 +14,12 @@ function fixture({ sameDayAllowed = false } = {}) {
     module, Date: FixedDate, Intl, require(name) {
       if (name === './appointment-synthetic-guard') return require('../../lib/appointment-synthetic-guard');
       if (name === './appointment-care') return require('../../lib/appointment-care');
+      if (name === './patient-program-booking-confirmation') return require('../../lib/patient-program-booking-confirmation');
       if (name === './whatsapp-failure-diagnostic') return require('../../lib/whatsapp-failure-diagnostic');
       if (name === './whatsappSameDayRecovery') return { permits: () => false };
       if (name === './whatsappImportedReminderRelease') return { permits: () => false };
       if (name === './whatsappImportedAppointmentOperations') return {
+        isHistorical: operations.isHistorical,
         permits: (a, options) => operations.permits(a, { ...options, policy: operationalPolicy, now }),
         permitsSameDay: (a, options) => operations.permitsSameDay(a, { ...options, policy: operationalPolicy, now }),
         permitsPatientHoldOverride: (a, options) => operations.permitsPatientHoldOverride(a, { ...options, policy: operationalPolicy, now }),
@@ -56,6 +58,45 @@ function nativeFixture(options) {
   f.transport.payload.template.name = f.input.templateName;
   return f;
 }
+
+test('native Cleo booking needs its own confirmed inbound receipt to send appointment details or reminders', async () => {
+  const { isNativeBooking } = require('../../services/leadAssistantAppointmentEvents.service');
+  const f = nativeFixture();
+  const key = '1b917282-b2ee-4dce-a4c3-fc3791a7911c';
+  Object.assign(f.appointment, { source_system: 'quickchat_assistant', source_reference: key,
+    import_metadata: { source_quickchat_assistant: { request_key: key, conversation_id: 102, confirmation_message_id: 104 } } });
+  const metadata = { assistantAppointment: { id: 10, clinicId: 66 }, assistantBooking: { stage: 'booked', requestKey: key } };
+  const db = { Message: { async findOne({ where, attributes }) {
+    assert.deepEqual(where, { id: 104, conversation_id: 102, direction: 'inbound' });
+    assert.deepEqual(attributes, ['metadata']);
+    return { metadata };
+  } } };
+  const send = () => f.eligibility.assertAutomatedMessageEligibility({ ...f.transport,
+    patientHeld: async () => false, verifyAssistantBooking: row => isNativeBooking(row, db) });
+  assert.equal(await send(), true);
+  assert.equal(f.appointment.source_reference, key);
+  const reject = () => assert.rejects(send, { code: 'whatsapp_appointment_import_held' });
+  metadata.assistantAppointment.clinicId++;
+  await reject();
+  metadata.assistantAppointment.clinicId--;
+  metadata.assistantBooking.stage = 'selected';
+  await reject();
+  metadata.assistantBooking.stage = 'booked';
+  f.appointment.source_reference = 'foreign';
+  await reject();
+  f.appointment.source_reference = key;
+  f.appointment.import_metadata.automation_policy = 'hold';
+  await reject();
+  delete f.appointment.import_metadata.automation_policy;
+  f.transport.payload.template.name = 'solicitud_consentimiento';
+  await assert.rejects(send, { code: 'whatsapp_appointment_nonoperational_clinic_held' });
+  f.transport.payload.template.name = 'clinicaclick_recordatorio_dia_antes_v12';
+  f.execution.trigger_type = 'appointment_reminder_window';
+  f.appointment.inicio = f.execution.context.appointment.inicio = '2026-10-07T14:05:00.000Z';
+  assert.equal(await send(), true);
+  f.appointment.import_metadata.notification_suppression = { day_before: true };
+  await assert.rejects(send, { code: 'whatsapp_appointment_suppressed' });
+});
 
 test('new native booking for an imported patient can send current details without removing its patient hold', async () => {
   const f = nativeFixture(), before = JSON.stringify(f.appointment);

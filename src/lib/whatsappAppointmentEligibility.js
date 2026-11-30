@@ -145,7 +145,7 @@ function assertAppointmentEligibility({ appointment: a, execution: e, clinicId, 
   return true;
 }
 async function assertAutomatedMessageEligibility({ message, conversation, payload, loadExecution, loadAppointment, patientHeld, getReceptionState,
-  loadNativeReplyAcknowledgement, authorizeProgramBatch }) {
+  loadNativeReplyAcknowledgement, authorizeProgramBatch, verifyAssistantBooking }) {
   const { assertNoSyntheticDispatch } = require('./appointment-synthetic-guard');
   assertNoSyntheticDispatch(message, conversation);
   const m = object(message.metadata), executionId = Number(m.execution_id);
@@ -176,13 +176,22 @@ async function assertAutomatedMessageEligibility({ message, conversation, payloa
     if (held) fail('whatsapp_patient_import_held');
     return true;
   }
-  const appointment = await loadAppointment(execution.trigger_entity_id);
+  const stored = await loadAppointment(execution.trigger_entity_id);
+  let appointment = stored?.get ? stored.get({ plain: true }) : stored;
   assertNoSyntheticDispatch(appointment);
   const appointmentPatientHeld = held || !patientId && appointment?.paciente_id && await patientHeld(Number(appointment.paciente_id));
   const appointmentProtected = !!(appointment?.source_system || appointment?.source_reference || importHeld(appointment?.import_metadata));
   if ((appointmentPatientHeld || appointmentProtected) && (execution.trigger_type === 'consent_required'
     || protectedCommunication({ metadata: m, payload }))) {
     fail(appointmentPatientHeld ? 'whatsapp_patient_import_held' : 'whatsapp_appointment_import_held');
+  }
+  // Cleo's local booking key is used for idempotency. Only the inbound booking
+  // receipt can establish native origin for a current appointment notice.
+  if (appointment?.source_system === 'quickchat_assistant' && !importHeld(appointment.import_metadata)
+    && ['appointment_created', 'appointment_rescheduled', 'appointment_reminder_window'].includes(execution.trigger_type)
+    && !require('./whatsappImportedAppointmentOperations').isHistorical(appointment)
+    && await (verifyAssistantBooking || require('../services/leadAssistantAppointmentEvents.service').isNativeBooking)(appointment)) {
+    appointment = { ...appointment, source_system: null, source_reference: null };
   }
   let released = require('./whatsappImportedReminderRelease').permits(appointment, { execution })
     || require('./whatsappImportedAppointmentOperations').permitsPatientHoldOverride(appointment, { execution })

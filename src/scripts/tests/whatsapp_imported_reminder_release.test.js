@@ -14,6 +14,7 @@ function fixture(){
  const c={module:{exports:{}},Date,Intl,require:name=>{
   if(name==='./appointment-synthetic-guard')return require('../../lib/appointment-synthetic-guard');
   if(name==='./appointment-care')return require('../../lib/appointment-care');
+  if(name==='./patient-program-booking-confirmation')return require('../../lib/patient-program-booking-confirmation');
   if(name==='./whatsapp-failure-diagnostic')return require('../../lib/whatsapp-failure-diagnostic');
   if(name==='./whatsappImportedReminderRelease')return {...release,permits:(a,o)=>release.permits(a,{...o,now:o?.now??now,policy})};
   if(name==='./whatsappSameDayRecovery')return {permits:()=>false};
@@ -48,6 +49,7 @@ test('patient hold is bypassed only for the exact released reminder execution, n
  const original=f.eligibility.assertAppointmentEligibility;
  const fakeDate=class extends Date {static now(){return now}};
  const c={module:{exports:{}},Date:fakeDate,Intl,require:name=>{
+  if(name==='./patient-program-booking-confirmation')return require('../../lib/patient-program-booking-confirmation');
   if(name==='./appointment-synthetic-guard')return require('../../lib/appointment-synthetic-guard');
   if(name==='./appointment-care')return require('../../lib/appointment-care');
   if(name==='./whatsapp-failure-diagnostic')return require('../../lib/whatsapp-failure-diagnostic');

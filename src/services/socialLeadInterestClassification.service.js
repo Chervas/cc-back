@@ -61,6 +61,11 @@ function genericInfoRequest(raw) {
   return typeof raw === 'string' && INFO.test(normalize(raw).replace(/^[\s¡!¿?.,:;]+|[\s!?.,:;]+$/gu, ''));
 }
 
+function shortPriceQuestion(raw) {
+  const words = normalize(raw).replace(/[\p{P}\p{S}\u200D\uFE0F]+/gu, ' ').replace(/\s+/g, ' ').trim();
+  return /^(?:(?:hola|buenas) )?(?:el precio|precios?|que precio(?: tiene)?|cuanto (?:es|cuesta|vale|sale)(?: esto)?)(?: (?:porfi|porfa|por favor|gracias))?$/.test(words);
+}
+
 // A request can identify commercial interest without authorizing an outbound message.
 function asksForCommercialInformation(raw) {
   if (campaignCopy(raw).quoted || appointmentIntent(raw) || postTreatmentFollowUp(raw) || !assistantCommercialText(raw)) return false;
@@ -73,7 +78,7 @@ function asksForCommercialInformation(raw) {
   // An affirmative answer with a time constraint is distinct from declining the offer.
   if (/^(?:si[, ]+)?(?:me interesa|nos interesa|estoy interesad[oa]|estamos interesad[oa]s)[,.! ]+pero (?:hasta .{1,25} no (?:puedo|podemos)|no (?:puedo|podemos)(?: ir| venir)? (?:hasta|antes de) (?:el |la |las )?[a-z0-9 :]+)[.! ]*$/.test(body)) return true;
   if (NEGATION.test(body)) return false;
-  if (genericInfoRequest(raw) || EXPLICIT_INFO.test(body)) return true;
+  if (genericInfoRequest(raw) || shortPriceQuestion(raw) || EXPLICIT_INFO.test(body)) return true;
   if (/\b(?:huecos?|disponibilidad) para (?:una? |la )?(?:primera (?:consulta|valoracion|visita)|valoracion inicial)\b/.test(body)
     && !/\b(?:cambiar|cancelar|mover|reprogramar|anular|mi cita)\b/.test(body)
     && (/[?¿]/.test(body) || /\b(?:hay|teneis|tienen|busco|quisiera)\b/.test(body))) return true;
@@ -108,7 +113,7 @@ async function classifyInterest(entry, { clinicId, groupId, beforeDispatch, anal
   const promo = callsToAction.some(sentence => !NEGATION.test(sentence) && !sensitive(sentence)) &&
     !callsToAction.some(sentence => NEGATION.test(sentence));
   const body = normalize(text);
-  if (genericInfoRequest(text)) return verdict('interest', privateMessage || promo);
+  if (genericInfoRequest(text) || shortPriceQuestion(entry.text)) return verdict('interest', privateMessage || promo);
   if (privateMessage && require('../lib/lead-assistant-promotion-validity').isReservationPromotionQuestion(entry.text))
     return verdict('interest', true);
   if (PRAISE.test(body)) return verdict('ignore');

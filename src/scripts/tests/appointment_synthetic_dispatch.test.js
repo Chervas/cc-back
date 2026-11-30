@@ -63,6 +63,8 @@ function stopFixture() {
       if (name === '../../models') return db;
       if (name === 'sequelize') return { Op };
       if (name === './appointment-template-scope') return require('../../lib/appointment-template-scope');
+      if (name === './appointment-confirmation-followup') return require('../../lib/appointment-confirmation-followup');
+      if (name === './appointment-single-notice-flow') return require('../../lib/appointment-single-notice-flow');
       if (name === './appointment-synthetic-guard') return guard;
       throw Error('Unexpected dependency: ' + name);
     },

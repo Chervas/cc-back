@@ -27,6 +27,20 @@ test('INFO in a DM and INFO on a solicited post have different private-reply per
   assert.deepEqual(await classifyInterest({ ...comment, echo: true }, quiet), closed('ignore'));
 });
 
+test('short price questions capture interest with the reply rights of their actual entry point', async () => {
+  for (const text of ['Precio porfi?', 'Precio?', 'Cuánto es😍💗', '¡Hola! ¿Cuánto cuesta esto?', 'precio']) {
+    const comment = { type: 'comment', source: 'new', text, post: { caption: 'Nuestra promoción de esta semana.' } };
+    assert.deepEqual(await classifyInterest(comment, quiet), interest(false), text);
+    assert.deepEqual(await classifyInterest({ ...comment, post: { caption: 'Comenta INFO para conocer la oferta.' } }, quiet), interest(true), text);
+    assert.deepEqual(await classifyInterest({ type: 'dm', text }, quiet), interest(true), text);
+    assert.deepEqual(await classifyInterest({ ...comment, echo: true }, quiet), closed('ignore'));
+    assert.deepEqual(await classifyInterest({ ...comment, source: 'history' }, quiet), closed('ignore'));
+  }
+  for (const text of ['¿Cuánto es el tiempo de recuperación?', '¿Cuántos años tiene?', 'No me interesa el precio']) {
+    assert.deepEqual(await classifyInterest({ type: 'comment', text }, quiet), closed('review'), text);
+  }
+});
+
 test('opt-out, praise, complaints, symptoms and ambiguous requests do not dispatch or authorize replies', async () => {
   let dispatched=0;
   const options={beforeDispatch:async()=>true,analyze:async()=>{dispatched++;return {kind:'interest'};}};
