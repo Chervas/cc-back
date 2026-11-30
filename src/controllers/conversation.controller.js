@@ -19,7 +19,7 @@ const { canUserSelectWhatsappTemplate } = require('../lib/whatsapp-template-owne
 const { isReviewWorkflowWhatsappTemplate } = require('../lib/whatsapp-template-workflow');
 const { findCurrentConversation } = require('../services/patientWhatsappContactChange.service');
 const { normalizePhoneE164 } = require('../lib/phone');
-const { bulkOutboundSql, quickChatActivitySql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
+const { bulkOutboundSql, quickChatActivitySql, quickChatHasLeadSql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
 const {
   extractWhatsappTemplateDisplayButtons,
 } = require('../lib/whatsapp-template-display');
@@ -1440,7 +1440,9 @@ exports.listConversations = async (req, res) => {
     const searchQuery = String(req.query.q || req.query.search || '').trim();
     const patientId = req.query.patient_id ? Number(req.query.patient_id) : null;
     const leadId = req.query.lead_id ? Number(req.query.lead_id) : null;
-    const hideUnansweredBulk = req.query.hide_unanswered_bulk === '1' && !searchQuery && !patientId && !leadId;
+    const inboxList = !searchQuery && !patientId && !leadId;
+    const leadsOnly = inboxList && req.query.leads_only === '1';
+    const hideUnansweredBulk = inboxList && (leadsOnly || req.query.hide_unanswered_bulk === '1');
     const limit = Math.min(100, Math.max(20, Number.parseInt(req.query.limit || '50', 10) || 50));
     const offset = Math.max(0, Number.parseInt(req.query.offset || '0', 10) || 0);
 
@@ -1547,11 +1549,11 @@ exports.listConversations = async (req, res) => {
       where.channel = channel;
     }
 
-    if (filter === 'leads' || filter === 'clinica') {
+    if (filter === 'leads') where.patient_id = null;
+    if (!leadsOnly && (filter === 'leads' || filter === 'clinica')) {
       // La pestaña "Otros" agrupa leads y conversaciones externas de campañas.
       // Si ya existe paciente, debe vivir solo en la pestaña de pacientes.
-      if (filter === 'leads') where.patient_id = null;
-      else where[Op.and].push({ channel: { [Op.ne]: 'internal' } });
+      if (filter === 'clinica') where[Op.and].push({ channel: { [Op.ne]: 'internal' } });
       where[Op.or] = [
         ...(filter === 'clinica' ? [{ patient_id: { [Op.not]: null } }] : []),
         { lead_id: { [Op.not]: null } },
@@ -1592,6 +1594,9 @@ exports.listConversations = async (req, res) => {
     }
 
     const linkedHistory = await contactIdentity.enabled();
+    if (leadsOnly) {
+      where[Op.and].push({ channel: { [Op.ne]: 'internal' } }, db.Sequelize.literal(quickChatHasLeadSql({ linkedHistory })));
+    }
     if(linkedHistory)where[Op.and]=[...(where[Op.and]||[]),db.Sequelize.literal('NOT EXISTS (SELECT 1 FROM WhatsappConversationLinks wi WHERE wi.conversation_id=`Conversation`.`id` AND wi.clinic_id=`Conversation`.`clinic_id` AND wi.canonical_id<>wi.conversation_id)')];
     if (changedIds) {
       const ids = linkedHistory ? await contactIdentity.canonicalListIds(changedIds, scope.clinicIds) : changedIds;

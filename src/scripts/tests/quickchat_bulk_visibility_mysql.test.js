@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DataTypes: D, Sequelize } = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
-const { bulkOutboundSql, quickChatActivitySql, isBulkOutbound, parseChangedConversationIds } = require('../../lib/quickchat-bulk-visibility');
+const { bulkOutboundSql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds } = require('../../lib/quickchat-bulk-visibility');
 
 test('classifies outgoing mass messages and review requests without suppressing their incoming replies', () => {
   assert.equal(isBulkOutbound({ direction: 'outbound', metadata: { source: 'marketing_bulk_sends' } }), true);
@@ -25,7 +25,7 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
   skip: process.env.CAMPAIGN_OPTIMIZATION_MYSQL_TEST !== '1',
 }, async () => withIsolatedCampaignMysql(async ({ sql }) => {
   const Conversation = sql.define('Conversation', {
-    clinic_id: D.INTEGER, channel: D.STRING, last_message_at: D.DATE,
+    clinic_id: D.INTEGER, channel: D.STRING, last_message_at: D.DATE, lead_id: D.INTEGER, patient_id: D.INTEGER,
   });
   const Message = sql.define('Message', {
     conversation_id: D.INTEGER, direction: D.STRING, message_type: D.STRING, sent_at: D.DATE, metadata: D.JSON,
@@ -82,8 +82,17 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
   assert.deepEqual(await resolve([1003], [57]), []);
   const changed = () => Conversation.findAll({ ...makeQuery(true), where: { clinic_id: 56, id: [99, 100] } });
   assert.deepEqual(await changed(), [], 'no bulk-only rows are transmitted');
+  await Conversation.update({ lead_id: 14, patient_id: 9 }, { where: { id: 1 } });
+  await Conversation.update({ lead_id: 18 }, { where: { id: [99, 1003] } });
+  const leadPage = (linkedHistory, offset) => Conversation.findAll({ ...makeQuery(linkedHistory), offset, limit: 1,
+    where: { clinic_id: 56, id: [1, 2, 99, 1002], [Sequelize.Op.and]: Sequelize.literal(quickChatHasLeadSql({ linkedHistory })) } });
+  assert.deepEqual((await leadPage(true, 0)).map(row => row.id), [1], 'a reactivated patient remains a lead');
+  assert.deepEqual((await leadPage(true, 1)).map(row => row.id), [1002], 'a lead on a verified alias appears once on its canonical thread');
+  assert.deepEqual(await leadPage(true, 2), [], 'a patient or contact without a lead and an unanswered mass send are hidden before pagination');
+  assert.deepEqual(await leadPage(false, 1), [], 'works without the optional linked histories table');
   await Message.create({ ...incoming, conversation_id: 99 });
   assert.deepEqual((await changed()).map(row => row.id), [99], 'a reply admits only its conversation');
   await Link.update({ clinic_id: 57 }, { where: { canonical_id: 1002 } });
   assert.equal((await Conversation.findAll({ ...makeQuery(true), where: { id: 1002, clinic_id: 56 } })).length, 0);
+  assert.deepEqual((await leadPage(true, 1)).map(row => row.id), [99], 'a reply admits a linked lead, a different clinic cannot supply its link');
 }));

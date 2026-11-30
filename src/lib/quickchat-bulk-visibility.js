@@ -6,6 +6,16 @@ function bulkOutboundSql(alias) {
     OR ${field('communication_purpose')} = 'review_request'))`;
 }
 
+function quickChatHasLeadSql({ linkedHistory = false } = {}) {
+  const direct = 'Conversation.lead_id IS NOT NULL';
+  if (!linkedHistory) return direct;
+  return `(${direct} OR (Conversation.channel = 'whatsapp' AND EXISTS (
+    SELECT 1 FROM WhatsappConversationLinks qcl
+    JOIN Conversations qc_member ON qc_member.id = qcl.conversation_id AND qc_member.clinic_id = qcl.clinic_id
+    WHERE qcl.canonical_id = Conversation.id AND qcl.clinic_id = Conversation.clinic_id
+      AND qcl.conversation_id <> qcl.canonical_id AND qc_member.lead_id IS NOT NULL)))`;
+}
+
 function quickChatActivitySql({ linkedHistory = false } = {}) {
   const direct = 'FROM Messages qm WHERE qm.conversation_id = Conversation.id';
   const linked = `FROM WhatsappConversationLinks qcl JOIN Messages qm ON qm.conversation_id = qcl.conversation_id
@@ -45,4 +55,4 @@ function isBulkOutbound(message) {
     || message.metadata?.communication_purpose === 'review_request');
 }
 
-module.exports = { bulkOutboundSql, quickChatActivitySql, isBulkOutbound, parseChangedConversationIds };
+module.exports = { bulkOutboundSql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds };
