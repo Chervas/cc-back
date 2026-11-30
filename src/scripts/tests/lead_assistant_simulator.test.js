@@ -399,3 +399,37 @@ test('a mistyped mobile can be corrected without repeating the name, changing th
   assert(confirmation.reply.includes(selected));
   assert.equal((await ask('sí')).event,'booked');
 });
+
+test('distingue el precio de la zona de la indicación y conserva la duda al repreguntar',async()=>{
+  const fields={tone:'Cleo',context:'Primeras visitas.',guardrails:'Informar con la ficha de la clínica.',
+    booking:'Se ofrecen primeras valoraciones.',
+    promotions:'# Perfilado de labios\n225 €\n\n# Hidratación del contorno de ojos\n87 € · una sesión.\n- **Objetivo.** Mejorar el aspecto de la piel seca.'};
+  const db={LeadAssistantDraft:{findByPk:async()=>({version:1,fields})},LeadAssistantPublication:{findOne:async()=>null},
+    Clinica:{findByPk:async()=>({nombre_clinica:'Clínica de prueba'})}};
+  const simulate=create({db,booking:async()=>null,recipients:()=>assert.fail('unnecessary handoff'),analyze:()=>assert.fail('published facts suffice')});
+  const session=await simulate.start(3,42);
+  const ask=message=>simulate.turn(3,42,session.id,{id:randomUUID(),channel:'instagram',promotion:session.promotions[0].key,message});
+  await ask('¿Hay alguna promo para patas de gallo?');
+  const area=await ask('pero no tenéis la de zona de los ojos?');
+  assert.match(area.reply,/87 €.*piel seca/);
+  assert.doesNotMatch(area.reply,/225|170|260/);
+  const suitability=await ask('¿sirve para las patalas de gallo?');
+  assert.match(suitability.reply,/valorar si.*encaja/);
+  const clarification=await ask('¿pero valen?');
+  assert.equal(clarification.event,'reply');
+  assert.notEqual(clarification.reply,suitability.reply);
+  assert.match(clarification.reply,/asegurarte|valoración/i);
+});
+
+test('la relación de zona respeta la vigencia, las opciones ambiguas y los cambios de tratamiento',()=>{
+  const {relatedEyeOffer}=require('../../services/leadAssistantTreatmentOptions.service');
+  const {eyeExpression}=require('../../services/leadAssistantConversationPolicy.service');
+  const fields={promotions:'# Tratamiento del contorno de ojos\nVigencia: 2000-01-01 a 2000-01-31\n20 €'};
+  const query=(text,prior)=>relatedEyeOffer(fields,text,eyeExpression,prior,'Europe/Madrid');
+  assert.equal(query('¿y la de la zona de los ojos?'),null);
+  fields.promotions='# Hidratación de ojos\n87 €\n\n# Valoración ocular para ojos\n25 €';
+  assert.equal(query('¿y la de la zona de los ojos?'),null);
+  assert.equal(query('¿Me sirven los labios para la cara?','hidratacion-de-ojos'),null);
+  assert.equal(query('vale, mira horarios','hidratacion-de-ojos'),null);
+  assert.equal(query('¿valen 87 €?','hidratacion-de-ojos'),null);
+});

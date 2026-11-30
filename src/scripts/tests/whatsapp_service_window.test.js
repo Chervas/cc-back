@@ -136,3 +136,19 @@ test('la respuesta manual utiliza el secundario que recibió el último mensaje'
   assert.equal(principalReply.clinicConfig, primary);
   assert.equal(principalReply.serviceWindow.open, true);
 });
+
+test('la marca de línea sigue solo respuestas enlazadas al mismo número y conversación', () => {
+  const {withRecordedReplyRoles} = require('../../services/whatsappServiceWindow.service');
+  const row = (id, metadata, conversation_id=40) => ({id,conversation_id,metadata});
+  const rows = [
+    row(1,{wamid:'ad',phoneId:'second',whatsapp_channel_role:'secondary'}),
+    row(2,{wamid:'in',phone_number_id:'second',context:{id:'ad'}}),
+    row(3,{phoneNumberId:'second',leadAssistantReply:{messageId:2}}),
+    row(4,{phoneId:'primary',context:{id:'ad'}}),
+    row(5,{phoneId:'second',context:{id:'ad'}},41),
+    row(6,{phoneId:'second'}),
+  ];
+  assert.deepEqual(withRecordedReplyRoles(rows).map(r=>r.metadata.whatsapp_channel_role),
+    ['secondary','secondary','secondary',undefined,undefined,undefined]);
+  assert.equal(rows[2].metadata.whatsapp_channel_role,undefined);
+});

@@ -740,7 +740,7 @@ async function processTurn({
   function confirmed(askEmail) {
     const time = cal.display(selected, timezone);
     return askEmail
-      ? {awaitingBackupEmail:true,reply:'Tu cita queda confirmada para el '+time+'.'+backupEmailPrompt}
+      ? {awaitingBackupEmail:true,reply:'¡Listo! Tu cita queda confirmada.'+backupEmailPrompt}
       : {reply:'Tu cita ha quedado reservada. ¡Nos vemos el '+time+'!'};
   }
   // A test can confirm only a slot offered in its own in-memory conversation.

@@ -5,7 +5,7 @@ const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages
 
 const eyeExpression = {
   name:'expression_around_eyes', label:'las patas de gallo',
-  words:/\b(?:a?pat(?:as?|itas?) de g(?:all|ay|ai|al)o|(?:arrug(?:as?|uitas?)|lineas) (?:de expresion )?(?:que (?:salen|aparecen|se marcan|se ven) )?(?:(?:al lado|en el rabillo|del rabillo) (?:del ojo|de los ojos)|alrededor de los ojos (?:al sonreir|al gesticular)))\b/,
+  words:/\b(?:a?pat(?:as?|itas?|alas) de g(?:all|ay|ai|al)o|(?:arrug(?:as?|uitas?)|lineas) (?:de expresion )?(?:que (?:salen|aparecen|se marcan|se ven) )?(?:(?:al lado|en el rabillo|del rabillo) (?:del ojo|de los ojos)|alrededor de los ojos (?:al sonreir|al gesticular)))\b/,
 };
 const expressionTreatment = {
   name:'expression_lines', label:'las líneas de expresión',

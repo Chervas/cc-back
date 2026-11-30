@@ -384,7 +384,8 @@ async function getConversationMessagePage(conversation, query = {}, transaction 
   );
 
   return {
-    messages: await capturePresentation.presentMessages(visibleMessages, {
+    messages: await capturePresentation.presentMessages(conversation.channel === 'whatsapp'
+      ? require('../services/whatsappServiceWindow.service').withRecordedReplyRoles(visibleMessages) : visibleMessages, {
       db, actorId, clinicId: Number(conversation.clinic_id), transaction, canSeeLeads: canUserAccessFeature,
     }),
     messagesPage: {
@@ -2396,7 +2397,8 @@ exports.postMessage = async (req, res) => {
       } catch (error) {
         if (error.code !== 'attention_take_first') throw error;
         await transaction.rollback();
-        return res.status(409).json({ code:error.code, message:'Para escribir, toma la conversación o solicita el traspaso a quien la atiende.' });
+        return res.status(409).json({ code:error.code, conversation_attention:await require('../services/conversationAttention.service').view(db,conversation,userId),
+          message:'Para escribir, toma la conversación o solicita el traspaso a quien la atiende.' });
       }
     }
     if (incidentRestricted && req.body?.patientIncidentAcknowledged !== true && !useTemplate && message_type !== 'template') {
@@ -2413,6 +2415,8 @@ exports.postMessage = async (req, res) => {
         const result=await social.service().reply(conversation,{attemptId:req.body.attemptId,text:message,
           commentMessageId:req.body.commentMessageId??null,actorId:userId,
           assertSender:(thread,t)=>require('../services/conversationAttention.service').assertManualSender(db,thread,userId,t)});
+        if (result.reason === 'attention_take_first') return res.status(409).json({...result,code:result.reason,
+          conversation_attention:await require('../services/conversationAttention.service').view(db,conversation,userId)});
         return res.status(result.available===false?409:200).json(result);
       } catch { return res.status(503).json({reason:'provider_unavailable'}); }
     }

@@ -247,12 +247,15 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const repliesWithAvailability = /\b\d{1,2}:\d{2}\b/u.test(previousAnswer || '') &&
     /\b(?:puedo|podria|prefiero|me (?:va|viene) bien|tengo libre|estoy disponible)\b/u.test(availabilityText) &&
     /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|tarde|a las? \d{1,2})\b/u.test(availabilityText);
-  const { offer:selectedOffer, originKey } = rejectsUnderEye || browser?.state ? { offer:null, originKey:browser?.originKey || previous?.originPromotionKey }
-    : selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
+  const relatedKey = !newSource && !rejectsUnderEye && !bookingChange && entry.type === 'dm' &&
+    options.relatedEyeOffer(fields,entry.text,priorArea,priorOffer,timezone);
+  const { offer:selectedOffer, originKey } = rejectsUnderEye || (browser?.state && !relatedKey) ? { offer:null, originKey:browser?.originKey || previous?.originPromotionKey }
+    : selectOffer(fields, relatedKey || identifier ? {...entry,text:relatedKey || identifier} : entry, {
       promotionKey:priorOffer,
       originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
     }, {timezone, samePublication, recoverOrigin, repliesWithAvailability, includeUnavailable:true});
-  const distinctTreatment = selectedTreatment && (!selectedOffer || !(' '+calendar.normalize(selectedOffer.title)+' ').includes(' '+calendar.normalize(selectedTreatment.name)+' '));
+  if (relatedKey && selectedOffer?.key === relatedKey) selectedOffer.relatedToConcern = true;
+  const distinctTreatment = !selectedOffer?.relatedToConcern && selectedTreatment && (!selectedOffer || !(' '+calendar.normalize(selectedOffer.title)+' ').includes(' '+calendar.normalize(selectedTreatment.name)+' '));
   const offer = distinctTreatment || bookingChange?.keys ? null : selectedOffer;
   let choiceExplanation;
   if (offer?.originTitle && referencesAd && comparesToAd && /\bpor que\b/.test(words) &&
@@ -265,7 +268,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   if (!bookingChange?.key && !pricesListedOffer && offer && (offer.key === chosen || (browser?.selectedByPosition && offer.key === browser.selectedKey))) offer.selectedFromList = true;
   if (recalledOrigin && offer?.key === recalledOrigin) offer.recalledOrigin = true;
   const requestedArea = distinctTreatment ? areaIn(selectedTreatment.name) : positive ? areaIn(positive) : mentioned;
-  const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
+  const currentArea = offer?.relatedToConcern ? eyeExpression : areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
     ? priorArea : requestedArea;
   const differentOffer = !previous?.promotionKey && priorArea && !currentArea && offer?.title &&
     !discovery.matchesArea({title:offer.title,lines:offer.terms,guide:offer.guide},priorArea);

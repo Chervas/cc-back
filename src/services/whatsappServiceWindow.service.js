@@ -2,7 +2,7 @@
 
 const { Op } = require('sequelize');
 const db = require('../../models');
-const { isWhatsappRoutingConfigAvailable } = require('../lib/whatsapp-channel-role');
+const { isWhatsappRoutingConfigAvailable, normalizeWhatsappChannelRole } = require('../lib/whatsapp-channel-role');
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000;
 const DEFAULT_MESSAGE_LIMIT = 200;
@@ -33,6 +33,27 @@ function extractWhatsappPhoneNumberId(metadataValue) {
     || metadata.whatsapp?.phoneNumberId
     || metadata.whatsapp?.phone_number_id
   );
+}
+
+// Older inbound replies and Cleo messages may have a provider phone ID but no
+// line label. A direct reply on the same physical number can use its parent's
+// recorded label. Do not infer a line from the contact or the current default.
+function withRecordedReplyRoles(messages) {
+  const byWamid = new Map();
+  const byMessage = new Map();
+  return messages.map(message => {
+    const meta = parseMetadata(message.metadata);
+    const phone = extractWhatsappPhoneNumberId(meta);
+    if (!phone) return message;
+    const parent = byWamid.get(meta.context?.id) || byMessage.get(Number(meta.leadAssistantReply?.messageId));
+    const recorded = normalizeWhatsappChannelRole(meta.whatsapp_channel_role || meta.sender_channel_role || meta.whatsapp_route?.role);
+    const role = recorded || (parent?.phone === phone && parent.thread === message.conversation_id && parent.role);
+    if (!role) return message;
+    const evidence = { phone, role, thread:message.conversation_id };
+    byMessage.set(Number(message.id),evidence);
+    if (meta.wamid) byWamid.set(meta.wamid,evidence);
+    return recorded ? message : {...message,metadata:{...meta,whatsapp_channel_role:role}};
+  });
 }
 
 function timestampMs(value) {
@@ -211,6 +232,7 @@ module.exports = {
   DEFAULT_WINDOW_MS,
   evaluateWhatsappServiceWindow,
   extractWhatsappPhoneNumberId,
+  withRecordedReplyRoles,
   resolveWhatsappReplySender,
   resolveWhatsappServiceWindow,
 };

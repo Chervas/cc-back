@@ -2,10 +2,10 @@
 
 const {tableRows} = require('../lib/lead-assistant-tables');
 const {normalize,defersBooking,bookingRequest} = require('./leadAssistantCalendar.service');
-const {areaIn,eyeExpression,expressionTreatment,goal,declines} = require('./leadAssistantConversationPolicy.service');
+const {areaIn,areaByName,eyeExpression,expressionTreatment,goal,declines} = require('./leadAssistantConversationPolicy.service');
 const {assistantCommercialText,genericInfoRequest} = require('./socialLeadInterestClassification.service');
 const {offerSections,isOfferActive} = require('./leadAssistantPromotionImages.service');
-const {zonePrice,asksConsultationFee,namedClinicTreatment} = require('./leadAssistantOfferDiscovery.service');
+const {zonePrice,asksConsultationFee,namedClinicTreatment,currentPrice,matchesArea,treatmentFamily} = require('./leadAssistantOfferDiscovery.service');
 const {bookingQuestion:firstAssessment} = require('./leadAssistantBookingInvitation.service');
 const {namedTariff} = require('./leadAssistantClinicFacts.service');
 
@@ -165,6 +165,50 @@ function expressionOverview(fields, question, area) {
   const explanation = description && !/[?¿]/u.test(description) ? description.replace(/^Consulta para valorar /iu,'En consulta podemos valorar ') : 'En una primera visita podemos valorar '+area.label;
   return explanation+'. '+firstAssessment;
 }
+// An offer for the same part of the body and a documented indication are two
+// different facts. Keep both subjects when the contact asks how they relate.
+const suitability = /\b(?:sirven?|valen|vale para|(?:esto|eso|me) vale|funcionan?|ayudan?|me (?:irian?|van?) bien|es adecuad[oa]|son adecuad[oa]s)\b/;
+const eyeArea = areaByName('ojos');
+function asksSuitability(raw) {
+  const text = normalize(raw);
+  if (/\b(?:cuanto|cuantos|precio|euros?)\b/.test(text) || /\d\s*€/.test(raw)) return false;
+  return suitability.test(text) || (/[?¿]/.test(raw) && /^(?:pero |entonces )?vale$/.test(text));
+}
+function relatedEyeOffer(fields, raw, priorArea, priorKey, timezone) {
+  const text = normalize(raw);
+  const concern = eyeExpression.words.test(text);
+  if (!concern && priorArea !== eyeExpression) return null;
+  const namedArea = areaIn(text);
+  if (namedArea && namedArea !== eyeExpression && namedArea !== eyeArea) return null;
+  const byArea = namedArea === eyeArea && /\b(?:promo\w*|oferta|la de|la (?:de la )?zona|el del?|teneis)\b/.test(text);
+  const asksFit = !bookingRequest(raw) && asksSuitability(raw);
+  if (!byArea && !asksFit) return null;
+  const sections = offerSections(fields.promotions);
+  const available = [...sections].filter(([,p])=>matchesArea(p,eyeArea) && isOfferActive(p,{timezone}));
+  const prior = available.find(([key])=>key === priorKey);
+  const family = treatmentFamily(sections,text.replace(eyeExpression.words,'').replace(/^(?:pero |me )?(?:sirven?|valen?|funcionan?) (?:los |las |el |la )?/,'').trim(),{timezone});
+  const named = available.filter(([key])=>family.some(([id])=>id===key));
+  if (family.length) return named.length===1 ? named[0][0] : null;
+  const implicit = /^(?:(?:y|pero|entonces) )?(?:(?:me|eso|esto) )?(?:sirven?|valen?|funcionan?|ayudan?)(?: para (?:eso|esto))?$/.test(text);
+  if (prior && (byArea || implicit || (concern && !/\b(?:con|usando|sirven? (?:los?|las?)|valen? (?:los?|las?))\b/.test(text)))) return prior[0];
+  return byArea && available.length===1 ? available[0][0] : null;
+}
+function relatedOfferReply(offer, raw, previousAnswer) {
+  const text = normalize(raw);
+  const price = currentPrice(offer.terms);
+  const {guideSentences,benefitHeading} = require('./leadAssistantTreatmentExplanation.service');
+  const benefit = guideSentences(offer,benefitHeading)[0];
+  const explicitIndication = matchesArea({title:offer.title,lines:offer.terms,guide:offer.guide},eyeExpression);
+  const assessment = explicitIndication
+    ? 'La clínica incluye las patas de gallo entre las zonas que se pueden valorar con este tratamiento.'
+    : 'Para las patas de gallo que se marcan al sonreír, hace falta valorar si este tratamiento encaja.';
+  if (asksSuitability(raw)) {
+    if (previousAnswer?.includes(assessment) && !explicitIndication && !eyeExpression.words.test(text))
+      return 'No puedo asegurarte que te quite esas líneas. En una valoración pueden ver cómo se marcan al sonreír y orientarte. '+firstAssessment;
+    return [assessment,benefit,firstAssessment].filter(Boolean).join(' ');
+  }
+  return ['Sí, la promoción es «'+offer.title+'».',price && price+'.',benefit,assessment].filter(Boolean).join(' ');
+}
 function expressionEnquiry({raw,fields,history,previousAnswer,subjectArea,offer}) {
   if (subjectArea !== eyeExpression || bookingRequest(raw) || declines(raw) || asksConsultationFee(raw,history)) return null;
   const text = normalize(raw);
@@ -219,6 +263,7 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
   const text = normalize(raw);
   if (/\b(?:hablar|preguntar|consultar|escribir)(?:te)? (?:contigo|ocntigo|por aqui|aqui)\b/.test(text) &&
       /\b(?:pensaba|creia|puedo|podia|puede|podria)\b/.test(text)) return 'Sí, puedes hablar conmigo por aquí. ¿Qué te gustaría consultar?';
+  if (offer?.relatedToConcern) return relatedOfferReply(offer,raw,previousAnswer);
   const expression = expressionEnquiry({raw,fields,history,previousAnswer,subjectArea:subjectArea || areaIn(raw),offer});
   if (expression) return expression;
   const area = goal(history,raw).area;
@@ -245,4 +290,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,listedAssessment,expressionOverview};
+module.exports = {relatedEyeOffer,commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,listedAssessment,expressionOverview};

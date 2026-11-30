@@ -624,8 +624,9 @@ function create({
         const wamid = ack?.messages?.[0]?.id;
         if (!wamid)
           throw Object.assign(Error(), { code: 'whatsapp_delivery_unknown', delivery_unknown: true });
+        const channelRole = require('../lib/whatsapp-channel-role').resolveWhatsappChannelRole(clinicConfig);
         await message.update({
-          metadata: { ...message.metadata, wamid },
+          metadata: { ...message.metadata, wamid, ...(channelRole ? {whatsapp_channel_role:channelRole} : {}) },
           status: 'sent',
           sent_at: new Date(),
         });
