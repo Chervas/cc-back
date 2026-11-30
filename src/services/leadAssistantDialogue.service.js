@@ -32,10 +32,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.2';
+const policyVersion = '2026.11.30.3';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Si respondes «bueno» o «dale» a la propuesta de mirar horarios, Cleo muestra los huecos. Una duda o un aplazamiento se atienden antes de continuar con la cita.',
       'Si alguien pide cita y después aclara su objetivo y la zona, Cleo conserva la solicitud y ofrece horarios de la valoración configurada por la clínica.',
       'Si alguien cita el nombre de un bono de un envío por WhatsApp, Cleo compara el precio y el número de citas con tus promociones antes de explicarlo y ofrecer una valoración.',
       'Cuando la persona pide cita, Cleo consulta la agenda del tratamiento. Si solo puede un día de la semana, conserva esa preferencia. Cuando acepta claramente una hora ofrecida, comprueba el hueco antes de reservar.',
@@ -159,13 +160,18 @@ function acceptsOfferedTimes(message, previous) {
   const value = require('./leadAssistantCalendar.service').normalize(message);
   const accepts = /^(?:(?:si|ok|okay|okey|vale|claro|perfecto|venga|de acuerdo)(?: (?:si|vale|por favor|gracias|claro|dimelos|dimelas|dime|miralos)){0,2}|que si(?: (?:cone|cono|claro|por favor))?|por favor|dimelos|dimelas|y las opciones|las de cita)$/.test(value);
   const asksForTimes = /^(?:y )?(?:las )?(?:alternativas|alernativas)(?: de cita)?$/.test(value) || /^(?:(?:vale|si|ok|perfecto) )?(?:ensen[ae]me|muestrame|dime|dame|mira|mirame|busca|buscame) (?:las? |los? |unos? |unas? )?(?:horas?|horarios?|huecos?|opciones)(?: para (?:una? |la |el )?(?:valoracion|consulta|cita))?(?: por favor)?$/.test(value);
-  if (!accepts && !asksForTimes) return false;
+  // A tentative yes can authorise showing times. Choosing a time or booking
+  // still goes through the calendar's separate selection and confirmation.
+  const agreesToLook = !/[¿?]/u.test(message) &&
+    /^(?:(?:pues|entonces|bueno) )?(?:bueno|vale|venga|va|dale|adelante|por mi bien|me parece bien)(?: (?:si|va|vale|adelante|gracias|por favor|miralos)){0,2}$/.test(value);
+  if (!accepts && !asksForTimes && !agreesToLook) return false;
   // Only the last invitation is being accepted. Booking operations and previous
   // explanations can contain these same words without inviting a new lookup.
   const question = previous.match(/¿([^¿?]+)\?\s*$/u)?.[1] || previous.match(/(?:^|[.!?])\s*([^.!?]+)\?\s*$/u)?.[1];
   const last = require('./leadAssistantCalendar.service').normalize(question || previous.split(/[.!?]/u).filter(s=>s.trim()).at(-1) || '');
   if (!/\b(?:quieres|gustaria|apetece|parece|va bien|puedo|podemos|te (?:doy|ofrezco|miro|busco|ayudo)|miramos|buscamos|agendamos|reservamos|concertamos)\b/.test(last)) return false;
   if (/\b(?:por telefono|llamada|correo|recordatorio|prefieres|o prefieres|no (?:puedo|podemos|hay)|sin disponibilidad)\b/.test(last)) return false;
+  if (/\bconfirm\w*\b|\b\d{1,2}:\d{2}\b/.test(last)) return false;
   if (/\b(?:te explique|te cuente|quieres (?:mas )?informacion|saber como)\b/.test(last)) return false;
   if (/\b(?:quieres|gustaria|apetece) (?:una |la primera |una primera )(?:cita|consulta|valoracion|visita)\b/.test(last)) return true;
   if (/\b(?:horarios?|huecos?|disponibilidad|opciones de cita)\b/.test(last)) return true;
@@ -175,14 +181,21 @@ function acceptsOfferedTimes(message, previous) {
 // Use the clinic's explicit benefits section when a contact asks about an
 // undocumented volume-reduction outcome. Keep comparisons and other goals open.
 function volumeClarification(offer, question, previous, repair) {
-  if (!offer?.guide || /\b(?:precio|cuesta|cuestan|cu[aá]nto|comparar|diferencia)\b/i.test(question)) return null;
+  if (!offer || /\b(?:precio|cuesta|cuestan|cu[aá]nto|comparar|diferencia)\b/i.test(question)) return null;
+  const {guideSentences,benefitHeading} = require('./leadAssistantTreatmentExplanation.service');
+  const benefit = guideSentences(offer,benefitHeading)[0];
+  if (!benefit || benefit.length > 250) return null;
+  const words = require('./leadAssistantCalendar.service').normalize(question);
+  const direct = words.match(/^(?:(?:y|pero|eso|esto|entonces|tambien|de verdad|me|se|con esto|con eso|el tratamiento|el programa) )*(?:baja[n]?|reduce[n]?|disminuye[n]?|pierdo|se pierde|ayuda a (?:bajar|reducir|perder)) (?:el |la |mi )?(volumen|grasa)(?: localizada| corporal)?(?: de verdad)?$/);
+  if (direct) {
+    const outcome = direct[1] === 'volumen' ? 'que baje el volumen' : 'una pérdida de grasa';
+    return benefit.replace(/[.!?]?$/,'.')+' No podemos garantizar '+outcome+' en tu caso. ¿Quieres que mire horarios para una valoración?';
+  }
+  if (!offer.guide) return null;
   const asked = /\b(?:reducir|disminuir|quitar|eliminar|bajar)\s+(?:el |la |los |las |mi )?(?:volumen|papada|grasa|cuello)\b/i.test(question);
   const clarified = /^(?:el |la |es el |me preocupa (?:el |la )?)?(?:volumen|papada|grasa)[.! ]*$/i.test(question.trim())
     && /(?:volumen|papada)[^?]*\?/i.test(previous || '');
   if (!asked && !clarified) return null;
-  const {guideSentences,benefitHeading} = require('./leadAssistantTreatmentExplanation.service');
-  const benefit = guideSentences(offer,benefitHeading)[0];
-  if (!benefit || benefit.length > 250) return null;
   if (/\b(?:reduc\w*|disminu\w*|elimin\w*|quit\w*|retir\w*|perd\w*|trat\w*|molde\w*|remodel\w*|defin\w*)\b.{0,48}\b(?:volumen|grasa|contorno|papada)\b|\b(?:liposucci[oó]n|lip[oó]lisis)\b/iu.test(offer.description+' '+offer.guide))
     return null;
   const target = /\bpapada\b/i.test(question) ? 'la papada' : /\bcuello\b/i.test(question) ? 'el volumen del cuello' : 'volumen';

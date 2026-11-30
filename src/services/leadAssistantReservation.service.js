@@ -127,7 +127,7 @@ async function reserve({
   let newPatient = false;
   const patientId = await getPatient({ db, thread, lead, contact, transaction, audience: scope.audience,
     onNewPatient: () => { newPatient = true; } });
-  const area = areaByName(assessmentArea);
+  const areas = (Array.isArray(assessmentArea) ? assessmentArea : [assessmentArea]).map(areaByName).filter(Boolean);
   const values = {
     clinica_id: cid,
     paciente_id: patientId,
@@ -141,7 +141,7 @@ async function reserve({
     created_by: actorId,
     updated_by: actorId,
     tipo_cita: 'primera_con_trat',
-    ...(area ? {nota:'Valorar '+area.label+'.'} : {}),
+    ...(areas.length ? {nota:'Valorar '+new Intl.ListFormat('es').format(areas.map(area=>area.label))+'.'} : {}),
     estado: 'pendiente',
     es_provisional: false,
   };

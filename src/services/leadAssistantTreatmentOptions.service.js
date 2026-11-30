@@ -31,6 +31,36 @@ function expressionAssessmentRoute(fields, area) {
   return matching.length===1 ? matching[0] : undefined;
 }
 
+function areaAssessmentMapping(mappings,area,includeFacial) {
+  const direct = mappings.filter(([title,service]) => area.words.test(normalize(title)) &&
+    /\b(?:valoracion|primera visita|evaluacion)\b/.test(normalize(service)));
+  const facial = includeFacial && ['rostro','pomulos','surcos'].includes(area.name);
+  const candidates = direct.length || !facial ? direct : mappings.filter(([title,service]) =>
+    /\b(?:facial|rostro|pomulos|surcos|labios|ojeras?)\b/.test(normalize(title)) &&
+    /\b(?:valoracion|evaluacion|consulta inicial) medica\b/.test(normalize(service)));
+  const routes = new Set(candidates.map(([,service,person]) => JSON.stringify([normalize(service),normalize(person)])));
+  return routes.size === 1 ? candidates[0] : null;
+}
+
+// A commercial concern can name more than one area of the same assessment.
+// Keep the original areas only when each one resolves to the same clinic route.
+function concernAssessment(fields,raw) {
+  const phrase = normalize(raw).match(/^me (?:preocupan?|interesan?) (.+)$/);
+  if (!phrase || /[¿?]/u.test(raw)) return null;
+  const parts = phrase[1].split(/ (?:y|e) /);
+  const areas = parts.map(part => {
+    const name=part.replace(/^(?:el|la|los|las|mi|mis) /,'');
+    const area=areaIn(name);
+    return area?.words.exec(name)?.[0] === name ? area : null;
+  });
+  if (parts.length>3 || areas.some(area=>!area) || new Set(areas).size!==areas.length) return null;
+  const mappings = tableRows(fields.booking || '',[/promocion|oferta/,/tratamiento|servicio/,/persona|profesional/]);
+  const matches = areas.map(area=>areaAssessmentMapping(mappings,area,true));
+  const first = matches[0];
+  if (!first?.[2] || !matches.every(route=>route && normalize(route[1])===normalize(first[1]) && normalize(route[2])===normalize(first[2]))) return null;
+  return {name:new Intl.ListFormat('es').format(areas.map(area=>area.label)),service:first[1],person:first[2],areas:areas.map(area=>area.name)};
+}
+
 // The assessment can have several names in a clinic's catalogue. Only proceed
 // when the documented indication and area lead to a single service and person.
 function volumeAssessmentRoute(fields, area, mappings) {
@@ -139,4 +169,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,volumeAssessmentRoute,invitedRoute};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute};

@@ -8,6 +8,7 @@ const assessmentInvitation = 'El equipo sanitario tiene que valorar si este trat
 const offeredSlotsReminder = '¿Te encaja alguno de los horarios que te propuse o prefieres otro día?';
 const bookingQuestion = '¿Quieres que mire horarios para una primera valoración?';
 const bookingSubjectQuestion = '¿Para qué tratamiento te gustaría pedir cita?';
+const bookingAreaQuestion = '¿Qué zona o tratamiento te gustaría valorar? Así puedo buscar la agenda adecuada.';
 function confirmationQuestion(raw) {
   const text = normalize(raw);
   return /\b(?:que diferencia|a partir de (?:que|cuando)|cuando (?:se |queda)|(?:solo )?por (?:preguntar|pedir informacion))\b/.test(text) &&
@@ -43,4 +44,4 @@ function eligibleReminder({entry,plan,offer}) {
   return title ? '¿Quieres que mire horarios para una valoración de «'+title+'»?' : bookingQuestion;
 }
 
-module.exports = {delayMs,offeredSlotsReminder,assessmentInvitation,bookingQuestion,bookingSubjectQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy,confirmationQuestion,confirmationExplanation,willWriteLater};
+module.exports = {delayMs,offeredSlotsReminder,assessmentInvitation,bookingQuestion,bookingSubjectQuestion,bookingAreaQuestion,isAssessmentEnquiry,eligibleReminder,pregnancy,confirmationQuestion,confirmationExplanation,willWriteLater};

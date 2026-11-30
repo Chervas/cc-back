@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalize } = require('./leadAssistantCalendar.service');
+const { normalize, defersBooking } = require('./leadAssistantCalendar.service');
 
 // An unspecified contractual condition cannot be inferred from a package price,
 // an ordinary booking rule, or a similar offer in another section of the catalogue.
@@ -60,6 +60,14 @@ function publishedCondition(sources, condition) {
 
 function commercialCondition(fields, offer, message) {
   const text = normalize(message);
+  if (offer && /\b(?:semanas? alternas?|cada (?:dos|tres|2|3) semanas|cada (?:quince|15) dias|espaciar las (?:citas|sesiones))\b/.test(text) &&
+      /\b(?:[2-9]|\d{2,}|dos|tres|cuatro|cinco|seis|ocho|diez) (?:citas|sesiones)\b/.test(normalize((offer.terms || []).join(' ')))) {
+    const frequency = require('./leadAssistantTreatmentExplanation.service').guideSentences(offer,
+      /^(?:frecuencia|periodicidad|intervalo|ritmo)(?: entre (?:las )?sesiones| de (?:las )?sesiones)?$/)[0];
+    if (frequency) return frequency;
+    return 'El equipo puede confirmar en la valoración cuánto tiempo conviene dejar entre las sesiones.'+
+      (defersBooking(message) ? '' : ' ¿Quieres que mire horarios para esa primera visita?');
+  }
   const condition = conditions.find(c=>c.subject.test(text));
   if (!condition) return null;
   const source = publishedCondition([(offer?.terms || []).join('\n'),offer?.guide,fields.booking,fields.context],condition);

@@ -7,7 +7,7 @@ const { normalizePhoneE164 } = require('../lib/phone');
 const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { areaByName, areaIn, goal, wantsVolumeReduction } = require('./leadAssistantConversationPolicy.service');
-const { bookingSubjectQuestion } = require('./leadAssistantBookingInvitation.service');
+const { bookingSubjectQuestion, bookingAreaQuestion } = require('./leadAssistantBookingInvitation.service');
 const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
@@ -444,21 +444,8 @@ async function processTurn({
     const route = routes[0];
     mapping = [route.name,route.service,route.person];
   }
-  if (!mapping && !offer && subject.area) {
-    // Route only a first assessment, based on an unambiguous service AND professional
-    // in the clinic's mappings for this area. This does not attribute a promotion or price.
-    const matching = mappings.filter(([title,service]) => subject.area.words.test(cal.normalize(title)) &&
-      /\b(?:valoracion|primera visita|evaluacion)\b/.test(cal.normalize(service)));
-    const routes = new Set(matching.map(([,service,professional]) => JSON.stringify([cal.normalize(service),cal.normalize(professional)])));
-    if (routes.size === 1 && !/\b(?:servicio de agenda|profesional de agenda)\b/i.test(raw)) mapping = matching[0];
-  }
-  if (!mapping && !offer && ['rostro','pomulos','surcos'].includes(subject.area?.name)
-      && (requestBooking || pending?.stage === 'service')) {
-    const assessments = mappings.filter(([title,service]) => /\b(?:facial|rostro|pomulos|surcos|labios|ojeras?)\b/.test(cal.normalize(title)) &&
-      /\b(?:valoracion|evaluacion|consulta inicial) medica\b/.test(cal.normalize(service)));
-    const routes = new Set(assessments.map(([,service,professional]) => JSON.stringify([cal.normalize(service),cal.normalize(professional)])));
-    if (routes.size === 1) mapping = assessments[0];
-  }
+  if (!mapping && !offer && subject.area && !/\b(?:servicio de agenda|profesional de agenda)\b/i.test(raw))
+    mapping = require('./leadAssistantTreatmentOptions.service').areaAssessmentMapping(mappings,subject.area,requestBooking || pending?.stage === 'service');
   if (!mapping && !offer && (!subject.area || subject.area.name === 'rostro')) {
     const lastSubject = [...historical.filter(m => m.role === 'user').map(m => m.text),raw]
       .filter(text => discovery.asksFillerOffer(text) || discovery.fillerArea(text)).at(-1);
@@ -489,7 +476,7 @@ async function processTurn({
       stage: 'service',
       reply: cal.bookingCorrection(raw)
         ? 'Claro, una cita. ¿Qué te gustaría tratar?'
-        : '¿Qué zona o tratamiento te gustaría valorar? Así puedo buscar la agenda adecuada.',
+        : bookingAreaQuestion,
     }));
   const lead = preview ? { es_paciente:false } :
     thread.lead_id &&
@@ -581,11 +568,11 @@ async function processTurn({
     }
     const slots = /\b(?:dos|2) (?:alternativas|opciones|huecos)\b/i.test(fields.booking) ? available.slice(0, 2) : available;
     const repeated = currentOffer && !afterConflict;
-    const assessment = !offer && /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name));
+    const assessment = /\b(?:valoracion|primera visita|evaluacion)\b/.test(cal.normalize(treatment.name));
     const assessmentIntroduction = suggested && subject.area
-      ? 'Para valorar '+subject.area.label+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
+      ? 'Para valorar '+(suggested.areas?.length ? suggested.name : subject.area.label)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : 'Para una primera valoración puedo ofrecerte ';
-    const introduction = assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment && subject.area
+    const introduction = assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment
       ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
     return materialize(async () =>
       slots.length
@@ -802,7 +789,7 @@ async function processTurn({
         chosen: selected,
         allowLeadPair: !!allowLeadPair,
         contact,
-        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.area : null,
+        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.suggestedRoute?.areas || original.area : null,
         requestKey: pending.requestKey,
         transaction,
         now,

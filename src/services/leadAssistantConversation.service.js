@@ -396,6 +396,16 @@ async function planLeadReply({
 
   let recent;
   const history = () => recent ||= readHistory();
+  const concern = !human && !offer && userText && entry.type==='dm' && options.concernAssessment(fields,raw);
+  const answersBookingSubject = concern && (previousAnswer?.endsWith(invitations.bookingSubjectQuestion) ||
+    previousAnswer?.endsWith(invitations.bookingAreaQuestion));
+  if (concern && !answersBookingSubject) {
+    const blocked = await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const reply = 'Podemos valorar en consulta '+concern.name+'. ¿Quieres que mire horarios?';
+    const saved = cachedAnswer || await saveAnswer({reply,imageId:null,source:'rules'},userText);
+    return {kind:'reply',text:format(saved.reply),source:'rules',reason:'assistant_assessment_invitation'};
+  }
   if (!human && userText && post && !offer && /\b(?:anuncio|publicacion|reel)\b/.test(question) && /\b(?:yo (?:quiero|busco)|lo que (?:quiero|busco)|en realidad busco)\b/.test(question)) {
     const treatment = discovery.namedClinicTreatment(fields, question.split(/\b(?:yo quiero|yo busco|lo que quiero|lo que busco|en realidad busco)\b/).at(-1));
     if (treatment) {
@@ -450,6 +460,13 @@ async function planLeadReply({
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       } else if (assessmentRoute) {
         bookingEntry = {...bookingEntry,suggestedRoute:assessmentRoute,assessmentOnly:true};
+      }
+      if (answersBookingSubject) {
+        bookingEntry = {...bookingEntry,text:'Quiero consultar horarios',suggestedRoute:concern,assessmentOnly:true};
+      } else if (!offer && !areaIn(raw) && (explicitBooking || acceptsInvitation) && previousAnswer?.includes('Podemos valorar en consulta ')) {
+        const lastUser = (await history()).findLast(row=>row.role==='user');
+        const route = lastUser && options.concernAssessment(fields,lastUser.text);
+        if (route) bookingEntry = {...bookingEntry,suggestedRoute:route,assessmentOnly:true};
       }
       appointment = await book(bookingEntry,history);
     } catch (error) {

@@ -545,6 +545,26 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await control.resumeAfterManualReply(db,{clinicId:100,conversationId:returning.id,messageId:operatorReply.id,actorId:1},{canAccess:async()=>true});
   const acceptedInvite=await enter(returning,'Sí',{version:7});
   assert.equal((await acceptedInvite.booking()).stage,'offered');
+  // Compare the actual message received by a lead and the public simulator.
+  // A colloquial assent only searches the calendar, without creating a visit.
+  {
+    const relaxed=await simulator.start(100,1);
+    const visitor=await thread('instagram','qa-breve-asentimiento');
+    const before=await db.CitaPaciente.count();
+    for(const [index,message] of ['info','baja el volumen?','bueno'].entries()){
+      const trial=await simulator.turn(100,1,relaxed.id,{id:randomUUID(),channel:'instagram',calendar:'clinic',message,promotion});
+      const live=await enter(visitor,message,{version:7,ad:index===0?{title:promotion}:null,imageDelivery:async()=>({outcome:'sent'})});
+      assert.equal(live.result.outcome,'sent');
+      assert.equal(questions.at(-1),trial.reply);
+      assert.equal(trial.trace.calls.length,0);
+      if(index===1)assert.match(trial.reply,/garantizar.*horarios/);
+      if(index===2){
+        assert.equal(trial.trace.source,'calendar');assert.equal(trial.slots.length,2);
+        assert.equal((await live.booking()).stage,'offered');
+      }
+    }
+    assert.equal(await db.CitaPaciente.count(),before);
+  }
   {
     const bundleFields = {...fields, booking:'Servicio de agenda: VAL\nOfrece dos alternativas.',prioritizeEarliestBooking:true,
       promotions:'## Contorno 10\n299 € por 10 citas.\n## Bienestar 4\n120 € por 4 sesiones.'};
@@ -719,7 +739,38 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert.equal((await legacy('hola quería una cita')).state?.stage,'offered');
     assert.equal((await legacy('Solo quiero información')).result,null);
   }
+  {
+    const combined={...fields,promotions:'',booking:fields.booking+
+      '\n| Promoción | Servicio | Profesional |\n|---|---|---|\n| Surcos | Valoración de prueba | Irene |\n| Pómulos | Valoración de prueba | Irene |'};
+    await db.LeadAssistantPublication.create({clinic_id:100,version:11,approved_by:1,approved_at:new Date(),fields:combined});
+    await db.LeadAssistantDraft.update({version:11,fields:combined},{where:{clinic_id:100}});
+    const contact=await thread('instagram','qa-dos-zonas');
+    const simulation=await simulator.start(100,1);
+    let state;
+    for(const message of ['Me preocupan los surcos y los pómulos','Quiero q me vean']){
+      const trial=await simulator.turn(100,1,simulation.id,{id:randomUUID(),message,channel:'instagram',calendar:'clinic',promotion:''});
+      const actual=await enter(contact,message,{version:11});
+      assert.equal(questions.at(-1),trial.reply);assert.equal(trial.trace.calls.length,0);
+      state=await actual.booking();
+    }
+    assert.equal(state.stage,'offered');assert.equal(state.professionalId,1);
+    assert.match(state.reply,/surcos y los pómulos con Irene/);
+    await enter(contact,'La primera',{version:11});
+    const confirmed=await enter(contact,'+34600999887',{version:11});
+    const appointment=await confirmed.booking();
+    if(appointment.stage==='confirm')await enter(contact,'Confirmo la cita',{version:11});
+    const booked=await db.CitaPaciente.findOne({where:{lead_intake_id:contact.lead_id}});
+    assert.equal(booked.nota,'Valorar los surcos y los pómulos.');
+    const visit=await simulator.start(100,1);
+    for (const message of ['Hola, querría cita','Me preocupan los surcos y los pómulos']) {
+      const turn=await simulator.turn(100,1,visit.id,{id:randomUUID(),message,channel:'instagram',calendar:'clinic',promotion:''});
+      if (message.startsWith('Me preocupan')) {
+        assert.equal(turn.slots.length,2);assert.match(turn.reply,/surcos y los pómulos con Irene/);
+      }
+    }
+  }
   report.assertions = [
+    'Un asentimiento coloquial tras preguntar por el resultado muestra los mismos dos huecos en QuickChat y en el simulador, sin reservar ni llamar al modelo.',
     'Una solicitud de cita sin anuncio conserva el objetivo y la zona hasta una reserva única. QuickChat y el simulador ofrecen los mismos huecos.',
     'Un bono del envío se reconoce con el tarifario. Un sí abre la agenda, se respeta el viernes por la tarde y una hora aceptada reserva una sola cita, incluso tras una propuesta supervisada.',
     'Identidad y móvil en turnos separados. El correo opcional se guarda tras la reserva en el contacto vinculado, sin duplicar la cita ni su automatización.',

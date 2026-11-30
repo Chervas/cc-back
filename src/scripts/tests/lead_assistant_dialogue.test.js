@@ -535,12 +535,49 @@ test('an assent takes the latest offer of a consultation to the calendar, includ
   const {acceptsOfferedTimes} = require('../../services/leadAssistantDialogue.service');
   for (const invitation of ['¿Te gustaría solicitar una consulta para más información?', '¿Quieres que te ayude a concertar una primera visita?', '¿Te va bien que miremos horarios?', '¿Te gustaría una consulta?',
     'Si quieres, te busco una primera valoración para patas de gallo.', '¿Quieres que te busque una valoración con la doctora?'])
-    for (const yes of ['vale','perfecto, gracias','sí, por favor'])
+    for (const yes of ['vale','perfecto, gracias','sí, por favor','bueno','pues bueno, vale','dale','por mí bien','me parece bien'])
       assert(acceptsOfferedTimes(yes, invitation), invitation);
   for (const previous of ['¿Quieres que te explique cómo solicitar una consulta?', '¿Quieres más información sobre la consulta?', 'Puedo buscar horarios. ¿Qué zona te interesa?', 'No hay disponibilidad.', '¿Quieres que te llame el equipo?'])
     assert(!acceptsOfferedTimes('vale', previous), previous);
   assert(!acceptsOfferedTimes('vale, pero no reserves', '¿Te gustaría solicitar una consulta?'));
   assert(!acceptsOfferedTimes('vale, pero espera, ¿usáis bótox?', 'Si quieres, te busco una primera valoración.'));
+  for (const message of ['bueno, me lo pienso','bueno, pero ¿cuánto cuesta?','¿bueno?','llamadme mejor','solo quería saberlo'])
+    assert(!acceptsOfferedTimes(message,'¿Quieres que mire horarios?'));
+  for (const invitation of ['¿Quieres que te explique el tratamiento?','¿Prefieres reservar o hablar por teléfono?',
+    '¿Confirmas que quieres reservar la primera cita?', '¿Te va bien el lunes a las 11:00?'])
+    assert(!acceptsOfferedTimes('bueno',invitation));
+});
+
+test('brief outcome and frequency questions use only the selected clinic and programme',async()=>{
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const {commercialCondition}=require('../../services/leadAssistantCommercialConditions.service');
+  const fields={tone:'Cercano',context:'',booking:'',guardrails:'',promotions:''};
+  for(const benefit of ['Se trabaja el contorno y la sensación de hinchazón.','El objetivo es mejorar la textura.']){
+    const offer={title:'Programa de ejemplo',key:'TEST',terms:['90 € por 4 sesiones.'],guide:'- **Beneficios.** '+benefit,
+      description:'Una promoción de otra zona habla de reducir volumen.',images:[]};
+    const ask=userText=>generateAnswer({fields,clinicName:'Prueba',offer,userText,timezone:'Europe/Madrid',
+      readHistory:async()=>[],analyze:()=>assert.fail('this answer is documented')});
+    for(const question of ['baja el volumen?','¿Y eso reduce grasa?']){
+      const answer=await ask(question);
+      assert(answer.reply.startsWith(benefit)); assert.match(answer.reply,/garantizar.*horarios/);
+    }
+    const frequency='¿Y si solo puedo venir semanas alternas?';
+    assert.match(commercialCondition({...fields,context:'Frecuencia: Cada dos semanas.'},offer,frequency),/confirmar.*entre las sesiones/);
+    assert.equal(commercialCondition(fields,{...offer,guide:offer.guide+'\nFrecuencia entre sesiones: Se programa una sesión cada cuatro semanas.'},frequency),'Se programa una sesión cada cuatro semanas.');
+    assert.doesNotMatch(commercialCondition(fields,offer,frequency+' No quiero cita.'),/horarios/);
+    assert.equal(commercialCondition(fields,null,frequency),null);
+  }
+});
+
+test('concerns that share one first assessment retain both areas without inferring a treatment',()=>{
+  const {concernAssessment}=require('../../services/leadAssistantTreatmentOptions.service');
+  const head='| Promoción | Servicio | Profesional |\n| --- | --- | --- |\n';
+  const fields={booking:head+'| Labios | Valoración médica facial | Laura |'};
+  const question='Me preocupan los surcos y los pómulos';
+  assert.deepEqual(concernAssessment(fields,question),{name:'los surcos y los pómulos',service:'Valoración médica facial',person:'Laura',areas:['surcos','pomulos']});
+  assert.equal(concernAssessment({booking:fields.booking+'\n| Surcos | Valoración de surcos | Arcadio |'},question),null);
+  assert.equal(concernAssessment(fields,'Me preocupan los surcos y me duele la cara'),null);
+  assert.equal(concernAssessment(fields,'Me interesan los horarios'),null);
 });
 
 test('a change from a facial cleaning resolves the actual filler technique and only the requested area', () => {
