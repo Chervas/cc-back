@@ -109,9 +109,10 @@ function selection(text, slots, selected, answeringOffer = false) {
     return { index: selected, confirmed: true };
   }
   // When answering a concrete offer a time plus an unambiguous acceptance
-  // confirms it. A bare time or a question only selects an option.
-  const acceptsTime = answeringOffer && !/[¿?]/u.test(text) && value.match(
-    /^(?:(?:si |vale )?(?:a las? |las? ))(\d{1,2})(?::(\d{2}))? (?:seria perfect[oa]|perfect[oa]|me (?:va|viene) (?:bien|perfect[oa])|me parece (?:bien|perfect[oa]))(?: gracias)?$/
+  // confirms it. A bare time only selects an option.
+  const acceptsTime = answeringOffer && !/[¿?]/u.test(text) && (
+    value.match(/^(?:(?:si |vale )?(?:a las? |las? ))(\d{1,2})(?::(\d{2}))? (?:seria perfect[oa]|perfect[oa]|me (?:va|viene) (?:bien|perfect[oa]|genial)|me parece (?:bien|perfect[oa]))(?: gracias)?$/) ||
+    value.match(/^(?:si )?(?:me quedo con |confirmo |reservame |me viene bien |me va bien )(?:la de )?(?:a )?las? (\d{1,2})(?::(\d{2}))?(?: gracias)?$/)
   );
   const time = acceptsTime || value.match(/^(?:la de |a las |a la |me va bien a las )?(\d{1,2})(?::(\d{2}))?$/);
   if (!time) return null;

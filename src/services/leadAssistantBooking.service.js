@@ -617,6 +617,10 @@ async function processTurn({
   };
   const knownPhone = thread.channel === 'whatsapp' ? normalizePhoneE164(thread.contact_id) : null;
   const entered = contactTurn && !unclear && !choice ? details : null;
+  // An acceptance belongs to the slot in this proposal. Keep it while collecting
+  // missing contact details, and discard it when the person makes a fresh choice.
+  const accepted = choice ? choice.confirmed :
+    pending.stage === 'contact' && !!selected.receipt && pending.acceptedReceipt === selected.receipt;
   const name =
     lead?.external_source === 'quickchat_social' && lead.nombre === thread.social_alias ? null : lead?.nombre;
   const wantsBackupEmail = offersBackupEmail(fields.booking);
@@ -657,6 +661,7 @@ async function processTurn({
     return materialize(async () => ({
       ...common,
       stage: 'contact',
+      ...(accepted ? {acceptedReceipt:selected.receipt} : {}),
       askedForOneDetail: !!clarification,
       waitingForDetails: !!waitingForDetails,
       requestedContact,
@@ -664,7 +669,7 @@ async function processTurn({
       reply,
     }));
   }
-  if (!choice?.confirmed)
+  if (!accepted)
     return materialize(async () => ({
       ...common,
       stage: 'confirm',

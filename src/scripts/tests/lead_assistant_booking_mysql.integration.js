@@ -569,6 +569,15 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert.equal((await chosen.booking()).selected,1);
     await chosen.run();
     assert.equal(await db.CitaPaciente.count(),beforeChoice+1);
+    const newcomer=await thread('whatsapp','+34600223993');
+    await db.LeadIntake.update({nombre:null},{where:{id:newcomer.lead_id}});
+    const initialOffer=await enter(newcomer,'Quiero cita para el programa BS 10',scoped);
+    const initialSlots=(await initialOffer.booking()).slots;
+    const timeAccepted=await enter(newcomer,'Me quedo con la de las '+initialSlots[0].local.slice(11,16),scoped);
+    assert.equal((await timeAccepted.booking()).stage,'contact');
+    const contactSupplied=await enter(newcomer,'Lola Ejemplo',scoped);
+    assert.equal((await contactSupplied.booking()).stage,'booked',questions.at(-1));
+    assert.equal((await contactSupplied.booking()).selected,0);
     // Supervised offers operate on the same persisted slots. Only the delivered
     // text of the verified operator can resume automatic selection.
     const supervised=await thread('whatsapp','+34600223992');
