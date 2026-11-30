@@ -539,6 +539,16 @@ async function planLeadReply({
       // the clinic-verified route alongside that text for the same invitation.
       const acceptedProposal = !offer && acceptsInvitation && (previousProposal ||
         options.proposedAssessment(fields,previousAnswer,subjectArea,(await history()).findLast(row=>row.role==='user')?.text));
+      const specifiesForehead = !offer && subjectArea?.name === 'frente' && !/[¿?]/u.test(raw) &&
+        /^(?:(?:para|las?|el|los|en|de|del|arrugas?|lineas?|expresion|frente|entrecejo) )*(?:frente|entrecejo|arrugas?|expresion)$/.test(question) &&
+        /\b(?:arrugas?|lineas?)\b/.test(question);
+      if (specifiesForehead) {
+        const previousUser = (await (readDialogueHistory || history)()).findLast(turn=>turn.role==='user');
+        const route = options.expressionAssessmentRoute(fields,subjectArea);
+        if (route && previousUser && calendar.bookingRequest(previousUser.text)) {
+          bookingEntry = {...bookingEntry,text:'Quiero consultar horarios para '+raw,suggestedRoute:route,assessmentOnly:true};
+        }
+      }
       const expressionAssessment = !offer && isExpressionArea(subjectArea) && (acceptsInvitation || explicitBooking);
       const assessmentRoute = acceptedProposal || (expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea));
       if (expressionAssessment && !assessmentRoute)
