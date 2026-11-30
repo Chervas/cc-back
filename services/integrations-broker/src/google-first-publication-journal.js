@@ -167,6 +167,13 @@ function createFirstGooglePublicationJournal({store,journal,approvedScopes,now=D
    return publicState(update(row,{state:row.state==='activation_intent'?'activation_intent':'cancelled',cancel_requested:1},'publication_cancel_requested'));
  }
  const service={
+  cataloguePreflight(proof,owner){return store.transaction(()=>{
+   if(proof.service!=='analytics')fail('scope_denied');
+   const saved=source(proof,owner);
+   if(saved.cancelled||get(proof.attemptId))fail('oauth_flow_interrupted');
+   fresh(proof,saved.credential,{validUntil:proof.expiresAt});
+   return Object.freeze({credentialDigest:saved.credentialDigest,vaultPlan:vaultPlan(proof,saved.credential)});
+  });},
   preflight(proof,owner,selection){return store.transaction(()=>{const selected=select(proof,owner,selection),saved=source(proof,owner);
    if(saved.cancelled)fail('oauth_flow_interrupted');
    if(get(proof.attemptId)){const row=bound(proof,owner);if(row.cancel_requested||['cancelled','expired'].includes(row.state))fail('oauth_flow_interrupted');}

@@ -4,7 +4,7 @@ const { BrokerError, fail } = require('./errors');
 const HOSTS = new Set(['mybusiness.googleapis.com', 'businessprofileperformance.googleapis.com',
   'mybusinessbusinessinformation.googleapis.com', 'mybusinessverifications.googleapis.com', 'mybusinessaccountmanagement.googleapis.com']);
 // This transport is private to reviewed operations. It never accepts consumer headers or URLs.
-function createGoogleHttp({ request = https.request, timeoutMs = 8000, dataManagerEnabled = false, actionManagementEnabled = false, businessProfileWritesEnabled = false, optimizationEnabled = false, goalPolicyEnabled = false } = {}) {
+function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidateAnalyticsCatalogue = false, dataManagerEnabled = false, actionManagementEnabled = false, businessProfileWritesEnabled = false, optimizationEnabled = false, goalPolicyEnabled = false } = {}) {
   return async function googleHttp({ hostname, path, token, form, json, signal, developerToken, loginCustomerId, quotaProjectId, businessProfileMutation, optimizationMutation, goalPolicyMutation }) {
     // A private operation selector, never a consumer-controlled HTTP method.
     const gbpMethods = { replyUpdate: 'PUT', replyDelete: 'DELETE', photo: 'POST', hours: 'PATCH' };
@@ -23,7 +23,9 @@ function createGoogleHttp({ request = https.request, timeoutMs = 8000, dataManag
     const requestTimeoutMs = searchAnalytics ? 20000 : timeoutMs;
     const analytics = hostname === 'analyticsdata.googleapis.com' && /^\/v1beta\/properties\/[1-9]\d{0,19}:runReport$/.test(path);
     const streamRead = hostname === 'analyticsadmin.googleapis.com' && /^\/v1beta\/properties\/[1-9]\d{0,19}\/dataStreams\?pageSize=50(?:&pageToken=[A-Za-z0-9_.%~+*-]{1,12288})?$/.test(path);
-    const discovery = streamRead || hostname === 'analyticsadmin.googleapis.com' && /^\/v1beta\/properties\/[1-9]\d{0,19}$/.test(path)
+    const candidateCatalogue = candidateAnalyticsCatalogue === true && hostname === 'analyticsadmin.googleapis.com'
+      && /^\/v1beta\/accountSummaries\?pageSize=200(?:&pageToken=[A-Za-z0-9_.%~*-]{1,6144})?$/.test(path);
+    const discovery = candidateCatalogue || streamRead || hostname === 'analyticsadmin.googleapis.com' && /^\/v1beta\/properties\/[1-9]\d{0,19}$/.test(path)
       || hostname === 'www.googleapis.com' && /^\/webmasters\/v3\/sites\/[^/?#]+$/.test(path);
     const optimizationWrite = optimizationMutation !== undefined;
     if (optimizationWrite) {

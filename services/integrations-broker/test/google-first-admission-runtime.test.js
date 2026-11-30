@@ -61,7 +61,7 @@ test('dedicated TLS startup uses the actual signed transport and stages exactly 
  for(const secret of ['FICTITIOUS_RUNTIME_CODE','FICTITIOUS_RUNTIME_ACCESS','FICTITIOUS_RUNTIME_REFRESH',f.base.app.clientSecret,url.searchParams.get('state')])assert(!disk.includes(secret));
 });
 
-test('first GA4 consent through signed catalogue, confirmation and native scoped report survives restart and revokes once', async t => {
+for (const discovery of [false,true]) test('first GA4 consent, scoped read, restart and revocation with '+(discovery?'the consenting account catalogue':'a reviewed property'), async t => {
  const { BrokerError } = require('../src/errors');
  const { METRICS,REVOKE_OPERATION } = require('../src/google-analytics-contract');
  const { GA_OPERATION,firstAnalyticsSubjectDigest } = require('../src/google-property-discovery-contract');
@@ -79,6 +79,8 @@ test('first GA4 consent through signed catalogue, confirmation and native scoped
   { scopeKey:'group:11',service:'analytics',clinicId:31,resource:{ propertyName:'properties/321' } },
   { scopeKey:'group:11',service:'analytics',clinicId:17,resource:{ propertyName:'properties/654' } },
  ];
+ if(discovery) f.config.publicationResources = [{scopeKey:'group:11',service:'analytics',clinicId:31,
+  resource:{discovery:'consenting_google_account'}}];
  const existingHttp = f.deps.http;
  let reports = 0;
  f.deps.http = async request => {
@@ -92,6 +94,10 @@ test('first GA4 consent through signed catalogue, confirmation and native scoped
    rows:[{dimensionValues:[{value:'20261116'}],metricValues:[{value:'4'},{value:'3'},{value:'2'},{value:'1'},{value:'0'}]}]};
   }
   if (request.hostname !== 'analyticsadmin.googleapis.com') return existingHttp(request);
+  if (discovery && request.path === '/v1beta/accountSummaries?pageSize=200')
+   return {accountSummaries:[{propertySummaries:[]}],nextPageToken:'page-two'};
+  if (discovery && request.path === '/v1beta/accountSummaries?pageSize=200&pageToken=page-two')
+   return {accountSummaries:[{propertySummaries:[{property:'properties/321',displayName:'Fictitious Property'}]}]};
   if (request.path === '/v1beta/properties/654') throw new BrokerError('provider_unauthorized');
   assert.equal(request.path,'/v1beta/properties/321');
   f.httpCalls.push(request);

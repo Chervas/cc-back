@@ -54,7 +54,7 @@ function validateConfig(config){
   ||!Array.isArray(config.scopes)||!config.scopes.length||config.scopes.length>64||!Array.isArray(config.slots))fail('invalid_request');
  const noop={begin(){},status(){},finish(){},abort(){}};
  createFirstGoogleAdmissionRpc({policy,principalId,scopes:config.scopes,flow:noop,
-  ...(publication?{publication:{resources:config.publicationResources,publish(){}}}:{})});
+  ...(publication?{publication:{resources:config.publicationResources,publish(){},observe(){},listAnalytics(){}}}:{})});
  for(const [service,reader] of readers){
   if(!publication||!config.publicationResources.some(entry=>entry.service===service)
    ||typeof config[reader.cursor]!=='string'||!path.isAbsolute(config[reader.cursor]))fail('invalid_request');
@@ -243,7 +243,7 @@ async function main(filename,{awsFactory=connectAws,http,now=Date.now,report=()=
    const {createFirstGooglePublicationOwner}=require('./google-first-publication-owner');
    const ledger=createFirstGooglePublicationJournal({store,journal,approvedScopes:config.scopes,now,
     onTransition:transitionAudit(store,config,now,true)});
-   const verifier=createFirstGooglePropertyVerifier({vault,ledger,http:providerHttp,now});
+   const verifier=createFirstGooglePropertyVerifier({vault,ledger,http:http||createGoogleHttp({candidateAnalyticsCatalogue:true}),now});
    const readerConfigs=configuredReaders(config);
    let recovery;
    if(readerConfigs.some(([service])=>service==='analytics')){
@@ -290,11 +290,33 @@ async function main(filename,{awsFactory=connectAws,http,now=Date.now,report=()=
    if(resources.length)publication={
     resources,
     ...(recovery?{identityPreview:analyticsSubject,recovery}:{}),
+    async listAnalytics(proof,owner,clinicIds,options){
+     const rows=await verifier.listAnalytics(proof,owner,options);
+     return rows.flatMap(row=>{
+      const eligible=clinicIds.filter(clinicId=>{
+       try{assertSelectedActive(proof,{clinicId,scopeKey:owner.assetRef.slice('google-oauth:analytics:'.length),assetRef:row.assetRef});return true;}
+       catch(error){if(error instanceof BrokerError&&error.code==='asset_revoked')return false;throw error;}
+      });
+      return eligible.length?[{...row,clinicIds:eligible}]:[];
+     });
+    },
     async publish(proof,owner,selection,resource,options){
      assertSelectedActive(proof,selection);
      if(proof.service==='analytics'){
       const {firstAnalyticsSubjectDigest}=require('./google-property-discovery-contract');
       if(firstAnalyticsSubjectDigest(analyticsSubject(proof,owner))!==options.expectedSubjectDigest)fail('oauth_identity_mismatch');
+      if(options.verifyCatalogueMembership){
+       let saved;
+       try{saved=ledger.getPrivateState(proof,owner);}
+       catch(error){if(!(error instanceof BrokerError)||error.code!=='scope_denied')throw error;}
+       if(saved?.selection){
+        if(canonical(saved.selection)!==canonical(selection))fail('idempotency_conflict');
+       }else{
+        const rows=await verifier.listAnalytics(proof,owner,options);
+        if(!rows.some(row=>row.assetRef===selection.assetRef))fail('scope_denied');
+       }
+       assertSelectedActive(proof,selection);
+      }
       recovery.begin(options.pins);
      }
      const receipt=await publisher.publish(proof,owner,selection,resource,options);

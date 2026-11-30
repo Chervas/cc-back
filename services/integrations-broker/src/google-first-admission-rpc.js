@@ -48,6 +48,8 @@ function createFirstGoogleAdmissionRpc({ policy, principalId, scopes, flow, publ
   const approved = new Map();
   const resources = new Map();
   const catalogues = new Map();
+  const discoveryDestinations = new Map();
+  const hasDiscovery = typeof publication?.listAnalytics === 'function';
   const hasCatalogue = typeof publication?.observe === 'function';
   const hasIdentityPreview = typeof publication?.identityPreview === 'function';
   const hasRecovery = publication?.recovery !== undefined;
@@ -69,13 +71,23 @@ function createFirstGoogleAdmissionRpc({ policy, principalId, scopes, flow, publ
     return JSON.stringify([scopeKey,service,clinicId,assetRef]);
   }
   if (publication !== undefined) {
-    if (!exact(publication,['resources','publish',...(hasCatalogue ? ['observe'] : []),...(hasIdentityPreview ? ['identityPreview'] : []),...(hasRecovery ? ['recovery'] : [])])
+    if (!exact(publication,['resources','publish',...(hasCatalogue ? ['observe'] : []),...(hasDiscovery ? ['listAnalytics'] : []),...(hasIdentityPreview ? ['identityPreview'] : []),...(hasRecovery ? ['recovery'] : [])])
       || typeof publication.publish !== 'function'
       || !Array.isArray(publication.resources) || !publication.resources.length || publication.resources.length > 256) fail('invalid_request');
     for (const row of publication.resources) {
       if (!exact(row,['scopeKey','service','clinicId','resource'])) fail('invalid_request');
       const allowed = approved.get(row.scopeKey);
       if (!allowed?.clinicIds.includes(row.clinicId) || !allowed.services.includes(row.service)) fail('invalid_request');
+      const catalogueKey = row.scopeKey + '/' + row.service;
+      if (row.service === 'analytics' && exact(row.resource,['discovery']) && row.resource.discovery === 'consenting_google_account') {
+        if (!hasDiscovery || !hasCatalogue || catalogues.has(catalogueKey)) fail('invalid_request');
+        if (!discoveryDestinations.has(catalogueKey)) discoveryDestinations.set(catalogueKey,new Set());
+        const clinics = discoveryDestinations.get(catalogueKey);
+        if (clinics.has(row.clinicId)) fail('invalid_request');
+        clinics.add(row.clinicId);
+        continue;
+      }
+      if (discoveryDestinations.has(catalogueKey)) fail('invalid_request');
       let asset, resource;
       if (row.service === 'search_console' && exact(row.resource,['siteUrl'])) {
         asset = SC.site(row.resource.siteUrl);
@@ -132,22 +144,25 @@ function createFirstGoogleAdmissionRpc({ policy, principalId, scopes, flow, publ
       || !allowed.services.includes(proof.service)) fail('scope_denied');
     const owner = Object.freeze({ principalId: principal.id, tenantRef: request.tenantRef,
       connectionRef: request.connectionRef, assetRef: request.assetRef });
+    const discovery = discoveryDestinations.get(scopeKey + '/' + proof.service);
     if (['catalogue','catalogueReady'].includes(action)) {
       const catalogue = catalogues.get(scopeKey + '/' + proof.service);
-      if (action === 'catalogue' && !catalogue || proof.expiresAt <= now()) fail('scope_denied');
-      return { action,proof,owner,scopeKey,catalogue };
+      if (action === 'catalogue' && !catalogue && !discovery || proof.expiresAt <= now()) fail('scope_denied');
+      return { action,proof,owner,scopeKey,catalogue,discovery };
     }
     if (action === 'identityPreview') {
-      if (!catalogues.has(scopeKey + '/analytics') || proof.expiresAt <= now()) fail('scope_denied');
+      if ((!discovery && !catalogues.has(scopeKey + '/analytics')) || proof.expiresAt <= now()) fail('scope_denied');
       return { action,proof,owner,scopeKey };
     }
     if (action !== 'publication' && !Object.hasOwn(RECOVERY,action)) return { action,proof,owner };
     const selection = Object.freeze({ scopeKey,clinicId:request.payload.clinicId,assetRef:request.payload.selectedAssetRef });
-    const resource = resources.get(resourceKey(scopeKey,proof.service,selection.clinicId,selection.assetRef));
+    const resource = discovery?.has(selection.clinicId)
+      ? { propertyName:'properties/'+selection.assetRef.slice(4) }
+      : resources.get(resourceKey(scopeKey,proof.service,selection.clinicId,selection.assetRef));
     if (!resource || action === 'publication' && proof.expiresAt <= now()) fail('scope_denied');
     const pins = proof.service === 'analytics' ? Object.freeze({ proof,owner,selection,clinicSetDigest:request.payload.clinicSetDigest,
       crmIntentId:request.payload.crmIntentId,expectedSubjectDigest:request.payload.expectedSubjectDigest }) : undefined;
-    return { action,proof,owner,selection,resource,pins };
+    return { action,proof,owner,selection,resource,pins,discovery };
   }
 
   function resolve(request, principal, livePolicy) {
@@ -232,15 +247,19 @@ function createFirstGoogleAdmissionRpc({ policy, principalId, scopes, flow, publ
   const operations = Object.fromEntries(actions.map(action => [OPERATIONS[action], {
     provider: PROVIDER, control: 'google_oauth', validate: value => payload(value, action),
     async execute({ request, principal, policy: livePolicy, signal }) {
-      const { proof,owner,selection,resource,scopeKey,catalogue,pins } = validateRequest(request, principal, livePolicy);
+      const { proof,owner,selection,resource,scopeKey,catalogue,pins,discovery } = validateRequest(request, principal, livePolicy);
       if (action === 'catalogueReady') {
         const status = project(await flow.status(proof,owner),proof,'status');
         const data = { attemptId:proof.attemptId,scopeKey,service:proof.service,
-          canChooseAssets:catalogue?.size > 0 && status.state === 'candidate_staged' };
+          canChooseAssets:(catalogue?.size > 0 || !!discovery?.size) && status.state === 'candidate_staged' };
         return { requestId:request.requestId,data,replayed:false };
       }
       if (action === 'catalogue') {
-        const data = await readCatalogue(proof,owner,scopeKey,catalogue,signal);
+        const data = discovery
+          ? { attemptId:proof.attemptId,scopeKey,service:proof.service,
+            assets:await publication.listAnalytics(proof,owner,[...discovery].sort((a,b)=>a-b),{signal}) }
+          : await readCatalogue(proof,owner,scopeKey,catalogue,signal);
+        if (proof.expiresAt <= now()) fail('oauth_flow_interrupted');
         return { requestId:request.requestId,data,replayed:false };
       }
       if (action === 'identityPreview') {
@@ -259,6 +278,7 @@ function createFirstGoogleAdmissionRpc({ policy, principalId, scopes, flow, publ
       }
       if (action === 'publication') {
         const value = await publication.publish(proof,owner,selection,resource,{ signal,
+          ...(discovery ? { verifyCatalogueMembership:true } : {}),
           ...(pins ? { expectedSubjectDigest:pins.expectedSubjectDigest,pins } : {}) });
         return { requestId:request.requestId,data:projectPublication(value,proof,selection,resource,request.payload.clinicSetDigest),replayed:false };
       }

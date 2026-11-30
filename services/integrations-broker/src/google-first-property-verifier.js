@@ -1,5 +1,5 @@
 'use strict';
-// Private first-only descriptions. No RPC, operator grant, reuse or enumeration.
+// Native reads performed only with the credential staged by this admission.
 const {randomUUID}=require('node:crypto');
 const {canonical}=require('./canonical'),{fail,BrokerError}=require('./errors');
 const {token,subject}=require('./google-oauth-secrets'),oauth=require('./google-oauth-contract');
@@ -27,8 +27,32 @@ function createFirstGooglePropertyVerifier({vault,ledger,http,now=Date.now}={}){
   }
   fail('operation_denied');
  }
+ async function withVerifiedAccess({service,pins,activeSignal,guard,guardedHttp,setExpiry},read){
+  let access,output;
+  try{
+   await vault.withCandidate(pins.vaultPlan,async candidate=>{
+    guard();const expected=requiredScopesFor(service);
+    if(candidate.googleUserId!==pins.vaultPlan.googleUserId||candidate.clientId!==pins.vaultPlan.clientId
+     ||canonical(candidate.scopes)!==canonical(expected))fail('oauth_credentials_incomplete');
+    const startedAt=clock(),form=new URLSearchParams({grant_type:'refresh_token',refresh_token:candidate.refreshToken.toString('utf8'),
+     client_id:candidate.clientId,client_secret:candidate.clientSecret.toString('utf8')}).toString();
+    const result=await guardedHttp({hostname:'oauth2.googleapis.com',path:'/token',form,signal:activeSignal});
+    if(!result||Object.getPrototypeOf(result)!==Object.prototype||!token(result.access_token)||typeof result.token_type!=='string'
+     ||result.token_type.toLowerCase()!=='bearer'||!Number.isSafeInteger(result.expires_in)||result.expires_in<120||result.expires_in>86400
+     ||result.scope!==undefined&&(typeof result.scope!=='string'||result.scope.length>8192||/[\r\n\t]/.test(result.scope)
+      ||canonical(oauth.normalizeScopes(result.scope.split(' ').filter(Boolean)))!==canonical(expected)))fail('oauth_credentials_incomplete');
+    setExpiry(startedAt+result.expires_in*1000);access=Buffer.from(result.access_token);guard();
+    const identity=await guardedHttp({hostname:'www.googleapis.com',path:'/oauth2/v2/userinfo',token:access,signal:activeSignal});
+    if(!identity||Object.getPrototypeOf(identity)!==Object.prototype||!subject(identity.id)||identity.id!==candidate.googleUserId)fail('oauth_identity_mismatch');
+    output=await read(access);
+    const visible=JSON.stringify(output);
+    for(const secret of [access.toString('utf8'),candidate.refreshToken.toString('utf8'),candidate.clientSecret.toString('utf8')])if(secret&&visible.includes(secret))fail('provider_failed');
+   },{signal:activeSignal,assertActive:guard});
+   guard();return output;
+  }finally{access?.fill(0);}
+ }
  async function verify(proof,owner,selection,resource,{signal}={},persist=true){
-  if(running)fail('oauth_flow_busy');running=true;let access;
+  if(running)fail('oauth_flow_busy');running=true;
   try{
    if(signal!==undefined&&!(signal instanceof AbortSignal))fail('invalid_request');
    const activeSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(8000)]):AbortSignal.timeout(8000);
@@ -48,26 +72,11 @@ function createFirstGooglePropertyVerifier({vault,ledger,http,now=Date.now}={}){
     ?createSearchConsoleOperations({http:guardedHttp})[D.SC_OPERATION]
     :createAnalyticsOperations({http:guardedHttp})[D.GA_OPERATION];
    native.validate({});
-   await vault.withCandidate(pins.vaultPlan,async candidate=>{
-    guard();const expected=requiredScopesFor(proof.service);
-    if(candidate.googleUserId!==pins.vaultPlan.googleUserId||candidate.clientId!==pins.vaultPlan.clientId
-     ||canonical(candidate.scopes)!==canonical(expected))fail('oauth_credentials_incomplete');
-    const startedAt=clock(),form=new URLSearchParams({grant_type:'refresh_token',refresh_token:candidate.refreshToken.toString('utf8'),
-     client_id:candidate.clientId,client_secret:candidate.clientSecret.toString('utf8')}).toString();
-    const result=await guardedHttp({hostname:'oauth2.googleapis.com',path:'/token',form,signal:activeSignal});
-    if(!result||Object.getPrototypeOf(result)!==Object.prototype||!token(result.access_token)||typeof result.token_type!=='string'
-     ||result.token_type.toLowerCase()!=='bearer'||!Number.isSafeInteger(result.expires_in)||result.expires_in<120||result.expires_in>86400
-     ||result.scope!==undefined&&(typeof result.scope!=='string'||result.scope.length>8192||/[\r\n\t]/.test(result.scope)
-      ||canonical(oauth.normalizeScopes(result.scope.split(' ').filter(Boolean)))!==canonical(expected)))fail('oauth_credentials_incomplete');
-    accessExpiresAt=startedAt+result.expires_in*1000;access=Buffer.from(result.access_token);guard();
-    const identity=await guardedHttp({hostname:'www.googleapis.com',path:'/oauth2/v2/userinfo',token:access,signal:activeSignal});
-    if(!identity||Object.getPrototypeOf(identity)!==Object.prototype||!subject(identity.id)||identity.id!==candidate.googleUserId)fail('oauth_identity_mismatch');
+   projected=await withVerifiedAccess({service:proof.service,pins,activeSignal,guard,guardedHttp,setExpiry(at){accessExpiresAt=at;}},async access=>{
     const binding=proof.service==='search_console'?{searchConsoleSites:[requested]}:{analyticsProperties:[requested]};
     const verified=await native.execute({payload:{},secret:access,signal:activeSignal,binding,assetRef:selection.assetRef});guard();
-    projected=native.project(verified);
-    const visible=JSON.stringify(projected);
-    for(const secret of [access.toString('utf8'),candidate.refreshToken.toString('utf8'),candidate.clientSecret.toString('utf8')])if(secret&&visible.includes(secret))fail('provider_failed');
-   },{signal:activeSignal,assertActive:guard});
+    return native.project(verified);
+   });
    guard();const observedAt=clock();
    if(!persist)return Object.freeze({resource:structuredClone(projected),selectionDigest:pins.selectionDigest,credentialDigest:pins.credentialDigest,
     observedAt,validUntil:Math.min(proof.expiresAt,accessExpiresAt,observedAt+60000),authorizationConfirmed:false,connected:false});
@@ -78,8 +87,27 @@ function createFirstGooglePropertyVerifier({vault,ledger,http,now=Date.now}={}){
    const state=ledger.approve(proof,owner,selection,approval);
    return Object.freeze({approval:structuredClone(approval),resource:structuredClone(projected),state});
   }catch(error){throw new BrokerError(error instanceof BrokerError&&SAFE.has(error.code)?error.code:'provider_failed');}
-  finally{access?.fill(0);running=false;}
+  finally{running=false;}
  }
- return Object.freeze({verifyAndApprove:(p,o,s,r,options)=>verify(p,o,s,r,options,true),observe:(p,o,s,r,options)=>verify(p,o,s,r,options,false)});
+ async function listAnalytics(proof,owner,{signal}={}){
+  if(proof?.service!=='analytics'||typeof ledger.cataloguePreflight!=='function')fail('operation_denied');
+  if(running)fail('oauth_flow_busy');
+  running=true;
+  try{
+   const timeout=AbortSignal.timeout(20000),activeSignal=signal?AbortSignal.any([signal,timeout]):timeout;
+   const pins=ledger.cataloguePreflight(proof,owner),fingerprint=canonical(pins);
+   let expiresAt=proof.expiresAt;
+   const guard=()=>{
+    if(activeSignal.aborted||expiresAt<=clock())fail('provider_timeout');
+    if(canonical(ledger.cataloguePreflight(proof,owner))!==fingerprint)fail('idempotency_conflict');
+    return true;
+   };
+   const guardedHttp=async input=>{guard();const result=await http(input);guard();return result;};
+   return await withVerifiedAccess({service:'analytics',pins,activeSignal,guard,guardedHttp,setExpiry(at){expiresAt=Math.min(proof.expiresAt,at);}},
+    token=>require('./google-first-analytics-catalogue').listCandidateAnalyticsProperties({http:guardedHttp,token,signal:activeSignal}));
+  }catch(error){throw new BrokerError(error instanceof BrokerError&&SAFE.has(error.code)?error.code:'provider_failed');}
+  finally{running=false;}
+ }
+ return Object.freeze({listAnalytics,verifyAndApprove:(p,o,s,r,options)=>verify(p,o,s,r,options,true),observe:(p,o,s,r,options)=>verify(p,o,s,r,options,false)});
 }
 module.exports={createFirstGooglePropertyVerifier};

@@ -226,7 +226,7 @@ function createGoogleOAuthAdmissionRuntime({
       const { attemptId,scopeKey,service } = selection;
       const { clinicIds } = approvedScope(verified);
       if (!C.exact(result,['attemptId','scopeKey','service','assets']) || result.attemptId !== attemptId
-        || result.scopeKey !== scopeKey || result.service !== service || !Array.isArray(result.assets) || result.assets.length > 256) unavailable();
+        || result.scopeKey !== scopeKey || result.service !== service || !Array.isArray(result.assets) || result.assets.length > (service === 'analytics' ? 1000 : 256)) unavailable();
       const seen = new Set();
       for (const entry of result.assets) {
         const resourceValid = service === 'analytics'
