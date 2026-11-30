@@ -71,9 +71,13 @@ function events(body, { history = false } = {}) {
       }
       if (channel === 'instagram' && typeof m.admin_text === 'string' &&
           (!m.mid || !(m.text || m.attachments?.length || m.is_unsupported || m.quick_reply || m.reply_to || m.referral))) continue;
+      const referral = m.referral || item.referral;
+      const directAdId = channel === 'instagram' && !echo && !history && referral?.source === 'ADS' &&
+        (!referral.type || referral.type === 'OPEN_THREAD') && graphId(referral.ad_id) ? referral.ad_id : null;
       add('dm', m.mid, echo ? item.recipient?.id : item.sender?.id, item.timestamp, m.text ?? '', {
         echo,
         alias: null,
+        ...(directAdId ? { directAdId } : {}),
         replyTo: mid(m.reply_to?.mid) ? m.reply_to.mid : null,
         attemptId:
           echo && /^cc-social:[0-9a-f-]{36}$/.test(m.metadata || '') ? m.metadata.slice(10) : null,
