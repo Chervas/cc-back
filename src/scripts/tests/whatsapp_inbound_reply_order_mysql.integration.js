@@ -12,7 +12,7 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
   const schedulerFile = require.resolve('../../services/jobScheduler.service');
   require.cache[schedulerFile] = {id:schedulerFile,filename:schedulerFile,loaded:true,exports:{triggerImmediate:async()=>{}}};
   await sql.getQueryInterface().createTable('Pacientes',{id_paciente:{type:D.INTEGER,primaryKey:true}});
-  for (const name of ['MarketingCompetitionHeatmapCache','MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','LeadIntake','LeadContactAttempt','Conversation','Message','AutomationFlowTemplateV2','FlowExecutionV2','AutomationInboundMessageClaim','LeadAssistantSession','ConversationAutomationState','JobRequest']) {
+  for (const name of ['MarketingCompetitionHeatmapCache','MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','LeadIntake','LeadContactAttempt','Conversation','Message','AutomationFlowTemplateV2','FlowExecutionV2','AutomationInboundMessageClaim','LeadAssistantSession','ConversationAutomationState','CitaPaciente','JobRequest']) {
     db[name] = require('../../../models/'+name.toLowerCase())(sql,D.DataTypes);
     await db[name].sync();
   }
@@ -212,6 +212,13 @@ withIsolatedCampaignMysql(async ({sql, models:db, report}) => {
 
   await template.update({is_active:true,trigger_config:{...template.trigger_config,response_scope:'commercial',respond_outside_hours:true,
     social_entries:{whatsapp_dm:{action:'message',text:body,audience:'all'}}}});
+  const start = new Date(Date.now()+86400000);
+  await db.CitaPaciente.create({clinica_id:41,paciente_id:101,inicio:start,fin:new Date(+start+900000),estado:'info_enviada'});
+  const changing=await incoming({text:'Holaaa el miércoles finalmente tengo que trabajar tendríais algún hueco jueves o Viernes?'});
+  await changing.c.update({patient_id:101});
+  assert.equal((await changing.run()).result.owner,'message_received');
+  assert.equal(await db.LeadAssistantSession.count({where:{conversation_id:changing.c.id}}),0);
+  assert.equal(await db.FlowExecutionV2.count({where:{trigger_entity_id:changing.m.id,template_version_id:template.id}}),0);
   const returning=await incoming({text:'¿Cuánto cuesta la promoción?',brokerReceipt:true});
   await returning.c.update({patient_id:101});
   await assertPrepared(returning);

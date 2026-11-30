@@ -61,7 +61,7 @@ test('a short question can refer to its own promotion without authorizing contac
 });
 
 test('invalid classifier results and service failures are retryable for capture; actual ambiguity is a verdict', async () => {
-  const entry={type:'dm',text:'¿Qué precio tiene?'};
+  const entry={type:'comment',text:'¿Y para dos sesiones?',post:{caption:'Promoción facial.'}};
   const options={beforeDispatch:()=>true,reportFailure:true};
   await assert.rejects(classifyInterest(entry,{...options,analyze:async()=>({other:'interest'})}),{code:'inbound_capture_classifier_invalid'});
   await assert.rejects(classifyInterest(entry,{...options,analyze:async()=>{throw Error('provider-private-detail');}}),
@@ -82,4 +82,37 @@ test('a first-person post-treatment concern stays with the team; a prospective e
     assert.equal(result.privateRequested, false);
   }
   assert.equal(postTreatmentFollowUp('¿Cuánto cuesta y en cuánto tiempo hace efecto?'), false);
+});
+
+test('a patient asking about other days keeps an existing booking with reception and can still request a new offer', async () => {
+  const {possibleAppointmentChange} = require('../../lib/inbound-commercial-language');
+  const {concernsExistingVisit} = require('../../services/inboundAppointmentContext.service');
+  const {simpleDecision} = require('../../services/inboundLeadCaptureDecision.service');
+  const {Op} = require('sequelize');
+  const thread = {id:4,clinic_id:7,patient_id:3,channel:'whatsapp'};
+  const entry = {at:Date.now(),messageId:12,channel:'whatsapp',text:'¿Tendríais algún hueco jueves o viernes?'};
+  let next = true, session, stage, reads = 0;
+  const db = {Sequelize:{Op},CitaPaciente:{findOne:async args => {
+    reads++;assert.deepEqual(args.attributes,['id_cita']);assert.equal(args.where.clinica_id,7);assert.equal(args.where.paciente_id,3);
+    assert(!args.where.estado[Op.in].includes('cancelada'));assert.equal(+args.where.inicio[Op.gte],entry.at);
+    return next ? {id_cita:14} : null;
+  }},LeadAssistantSession:{findOne:async()=>session},sequelize:{literal:()=>'',where:()=>'',fn:()=>'',col:()=>''},
+  Message:{findOne:async()=>({metadata:{assistantBooking:{stage}}})}};
+  for (const text of ['¿Tenéis hueco para una primera valoración el jueves?', '¿Hay hueco el jueves para la promoción de labios?',
+    '¿Hay hueco el jueves para bótox?', '¿Cuánto cuesta?', 'Jueves o viernes']) {
+    assert.equal(possibleAppointmentChange(text),false,text);
+    assert.equal(await concernsExistingVisit(db,thread,{...entry,text}),false,text);
+  }
+  assert.equal(await concernsExistingVisit(db,{...thread,patient_id:null},entry),false);
+  assert.equal(reads,0);
+  assert.equal(await concernsExistingVisit(db,thread,entry),true);
+  assert.equal(simpleDecision(entry,false,true).reason,'appointment_management');
+  assert.equal(simpleDecision(entry,true,true).kind,'opt_out');
+  next=false;
+  assert.equal(await concernsExistingVisit(db,thread,entry),false);
+  next=true;session={template_id:2,publication_version:1,origin_message_id:5};
+  for (stage of ['offered','contact','confirm','service']) assert.equal(await concernsExistingVisit(db,thread,entry),false,stage);
+  stage='booked';
+  assert.equal(await concernsExistingVisit(db,thread,entry),true);
+  assert.equal(simpleDecision({...entry,text:'Tenía cita el 2/12/2026 y quería cambiarla al jueves'},false).reason,'appointment_management');
 });

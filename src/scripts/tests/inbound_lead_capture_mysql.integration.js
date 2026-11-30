@@ -43,6 +43,8 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     'FlowExecutionLogV2',
     'JobRequest',
     'LeadIntake',
+    'CitaPaciente',
+    'LeadAssistantSession',
     'LeadAttributionAudit',
     'Conversation',
     'Message',
@@ -304,6 +306,17 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(followUp.result.reason, 'post_treatment_follow_up');
   assert.equal(followUp.result.outcome, 'discarded');
   assert.equal(await db.LeadIntake.count(), before);
+  const schedulingPatient = await contact('whatsapp', '34600000819');
+  await db.Paciente.create({id_paciente:819,clinica_id:41});
+  await schedulingPatient.update({patient_id:819});
+  const start = new Date(Date.now() + 86400000);
+  await db.CitaPaciente.create({clinica_id:41,paciente_id:819,inicio:start,fin:new Date(+start+900000),estado:'info_enviada'});
+  const beforeAppointmentQuestion = classified;
+  const changing = await perform(await inbound(schedulingPatient,'El miércoles finalmente tengo que trabajar, ¿tendríais algún hueco jueves o viernes?'));
+  assert.equal(changing.result.reason,'appointment_management');
+  assert.equal(changing.result.outcome,'discarded');
+  assert.equal(await db.LeadIntake.count(),before);
+  assert.equal(classified,beforeAppointmentQuestion);
   const sg = await config.save(db, 41, 'social', 11, true);
   const sf = await db.AutomationFlowTemplateV2.findByPk(sg.template_id);
   await sf.update({ trigger_config: { ...sf.trigger_config, effective_from: since } });

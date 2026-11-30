@@ -12,11 +12,11 @@ function asksAboutCampaign(value) {
     /^(?:(?:si|vale)[,. ]+)?(?:(?:me interesa|estoy interesad[oa])(?: la promo(?:cion)?| la oferta)?|(?:quiero|quisiera|me gustaria) (?:ver las promos|mas info(?:rmacion)?))$/.test(text);
 }
 
-function simpleDecision(entry, optedOut) {
+function simpleDecision(entry, optedOut, existingVisit = false) {
   if (optedOut || explicitOptOut(entry.text)) return verdict('opt_out');
   if (campaignCopy(entry.text).quoted) return verdict('ignore', 'quoted_campaign');
   if (postTreatmentFollowUp(entry.text)) return verdict('ignore', 'post_treatment_follow_up');
-  const appointment = appointmentIntent(entry.text);
+  const appointment = appointmentIntent(entry.text) || (existingVisit && 'appointment_management');
   if (appointment) return verdict(appointment === 'appointment_management' ? 'ignore' : 'review', appointment);
   if (entry.channel === 'whatsapp' && asksForCommercialInformation(entry.text)) return verdict('interest');
   return null;

@@ -67,6 +67,7 @@ function inbound(claim, message, conversation, pending = false) {
     replyTo: /^wamid\.[A-Za-z0-9+/=_:.-]{1,500}$/.test(meta.context?.id || '') ? meta.context.id : null,
     campaignId: meta.inboundLeadCapture?.origin === 'whatsapp_campaign' ? meta.inboundLeadCapture.campaignId : meta.whatsapp_campaign_attribution?.campaign_id,
     interest: meta.inboundLeadCapture?.decision?.kind === 'interest',
+    captureReason: meta.inboundLeadCapture?.reason,
     wabaId: meta.waba_id || meta.wabaId || null,
     ad: meta.referral?.source_type === 'ad' && (meta.referral.source_id || meta.referral.ctwa_clid) ? {id:meta.referral.source_id || null} : null,
   };
@@ -180,6 +181,8 @@ async function plan(db, thread, entry, transaction, selected, pending) {
   const available = flow?.is_active || pending?.preview;
   const commercial = available && flow?.trigger_config?.response_scope === 'commercial';
   if (pending && (!commercial || Number(flow.id) !== Number(pending.flowId))) return null;
+  if (commercial && !asksSessionStatus && (['appointment_management','mixed_appointment_interest'].includes(entry.captureReason) ||
+      await require('./inboundAppointmentContext.service').concernsExistingVisit(db, thread, entry, transaction))) return null;
   const managedAfterHours = commercial && flow.trigger_config.respond_outside_hours === true &&
     ['message','assistant'].includes(flow.trigger_config.social_entries?.whatsapp_dm?.action);
   if (outside && !managedAfterHours) {

@@ -28,6 +28,21 @@ function appointmentIntent(text) {
   return mixed.test(value) ? 'mixed_appointment_interest' : 'appointment_management';
 }
 
+// Bare availability questions are ambiguous for a known patient. A named new
+// service or an explicit first visit supplies its own commercial context.
+function possibleAppointmentChange(text) {
+  const value = normalize(text).replace(/[^a-z0-9/:-]+/g, ' ').trim();
+  const when = /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|tarde|mediodia|\d{1,2}[/:.-]\d{1,2})\b/;
+  if (!when.test(value) || /\b(?:para (?:una? |la |el )?(?:primer[ao]? |otra? |nuev[oa] )?(?:valoracion|consulta|tratamiento|sesion)|primera visita|otra cita|nueva cita|me interesa)\b/.test(value)) return false;
+  const conflict = /\b(?:no (?:voy a poder|puedo|podre|me viene bien|me va bien)|(?:me (?:han cambiado|cambiaron) el turno|me toca trabajar|tengo que trabajar|trabajo ese dia)|me (?:ha surgido|surgio) (?:algo|un imprevisto))\b/.test(value);
+  if (conflict && !mixed.test(value)) return true;
+  if (!/\b(?:huecos?|disponibilidad|podeis|podria(?:is)?|tendria(?:is)?|teneis|puede ser|mejor)\b/.test(value)) return false;
+  // Only schedule vocabulary may remain. “¿Hay hueco el jueves para bótox?”
+  // names a service and continues through normal lead qualification.
+  const remaining = value.replace(/\b(?:hola+|buen[oa]s?|dias?|tardes?|noches?|hay|habeis|teneis|tienen|tendria(?:is|n)?|podeis|podria(?:is|n)?|puede|ser|mejor|algun[oa]?|huecos?|libres?|disponibilidad|horas?|disponibles?|el|la|los|las|un|una|a|al|por|para|favor|de|del|o|y|en|este|esta|que|sobre|entre|semana|proxim[oa]|lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|mediodia|tarde|gracias)\b|[0-9 :/.\-]/g, '');
+  return !remaining;
+}
+
 function postTreatmentFollowUp(text) {
   const value = normalize(text);
   // First-person reports about a result that has already occurred. Prospective questions about efficacy stay eligible.
@@ -39,4 +54,4 @@ function postTreatmentFollowUp(text) {
     || /\b(?:despues de|tras|desde)\s+(?:mi |el |la |la ultima |mi ultima )(?:tratamiento|sesion|inyeccion|intervencion)\b.{0,90}\b(?:me duele|me ha salido|tengo dolor|sigo con|me ha quedado)\b/.test(value);
 }
 
-module.exports = {campaignCopy, appointmentIntent, withdrawalText, postTreatmentFollowUp};
+module.exports = {campaignCopy, appointmentIntent, possibleAppointmentChange, withdrawalText, postTreatmentFollowUp};

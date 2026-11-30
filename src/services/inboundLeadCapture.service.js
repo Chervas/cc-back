@@ -59,6 +59,7 @@ function whatsappEntry(claim, message, thread) {
         : null,
     at,
     eventId: meta.wamid,
+    messageId: message.id,
     text: message.content,
   };
 }
@@ -270,7 +271,9 @@ function create({
     if (reserved.waiting) return { pending: true, waitUntil: reserved.waiting };
     let decision = reserved.decision;
     if (!decision) {
-      decision = decisions.simpleDecision(entry, explicitOptOut(entry.text) || await optedOut(input));
+      const stopped = explicitOptOut(entry.text) || await optedOut(input);
+      const existingVisit = !stopped && await require('./inboundAppointmentContext.service').concernsExistingVisit(db, input.thread, entry);
+      decision = decisions.simpleDecision(entry, stopped, existingVisit);
       if (!decision) {
         try {
           decision = await decisions.classifyDecision(entry, {
