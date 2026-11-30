@@ -119,10 +119,13 @@ async function attend({
           ),
         ],
       },
-      attributes: ['id'],
+      attributes: ['id','sender_id'], order: [['id','DESC']],
       transaction,
     });
     if (humanMessage) {
+      const origin = await db.Message.findOne({where:{id:session.origin_message_id,conversation_id:c.id},transaction,lock:transaction.LOCK.UPDATE});
+      if (origin && humanMessage.sender_id) await origin.update({metadata:{...origin.metadata,
+        assistantOperator:{actorId:humanMessage.sender_id,at:new Date().toISOString()}}},{transaction});
       await session.update({ state: 'operator', updated_at: new Date() }, { transaction });
       refreshAfterCommit(transaction, c.clinic_id, c.id, message.id);
       return null;

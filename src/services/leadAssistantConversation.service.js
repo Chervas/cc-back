@@ -218,7 +218,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
   const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
-  const bookingChange = entry.type==='dm' && bookingChoice.changedBookingOffer(fields,entry.text,previous?.originPromotionKey,previous?.bookingChoices,timezone);
+  const selectedForBooking = browser?.forBooking ? browser.selectedKey :
+    previous?.offerBrowser?.forBooking && previous.offerBrowser.keys.includes(chosen) ? chosen : null;
+  const bookingChange = selectedForBooking ? {key:selectedForBooking} : entry.type==='dm' && bookingChoice.changedBookingOffer(fields,entry.text,previous?.originPromotionKey,previous?.bookingChoices,timezone);
   if (bookingChange && ['booked','backup_email_done'].includes(previous?.bookingStage) &&
       /^(?:no (?:mejor|espera)|mejor|en vez de)\b/.test(calendar.normalize(entry.text))) bookingChange.modifiesConfirmed=true;
   const selectedTreatment = !bookingChange && entry.type==='dm' && bookingChoice.listedTreatment(fields,entry.text,previousAnswer,priorArea);

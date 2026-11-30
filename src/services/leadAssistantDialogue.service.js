@@ -33,7 +33,7 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.9';
+const policyVersion = '2026.11.30.12';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
@@ -448,6 +448,14 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   let generated = askPromotion ? {reply:'¿Qué promoción has visto?'} : await invoke(request.prompt);
   if (generated?.missingClinicalDetail === true) return missingClinicalAnswer();
   const validDraft = permitted(generated);
+  if (!validDraft && generalPromo) {
+    return { reply:discovery.introduceOffer(fields, offer), imageId:wantsImage || !history.length ? offer.images?.[0]?.id : null, source:'catalog' };
+  }
+  if (!validDraft && subjectArea?.name === 'rostro' && /^(?:(?:la|el) )?(?:cara|rostro)$/.test(require('./leadAssistantCalendar.service').normalize(question))) {
+    const lastGoal = dialogueHistory.findLast(turn => turn.role === 'user' && /\b(?:volum(?:en|n|ne)|grasa)\b/i.test(turn.text));
+    return { reply:lastGoal ? 'Entiendo, te preocupa el volumen en la cara. ¿En qué parte del rostro lo notas?' :
+      '¿Qué te gustaría mejorar en el rostro?', imageId:null, source:'rules' };
+  }
   if (!validDraft && !comparesOptions) return null;
   const previous = history.at(-1);
   const addressesReduction = reply => /\b(?:reduc\w*|disminu\w*|volumen|papada|afinar|adelgazar|grasa)\b/i.test(reply);

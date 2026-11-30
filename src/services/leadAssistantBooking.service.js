@@ -211,6 +211,13 @@ async function processTurn({
   const mentionedArea = areaIn(raw);
   const bareArea = mentionedArea && !/[?¿]/u.test(raw) &&
     replyWords.replace(/^(?:(?:pues|seria|para|en|el|la|los|las|mi|mis|la zona de|sobre todo) )+/, '') === mentionedArea.words.exec(replyWords)?.[0];
+  // People sometimes send their contact details before choosing one of the offered times.
+  // Retain control of the appointment here so those details never go to the language model.
+  const offeredPhone = pending?.stage === 'offered' && /^\+?[\d() .-]{7,22}$/.test(raw) ? bookingPhone(raw) : null;
+  const offeredName = awaitingAnswer && pending.stage === 'offered' && !choice && !mentionedArea &&
+    (/^(?:me llamo|mi nombre es|a nombre de|soy) /iu.test(raw) ||
+      (/^\p{Lu}\p{Ll}+(?: \p{Lu}\p{Ll}+)?$/u.test(raw) && !discovery.namedClinicTreatment(fields, raw) &&
+        !cal.bookingRequest(raw) && !cal.dayPeriod(raw) && !hasPreferredDate && !affirmative)) && readContact(raw)?.name;
   const asksForSubject = /¿(?:para qué tratamiento|(?:en )?qué zona)\b[^¿?]*\?$/iu.test(previousAnswer || '');
   let earlierMessages, legacySubject = false, legacyReduction = false;
   if (!pending && asksForSubject && commercial && (reduceVolume || bareArea)) {
@@ -237,7 +244,7 @@ async function processTurn({
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
     !postponed && !feeQuestion && !statusRequest && !requestBooking && !asksForAnotherDay && !clarifyDay && !backupEmail && !companion && !sameForCompanion &&
-    !choice &&
+    !choice && !offeredPhone && !offeredName &&
     !contactTurn &&
     !statedTime && !revisesDate &&
     !unspecifiedYes &&
@@ -634,6 +641,11 @@ async function processTurn({
         'Tu cita ya está reservada para el ' + cal.display(pending.slots[pending.selected], timezone) + '.',
     }));
   }
+  if (currentOffer && (offeredPhone || offeredName) && !choice && !requestBooking && !revisesDate) {
+    const prefix = offeredPhone?.invalid ? 'Ese número parece incompleto. Primero elijamos la hora. ' :
+      'Gracias. Primero elijamos la hora de la cita. ';
+    return propose({range:pending.calendar,prefix});
+  }
   if (unspecifiedYes && currentOffer && !choice) {
     return materialize(async () => ({
       ...pending,
@@ -746,9 +758,7 @@ async function processTurn({
       const ends =
         entry.channel === 'whatsapp'
           ? Date.parse(entry.expiresAt)
-          : current.last_inbound_at
-            ? new Date(current.last_inbound_at).getTime() + 86400000
-            : NaN;
+          : await require('./instagramMessagingWindow.service').dmDeadline(db, current, Date.now(), transaction);
       if (
         !Number.isFinite(ends) ||
         ends <= Date.now() ||

@@ -364,7 +364,7 @@ test('offer browsing keeps the referral for an explicit return and stays within 
   const first=await ask('¿Tenéis otra promoción?');
   assert.doesNotMatch(first.reply,/original|antiguo|70 €|90 €/);
   assert.match(first.reply,/Bono de ondas acústicas.*Otra opción facial/);
-  assert.match((await ask('¿Qué horarios hay para una valoración?')).reply,/Cuál de estas promociones/);
+  assert.match((await ask('¿Cuánto cuesta?')).reply,/Cuál de estas promociones/);
   assert.match((await ask('la primera')).reply,/ondas acústicas.*85 €/);
   assert.match((await ask('que son als ondas acusticas')).reply,/pulsos mecánicos/);
   assert.match((await ask('la del anuncio')).reply,/Programa original.*70 €/);
@@ -376,6 +376,13 @@ test('a mistyped mobile can be corrected without repeating the name, changing th
   const {id}=await sim.start(1,42);
   const ask=message=>sim.turn(1,42,id,{id:randomUUID(),channel:'instagram',message,promotion:'',calendar:'demo'});
   const slots=await ask('Quiero reservar el 2030-01-07');
+  for (const early of ['Juan','32343423']) {
+    const beforeChoice = await ask(early);
+    assert.equal(beforeChoice.event,'reply');
+    assert.ok(beforeChoice.slots.length > 0);
+    assert.match(beforeChoice.reply,/primero elijamos la hora/i);
+    assert.equal(beforeChoice.trace.calls.length,0);
+  }
   const selected=slots.slots[0].label.match(/\d{2}:\d{2}/)[0];
   assert.match((await ask('La primera')).reply,/nombre y un apellido/);
   assert.match((await ask('Juan')).reply,/apellido/);

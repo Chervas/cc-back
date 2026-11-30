@@ -1,5 +1,6 @@
 'use strict';
 
+const instagramWindow = require('./instagramMessagingWindow.service');
 const { eventKey, digest, mid, postLink } = require('./socialInboxEvents');
 const { sameRoute, resolveRoute } = require('./socialInboxRoute.service');
 const { invalidation } = require('../lib/socket-view-invalidation');
@@ -15,7 +16,7 @@ const timestamp = (v) => new Date(v).getTime();
 function commentExpiry(comment) {
   return timestamp(comment.metadata.social.at) + 7 * 86400000;
 }
-function windowCheck(c, comment, now) {
+function windowCheck(c, comment, now, dmEndsAt = timestamp(c?.last_inbound_at) + 86400000) {
   if (!isSocial(c)) return blocked('channel_unsupported');
   if (c.channel === 'messenger') return blocked('messenger_receive_only');
   if (!graphId(c.contact_id) || !graphId(c.social_account_id)) return blocked('account_unassigned');
@@ -32,7 +33,7 @@ function windowCheck(c, comment, now) {
       return blocked('comment_unavailable');
     if (comment.metadata.privateAttempt) return blocked('private_reply_reserved');
     if (!(commentExpiry(comment) > now)) return blocked('comment_window_closed');
-  } else if (!c.last_inbound_at || !(timestamp(c.last_inbound_at) + 86400000 > now))
+  } else if (!c.last_inbound_at || !(dmEndsAt > now))
     return blocked('dm_window_closed');
   return success;
 }
@@ -123,6 +124,7 @@ function create({
         transaction: t,
       });
       const c = await C.findByPk(thread.id, lock(t));
+      if (await instagramWindow.startsFromDirectAd(db, c, e, t)) e.startedFromDirectAd = true;
       let m;
       if (row.message_id) {
         m = await M.findByPk(row.message_id, lock(t));
@@ -289,11 +291,13 @@ function create({
         console.warn('quickchat_social_ad_preview_unavailable', { clinicId: c.clinic_id });
       }
     }
-    let dm = waiting ? blocked('reconciliation_required') : windowCheck(c, null, now());
+    const dmEndsAt = await instagramWindow.dmDeadline(db, c, now());
+    let dm = waiting ? blocked('reconciliation_required') : windowCheck(c, null, now(), dmEndsAt);
     if (dm.available) dm = await accessFor('dm');
-    return { dm: { available: dm.available, reason: dm.reason || null }, comments };
+    return { dm: { available: dm.available, reason: dm.reason || null,
+      ...(dm.available && dmEndsAt > timestamp(c.last_inbound_at) + 86400000 ? { expiresAt: new Date(dmEndsAt).toISOString() } : {}) }, comments };
   }
-  async function reserveAndSend(c, { attemptId, text, commentMessageId = null, actorId }, automation, image = null) {
+  async function reserveAndSend(c, { attemptId, text, commentMessageId = null, actorId, assertSender }, automation, image = null) {
     if (
       !/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(attemptId) ||
       !Number.isSafeInteger(Number(actorId)) ||
@@ -333,6 +337,13 @@ function create({
       const thread = await C.findByPk(c.id, lock(t));
       const previous = await R.findByPk(key, lock(t));
       if (previous) return replay(previous);
+      if (!automation && assertSender) {
+        try { await assertSender(thread, t); }
+        catch (error) {
+          if (error.code === 'attention_take_first') return blocked(error.code);
+          throw error;
+        }
+      }
       const blockedByAutomation = automation && await automation.blockReason(t);
       if (blockedByAutomation) return blocked(blockedByAutomation);
       // Includes a committed reservation whose process died before observing Graph.
@@ -349,7 +360,8 @@ function create({
         commentMessageId &&
         (await M.findOne({ where: { id: commentMessageId, conversation_id: c.id }, ...lock(t) }));
       if (commentMessageId && !comment) return blocked('comment_unavailable');
-      const window = windowCheck(thread, comment, now());
+      const endsAt = comment ? undefined : await instagramWindow.dmDeadline(db, thread, now(), t);
+      const window = windowCheck(thread, comment, now(), endsAt);
       if (!window.available) return window;
       const origin = comment?.metadata?.social;
       const m = await M.create(

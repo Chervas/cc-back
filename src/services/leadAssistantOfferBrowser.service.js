@@ -28,13 +28,16 @@ function browseOffers(fields, message, previous, timezone, readOriginKey) {
   const active = [...sections].filter(([,section])=>isOfferActive(section,{timezone}));
   if (position >= 0) {
     const key = prior.keys[position];
-    if (key && active.some(([id])=>id===key)) return {selectedKey:key,selectedByPosition:true};
+    if (key && active.some(([id])=>id===key)) return {selectedKey:key,selectedByPosition:true,forBooking:prior.forBooking === true};
     const available = active.filter(([key])=>prior.keys.includes(key));
     if (available.length) return {state:prior,reply:'Puedes elegir entre '+titles(available)+'. ¿Cuál te interesa?'};
   }
   if (needsChoice && !asksMore && !asksToBrowse) {
     const choices = prior.keys.map(key=>active.find(([id])=>id===key)).filter(Boolean);
-    if (choices.length === 1) return {selectedKey:choices[0][0]};
+    const wantsAppointment = bookingFollowup.test(text);
+    if (choices.length === 1) return {selectedKey:choices[0][0], forBooking:wantsAppointment};
+    if (choices.length && wantsAppointment) return {state:{...prior,forBooking:true},
+      reply:'Para buscarte un hueco, ¿qué promoción quieres valorar? '+titles(choices)+'.'};
     if (choices.length) return {state:prior,reply:'¿Cuál de estas promociones te interesa? '+titles(choices)+'.'};
     return {state:prior,reply:'Ahora mismo no hay otras promociones vigentes entre esas opciones. ¿Qué tratamiento te interesa?'};
   }

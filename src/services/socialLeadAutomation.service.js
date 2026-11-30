@@ -3,7 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const { digest, eventKey } = require('./socialInboxEvents');
 const routes = require('./socialInboxRoute.service');
-const { explicitOptOut, assistantCommercialText } = require('./socialLeadInterestClassification.service');
+const { explicitOptOut, assistantCommercialText, asksForCommercialInformation } = require('./socialLeadInterestClassification.service');
 const { windowCheck } = require('./socialInbox.service');
 const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
@@ -105,8 +105,9 @@ function create({
     const decision = metadata?.inboundLeadCapture?.decision;
     if (!event || event.channel !== 'instagram' || !owned(event, thread) || metadata.socialLead ||
         metadata.socialContactOptOut || decision?.kind !== 'interest' || !assistantCommercialText(event.text) ||
-        !decision.privateRequested ||
-        !windowCheck(thread, event.type === 'comment' ? message : null, Date.now()).available) return null;
+        !(decision.privateRequested || (event.type === 'comment' && asksForCommercialInformation(event.text))) ||
+        !windowCheck(thread, event.type === 'comment' ? message : null, Date.now(),
+          event.type === 'dm' ? await require('./instagramMessagingWindow.service').dmDeadline(db, thread, Date.now()) : undefined).available) return null;
     if (await db.Message.count({ where: {
       conversation_id: thread.id, direction: 'outbound', id: { [db.Sequelize.Op.gt]: message.id },
       status: { [db.Sequelize.Op.ne]: 'failed' },
@@ -368,7 +369,9 @@ function create({
     if (!assistantNode && (saved.reason || saved.decision.kind !== 'interest')) return { ...output, attention: true };
     const active = await current();
     if (!active) return { ...output, reason: 'social_entry_disabled' };
-    if (active.rule.action === 'notify' || (!saved.decision.privateRequested && !(assistantNode && entry.type === 'dm')))
+    const directQuestion = entry.type === 'comment' && saved.decision.kind === 'interest' &&
+      asksForCommercialInformation(entry.text);
+    if (active.rule.action === 'notify' || (!saved.decision.privateRequested && !directQuestion && !(assistantNode && entry.type === 'dm')))
       return { ...output, attention: true };
     async function blockReason(transaction) {
       if (!(await current(transaction))) return 'automation_inactive';

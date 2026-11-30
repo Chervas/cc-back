@@ -71,7 +71,7 @@ async function handoff(db, { clinicId, conversationId, messageId, templateId, ve
       conversation_id: conversationId, clinic_id: clinicId, template_id: templateId, publication_version: version,
     }, ...locked });
     const message = await db.Message.findOne({ where: { id: messageId, conversation_id: conversationId, direction: 'inbound' },
-      attributes: ['id', 'metadata'], ...locked });
+      attributes: ['id', 'metadata', 'content'], ...locked });
     if (!session || !message || message.id < session.origin_message_id) throw new Error('assistant_handoff_scope');
     const former = message.metadata?.assistantHandoff;
     if (prepareReply && message.metadata?.assistantHandoffReply?.state === session.state &&
@@ -102,6 +102,14 @@ async function handoff(db, { clinicId, conversationId, messageId, templateId, ve
     await message.update({ metadata: {
       ...message.metadata, assistantHandoff: result, ...(reply && { assistantHandoffReply: reply }),
     } }, { transaction });
+    const origin = session.origin_message_id === messageId ? message : await db.Message.findOne({
+      where:{id:session.origin_message_id,conversation_id:conversationId}, ...locked,
+    });
+    if (origin) await origin.update({metadata:{...origin.metadata, conversationAttention:{
+      revision:(origin.metadata?.conversationAttention?.revision || 0)+1, destination:route.destination, recipientIds:route.ids,
+      reason: typeof message.content === 'string' && message.content.trim() && message.content.length <= 1000 &&
+        require('./leadAssistantDialogue.service').requestedHumanHandoff(message.content, null) ? 'patient' : 'help',
+    }}},{transaction});
     await session.update({ state, updated_at: new Date() }, { transaction });
     refreshAfterCommit(transaction, clinicId, conversationId, messageId);
     return reply ? { ...result, reply } : result;

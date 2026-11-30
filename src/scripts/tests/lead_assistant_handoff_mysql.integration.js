@@ -47,6 +47,28 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   const emitted = [];
   const options = { emitCreated: row => emitted.push(row.userId), canAccess: async () => true };
   const record = data => handoff(db, data, options);
+  const attention = require('../../services/conversationAttention.service');
+  const assignedTurn = await turn(7);
+  const assignedThread = await db.Conversation.findByPk(assignedTurn.conversationId);
+  const revision = [assignedTurn.messageId,'active',0].join('.');
+  const eligible = async ({actorId,clinicId}) => clinicId === 7 && [2,3].includes(actorId);
+  const apply = (actor,action,rev) => attention.act(db,assignedThread,actor,action,rev,eligible);
+  await assert.rejects(apply(6,'take',revision), /attention_action_unavailable/);
+  const simultaneous = await Promise.allSettled([apply(2,'take',revision),apply(3,'take',revision)]);
+  const success = simultaneous.findIndex(result=>result.status === 'fulfilled');
+  assert.ok(success >= 0);
+  const other = 1 - success;
+  assert.match(simultaneous[other].reason.message,/attention_changed/);
+  const holder = success + 2, colleague = other + 2;
+  const current = simultaneous[success].value;
+  await sql.transaction(t=>attention.assertManualSender(db,assignedThread,holder,t));
+  await assert.rejects(sql.transaction(t=>attention.assertManualSender(db,assignedThread,colleague,t)),/attention_take_first/);
+  const request = await apply(colleague,'request',current.revision);
+  assert.equal(request.requestMine,true);
+  const accepted = await apply(holder,'accept',request.revision);
+  assert.equal(accepted.mine,false);
+  await sql.transaction(t=>attention.assertManualSender(db,assignedThread,colleague,t));
+  await assert.rejects(apply(holder,'reception',current.revision),/attention_changed/);
   const directorTurn = await turn(7);
   for (const invalid of [{clinicId:8}, {messageId:999}, {version:3}, {templateId:12}]) {
     await assert.rejects(record({...directorTurn, ...invalid}), /assistant_handoff_scope/);

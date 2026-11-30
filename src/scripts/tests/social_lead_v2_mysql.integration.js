@@ -137,14 +137,14 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     published = [];
   const assistantContexts = [];
   const provider = {
-    receive: async () => ({
+    receive: async (_,event) => ({
       available: true,
-      post: { caption: 'Comenta INFO para que te escribamos por privado' },
+      post: { caption: event.postId === '987654' ? 'Presentamos la nueva promoción de la clínica.' : 'Comenta INFO para que te escribamos por privado' },
     }),
     availability: async () => ({ available: true }),
     send: async (r, kind, recipient, text, attemptId, imageUrl) => {
       posts.push({ kind, recipient, text, attemptId, ...(imageUrl ? {imageUrl} : {}) });
-      const commentSender = {'9951':'780','9952':'780','9953':'780','9976':'816'};
+      const commentSender = {'9951':'780','9952':'780','9953':'780','9976':'816','9981':'899'};
       return { available: true, messageId: 'sent-' + attemptId, recipientId: kind === 'dm' ? recipient : commentSender[recipient] || '771' };
     },
   };
@@ -641,6 +641,31 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await automation.run(pendingExecution);
   assert.equal(posts.length,beforePending+1);
   assert.equal(await automation.pendingCandidate(pendingThread,activeAssistant.id),null);
+  // An ordinary price question on an organic post enters the published flow, even when the post has no CTA.
+  const organicOffer = adComment('9981','987654',null,null,'899');
+  const commentValue = organicOffer.entry[0].changes[0].value;
+  delete commentValue.media.ad_id;
+  commentValue.text = '¿Precio?';
+  await activeAssistant.update({published_at:new Date(Date.now()-1000),trigger_config:{
+    ...activeAssistant.trigger_config,social_entries:{instagram_comment:{action:'message',text:'Te contestamos por privado.'}},
+  }});
+  const index = claims.length;
+  const priorPosts = posts.length;
+  const organicKey = await receive(organicOffer);
+  const organicEvent = await social.readEntry(organicKey,41);
+  const organicMessage = await db.Message.findByPk(organicEvent.messageId);
+  assert.doesNotMatch(organicEvent.post.caption,/comenta/i);
+  const organicLead = await db.LeadIntake.create({clinica_id:41,status_lead:'nuevo'});
+  await db.Conversation.update({lead_id:organicLead.id},{where:{id:organicEvent.conversationId,clinic_id:41}});
+  await organicMessage.update({metadata:{...organicMessage.metadata,inboundLeadCapture:{
+    leadId:organicLead.id,decision:{kind:'interest',privateRequested:false},
+  }}});
+  const priceExecution = await begin(index);
+  const organicResult = await automation.run(priceExecution);
+  assert.equal(organicResult.outcome,'sent',JSON.stringify(organicResult));
+  assert.equal(posts.at(-1).recipient,'9981');
+  await automation.run(priceExecution);
+  assert.equal(posts.length,priorPosts+1);
   report.assertions = [
     'Cleo publishes scoped start and finish for its real response, and the persisted indicator clears after processing.',
     'Instagram pendiente anterior a la activación requiere una selección explícita del operador. Una sola respuesta en la misma conversación.',

@@ -171,7 +171,7 @@ function expressionEnquiry({raw,fields,history,previousAnswer,subjectArea,offer}
   const named = eyeExpression.words.test(text);
   const asksPromotion = /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/.test(text);
   const asksPrice = /\b(?:precios?|tarifas?|presu(?:puesto)?|cuanto (?:cuesta|vale|sale)|que (?:cuesta|vale)|coste)\b/.test(text);
-  const asksTreatment = /\b(?:que (?:tratamiento|tecnica|opcion)(?:es|s)?|que (?:usais|aplicais|haceis|teneis|poneis) para|como (?:se |las )?(?:trata|tratais|trabajais))\b/.test(text);
+  const asksTreatment = /\b(?:que (?:tratamiento|tecnica|opcion)(?:es|s)?|que (?:usais|aplicais|haceis|teneis|poneis) para|como (?:se |las )?(?:trata|tratais|trabajais)|(?:usais|utilizais|trabajais con|poneis|aplicais|teneis) (?:el |la |los )?(?:botox|neuromoduladores?|toxina botulinica))\b/.test(text);
   if (offer && (asksPromotion || asksPrice || asksTreatment)) return null;
   if (!named && !asksPromotion && !asksPrice && !asksTreatment && !genericInfoRequest(raw)) return null;
   if (/\b(?:marca|cantidad|dosis|riesgos?|efectos secundarios|contraindic\w*|inyecciones?|duracion)\b/.test(text)) return null;

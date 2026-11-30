@@ -1367,7 +1367,7 @@ async function enrichLeadPatientAttention(conversations, actorId) {
   });
 }
 
-async function enrichPatientDirectionAssignments(conversations = [], actorId = null) {
+async function enrichPatientDirectionAssignments(conversations = [], actorId = null, detail = false) {
   const rows = Array.isArray(conversations) ? conversations.map((row) => toPlain(row)) : [];
   const conversationIds = rows.map((row) => parsePositiveInt(row?.id)).filter(Boolean);
   if (!conversationIds.length) return rows;
@@ -1419,12 +1419,16 @@ async function enrichPatientDirectionAssignments(conversations = [], actorId = n
       });
     }
   }
-  return enrichLeadPatientAttention(await require('../services/temporaryPatientDirection.service').enrich(rows.map((row) => ({
+  const enriched = await enrichLeadPatientAttention(await require('../services/temporaryPatientDirection.service').enrich(rows.map((row) => ({
     ...row,
     patient_direction: byConversation.get(Number(row.id)) || null,
     lead_assistant_state: row.channel !== 'internal' ? sessionStates.get(row.clinic_id+':'+row.id) || null : null,
     clinic_has_patient_director: row.channel !== 'internal' && clinicsWithDirector.has(Number(row.clinic_id)),
   }))), actorId);
+  if (detail && enriched[0]?.lead_assistant_state) {
+    enriched[0].conversation_attention = await require('../services/conversationAttention.service').view(db,enriched[0],actorId);
+  }
+  return enriched;
 }
 
 exports.listConversations = async (req, res) => {
@@ -1782,7 +1786,7 @@ exports.getMessages = async (req, res) => {
 
     const unreadConversationPayload = await enrichConversationUnreadForUser(userId, conversation);
     const [restrictedConversationPayload] = await attachContactRestrictions([unreadConversationPayload]);
-    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId);
+    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId, true);
     const { messages, messagesPage } = await getConversationMessagePage(conversation, req.query || {}, null, userId);
     const [withRouting] = await attachRoutingReviews([conversationPayload], userId);
     const [focusedPayload] = await attachTemporaryQuickChatEligibility([withRouting], req.userData, CitaPaciente);
@@ -1950,7 +1954,7 @@ async function readConversationByPatient(req, res, wantsCurrentNumber) {
 
     const unreadConversationPayload = await enrichConversationUnreadForUser(userId, conversation);
     const [restrictedConversationPayload] = await attachContactRestrictions([unreadConversationPayload]);
-    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId);
+    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId, true);
     const { messages, messagesPage } = currentMessagePage || await getConversationMessagePage(conversation, req.query || {}, null, userId);
     const [focusedPayload] = await attachTemporaryQuickChatEligibility([conversationPayload], req.userData, CitaPaciente);
     const [identified]=await contactIdentity.enrich([focusedPayload]);
@@ -2039,7 +2043,7 @@ exports.getConversationByLead = async (req, res) => {
 
     const unreadConversationPayload = await enrichConversationUnreadForUser(userId, conversation);
     const [restrictedConversationPayload] = await attachContactRestrictions([unreadConversationPayload]);
-    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId);
+    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId, true);
     const { messages, messagesPage } = await getConversationMessagePage(conversation, req.query || {}, null, userId);
     const [focusedPayload] = await attachTemporaryQuickChatEligibility([conversationPayload], req.userData, CitaPaciente);
     const [identified]=await contactIdentity.enrich([focusedPayload]);
@@ -2263,10 +2267,13 @@ exports.takeLeadAssistantConversation = async (req, res) => {
     if (!ensureAccess(access, conversation.clinic_id) || !await canReadQuickChatConversation(actorId, conversation)) {
       return res.status(403).json({ error: 'Acceso denegado a la conversación' });
     }
-    const state = await require('../services/leadAssistantHandoff.service').takeConversation(db, conversation, actorId);
-    if (!state) return res.status(409).json({ error: 'La conversación no tiene una sesión del asistente' });
-    return res.json({ state });
+    const action = req.body?.action || 'take';
+    if (!['take','request','accept','reception','director'].includes(action) ||
+        (action !== 'take' && typeof req.body?.revision !== 'string')) return res.status(400).json({error:'invalid_attention_action'});
+    const attention = await require('../services/conversationAttention.service').act(db,conversation,actorId,action,req.body?.revision);
+    return res.json({ state:attention.state, conversation_attention:attention });
   } catch (error) {
+    if (error.status === 409) return res.status(409).json({error:error.code});
     console.error('takeLeadAssistantConversation', error.code || error.name);
     return res.status(500).json({ error: 'No se pudo tomar la conversación' });
   }
@@ -2383,6 +2390,15 @@ exports.postMessage = async (req, res) => {
       && await require('../services/patientIncidents.service').unwantedRecipient({
         db, clinicId: conversation.clinic_id, patientId: conversation.patient_id, phone: conversation.channel === 'whatsapp' ? conversation.contact_id : null, transaction,
       });
+    if (conversation.channel === 'whatsapp' && message_type !== 'reaction') {
+      try {
+        await require('../services/conversationAttention.service').assertManualSender(db,conversation,userId,transaction);
+      } catch (error) {
+        if (error.code !== 'attention_take_first') throw error;
+        await transaction.rollback();
+        return res.status(409).json({ code:error.code, message:'Para escribir, toma la conversación o solicita el traspaso a quien la atiende.' });
+      }
+    }
     if (incidentRestricted && req.body?.patientIncidentAcknowledged !== true && !useTemplate && message_type !== 'template') {
       await transaction.rollback();
       return res.status(409).json({ code: 'patient_incident_confirmation_required',
@@ -2395,7 +2411,8 @@ exports.postMessage = async (req, res) => {
       if (message_type!=='text'||useTemplate||req.body.attachment) return res.status(400).json({reason:'invalid_reply'});
       try {
         const result=await social.service().reply(conversation,{attemptId:req.body.attemptId,text:message,
-          commentMessageId:req.body.commentMessageId??null,actorId:userId});
+          commentMessageId:req.body.commentMessageId??null,actorId:userId,
+          assertSender:(thread,t)=>require('../services/conversationAttention.service').assertManualSender(db,thread,userId,t)});
         return res.status(result.available===false?409:200).json(result);
       } catch { return res.status(503).json({reason:'provider_unavailable'}); }
     }
