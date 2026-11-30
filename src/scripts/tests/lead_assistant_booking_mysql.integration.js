@@ -894,7 +894,62 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert.equal(continued.assistantBooking.area,'expression_lines');
     assert.equal(await db.CitaPaciente.count(),before);
   }
+  {
+    const version=14;
+    await db.Usuario.update({nombre:'Marina'},{where:{id_usuario:2}});
+    await db.Tratamiento.create({id_tratamiento:62,nombre:'Consulta de valoración médica',codigo:'MED',disciplina:'Prueba',
+      origen:'clinica',activo:true,clinica_id:100,clinical_config:{catalog_status:'active',
+        booking_profile:f.profile(1,[f.phase('visita',{duration_minutes:30,professionals:{mode:'any',ids:[2],preferred_id:2}})])}});
+    const both={...fields,
+      context:'## Medicina estética facial\n| Tratamiento | Descripción |\n|---|---|\n| Luz suave facial | Un servicio facial que explica el centro. |\n'+
+        '| Tratamiento | Casos | Servicio de primera cita | Profesional |\n|---|---|---|---|\n| Técnica de ejemplo | Valoración facial | Consulta de valoración médica | Marina |',
+      booking:'Servicio de agenda: VAL\nServicio de agenda: MED\nOfrece dos alternativas.\n| Promoción | Servicio | Profesional |\n|---|---|---|\n| Higiene Ámbar facial | Valoración de prueba | Irene |\n| Ámbar corporal | Valoración de prueba | Irene |',
+      promotions:'## Higiene Ámbar facial\n50 € por una sesión.\n## Ámbar corporal\n90 € por dos sesiones.'};
+    await db.LeadAssistantPublication.create({clinic_id:100,version,approved_by:1,approved_at:new Date(),fields:both});
+    await db.LeadAssistantDraft.update({version,fields:both},{where:{clinic_id:100}});
+    const contact=await thread('instagram','qa-cita-cambio-de-agenda');
+    const trial=await simulator.start(100,1);
+    const promo=trial.promotions.find(p=>p.title==='Higiene Ámbar facial').key;
+    const before=await db.CitaPaciente.count();
+    for (const [i,message] of ['info','luz suave','vale','no mejor dame para una de ámbar','mediodía','mañana'].entries()) {
+      const preview=await simulator.turn(100,1,trial.id,{id:randomUUID(),channel:'instagram',calendar:'clinic',message,promotion:promo});
+      const actual=await enter(contact,message,{version,ad:i===0?{id:'ad-facial',title:'Higiene Ámbar facial'}:null});
+      assert.equal(questions.at(-1),preview.reply);
+      if (i>=2) {
+        const b=await actual.booking();
+        assert.equal(b.stage,'offered',preview.reply);
+        assert.equal(b.treatment.id,i===2?62:61);
+        assert.equal(b.professionalId,i===2?2:1);
+        assert(b.slots.every(s=>s.doctorId===b.professionalId));
+        assert.equal(preview.slots.length,b.slots.length);
+        if (i>=4) assert(b.slots.every(s=>s.local.slice(11,16)>='12:00' && s.local.slice(11,16)<'15:00'));
+        if (i===5) assert(b.slots.every(s=>s.local.startsWith('2030-01-07')));
+      }
+    }
+    assert.equal(before,await db.CitaPaciente.count());
+    const older=await thread('instagram','qa-contexto-comercial-largo');
+    const first=await enter(older,'Vendría en tren. ¿Cómo es la visita?',{version,analyze:async()=>({reply:'Podemos explicarte la primera visita.'})});
+    const template=(await first.initial.reload()).metadata.leadAssistantTurn;
+    assert(template.commercialQuestion.includes('en tren'));
+    await db.Message.bulkCreate(Array.from({length:140},(_,i)=>({
+      conversation_id:older.id,direction:'inbound',status:'sent',content:'raw-contact-canary',sent_at:new Date(),
+      metadata:{privateNote:'unrelated-canary',leadAssistantTurn:{...template,
+        commercialQuestion:i===91?'Cambio de idea, prefiero venir en autobús.':'Consulta del programa '+i,
+        answer:{reply:'Respuesta de prueba '+i,source:'model',imageId:null}}}
+    })));
+    let payload;
+    await enter(older,'¿Cómo te dije que vendría?',{version,analyze:async request=>{
+      payload=JSON.parse(request.inputText);
+      assert(!/raw-contact-canary|unrelated-canary/.test(request.inputText));
+      return {reply:'Dijiste que preferías venir en autobús.'};
+    }});
+    assert(payload.commercialHistory.some(m=>m.text.includes('en tren')));
+    assert(payload.commercialHistory.some(m=>m.text.includes('en autobús')));
+    assert(payload.commercialHistory.at(-1).text.includes('139'));
+    assert(payload.commercialHistory.length<=256);
+  }
   report.assertions = [
+    'Un hilo de 142 intercambios recupera su inicio y la última preferencia. Al cambiar de tratamiento, QuickChat y el simulador cambian de profesional y combinan mañana con mediodía.',
     'Una invitación libre conserva el motivo y la profesional de la clínica. QuickChat, el simulador y los hilos abiertos antes de publicar ofrecen los huecos correctos.',
     'La selección del programa y la zona persisten en QuickChat y en el simulador. Un cambio de oferta conserva la conversación comercial y otro anuncio inicia un contexto independiente.',
     'Un asentimiento coloquial tras preguntar por el resultado muestra los mismos dos huecos en QuickChat y en el simulador, sin reservar ni llamar al modelo.',

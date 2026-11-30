@@ -319,3 +319,33 @@ test('a new treatment within one enquiry keeps the dialogue and a separate enqui
   assert.equal(fresh.promotion.title,'Limpieza suave');
   assert.deepEqual(fresh.commercialHistory,[]);
 });
+
+test('long enquiries keep both speakers, the first request and the latest correction within a bounded commercial projection', async()=>{
+  const {forModel,maxCharacters,maxExchanges}=require('../../services/leadAssistantCommercialHistory.service');
+  const make=(id,question,reply)=>({id,messages:[{role:'user',text:question},{role:'assistant',text:reply}]});
+  const short=Array.from({length:90},(_,i)=>make(i,'Pregunta comercial '+i,'Respuesta breve '+i));
+  assert.equal(forModel(short,'¿Qué dije al empezar?').length,180);
+  const long=Array.from({length:128},(_,i)=>make(i,'¿Qué incluye la visita '+i+'?','Una explicación de la clínica. '.repeat(24)));
+  long[0]=make(0,'Al principio vendría en autobús.','Claro.');
+  long[32]=make(32,'Por trabajo solo puedo el jueves.','Lo tengo en cuenta.');
+  long[93]=make(93,'He cambiado de idea, ahora prefiero el viernes.','Entendido.');
+  const projected=forModel(long,'¿Qué día te dije que prefiero por trabajo?');
+  assert(projected.reduce((n,v)=>n+v.text.length,0)<=maxCharacters);
+  const text=projected.map(m=>m.text);
+  assert(text.includes(long[0].messages[0].text));
+  assert(text.indexOf(long[32].messages[0].text)>=0 && text.indexOf(long[93].messages[0].text)>text.indexOf(long[32].messages[0].text));
+  assert.equal(text.at(-1),long.at(-1).messages[1].text);
+  assert.equal(forModel([...short,...short],'hola').length,maxExchanges*2);
+
+  const {simulator,calls}=fixture();
+  const session=await simulator.start(41,3);
+  for (let i=0;i<42;i++){
+    const message=i===0?'Prefiero venir en autobús. ¿Cómo es el programa?':i===41?'¿Recuerdas cómo dije que vendría?':'¿Qué incluye la primera visita del programa?';
+    const turn=await simulator.turn(41,3,session.id,{id:randomUUID(),channel:'instagram',calendar:'demo',message,promotion:'C01-01'});
+    assert.equal(turn.event,'reply');
+  }
+  const payload=JSON.parse(calls.at(-1).inputText);
+  assert.equal(payload.userText,'¿Recuerdas cómo dije que vendría?');
+  assert(payload.commercialHistory.some(m=>m.role==='user' && m.text.includes('autobús')));
+  assert(payload.commercialHistory.length>16);
+});

@@ -120,3 +120,47 @@ test('an explicit acceptance of an offered time books only an unambiguous matchi
   assert.equal(selection('A las 17 sería perfecto',slots,null,false),null);
   assert.equal(selection('A las 17 sería perfecto',[...slots,{local:'2030-01-18T17:00'}],null,true),null);
 });
+
+test('midday follows the local start time and the sample and clinic calendars share its bounds',()=>{
+  const cal=require('../../services/leadAssistantCalendar.service'), sample=require('../../services/leadAssistantSampleCalendar.service');
+  const now=new Date('2030-01-06T12:00:00Z'), timezone='Europe/Madrid';
+  for (const wording of ['mañana al mediodía','mañana a medio día','mañana a la hora de comer']){
+    const range=cal.requestedCalendar(wording,timezone,now,true);
+    assert.equal(range.date,'2030-01-07');assert.equal(range.period,'mediodia');assert.equal(range.days,1);
+    const options=sample.sampleSlots({clinic:{configuracion:{timezone}},treatment:{id:4},calendar:range,now});
+    assert.equal(options.length,2);assert(options.every(s=>s.local.slice(11,16)>='12:00' && s.local.slice(11,16)<'15:00'));
+  }
+  for (const [minute,eligible] of [[719,false],[720,true],[899,true],[900,false]]) assert.equal(cal.inDayPeriod('mediodia',minute),eligible);
+  assert.equal(cal.requestedCalendar('por la mañana',timezone,now).period,'manana');
+  assert.equal(cal.requestedCalendar('mañana por la tarde',timezone,now).period,'tarde');
+});
+
+test('a shared brand is resolved by its active advert or an explicit choice, and a named facial service uses its own assessment',()=>{
+  const changes=require('../../services/leadAssistantBookingChoice.service');
+  const options=require('../../services/leadAssistantTreatmentOptions.service');
+  const policy=require('../../services/leadAssistantConversationPolicy.service');
+  const fields={promotions:'## Higiene de marca Ámbar facial\n45 €.\n## Bono de marca Ámbar corporal\n90 €.',booking:'',
+    context:'## Medicina estética facial\n| Tratamiento | Descripción |\n|---|---|\n| Luz suave facial | Una explicación del centro. |\n'+
+      '## Medicina estética corporal\n| Tratamiento | Descripción |\n|---|---|\n| Luz suave corporal | Otra explicación. |\n'+
+      '| Tratamiento | Casos | Servicio de primera cita | Profesional |\n|---|---|---|---|\n| Ejemplo documentado | Valoración facial | Consulta de valoración médica | Irene |'};
+  const date='Europe/Madrid';
+  const opts=changes.changedBookingOffer(fields,'no mejor dame para una de Ámbar',null,null,date);
+  assert.equal(opts.keys.length,2);
+  const facial=changes.changedBookingOffer(fields,'la facial',null,opts.keys,date);
+  const origin=changes.changedBookingOffer(fields,'no mejor dame para una de Ámbar',facial.key,null,date);
+  assert.deepEqual(origin,facial);
+  const body=changes.changedBookingOffer(fields,'dame cita para Ámbar corporal',facial.key,null,date);
+  assert.notEqual(body.key,facial.key);
+  assert.deepEqual(changes.changedBookingOffer(fields,'resérvame Ámbar para el cuerpo',facial.key,null,date),body);
+  assert.equal(changes.schedulePrompt('Perfecto, te busco una valoración. ¿Te va bien por la mañana o por la tarde?','mediodía'),'mediodia');
+  assert.equal(changes.schedulePrompt('Perfecto, te busco una valoración. ¿Te va bien por la mañana o por la tarde?','mañana'),'por la mañana');
+  assert.equal(changes.schedulePrompt('Te busco un hueco al mediodía. Dime qué día te viene bien y lo miro.','mañana'),'manana al mediodía');
+  assert.equal(changes.schedulePrompt('Mañana al mediodía. Ahora mismo no tengo huecos cargados. ¿Te sirve que lo mire para mañana y te proponga dos opciones?','sí'),'mañana al mediodía');
+  assert.equal(changes.schedulePrompt('¿Quieres que te explique la valoración?','mañana'),null);
+  assert.equal(changes.changedBookingOffer(fields,'solo quiero información sobre Ámbar',facial.key,null,date),null);
+  const selected=changes.listedTreatment(fields,'luz suave','Hay tratamientos para el rostro.',policy.areaByName('rostro'));
+  assert.equal(selected.name,'Luz suave facial');
+  assert.equal(options.listedAssessment(fields,selected).person,'Irene');
+  const ambiguous={...fields,context:fields.context+'\n| Segundo ejemplo | También para el rostro | Valoración médica de otra agenda | Ana |'};
+  assert.equal(options.listedAssessment(ambiguous,selected),null);
+});

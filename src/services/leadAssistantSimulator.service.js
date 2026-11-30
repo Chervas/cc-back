@@ -1,4 +1,5 @@
 'use strict';
+const memory = require('./leadAssistantCommercialHistory.service');
 
 const { randomUUID, createHash } = require('node:crypto');
 const { exchangeContext, respondToLead } = require('./leadAssistantConversation.service');
@@ -59,7 +60,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
         s.reminded = true;
         s.lastReply = reply;
         s.lastProposal = null;
-        s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}].slice(-8);
+        s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}].slice(-memory.maxExchanges);
       }
       return {event:'reply',reply:reply || 'Cleo no enviaría un seguimiento en este punto.',
         trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'rules',calls:[]}};
@@ -68,20 +69,20 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
-    const { offer, changed, newSource, correctedArea, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, s.context, s.timezone, s.lastReply);
+    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, {...s.context,bookingStage:s.booking?.stage}, s.timezone, s.lastReply);
     if (newSource) s.history = [];
     if (changed) {
       s.booking = null;
       s.contextStartId = index;
     }
     const alreadyBooked = s.booking?.stage === 'booked';
-    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice };
+    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice, bookingChoices:bookingChange?.keys || null };
     let exchange = [];
     let proposal = null;
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
     const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,s.clinicId,kind,question,history,fields,offer),
-      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, packageChoice,
+      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, packageChoice, bookingChange, selectedTreatment,
       previousAnswer:changed ? null : s.lastReply, previousProposal:changed ? null : s.lastProposal, analyze:async request => {
         const result = await analyze(request);
         trace.calls.push({model:result?._ai_model || require('./aiOrchestrator.service').routeFor({useCase:request.useCase}).primary,
@@ -91,7 +92,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       beforeDispatch:async () => { if (s.until <= now()) throw fail(410,'assistant_simulator_expired'); },
       checkWindow:async () => null,
       readHistory:async () => s.history.filter(turn=>turn.id>=s.contextStartId).slice(-6).flatMap(turn=>turn.messages).slice(-16),
-      readDialogueHistory:async () => s.history.flatMap(turn=>turn.messages).slice(-16),
+      readDialogueHistory:async () => memory.forModel(s.history,entry.text),
       saveAnswer:async (answer,userText) => {
         proposal = answer.assessmentProposal || null;
         exchange = [{role:'user',text:userText}, {role:'assistant',text:answer.reply}];
@@ -111,7 +112,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     }
     s.lastProposal = plan.kind === 'reply' ? proposal : null;
     s.lastReply = plan.kind === 'booking' ? plan.text : exchange.at(-1)?.text;
-    s.history = [...s.history,{id:index,messages:exchange}].slice(-8);
+    s.history = [...s.history,{id:index,messages:exchange}].slice(-memory.maxExchanges);
     trace.source = ({booking:'calendar',handoff:'handoff',silent:'opt_out'})[plan.kind] || plan.source || 'rules';
     if (plan.kind === 'silent') {
       if (plan.reason === 'contact_will_reconnect')
@@ -154,7 +155,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       if (previous.fingerprint !== fingerprint) throw fail(409,'assistant_simulator_invalid');
       return previous.result;
     }
-    if (s.closed || s.count >= 30) throw fail(409,'assistant_simulator_limit');
+    if (s.closed || s.count >= memory.maxExchanges) throw fail(409,'assistant_simulator_limit');
     if (s.busy) throw fail(409,'assistant_simulator_busy');
     s.busy = true;
     try {

@@ -1,6 +1,7 @@
 'use strict';
 
 const { localDateTimeToUtc, resolveClinicTimezone } = require('../lib/availability-calendar');
+const { inDayPeriod } = require('./leadAssistantCalendar.service');
 const { addDays } = require('../lib/personal-schedule-recurring');
 
 // Supply only free times. Both calendars use the same authorised services and professional selection.
@@ -12,8 +13,8 @@ function sampleSlots({ clinic, treatment, calendar, now, professionalId }) {
     const date = addDays(calendar.date, day);
     const weekday = new Date(date + 'T12:00:00Z').getUTCDay();
     if (weekday === 0 || weekday === 6) continue;
-    for (const [time, minutes] of [['09:30',570],['11:30',690],['16:00',960],['17:30',1050]]) {
-      if (calendar.period === 'manana' && minutes >= 840 || calendar.period === 'tarde' && minutes < 840) continue;
+    for (const [time, minutes] of [['09:30',570],['11:30',690],['12:30',750],['13:30',810],['16:00',960],['17:30',1050]]) {
+      if (!inDayPeriod(calendar.period,minutes)) continue;
       const constraint = calendar.hourMinute;
       if (constraint && (constraint.kind === 'at' && minutes !== constraint.value ||
           constraint.kind === 'after' && minutes < constraint.value || constraint.kind === 'before' && minutes >= constraint.value)) continue;

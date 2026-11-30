@@ -127,6 +127,29 @@ function proposedAssessment(fields, reply, topic, userSelection) {
   return {name,service,person,...(area ? {area} : {})};
 }
 
+function listedAssessment(fields,treatment) {
+  if (!treatment) return null;
+  const direct=proposedAssessment(fields,treatment.name,areaIn(treatment.name));
+  if (direct) return {...direct,subjectTitle:treatment.name};
+  // For a medical facial treatment a clinic may publish one general medical
+  // assessment. Only use it for a consultation when every documented facial
+  // medical route leads to that same service and professional.
+  if (!/\bmedicina estetica facial\b/.test(normalize(treatment.heading)) ||
+      !/\bfacial(?:es)?\b/.test(normalize(treatment.name))) return null;
+  const medical=catalogueRoutes(fields).filter(row=>
+    /\b(?:facial|rostro|frente)(?:es)?\b/.test(normalize(row.name+' '+row.indication)) &&
+    /\b(?:valoracion|evaluacion) medica\b/.test(normalize(row.service)) && row.person);
+  const routes=new Map();
+  for (const row of medical) {
+    const service=row.service.replace(/\.\s+(?:Derivación inicial|Indicación|Objetivo)\b.*$/iu,'').trim();
+    const person=row.person.replace(/,\s*para la (?:primera visita|valoración inicial)$/iu,'').trim();
+    routes.set(normalize(service)+'|'+normalize(person),{service,person});
+  }
+  if (routes.size!==1) return null;
+  const {service,person}=routes.values().next().value;
+  return {name:treatment.name,service,person,area:'rostro',subjectTitle:treatment.name};
+}
+
 function expressionOverview(fields, question, area) {
   if (area !== expressionTreatment || /[¿?]/u.test(question)) return null;
   const words = normalize(question);
@@ -222,4 +245,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,expressionOverview};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,listedAssessment,expressionOverview};

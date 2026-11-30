@@ -7,6 +7,7 @@ const invitations = require('./leadAssistantBookingInvitation.service');
 const clinicFacts = require('./leadAssistantClinicFacts.service');
 const calendar = require('./leadAssistantCalendar.service');
 const {offerChoice} = require('./leadAssistantPackageChoice.service');
+const bookingChoice = require('./leadAssistantBookingChoice.service');
 const { areaIn, contextualArea, areaByName, eyeExpression, expressionTreatment, isExpressionArea, correctsVolumeGoal } = require('./leadAssistantConversationPolicy.service');
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
@@ -212,6 +213,10 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
   const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
+  const bookingChange = entry.type==='dm' && bookingChoice.changedBookingOffer(fields,entry.text,previous?.originPromotionKey,previous?.bookingChoices,timezone);
+  if (bookingChange && ['booked','backup_email_done'].includes(previous?.bookingStage) &&
+      /^(?:no (?:mejor|espera)|mejor|en vez de)\b/.test(calendar.normalize(entry.text))) bookingChange.modifiesConfirmed=true;
+  const selectedTreatment = !bookingChange && entry.type==='dm' && bookingChoice.listedTreatment(fields,entry.text,previousAnswer,priorArea);
   const mentioned = contextualArea(entry.text,priorArea,previousAnswer);
   const inferredConcern = mentioned && !areaIn(entry.text);
   const areaFollowup = !newSource && previous?.promotionKey && !isExpressionArea(mentioned) &&
@@ -224,7 +229,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const comparesToAd = /\b(?:por que (?:me|nos|has|hablamos)|diferenc\w*|compar\w*|distint\w*|en vez de|en lugar de|no (?:quiero|me interesa))\b/.test(words);
   const goesBackToAd = !mentioned && referencesAd && !comparesToAd;
   const recalledOrigin = goesBackToAd && previous?.originPromotionKey;
-  const identifier = chosen || recalledOrigin || choice?.select || (areaFollowup ? previous.promotionKey : null) || positive || (inferredConcern ? mentioned.label : null);
+  const identifier = bookingChange?.key || chosen || recalledOrigin || choice?.select || (areaFollowup ? previous.promotionKey : null) || positive || (inferredConcern ? mentioned.label : null);
   // Conversations started before the subject was stored can still have the
   // referral's key on a reply that was explicitly about another treatment.
   const rejectsUnderEye = /^(?:no (?:tengo|busco|quiero) (?:las )?ojeras?|ojeras? no (?:tengo|busco|quiero))$/.test(calendar.normalize(entry.text));
@@ -235,11 +240,13 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const repliesWithAvailability = /\b\d{1,2}:\d{2}\b/u.test(previousAnswer || '') &&
     /\b(?:puedo|podria|prefiero|me (?:va|viene) bien|tengo libre|estoy disponible)\b/u.test(availabilityText) &&
     /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|tarde|a las? \d{1,2})\b/u.test(availabilityText);
-  const { offer, originKey } = rejectsUnderEye ? { offer:null, originKey:previous?.originPromotionKey }
+  const { offer:selectedOffer, originKey } = rejectsUnderEye ? { offer:null, originKey:previous?.originPromotionKey }
     : selectOffer(fields, identifier ? {...entry,text:identifier} : entry, {
       promotionKey:priorOffer,
       originPromotionKey:!currentPost || samePublication ? previous?.originPromotionKey : null,
     }, {timezone, samePublication, recoverOrigin, repliesWithAvailability, includeUnavailable:true});
+  const distinctTreatment = selectedTreatment && (!selectedOffer || !(' '+calendar.normalize(selectedOffer.title)+' ').includes(' '+calendar.normalize(selectedTreatment.name)+' '));
+  const offer = distinctTreatment || bookingChange?.keys ? null : selectedOffer;
   let choiceExplanation;
   if (offer?.originTitle && referencesAd && comparesToAd && /\bpor que\b/.test(words) &&
       !/\b(?:precio|cuesta|incluye|diferencias)\b/.test(words) &&
@@ -248,14 +255,15 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
     choiceExplanation = 'El anuncio era de «'+offer.originTitle+'». Cuando me dijiste que querías trabajar '+zones+
       ', te hablé de «'+offer.title.split(' · ')[0]+'» como otra opción.';
   }
-  if (chosen && offer?.key === chosen) offer.selectedFromList = true;
+  if (!bookingChange?.key && chosen && offer?.key === chosen) offer.selectedFromList = true;
   if (recalledOrigin && offer?.key === recalledOrigin) offer.recalledOrigin = true;
-  const requestedArea = positive ? areaIn(positive) : mentioned;
+  const requestedArea = distinctTreatment ? areaIn(selectedTreatment.name) : positive ? areaIn(positive) : mentioned;
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
     ? priorArea : requestedArea;
   const differentOffer = !previous?.promotionKey && priorArea && !currentArea && offer?.title &&
     !discovery.matchesArea({title:offer.title,lines:offer.terms,guide:offer.guide},priorArea);
-  const changed = !!(newSource || newGoal || differentOffer ||
+  const changed = !!(newSource || newGoal || differentOffer || distinctTreatment || bookingChange?.keys ||
+    (bookingChange?.key && previous?.promotionKey!==bookingChange.key) ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey) ||
     (!offer && priorArea && currentArea && currentArea !== priorArea));
   const subjectArea = currentArea || areaIn(offer?.title) || (rejectsUnderEye ? areaByName('rostro')
@@ -266,7 +274,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const selectedChoice = choice && (!choice.select || offer?.key === choice.select) ? choice : null;
   const keepChoice = previousChoice && !changed && !recalledOrigin && !rejectsUnderEye &&
     (!offer || previousChoice.keys.includes(offer.key));
-  return { offer, changed: changed || rejectsUnderEye, newSource, packageChoice:selectedChoice?.state || (keepChoice ? previousChoice : null),
+  return { offer, changed: changed || rejectsUnderEye, newSource, bookingChange, selectedTreatment:distinctTreatment ? selectedTreatment : null, packageChoice:selectedChoice?.state || (keepChoice ? previousChoice : null),
     choiceReply:selectedChoice?.reply || choiceExplanation, correctedArea:!!correctedArea, subjectArea, originPromotionKey:originKey || null, post:currentPost || previous?.postReference };
 }
 
@@ -275,7 +283,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
 async function respondToLead(input) {
   const plan = await planLeadReply({...input, saveAnswer:(answer,userText)=>{
     if (!input.offer && input.entry.type === 'dm' && dialogue.acceptsOfferedTimes('sí',answer.reply)) {
-      const proposal = options.proposedAssessment(input.fields,answer.reply,input.subjectArea,userText);
+      const proposal = options.listedAssessment(input.fields,input.selectedTreatment) || options.proposedAssessment(input.fields,answer.reply,input.subjectArea,userText);
       if (proposal) answer = {...answer,assessmentProposal:proposal};
     }
     return input.saveAnswer(answer,userText);
@@ -292,7 +300,7 @@ async function respondToLead(input) {
 }
 
 async function planLeadReply({
-  entry, fields, clinicName, timezone, offer, subjectArea, correctedArea, firstTurn, previousAnswer, previousProposal, post, decisionKind, choiceReply, packageChoice,
+  entry, fields, clinicName, timezone, offer, subjectArea, correctedArea, firstTurn, previousAnswer, previousProposal, post, decisionKind, choiceReply, packageChoice, bookingChange, selectedTreatment,
   analyze, clinicId, groupId, beforeDispatch, readHistory, readDialogueHistory, readClinicFact, book, checkWindow, cachedAnswer, saveAnswer,
 }) {
   const raw = String(entry.text || '').trim();
@@ -471,6 +479,35 @@ async function planLeadReply({
     }
   }
   const explicitBooking = calendar.bookingRequest(raw);
+  if (!firstTurn && !human && offer?.title && !offer.restriction) {
+    const name=offer.title.split(' · ')[0];
+    let continuation;
+    if (/^(?:hola|buenas|buenos dias|buenas tardes|buenas noches)$/.test(question)) {
+      continuation='¡Hola! Estábamos hablando de «'+name+'». ¿Qué te gustaría saber?';
+    } else if (/^(?:estoy interesad[oa]|si me interesa|me interesa)$/.test(question) && previousAnswer?.startsWith('¡Hola! Estábamos hablando de «')) {
+      const previous=(await history()).filter(m=>m.role==='assistant').map(m=>m.text).join(' ');
+      continuation=discovery.introduceOffer(fields,offer,previous);
+    } else if (/^(?:rostro|la cara|el rostro)$/.test(question) && subjectArea?.name==='rostro' &&
+        previousAnswer && !/\b\d{1,2}:\d{2}\b|¿(?:para qué tratamiento|en qué zona)/iu.test(previousAnswer) &&
+        ((previousAnswer.includes(name) && /€/u.test(previousAnswer)) || (await history()).some(m=>m.role==='assistant' && m.text.includes('Estábamos hablando de «'+name+'»')))) {
+      continuation='¿Qué te gustaría mejorar en la piel del rostro?';
+    } else if (/^(?:(?:y|pues|vale|pero) )*que (?:teneis mas|tienes mas|mas (?:teneis|tienes|hay|haceis|ofreceis)|otras (?:opciones|promociones|ofertas) (?:hay|teneis))$/.test(question)) {
+      continuation=discovery.otherOffersForArea(fields,offer,subjectArea,timezone);
+    }
+    if (continuation) {
+      const blocked=await checkWindow();
+      if (blocked) return {kind:'silent',reason:blocked};
+      const saved=cachedAnswer || await saveAnswer({reply:continuation,imageId:null,source:'catalog'},userText);
+      return {kind:'reply',text:format(saved.reply),source:'catalog',reason:'assistant_reply'};
+    }
+  }
+  if (!human && bookingChange?.modifiesConfirmed) return handoff('assistant_handoff_recorded','cambiar una cita que ya está confirmada');
+  if (!human && bookingChange?.question) {
+    const blocked=await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const answer = cachedAnswer || await saveAnswer({reply:bookingChange.question,imageId:null,source:'catalog'},userText);
+    return {kind:'reply',text:format(answer.reply),source:'catalog',reason:'assistant_booking_choice'};
+  }
   const askBookingService = firstTurn && entry.type === 'dm' && explicitBooking &&
     /^(?:hola|buenas|buenos dias|buenas tardes) (?:querria|queria|quiero|quisiera|me gustaria|necesito) (?:pedir |coger )?(?:una )?cita(?: por favor)?$/.test(question);
   const browsesInformation = discovery.asksWhichOffers(raw) ||
@@ -481,8 +518,12 @@ async function planLeadReply({
     try {
       const assessmentAreas = packageChoice?.key && packageChoice.key === offer?.key ? packageChoice.areas : [];
       let bookingEntry = {...entry, subjectArea:subjectArea?.name, assessmentAreas, askBookingSubject:askBookingService};
-      const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|por la (?:manana|tarde)|por favor))?$/.test(question);
-      const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
+      if (bookingChange?.key && offer?.key===bookingChange.key) {
+        bookingEntry = {...bookingEntry,text:'Quiero consultar horarios '+entry.text,switchedOffer:true};
+      }
+      const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|(?:al |a )?medio ?dia|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|(?:al |a )?medio ?dia|por la (?:manana|tarde)|por favor))?$/.test(question);
+      const recoveredSchedule = bookingChoice.schedulePrompt(previousAnswer,raw);
+      const answersInvitation = recoveredSchedule || schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
       const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer) ||
         discovery.choseFacialOffer(offer,previousAnswer,raw);
@@ -498,7 +539,7 @@ async function planLeadReply({
         const suggestedRoute = assessmentRoute || options.invitedRoute(fields,previousAnswer);
         const offeredName = previousAnswer.match(/(?:la clínica ofrece|nos escribiste por|para) «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
-        bookingEntry = {...bookingEntry, subjectArea:acceptedProposal?.area || bookingEntry.subjectArea, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
+        bookingEntry = {...bookingEntry, subjectArea:acceptedProposal?.area || bookingEntry.subjectArea, text:answersInvitation ? 'Quiero consultar horarios '+(recoveredSchedule || raw) : 'Quiero consultar horarios', answersScheduleInvitation:!!answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
           assessmentOnly: !!acceptedProposal || expressionAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       } else if (assessmentRoute) {
@@ -554,7 +595,9 @@ async function planLeadReply({
 
   let answer = cachedAnswer;
   if (!answer) {
-    const explanation = !offer && options.expressionOverview(fields,raw,subjectArea);
+    const explanation = selectedTreatment
+      ? selectedTreatment.description.replace(/[.\s]+$/u,'')+'. '+(options.listedAssessment(fields,selectedTreatment) ? invitations.bookingQuestion : options.teamQuestion)
+      : !offer && options.expressionOverview(fields,raw,subjectArea);
     const generated = askBookingService
       ? {reply:invitations.bookingSubjectQuestion,imageId:null,source:'rules'}
       : explanation

@@ -155,7 +155,10 @@ async function processTurn({
   const searchSlots = preview?.calendar === 'demo'
     ? params => require('./leadAssistantSampleCalendar.service').sampleSlots(params)
     : findSlots || cal.available;
-  const pending = preview ? preview.booking : await previous(db, scope);
+  const previousBooking = preview ? preview.booking : await previous(db, scope);
+  // An explicit treatment choice must obtain its own service, professional
+  // and free times, including on a thread started by an earlier release.
+  const pending = entry.switchedOffer && previousBooking?.stage!=='booked' ? null : previousBooking;
   const replyWords = cal.normalize(raw);
   const backupEmail = pending?.stage === 'booked' && pending.awaitingBackupEmail && backupEmailAnswer(raw);
   const companion = ['offered','contact','confirm'].includes(pending?.stage) && /\b(?:mi [a-z]+ y yo|yo y mi [a-z]+|somos dos|(?:ir|venir|cita|valoracion) (?:las|los) dos|dos (?:personas|valoraciones|citas))\b/.test(replyWords);
@@ -227,9 +230,7 @@ async function processTurn({
     ['service', 'offered', 'confirm'].includes(pending.stage) &&
     !!assistantCommercialText(raw) &&
     (requestBooking || (lastBooking && !/\b(?:efectos?|resultados?|notar\w*|sirv\w*|cuesta|precio|dura|incluye|venc\w*|caduc\w*)\b/.test(replyWords))) &&
-    /\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[ñn]ana|tarde|hoy|\d{1,4}[/-]\d{1,2})\b/i.test(
-      raw
-    );
+    (cal.dayPeriod(raw) || /\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[ñn]ana|tarde|hoy|\d{1,4}[/-]\d{1,2})\b/i.test(raw));
   const unspecifiedYes =
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
@@ -510,6 +511,18 @@ async function processTurn({
   const professionalId = assigned?.id || professional.id || (currentOffer ? pending.professionalId : null);
   const calendar = cal.requestedCalendar(statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : raw, timezone, now,
     fields.prioritizeEarliestBooking === true);
+  // Combine successive preferences for the same unconfirmed visit. A new day
+  // keeps the requested time band and a new time band keeps an explicit date.
+  if (calendar && revisesDate && pending?.calendar && !entry.switchedOffer) {
+    const undated = replyWords.replace(/(?:por la|de la|esta) manana/g,'');
+    const namesDate = /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|esta (?:manana|tarde)|semana|\d{1,4}[/-]\d{1,2})\b/.test(undated) || calendar.days===1;
+    if (!calendar.period && !calendar.hourMinute && namesDate) calendar.period=pending.calendar.period;
+    if (calendar.period && !namesDate && pending.calendar.days===1) {
+      calendar.date=pending.calendar.date;
+      calendar.days=1;
+    }
+    if (calendar.period) delete calendar.earliestDay;
+  }
   if (calendar && statedTime && pending.calendar) {
     calendar.date = pending.calendar.date;
     calendar.days = pending.calendar.days;
@@ -553,7 +566,7 @@ async function processTurn({
       available = await search(next);
       if (available.length) {
         range = next;
-        prefix += afterConflict ? 'Si te encaja otro día, tengo estas alternativas. ' : 'Ese día no quedan huecos. ';
+        prefix += afterConflict ? 'Si te encaja otro día, tengo estas alternativas. ' : range.period==='mediodia' ? 'Ese día no queda hueco al mediodía. ' : 'Ese día no quedan huecos. ';
       }
     }
     if (!available.length && (statedTime || entry.answersScheduleInvitation) && range.hourMinute?.kind === 'at') {
@@ -575,7 +588,10 @@ async function processTurn({
       ? 'Para valorar '+(suggested.areas?.length ? suggested.name : subject.area.label)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : 'Para una primera valoración puedo ofrecerte ';
     const requestedAreas = assessmentAreas.map(name => areaByName(name).label);
-    const introduction = assessment && requestedAreas.length && !repeated
+    const offerLabel = entry.switchedOffer ? offer?.title : pending?.offerLabel;
+    const consultationLabel = offerLabel && assessment ? 'Para la valoración de «'+offerLabel.split(' · ')[0]+'»' :
+      suggested?.subjectTitle && assessment ? 'Para la valoración de '+suggested.subjectTitle.toLocaleLowerCase('es') : null;
+    const introduction = consultationLabel ? consultationLabel+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte ' : assessment && requestedAreas.length && !repeated
       ? 'Para valorar '+new Intl.ListFormat('es').format(requestedAreas)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment
         ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
@@ -589,6 +605,7 @@ async function processTurn({
             treatment,
             professionalId,
             calendar: range,
+            ...(offerLabel ? {offerLabel} : {}),
             ...(afterConflict && pending.contact ? { contact: pending.contact } : {}),
             slots,
             requestKey: randomUUID(),
@@ -598,6 +615,7 @@ async function processTurn({
         : {
             stage: 'service',
             calendar: range,
+            ...(offerLabel ? {offerLabel} : {}),
             ...(assessmentOnly ? {assessmentOnly:true} : {}),
             ...(suggested ? {suggestedRoute:suggested} : {}),
             treatment,

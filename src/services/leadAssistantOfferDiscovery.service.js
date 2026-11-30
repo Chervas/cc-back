@@ -124,6 +124,15 @@ function listedOffers(fields, reply, options) {
   }).filter(item=>item.at>=0 && isOfferActive(item.section,options)).sort((a,b)=>a.at-b.at);
 }
 
+function otherOffersForArea(fields,offer,area,timezone) {
+  if (!area) return null;
+  const others=[...offerSections(fields.promotions || '')].filter(([key,section])=>
+    key!==offer.key && isOfferActive(section,{timezone}) && matchesArea(section,area));
+  if (!others.length) return null;
+  const titles=others.slice(0,3).map(([,item])=>'«'+item.title.split(' · ')[0]+'»');
+  return 'Para '+area.label+' también tenemos '+new Intl.ListFormat('es').format(titles)+'. ¿Qué te gustaría saber?';
+}
+
 function selectedListedOffer(fields, message, previous, options) {
   const ordinal = words(message).match(/^(?:(?:si|vale) )?(?:(?:me interesa|quiero|prefiero|me quedo con) )?la (primera|segunda|tercera)(?: (?:promo|promocion|oferta))?$/);
   if (!ordinal || !previous || /\b\d{1,2}:\d{2}\b/.test(previous)) return null;
@@ -799,4 +808,4 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   return introduceOffer(fields, offer, previous);
 }
 
-module.exports = { introduceOffer, advertisedTreatment, advertisedAlternatives, campaignOverview, asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };
+module.exports = { introduceOffer, advertisedTreatment, advertisedAlternatives, campaignOverview, asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, otherOffersForArea, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };

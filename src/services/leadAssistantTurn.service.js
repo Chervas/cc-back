@@ -178,8 +178,10 @@ async function attend({
     let turn = message.metadata.leadAssistantTurn;
     // Retries finish the selection that was persisted before sending.
     const trackPackage = !turn || Object.hasOwn(turn,'packageChoice');
-    const { offer, changed, newSource, correctedArea, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
+    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:correctedOffer || priorTurn?.promotionKey,
+      bookingStage:previous?.id>=humanBoundary && previous?.metadata?.assistantBooking?.stage,
+      bookingChoices:previous?.id>=humanBoundary && !correctedOffer ? priorTurn?.bookingChoices : null,
       originPromotionKey:priorTurn?.originPromotionKey,
       subjectArea:correctedOffer ? null : (previous?.id >= humanBoundary && previous?.metadata?.assistantBooking?.suggestedRoute?.area) || priorTurn?.subjectArea,
       packageChoice:previous?.id >= humanBoundary && !correctedOffer ? priorTurn?.packageChoice : null,
@@ -202,6 +204,7 @@ async function attend({
         contextStartId,
         dialogueStartId,
         packageChoice,
+        bookingChoices:bookingChange?.keys || null,
         timezone,
         imageAttemptId: randomUUID(),
         firstTurn: session.origin_message_id === message.id,
@@ -214,7 +217,7 @@ async function attend({
       transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
     }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
-    return { turn, offer, replyEntry, correctedArea, choiceReply, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+    return { turn, offer, replyEntry, correctedArea, choiceReply, bookingChange, selectedTreatment, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       dialogueStartId:turn.dialogueStartId || turn.contextStartId || dialogueStartId,
       previousProposal:!changed && previous?.id >= humanBoundary && previousReply === priorTurn?.answer?.reply ? priorTurn?.answer?.assessmentProposal : null,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
@@ -263,23 +266,49 @@ async function attend({
     });
     return active ? null : 'assistant_turn_unavailable';
   }
-  let historyRows;
-  async function commercialHistory(from, limit) {
-    if (!historyRows) historyRows = db.Message.findAll({
+  const memory = require('./leadAssistantCommercialHistory.service');
+  const dialogueStart = lockTurn.dialogueStartId;
+  async function readExchanges(before, limit, order='DESC') {
+    const field = (path,alias) => [db.sequelize.fn('JSON_UNQUOTE',db.sequelize.fn('JSON_EXTRACT',db.sequelize.col('metadata'),db.sequelize.literal("'$."+path+"'"))),alias];
+    const rows = await db.Message.findAll({
       where: {
-        conversation_id: thread.id, direction: 'inbound',
-        id: { [db.Sequelize.Op.lt]: scope.messageId, [db.Sequelize.Op.gte]: Math.min(lockTurn.originMessageId,lockTurn.dialogueStartId) },
-        'metadata.leadAssistantTurn.templateId': scope.templateId,
-        'metadata.leadAssistantTurn.publicationVersion': scope.version,
+        conversation_id: thread.id, direction:'inbound',
+        id:{[db.Sequelize.Op.lt]:before,[db.Sequelize.Op.gte]:dialogueStart},
+        'metadata.leadAssistantTurn.templateId':scope.templateId,
+        'metadata.leadAssistantTurn.publicationVersion':scope.version,
       },
-      attributes: ['id','metadata'], order: [['id','DESC']], limit: 8,
+      attributes:['id',field('leadAssistantTurn.commercialQuestion','question'),field('leadAssistantTurn.answer.reply','reply'),
+        ...['area','volume','awaitingSubject','reduceVolume','stage'].map(key=>field('assistantBooking.'+key,key)),
+        field('leadAssistantTurn.reminder.state','reminderState'),field('leadAssistantTurn.reminder.text','reminderText')],
+      order:[['id',order]],limit,raw:true,
     });
-    return (await historyRows).filter(row=>row.id>=from).slice(0,limit).reverse().flatMap(row=>{
-      const item=row.metadata?.leadAssistantTurn;
-      return item?.answer?.reply && item?.commercialQuestion
-        ? [{role:'user',text:item.commercialQuestion},{role:'assistant',text:item.answer.reply}]
-        : require('./leadAssistantBooking.service').bookingHistory(row.metadata?.assistantBooking);
-    }).slice(-16);
+    return rows.map(row=>{
+      const valid = value => typeof value==='string' && value.length && value!=='null';
+      const messages = valid(row.question) && valid(row.reply)
+        ? [{role:'user',text:row.question},{role:'assistant',text:row.reply}]
+        : require('./leadAssistantBooking.service').bookingHistory({
+          area:row.area,volume:row.volume==='true',awaitingSubject:row.awaitingSubject==='true',
+          reduceVolume:row.reduceVolume==='true',stage:row.stage,
+        });
+      if (row.reminderState==='sent' && valid(row.reminderText)) messages.push({role:'assistant',text:row.reminderText});
+      return {id:row.id,messages};
+    });
+  }
+  let tail, full;
+  const recent = () => tail ??= readExchanges(scope.messageId,memory.recentExchanges);
+  async function dialogueHistory() {
+    const latest = await recent();
+    const first = latest.at(-1)?.id;
+    let older=[];
+    if (latest.length===memory.recentExchanges && first>dialogueStart) {
+      const count=memory.maxExchanges-latest.length;
+      older=await readExchanges(first,count);
+      if (older.length===count && older.at(-1).id>dialogueStart) {
+        const initial=await readExchanges(older.at(-1).id,1,'ASC');
+        if(initial.length) older[older.length-1]=initial[0];
+      }
+    }
+    return memory.forModel([...latest,...older].reverse(),entry.text);
   }
   const reminderScope = {...scope,executionId:execution.id,originMessageId:lockTurn.sessionStartId};
   if (turn.reminder) return idleReminder.resume({db,thread,scope:reminderScope,marker:turn.reminder,
@@ -288,7 +317,7 @@ async function attend({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
     offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, previousProposal:lockTurn.previousProposal, post:turn.postReference,
-    choiceReply:lockTurn.choiceReply, packageChoice:turn.packageChoice,
+    choiceReply:lockTurn.choiceReply, packageChoice:turn.packageChoice, bookingChange:lockTurn.bookingChange, selectedTreatment:lockTurn.selectedTreatment,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,
     beforeDispatch:async () => { if (await stillOwnsTurn()) throw Error('assistant_turn_unavailable'); },
@@ -308,8 +337,8 @@ async function attend({
         ...bookingOptions,
       });
     },
-    readHistory:()=>commercialHistory(Math.max(lockTurn.originMessageId,lockTurn.dialogueStartId),6),
-    readDialogueHistory:()=>commercialHistory(lockTurn.dialogueStartId,8),
+    readHistory:async ()=>(await recent()).filter(row=>row.id>=lockTurn.originMessageId).slice(0,6).reverse().flatMap(row=>row.messages).slice(-16),
+    readDialogueHistory:()=>full ??= dialogueHistory(),
     saveAnswer:(answer, userText) => db.sequelize.transaction(async (transaction) => {
       const message = await db.Message.findByPk(scope.messageId, {
         transaction,

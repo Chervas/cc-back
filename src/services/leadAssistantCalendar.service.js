@@ -122,6 +122,20 @@ function selection(text, slots, selected, answeringOffer = false) {
   return matches.length === 1 ? { index: matches[0], confirmed: !!acceptsTime } : null;
 }
 
+function dayPeriod(text) {
+  const value=normalize(text);
+  if (/\b(?:medio\s?dia|hora de (?:comer|la comida))\b/.test(value)) return 'mediodia';
+  if (/^(?:la )?tarde$/.test(value)) return 'tarde';
+  return value.match(/\b(?:por la|de la|esta) (manana|tarde)\b/)?.[1] || null;
+}
+
+function inDayPeriod(period,minutes) {
+  if (period==='mediodia') return minutes>=12*60 && minutes<15*60;
+  if (period==='manana') return minutes<14*60;
+  if (period==='tarde') return minutes>=14*60;
+  return true;
+}
+
 function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
   const raw = String(text || '');
   const value = normalize(raw);
@@ -187,21 +201,21 @@ function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
     const current = new Date(today + 'T12:00:00Z').getUTCDay();
     date = addDays(today, current === 0 ? 1 : 8 - current);
   } else if (/\b(?:mes que viene|proximo mes|fin de semana|en \d+ dias|dia \d+)\b/.test(value)) return null;
-  const period = value.match(/\b(?:por la|de la|esta) (manana|tarde)\b/);
+  const period = dayPeriod(value);
   const time = value.match(/\b(a partir de|desde|antes de|hasta|a) (?:las? )?(\d{1,2})(?::(\d{2}))?\b/);
   let hourMinute = null;
   if (time) {
     let hour = Number(time[2]),
       minute = Number(time[3] || 0);
     if (hour > 23 || minute > 59) return null;
-    if (period?.[1] === 'tarde' && hour < 12) hour += 12;
+    if (period === 'tarde' && hour < 12) hour += 12;
     hourMinute = {
       value: hour * 60 + minute,
       kind: time[1] === 'a' ? 'at' : ['antes de', 'hasta'].includes(time[1]) ? 'before' : 'after',
     };
   }
   const earliestDay = prioritizeEarliest && days === 7 && !nextWeek && !period && !hourMinute;
-  return { date, days, period: period?.[1] || null, hourMinute, ...(earliestDay ? { earliestDay } : {}) };
+  return { date, days, period, hourMinute, ...(earliestDay ? { earliestDay } : {}) };
 }
 
 function authorizedNames(booking) {
@@ -337,8 +351,7 @@ async function available({
       slot.requires_restriction_acknowledgement ||
       slot.capacity_fully_verified === false ||
       seen.has(slot.start_at) ||
-      (calendar.period === 'manana' && hour >= 14) ||
-      (calendar.period === 'tarde' && hour < 14)
+      !inDayPeriod(calendar.period,minutes)
     )
       continue;
     seen.add(slot.start_at);
@@ -367,6 +380,8 @@ module.exports = {
   asksSessionAppointment,
   selection,
   requestedCalendar,
+  dayPeriod,
+  inDayPeriod,
   services,
   pickTreatment,
   display,
