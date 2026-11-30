@@ -166,8 +166,12 @@ async function probeStartupSlots({config,store,secrets,vault,signal}){
  }
  try{
   await bounded(config.slots,async slot=>{
-   const binding={...slot,connectionRef:'google-first:'+slot.service+':'+slot.scopeKey};
+   const binding=slot.secretName?vault.resolvedSlot(slot):{...slot,connectionRef:'google-first:'+slot.service+':'+slot.scopeKey};
    const app=await application(binding);if(guard.aborted)fail('secret_unavailable');
+   if(slot.secretName&&!binding.secretArn){
+    if(store.db.prepare('SELECT 1 FROM '+TABLE+' WHERE asset=? AND stage_intent IS NOT NULL LIMIT 1').get('google-oauth:'+slot.service+':'+slot.scopeKey))fail('secret_unavailable');
+    return;
+   }
    try{await secrets.assertFirstSlot(binding,slot,guard);}
    catch(error){
     if(guard.aborted)throw error;
@@ -224,8 +228,10 @@ async function main(filename,{awsFactory=connectAws,http,now=Date.now,report=()=
   const journal=createFirstGoogleJournal({store,now,onTransition:transitionAudit(store,config,now)});
   aws=await awsFactory();if(!aws?.secrets?.send||!aws?.sink?.write||typeof aws.close!=='function')fail('invalid_request');
   const options={client:aws.secrets,accountId:ACCOUNT,prefix:secretPrefix(config.environment),kmsKeyArn:SECRET_KEY};
-  const vault=createFirstGoogleCredentialVault({...options,redirectUri:config.redirectUri,slots:config.slots,now});
   const secrets=createGoogleOAuthSecrets(options),startupSignal=AbortSignal.timeout(STARTUP_TIMEOUT_MS);
+  const onDemand=config.slots.some(slot=>slot.secretName)
+   ? require('./google-first-on-demand-slots').createOnDemandSlots({...options,secrets,db:store.db}) : undefined;
+  const vault=createFirstGoogleCredentialVault({...options,redirectUri:config.redirectUri,slots:config.slots,onDemand,now});
   // Read-only startup checks; initialized slots remain anchored to their durable
   // exact intent. Actual first begin still requires the original empty marker.
   await probeStartupSlots({config,store,secrets,vault,signal:startupSignal});
@@ -270,7 +276,7 @@ async function main(filename,{awsFactory=connectAws,http,now=Date.now,report=()=
     cursorKeys.push(cursorKey);
     readOwners.set(service,createFirstPropertyReadOwner(service,{store,ledger,firstJournal:journal,vault,client:aws.secrets,http:providerHttp,
      cursor:cursorCodec(cursorKey),policy:readerPolicy(config,reader),readerPrincipalId:config[reader.principal].id,
-     controlPrincipalId:config.policy.principals[0].id,approvedScopes:config.scopes,slots:config.slots,redirectUri:config.redirectUri,
+     controlPrincipalId:config.policy.principals[0].id,approvedScopes:config.scopes,slots:config.slots,onDemand,redirectUri:config.redirectUri,
      accountId:ACCOUNT,prefix:secretPrefix(config.environment),kmsKeyArn:SECRET_KEY,now,
      ...(service==='analytics'?{readAllowed:recovery.readAllowed}:{})}));
    }

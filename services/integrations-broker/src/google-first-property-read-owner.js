@@ -19,7 +19,7 @@ const {createFirstGoogleCredentialVault}=require('./google-first-identity-vault'
 const digest=v=>createHash('sha256').update(canonical(v)).digest('hex');
 const exact=(o,keys)=>o&&Object.getPrototypeOf(o)===Object.prototype&&Reflect.ownKeys(o).length===keys.split(',').length&&keys.split(',').every(k=>Object.hasOwn(o,k));
 function createFirstPropertyReadOwner(service,{store,ledger,firstJournal,vault,client,http,cursor,policy,readerPrincipalId,controlPrincipalId,
- approvedScopes,slots,redirectUri,accountId,prefix,kmsKeyArn,readAllowed,now=Date.now}={}){
+ approvedScopes,slots,onDemand,redirectUri,accountId,prefix,kmsKeyArn,readAllowed,now=Date.now}={}){
  if(!Object.hasOwn(PROVIDERS,service))fail('invalid_request');
  const {contract:C,createOperations,table:TABLE,domain:DOMAIN,scope:readScope,discover,auditReason}=PROVIDERS[service];
  const DDL=`CREATE TABLE IF NOT EXISTS ${TABLE}(connection TEXT PRIMARY KEY,tenant TEXT NOT NULL,asset TEXT NOT NULL,attempt_id TEXT NOT NULL UNIQUE,
@@ -37,12 +37,12 @@ function createFirstPropertyReadOwner(service,{store,ledger,firstJournal,vault,c
   if(!exact(scope,'scopeKey,clinicIds,services')||!scope.clinicIds?.length||scopeMap.has(scope.scopeKey))fail('invalid_request');scopeMap.set(scope.scopeKey,structuredClone(scope));
  }
  for(const slot of slots)if(slot.service===service){
-  if(!exact(slot,'scopeKey,service,secretArn,clientSecretArn,baselineVersion')||slotMap.has(slot.scopeKey)||!scopeMap.has(slot.scopeKey))fail('invalid_request');slotMap.set(slot.scopeKey,Object.freeze({...slot}));
+  if(!exact(slot,'scopeKey,service,'+(slot.secretName?'secretName':'secretArn')+',clientSecretArn,baselineVersion')||slotMap.has(slot.scopeKey)||!scopeMap.has(slot.scopeKey))fail('invalid_request');slotMap.set(slot.scopeKey,Object.freeze({...slot}));
  }
  if(!slotMap.size||slotMap.size>64||slotMap.size!==scopeMap.size)fail('invalid_request');
  // Validate dedicated slot namespaces, all disjoint destinations and the
  // config-derived slot digest with the existing first vault, not a new parser.
- const configuredVault=createFirstGoogleCredentialVault({client,accountId,prefix,kmsKeyArn,slots,redirectUri,now});
+ const configuredVault=createFirstGoogleCredentialVault({client,accountId,prefix,kmsKeyArn,slots,onDemand,redirectUri,now});
  const secretApi=createGoogleOAuthSecrets({client,accountId,prefix,kmsKeyArn});
  const clock=()=>{const n=now();if(!Number.isSafeInteger(n)||n<=0)fail('invalid_request');return n;};
  store.transaction(()=>{store.db.exec(DDL);const sql=store.db.prepare("SELECT sql FROM sqlite_schema WHERE name=? AND type='table'").get(TABLE)?.sql;
@@ -55,7 +55,8 @@ function createFirstPropertyReadOwner(service,{store,ledger,firstJournal,vault,c
   if(proof.service!==service||r?.service!==service||r.mode!=='provisioned'||r.status!=='confirmed_resource_access'||!state.activationReadbackDigest
    ||!state.activationIntent||!state.selection||r.secretVersion!==proof.attemptId
    ||r.connectionRef!=='google-first:'+service+':'+state.selection.scopeKey||r.clinicId!==state.selection.clinicId||r.assetRef!==state.selection.assetRef)fail('scope_denied');
-  const scope=scopeMap.get(r.scopeKey),slot=slotMap.get(r.scopeKey);
+  const scope=scopeMap.get(r.scopeKey),configured=slotMap.get(r.scopeKey);
+  const slot=configured?.secretName?configuredVault.resolvedSlot(configured):configured;
   let resource;
   if(service==='search_console'){
    if(!exact(r.resource,'siteUrl,permissionLevel'))fail('scope_denied');
@@ -64,7 +65,7 @@ function createFirstPropertyReadOwner(service,{store,ledger,firstJournal,vault,c
    if(Object.hasOwn(r,'resource')||!/^ga4:[1-9]\d{0,19}$/.test(r.assetRef))fail('scope_denied');
    resource=GA.property('properties/'+r.assetRef.slice(4));
   }
-  if(!scope||!slot||!scope.clinicIds.includes(r.clinicId)||resource.assetRef!==r.assetRef||state.activationIntent.vaultPlan.googleUserId!==r.googleUserId
+  if(!scope||!slot?.secretArn||!scope.clinicIds.includes(r.clinicId)||resource.assetRef!==r.assetRef||state.activationIntent.vaultPlan.googleUserId!==r.googleUserId
    ||state.activationIntent.vaultPlan.version!==r.secretVersion||state.activationIntent.vaultPlan.baselineVersion!==slot.baselineVersion)fail('scope_denied');
   const live=state.state==='confirmed'&&!state.cancelRequested&&first.state==='candidate_staged'&&!privateFirst.cancelRequested;
   if(!allowClosed&&!live)fail('asset_revoked');

@@ -61,12 +61,50 @@ test('dedicated TLS startup uses the actual signed transport and stages exactly 
  for(const secret of ['FICTITIOUS_RUNTIME_CODE','FICTITIOUS_RUNTIME_ACCESS','FICTITIOUS_RUNTIME_REFRESH',f.base.app.clientSecret,url.searchParams.get('state')])assert(!disk.includes(secret));
 });
 
-for (const discovery of [false,true]) test('first GA4 consent, scoped read, restart and revocation with '+(discovery?'the consenting account catalogue':'a reviewed property'), async t => {
+test('opening and cancelling first GA4 consent never creates a secret', async t => {
+ const f = await fixture(t);
+ const {secretArn,...descriptor}=f.slot;
+ f.config.slots=[{...descriptor,secretName:secretArn.split(':secret:')[1].slice(0,-7)}];
+ f.base.state.records.delete(secretArn);
+ f.save();await f.start();
+ const begun=await f.call('begin');
+ assert(begun.data.authorizationUrl);
+ await f.call('abort');
+ assert.equal(f.app.store.db.prepare('SELECT count(*) AS n FROM google_first_allocated_slots_v1').get().n,0);
+ assert(f.base.state.calls.every(c=>c.input.SecretId === f.slot.clientSecretArn));
+});
+
+for (const mode of ['reviewed','discovery','on-demand']) test('first GA4 consent, scoped read, restart and revocation: '+mode, async t => {
+ const discovery = mode !== 'reviewed';
  const { BrokerError } = require('../src/errors');
  const { METRICS,REVOKE_OPERATION } = require('../src/google-analytics-contract');
  const { GA_OPERATION,firstAnalyticsSubjectDigest } = require('../src/google-property-discovery-contract');
  const { TABLE: publicationTable } = require('../src/google-first-publication-journal');
  const f = await fixture(t);
+ let creations = 0;
+ if (mode === 'on-demand') {
+  const name = f.slot.secretArn.split(':secret:')[1].slice(0,-7);
+  const {secretArn,...descriptor} = f.slot;
+  f.config.slots = [{...descriptor,secretName:name}];
+  const send = f.base.client.send.bind(f.base.client);
+  let tags;
+  f.base.state.records.delete(secretArn);
+  f.base.client.send = async (command,options) => {
+   const input = command.input;
+   if (command.constructor.name === 'CreateSecretCommand') {
+    assert.equal(input.Name,name);assert.equal(input.KmsKeyId,f.base.state.kms);
+    assert.equal(input.ClientRequestToken,f.slot.baselineVersion);
+    assert(!f.base.state.records.has(secretArn));
+    tags = input.Tags; creations++;
+    f.versions.clear();
+    f.versions.set(input.ClientRequestToken,{body:input.SecretString,stages:new Set(['AWSCURRENT'])});
+    f.base.state.records.set(secretArn,f.versions);
+    throw Error('FICTITIOUS_LOST_CREATE_RESPONSE');
+   }
+   if (input.SecretId === name) return {ARN:secretArn,Name:name,Tags:tags,KmsKeyId:f.base.state.kms};
+   return send(command,options);
+  };
+ }
  const keys = generateKeyPairSync('ed25519');
  const readerPin = {
   id:'crm:staging:google-first-ga4-reader',keyId:'qa-google-first-ga4-reader-key',enabled:true,maxPerMinute:12,
@@ -113,7 +151,9 @@ for (const discovery of [false,true]) test('first GA4 consent, scoped read, rest
  f.save();
  await f.start();
  const {authorizationUrl} = (await f.call('begin')).data;
+ assert.equal(creations,0);
  await f.call('finish',{ state:new URL(authorizationUrl).searchParams.get('state'),code:'FICTITIOUS_RUNTIME_CODE' });
+ assert.equal(creations,mode === 'on-demand' ? 1 : 0);
  assert.equal((await f.call('catalogueReady')).data.canChooseAssets,true);
  assert.deepEqual((await f.call('catalogue')).data,{attemptId:f.proof.attemptId,scopeKey:'group:11',service:'analytics',
   assets:[{assetRef:'ga4:321',propertyName:'properties/321',displayName:'Fictitious Property',clinicIds:[31]}]});

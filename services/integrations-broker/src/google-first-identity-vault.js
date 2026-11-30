@@ -28,7 +28,7 @@ function isTyped(value, pattern) { return typeof value === 'string' && pattern.t
 
 // The Owner resolves the slot from its own exact configuration. Only this
 // module and the broker-owned provider helper ever handle refresh material.
-function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn, redirectUri, slots, now = Date.now }) {
+function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn, redirectUri, slots, onDemand, now = Date.now }) {
   const secrets = createGoogleOAuthSecrets({ client, accountId, prefix, kmsKeyArn });
   if (!Array.isArray(slots) || slots.length > 10000 || typeof now !== 'function' || typeof client?.send !== 'function') fail('invalid_request');
   const arnPrefix = `arn:aws:secretsmanager:eu-west-3:${accountId}:secret:${prefix}`;
@@ -46,19 +46,22 @@ function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn
   }
 
   for (const item of slots) {
-    if (!exact(item, 'scopeKey,service,secretArn,clientSecretArn,baselineVersion') || !isTyped(item.scopeKey, SCOPE)
+    const lazy = Object.hasOwn(item || {}, 'secretName');
+    const destination = lazy ? item.secretName : item.secretArn;
+    if (!exact(item, 'scopeKey,service,' + (lazy ? 'secretName' : 'secretArn') + ',clientSecretArn,baselineVersion') || !isTyped(item.scopeKey, SCOPE)
       || !SERVICES.includes(item.service) || !isTyped(item.baselineVersion, VERSION_ID)) fail('invalid_request');
     const scopeName = item.scopeKey.replace(':', '-');
     const namespace = 'google-first/' + item.service + '/' + scopeName + '-';
-    const name = arnSuffix(item.secretArn);
-    if (!name.startsWith(namespace) || !/^[A-Za-z0-9]{6}$/.test(name.slice(namespace.length))
+    if (lazy && (item.service !== 'analytics' || destination !== prefix + namespace.slice(0,-1))) fail('invalid_request');
+    const name = lazy ? null : arnSuffix(item.secretArn);
+    if (!lazy && (!name.startsWith(namespace) || !/^[A-Za-z0-9]{6}$/.test(name.slice(namespace.length)))
       || item.clientSecretArn === item.secretArn || targets.has(item.scopeKey + '/' + item.service)
-      || targetArns.has(item.secretArn)) fail('invalid_request');
+      || targetArns.has(destination)) fail('invalid_request');
     arnSuffix(item.clientSecretArn);
     const connectionRef = 'google-first:' + item.service + ':' + item.scopeKey;
     const slotDigest = digest(JSON.stringify(['clinicaclick/google-first-slot/1', item.scopeKey, item.service,
-      connectionRef, item.secretArn, item.clientSecretArn, item.baselineVersion, kmsKeyArn, redirectUri]));
-    targetArns.add(item.secretArn);
+      connectionRef, destination, item.clientSecretArn, item.baselineVersion, kmsKeyArn, redirectUri]));
+    targetArns.add(destination);
     applicationArns.add(item.clientSecretArn);
     targets.set(item.scopeKey + '/' + item.service, Object.freeze({ ...item, connectionRef, slotDigest }));
   }
@@ -68,7 +71,9 @@ function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn
     if (!isTyped(scopeKey, SCOPE) || !SERVICES.includes(service)) fail('invalid_request');
     const result = targets.get(scopeKey + '/' + service);
     if (!result) fail('scope_denied');
-    return result;
+    if (!result.secretName) return result;
+    if (!onDemand) fail('invalid_request');
+    return { ...result, secretArn:onDemand.lookup(result) };
   }
 
   function checked(value, keys) {
@@ -100,7 +105,7 @@ function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn
   async function withApplication(key, run, { signal } = {}) {
     if (!exact(key, 'scopeKey,service') || typeof run !== 'function') fail('invalid_request');
     const slot = targetFor(key);
-    await secrets.assertFirstSlot(slot, slot, signal);
+    if (slot.secretArn) await secrets.assertFirstSlot(slot, slot, signal);
     const app = await secrets.application(slot, signal);
     if (!isTyped(app.secretVersion, VERSION_ID)) fail('secret_unavailable');
     const clientSecret = Buffer.from(app.clientSecret, 'utf8');
@@ -186,6 +191,11 @@ function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn
       || !ttl(metadata.observedAt) || !ttl(metadata.accessExpiresAt) || metadata.observedAt > now()
       || metadata.accessExpiresAt <= now() || !(metadata.refreshTokenExpiresAt === null || ttl(metadata.refreshTokenExpiresAt))
       || !Buffer.isBuffer(refreshToken) || !token(refreshToken.toString('utf8'))) fail('invalid_request');
+    if (!slot.secretArn) {
+      assertLive({...proof,refreshTokenExpiresAt:metadata.refreshTokenExpiresAt}, signal);
+      await checkedApplication(slot, {...proof,clientId:metadata.clientId}, signal);
+      slot.secretArn = await onDemand.allocate(slot, signal);
+    }
     const binding = credentialBinding(slot, metadata.googleUserId), encoded = secrets.encode(binding, metadata.clientId, {
       version: 3, provider: metadata.provider, connectionRef: slot.connectionRef, googleUserId: metadata.googleUserId,
       clientId: metadata.clientId, refreshToken: refreshToken.toString('utf8'), scopes: allowedScopes,
@@ -224,7 +234,7 @@ function createFirstGoogleCredentialVault({ client, accountId, prefix, kmsKeyArn
     return stagedReceipt(plan);
   }
 
-  return Object.freeze({ withApplication, withCandidate, stage, confirmStage, activate, confirmActivation });
+  return Object.freeze({ resolvedSlot:targetFor, withApplication, withCandidate, stage, confirmStage, activate, confirmActivation });
 }
 
 module.exports = { createFirstGoogleCredentialVault };
