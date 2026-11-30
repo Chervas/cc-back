@@ -378,6 +378,30 @@ test('a verified bulk reply answers with the offered categories and follows a ch
   assert.doesNotMatch(category.text,/INDIBA corporal/);
 });
 
+test('volume assessment follows the clinic’s own booking instructions and requires one documented service and professional for the requested area', () => {
+  const {areaIn,wantsVolumeReduction}=require('../../services/leadAssistantConversationPolicy.service');
+  const {volumeAssessmentRoute}=require('../../services/leadAssistantTreatmentOptions.service');
+  for (const text of ['algo para reucir volumne','quiero bajar la grasa','¿Me dais cita para reducir el volumen del abdomen?']) {
+    assert(wantsVolumeReduction(text),text);
+  }
+  for (const text of ['¿Cuánto cuesta reducir volumen?','No quiero reducir volumen','Solo información sobre grasa localizada','quiero aumentar volumen']) {
+    assert(!wantsVolumeReduction(text),text);
+  }
+  const heading='| Tratamiento | Casos | Servicio de primera cita | Profesional |\n|---|---|---|---|\n';
+  const area=areaIn('barriga');
+  const base='| Contorno | Reducir el volumen en el abdomen | Primera visita corporal | Inés |';
+  assert.equal(volumeAssessmentRoute({context:heading+base},area,[]).person,'Inés');
+  const override=[['Contorno','Valoración inicial','Diego']];
+  assert.equal(volumeAssessmentRoute({context:heading+base},area,override).person,'Diego');
+  assert.equal(volumeAssessmentRoute({context:''},area,[['Grasa localizada en barriga','Valoración de contorno','Sol']]).person,'Sol');
+  const conflicted=base+'\n| Otra técnica | Grasa localizada en abdomen | Consulta de valoración | Ana |';
+  assert.equal(volumeAssessmentRoute({context:heading+conflicted},area,[]),null);
+  assert.equal(volumeAssessmentRoute({context:heading+base},areaIn('cuello'),[]),null);
+  for (const row of [base.replace('Reducir','No sirve para reducir'),base.replace('Contorno','Liposucción'),base.replace('Reducir el volumen','Aumentar el volumen')]) {
+    assert.equal(volumeAssessmentRoute({context:heading+row},area,[]),null);
+  }
+});
+
 test('a contact can name the numbered package from their verified send and accept the appointment with thanks', async () => {
   const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
   const {eligibleChoice, packageTerms, selectedCampaignPackage} = require('../../services/inboundLeadCaptureDecision.service');

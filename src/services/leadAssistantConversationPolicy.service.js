@@ -1,6 +1,6 @@
 'use strict';
 
-const { normalize } = require('./leadAssistantCalendar.service');
+const { normalize, bookingRequest } = require('./leadAssistantCalendar.service');
 const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
 
 const eyeExpression = {
@@ -48,6 +48,12 @@ function isExpressionArea(area) {
 }
 
 const volume = /\b(?:volumen|grasa|papada|doble menton)\b/;
+function wantsVolumeReduction(raw) {
+  const text = normalize(raw).replace(/\b(?:reucir|redcuir)\b/g,'reducir').replace(/\b(?:volumne|volmen)\b/g,'volumen');
+  if ((/[¿?]/u.test(raw) && !bookingRequest(raw)) ||
+      /\b(?:no|cuanto|precio|cuesta|ofertas?|promos?|informacion|solo info|explicame|por que|como funciona|antes de)\b/.test(text)) return false;
+  return /\b(?:(?:reducir|bajar|perder|disminuir|quitar(?:me)?) (?:un poco de |(?:el|la|algo de) )?(?:volumen|grasa)|reduccion de volumen|grasa localizada|exceso de (?:volumen|grasa))\b/.test(text);
+}
 const alternative = /\b(?:otra cosa|algo (?:distinto|diferente)|que mas (?:haceis|ofreceis|teneis|pod[eé]is ofrecerme)|que posibilidades|otra(?:s)? (?:opcion|alternativa|promo|tecnica|oferta)|otras?|alternativas?|que (?:me )?(?:recomiend\w*|aconsej\w*)|recomendar\w*|recomend\w* tu|cual (?:va|es|viene|funciona) mejor|menos invasiv\w*|lo que (?:ya )?te he dicho|lo que te dije|para que sirve cada una)\b/;
 const promoPrice = /\b(?:promos?|promocion\w*|ofertas?|cuanto (?:vale|cuesta)|precios?|descuentos?)\b/;
 const unsupported = /\b(?:no (?:esta |se )?(?:indic\w*|recomiend\w*|aplic\w*|reduce)|sin indicacion|exclusivamente corporal)\b/;
@@ -191,4 +197,4 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   return 'Para reducir '+target+', el equipo tendría que valorar qué opción encaja contigo antes de recomendarte un tratamiento.'+propose;
 }
 
-module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, groundedFollowup, unresolvedAd, declines, sameVisit };
+module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, wantsVolumeReduction, groundedFollowup, unresolvedAd, declines, sameVisit };

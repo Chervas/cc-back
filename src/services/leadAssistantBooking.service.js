@@ -6,7 +6,8 @@ const { addDays } = require('../lib/personal-schedule-recurring');
 const { normalizePhoneE164 } = require('../lib/phone');
 const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
-const { areaByName, areaIn, goal } = require('./leadAssistantConversationPolicy.service');
+const { areaByName, areaIn, goal, wantsVolumeReduction } = require('./leadAssistantConversationPolicy.service');
+const { bookingSubjectQuestion } = require('./leadAssistantBookingInvitation.service');
 const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
@@ -123,6 +124,7 @@ function bookingHistory(state) {
   if (!state) return [];
   const area = areaByName(state.area) || areaIn(state.area);
   const history = area ? [{role:'user',text:'Consulta sobre '+(state.volume ? 'volumen en ' : '')+area.label+'.'}] : [];
+  if (state.awaitingSubject) history.push({role:'user',text:state.reduceVolume ? 'Pido cita para reducir volumen.' : 'Quiero pedir una cita.'});
   if (state.stage === 'offered') history.push({role:'assistant',text:'Se ofrecieron horarios. Aún no se ha confirmado la cita.'});
   return history;
 }
@@ -199,7 +201,24 @@ async function processTurn({
       (pending.stage === 'offered' && (pending.slots.length === 1 || pending.askedAboutFirst) && awaitingAnswer && affirmative
         ? { index: 0, confirmed: false } : null));
   const again = pending?.treatment && /^(?:(?:si|vale) )?(?:(?:y )?las al(?:t)?ernativas|(?:y )?las opciones|las de cita|las horas|dimel[oa]s|dime las horas|(?:me )?(?:recuerdas|repites) (?:las horas|los huecos|los horarios)(?: que me (?:diste|ofreciste))?)$/.test(cal.normalize(raw));
-  const requestBooking = !!assistantCommercialText(raw) && (cal.bookingRequest(raw) || again);
+  const commercial = assistantCommercialText(raw);
+  const reduceVolume = !!commercial && wantsVolumeReduction(raw);
+  const mentionedArea = areaIn(raw);
+  const bareArea = mentionedArea && !/[?¿]/u.test(raw) &&
+    replyWords.replace(/^(?:(?:pues|seria|para|en|el|la|los|las|mi|mis|la zona de|sobre todo) )+/, '') === mentionedArea.words.exec(replyWords)?.[0];
+  const asksForSubject = /¿(?:para qué tratamiento|(?:en )?qué zona)\b[^¿?]*\?$/iu.test(previousAnswer || '');
+  let earlierMessages, legacySubject = false, legacyReduction = false;
+  if (!pending && asksForSubject && commercial && (reduceVolume || bareArea)) {
+    // Conversations that started before this booking step was stored can
+    // continue only from the person's own recent appointment request.
+    earlierMessages = await readHistory();
+    const lastUsers = earlierMessages.filter(item => item.role === 'user').slice(-2);
+    legacyReduction = wantsVolumeReduction(lastUsers.at(-1)?.text || '') && cal.bookingRequest(lastUsers.at(-2)?.text);
+    legacySubject = legacyReduction || cal.bookingRequest(lastUsers.at(-1)?.text);
+  }
+  const awaitingSubject = pending?.stage === 'service' && lastBooking && (pending.awaitingSubject || asksForSubject);
+  const answersSubject = (awaitingSubject || legacySubject) && (reduceVolume || bareArea);
+  const requestBooking = !!commercial && (cal.bookingRequest(raw) || again || answersSubject);
   if (wantsHumanInput(raw)) return null;
   const statedTime = pending?.stage === 'offered' && lastBooking &&
     /^(?:a las? )?(?:[01]?\d|2[0-3])(?::[0-5]\d)?$/.test(replyWords);
@@ -219,7 +238,7 @@ async function processTurn({
     !contactTurn &&
     !statedTime && !revisesDate &&
     !unspecifiedYes &&
-    !(pending?.stage === 'service' && lastBooking && assistantCommercialText(raw) && !/[?¿]/.test(raw) && !/\b(?:recomiend|prefiero esperar|mejor no|no lo se|no se)\w*/.test(cal.normalize(raw)))
+    !(pending?.stage === 'service' && !pending.awaitingSubject && lastBooking && commercial && !/[?¿]/.test(raw) && !/\b(?:recomiend|prefiero esperar|mejor no|no lo se|no se)\w*/.test(cal.normalize(raw)))
   )
     return null;
   const blocked = await blockReason();
@@ -243,7 +262,7 @@ async function processTurn({
     raw: true,
   });
   const timezone = cal.resolveClinicTimezone(clinic);
-  const historical = await readHistory();
+  const historical = earlierMessages || await readHistory();
   const earlier = bookingHistory(pending);
   const subject = goal([...earlier,...historical],raw);
   const activeArea = areaByName(entry.subjectArea);
@@ -382,12 +401,25 @@ async function processTurn({
     return materialize(async () => ({...pending,askedAboutCompanion:!sameForCompanion,replyBeforeCompanion:sameForCompanion ? null : resume,reply}));
   }
   if (!(await allowed(execution.created_by, thread.clinic_id))) return { review: true };
+  if (entry.askBookingSubject) return materialize(async () => ({
+    stage:'service', awaitingSubject:true, reply:bookingSubjectQuestion,
+  }));
+  const reducingForAssessment = !offer && requestBooking && (reduceVolume || (answersSubject && (pending?.reduceVolume || legacyReduction)));
+  if (reducingForAssessment) subject.reducing = true;
+  if (reducingForAssessment && !subject.area) return materialize(async () => ({
+    stage:'service', awaitingSubject:true, reduceVolume:true, reply:'¿En qué zona te gustaría reducir volumen?',
+  }));
   const mappings = require('../lib/lead-assistant-tables').tableRows(fields.booking, [
     /promocion|oferta/, /tratamiento|servicio/, /persona|profesional/,
   ]);
   const mapped = offer ? mappings.filter(([title]) => cal.normalize(title) === cal.normalize(offer.title)) : [];
   if (mapped.length > 1) return { review:true };
   let mapping = mapped[0];
+  const volumeRoute = reducingForAssessment && subject.area &&
+    require('./leadAssistantTreatmentOptions.service').volumeAssessmentRoute(fields,subject.area,mappings);
+  if (reducingForAssessment && !volumeRoute) return materialize(async () => ({
+    stage:'service', reply:'¿Tienes algún tratamiento en mente para '+subject.area.label+'? Así puedo buscar la valoración adecuada.',
+  }));
   // A named non-promotional service may have its own booking instructions.
   // If the clinic has several agendas but no route for that known service, the
   // team can resolve it without asking the contact to repeat the treatment.
@@ -441,12 +473,12 @@ async function processTurn({
       if (unique.size === 1) mapping = routes[0];
     }
   }
-  const suggested = entry.suggestedRoute || pending?.suggestedRoute;
+  const suggested = entry.suggestedRoute || volumeRoute || pending?.suggestedRoute;
   if (suggested) mapping = [suggested.name,suggested.service,suggested.person];
   const catalog = await cal.services(db, clinic, fields, suggested ? null : offer);
   const choices = mapping ? catalog.filter(item => [item.name, item.code].some(name => cal.normalize(name) === cal.normalize(mapping[1]))) : catalog;
   if (mapping && choices.length !== 1) return { review: true };
-  const assessmentOnly = !!(entry.assessmentOnly || pending?.assessmentOnly);
+  const assessmentOnly = !!(entry.assessmentOnly || volumeRoute || pending?.assessmentOnly);
   if (assessmentOnly && choices.some(t => !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
   if (!choices.length) return { review: true };
   const treatment = cal.pickTreatment(choices, raw, offer, pending?.treatment?.id);

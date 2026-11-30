@@ -427,11 +427,11 @@ async function planLeadReply({
     /^(?:hola|buenas|buenos dias|buenas tardes) (?:querria|queria|quiero|quisiera|me gustaria|necesito) (?:pedir |coger )?(?:una )?cita(?: por favor)?$/.test(question);
   const browsesInformation = discovery.asksWhichOffers(raw) ||
     (!explicitBooking && (discovery.browsesWholeArea(raw,areaIn(raw)) || discovery.definitionSubject(raw)));
-  if (entry.type === 'dm' && !human && !askBookingService && !offer?.restriction && !offer?.selectedFromList && !browsesInformation &&
+  if (entry.type === 'dm' && !human && (!askBookingService || !offer) && !offer?.restriction && !offer?.selectedFromList && !browsesInformation &&
       (calendar.asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
-      let bookingEntry = {...entry, subjectArea:subjectArea?.name};
+      let bookingEntry = {...entry, subjectArea:subjectArea?.name, askBookingSubject:askBookingService};
       const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|por la (?:manana|tarde)|por favor))?$/.test(question);
       const answersInvitation = schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
@@ -491,7 +491,7 @@ async function planLeadReply({
   let answer = cachedAnswer;
   if (!answer) {
     const generated = askBookingService
-      ? {reply:'¿Para qué tratamiento te gustaría pedir cita?',imageId:null,source:'rules'}
+      ? {reply:invitations.bookingSubjectQuestion,imageId:null,source:'rules'}
       : correctedArea && !offer && entry.type === 'dm'
       ? {reply:'Podemos valorar '+subjectArea.label+'. ¿Quieres que mire horarios para una primera valoración?',imageId:null,source:'rules'}
       : await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,

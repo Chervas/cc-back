@@ -30,6 +30,26 @@ function expressionAssessmentRoute(fields, area) {
   const matching = specific.length ? specific : routes.filter(row=>expressionTreatment.words.test(normalize(row.name)));
   return matching.length===1 ? matching[0] : undefined;
 }
+
+// The assessment can have several names in a clinic's catalogue. Only proceed
+// when the documented indication and area lead to a single service and person.
+function volumeAssessmentRoute(fields, area, mappings) {
+  const matches = new Map();
+  const documented = catalogueRoutes(fields);
+  const instructions = mappings.map(([name, service, person]) => ({name, service, person, indication:''}));
+  for (const row of [...instructions, ...documented]) {
+    const indication = normalize(row.name+' '+row.indication);
+    if (!area.words.test(indication) || !/\b(?:volumen localizado|(?:reduc\w*|reduccion de|exceso de) (?:(?:el|la) )?(?:volumen|grasa)|grasa localizada|adiposidad)\b/.test(indication)) continue;
+    const qualifications = indication.replace(/\b(?:sin cirugia|no (?:quirurgic|invasiv)\w*)\b/g,'');
+    if (/\b(?:no|excepto|exclu\w*|contraindic\w*|abdominoplastia|liposuccion|lipoescultura|cirugia|quirurgic\w*)\b/.test(qualifications)) continue;
+    const override = instructions.filter(item => normalize(item.name) === normalize(row.name));
+    for (const route of override.length ? override : [row]) {
+      if (!/\b(?:valoracion|evaluacion|primera (?:visita|consulta))\b/.test(normalize(route.service)) || !route.person) continue;
+      matches.set(JSON.stringify([normalize(route.service),normalize(route.person)]),route);
+    }
+  }
+  return matches.size === 1 ? matches.values().next().value : null;
+}
 function subjectOfPreviousReply(previousAnswer) {
   if (previousAnswer?.includes(eyeDefinition)) return eyeExpression;
   return null;
@@ -119,4 +139,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,invitedRoute};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,volumeAssessmentRoute,invitedRoute};

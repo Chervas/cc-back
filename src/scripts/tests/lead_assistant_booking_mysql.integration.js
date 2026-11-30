@@ -678,7 +678,49 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal((await expression('otro@example.invalid')).result.reason,'assistant_audience_excluded');
   assert.equal(await db.CitaPaciente.count(),beforeStatus+1);
   assert.equal(await db.JobRequest.count({where:{type:'lead_assistant_appointment_created'}}),bookingJobs);
+  {
+    const bodyFields = {...fields, promotions:'', context:[
+      '| Tratamiento | Casos | Servicio de primera cita | Profesional |','|---|---|---|---|',
+      '| Cuidado corporal | Volumen localizado en abdomen. | Valoración de prueba | Irene |',
+    ].join('\n')};
+    await db.LeadAssistantPublication.create({clinic_id:100,version:10,approved_by:1,approved_at:new Date(),fields:bodyFields});
+    await db.LeadAssistantDraft.update({version:10,fields:bodyFields},{where:{clinic_id:100}});
+    const contact = await thread('instagram','qa-abdomen-sin-anuncio');
+    const simulation = await simulator.start(100,1);
+    let realOffer;
+    for (const message of ['hola quería una cita','algo para reucir volumne','abdomen']) {
+      const trial = await simulator.turn(100,1,simulation.id,{id:randomUUID(),message,channel:'instagram',calendar:'clinic',promotion:''});
+      const actual = await enter(contact,message,{version:10});
+      assert.equal(actual.result.outcome,'sent');assert.equal(trial.trace.source,'calendar');
+      assert.equal(trial.reply,questions.at(-1));
+      realOffer = await actual.booking();
+    }
+    assert.equal(realOffer.stage,'offered');assert.equal(realOffer.area,'abdomen');assert.equal(realOffer.professionalId,1);
+    assert.equal(realOffer.treatment.id,treatment.id_tratamiento);assert.equal(realOffer.slots.length,2);
+    const before = await db.CitaPaciente.count();
+    await enter(contact,'Me quedo con la de las '+realOffer.slots[0].local.slice(11,16),{version:10});
+    const confirmed = await enter(contact,'+34600999886',{version:10});
+    assert.equal((await confirmed.booking()).stage,'booked',questions.at(-1));
+    await confirmed.run();
+    assert.equal(await db.CitaPaciente.count(),before+1);
+    // An open conversation from the older release has the request in its
+    // commercial history, even though there is no booking state yet.
+    async function legacy(prior) {
+      const preview = {calendar:'demo',booking:null};
+      const result = await require('../../services/leadAssistantBooking.service').processTurn({
+        db, thread:{clinic_id:100,channel:'instagram'}, entry:{type:'dm',text:'abdomen',messageId:3},
+        scope:{originMessageId:1,messageId:3},execution:{created_by:1},fields:bodyFields,preview,
+        previousAnswer:'¿En qué zona del cuerpo te gustaría trabajarlo?',
+        readHistory:async()=>[prior,'algo para reucir volumne'].map(text=>({role:'user',text})),
+        blockReason:async()=>null,availability:async()=>true,mayBook:async()=>true,now:new Date('2030-01-06T12:00:00Z'),
+      });
+      return {result,state:preview.booking};
+    }
+    assert.equal((await legacy('hola quería una cita')).state?.stage,'offered');
+    assert.equal((await legacy('Solo quiero información')).result,null);
+  }
   report.assertions = [
+    'Una solicitud de cita sin anuncio conserva el objetivo y la zona hasta una reserva única. QuickChat y el simulador ofrecen los mismos huecos.',
     'Un bono del envío se reconoce con el tarifario. Un sí abre la agenda, se respeta el viernes por la tarde y una hora aceptada reserva una sola cita, incluso tras una propuesta supervisada.',
     'Identidad y móvil en turnos separados. El correo opcional se guarda tras la reserva en el contacto vinculado, sin duplicar la cita ni su automatización.',
     'La aceptación tras una pregunta sobre la técnica conserva la agenda profesional y la nota de la valoración hasta la confirmación única.',
