@@ -177,7 +177,7 @@ function asksAboutArea(message, area) {
   if (!area) return false;
   const subject = words(message).replace(area.words,'zona').replace(/\b(?:trantamientos?|tratamietos?)\b/g,'tratamientos')
     .replace(/^(?:(?:hola|buenas|y|pero|entonces) )+/,'').replace(/ por favor$/,'');
-  return /^(?:(?:que (?:tratamientos? |opciones |promos? |ofertas? )?(?:teneis|tienes|hay|ofreceis)|(?:teneis|tienes|hay) (?:tratamientos?|algo|opciones|promos?|ofertas?)) para (?:el |la |los |las )?zona|(?:que )?(?:tratamientos? |opciones |promos? |ofertas? )?para (?:el |la |los |las )?zona (?:que )?(?:teneis|tienes|hay|ofreceis))$/.test(subject);
+  return /^(?:(?:que (?:tratamientos? |opciones |promos? |ofertas? )?(?:teneis|tienes|hay|ofreceis)|(?:teneis|tienes|hay) (?:tratamientos?|algo|opciones|promos?|ofertas?)) para (?:el |la |los |las )?zona|(?:que )?(?:tratamientos? |opciones |promos? |ofertas? )?para (?:el |la |los |las )?zona (?:que )?(?:(?:opciones|tratamientos?|promos?|ofertas?) )?(?:teneis|tienes|hay|ofreceis))$/.test(subject);
 }
 
 function areaSelection(sections, entry, options) {
@@ -395,12 +395,23 @@ function refersToQuotedProcedure(section, message) {
   return /\b(?:cirujan[oa]|cirugia|intervencion|quirurgic[oa])s?\b/.test(words([section.title,...section.lines,section.guide].join(' ')));
 }
 
+// A short price question refers to the last choice. A named fee, dose or
+// different treatment must still go through its own approved terms.
+function asksOfferPrice(message) {
+  const text = words(message)
+    .replace(/^(?:(?:hola|buenas|y|pero|entonces|por favor|dime|(?:me |nos )?(?:puedes|podeis|podrias|podriais) (?:decir|indicar)(?:me|nos)?|(?:quiero|queria|quisiera|me gustaria) saber) )+/, '')
+    .replace(/(?: (?:por favor|aproximadamente|mas o menos|en total|orientativ[oa]|aproximad[oa]))+$/, '');
+  return /^(?:(?:(?:el|su|que|cual es (?:el|su)) )?(?:precio|importe|coste)(?: tiene)?|(?:cuanto|que) (?:cuesta|vale|sale)|a cuanto (?:sale|asciende)|cuanto es)$/.test(text);
+}
+
 function assessmentQuote(offer, message, history = []) {
   if (!pricedAfterAssessment(offer)) return null;
   const text = words(message);
   const visit = asksConsultationFee(message,history) || /^(?:(?:y|pero|no) )*(?:la|esa) (?:primera visita|consulta|valoracion)(?: digo)?$/.test(text);
   const named = require('./leadAssistantClinicFacts.service').namedTariff(message);
-  const price = (named && promotionNames(offer.title).includes(named)) || /^(?:(?:y|pero|entonces|el|su|que|tiene|quiero saber|dime) )*(?:precio|cuanto (?:vale|cuesta|sale)|cual es el precio|que coste tiene)(?: (?:tiene|por favor|aproximad[oa]|orientativ[oa]|la (?:operacion|cirugia|intervencion)|el tratamiento|de (?:la (?:operacion|cirugia|intervencion)|este tratamiento)))?$/.test(text);
+  const namesCurrentOffer = named && promotionNames(offer.title).some(title => (' '+title+' ').includes(' '+named+' '));
+  const price = asksOfferPrice(message) || namesCurrentOffer ||
+    /^(?:(?:y|pero|entonces) )*(?:cuanto (?:vale|cuesta|sale)|(?:el )?precio de) (?:la (?:operacion|cirugia|intervencion)|el tratamiento|este tratamiento)(?: por favor)?$/.test(text);
   if (!visit && !price) return null;
   const estimate = 'El presupuesto de «'+offer.title.split(' · ')[0]+'» se concreta después de la valoración.';
   const fee = offer.saleTerms?.valuationText;
@@ -865,4 +876,4 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   return introduceOffer(fields, offer, previous);
 }
 
-module.exports = { introduceOffer, asksAboutArea, assessmentQuote, refersToQuotedProcedure, packagedTreatment, advertisedTreatment, advertisedAlternatives, campaignOverview, asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, listedPosition, otherOffersForArea, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };
+module.exports = { introduceOffer, asksOfferPrice, asksAboutArea, assessmentQuote, refersToQuotedProcedure, packagedTreatment, advertisedTreatment, advertisedAlternatives, campaignOverview, asksWhichOffers, offerClarification, namedDefinition, definitionSubject, definitionOffers, fillerComparison, listedOffers, listedPosition, otherOffersForArea, selectedListedOffer, currentPrice, namedClinicTreatment, visitComparedToTreatment, bookingPriceAnswer, treatmentFamily, treatmentAlternatives, asksConsultationFee, areaSelection, asksFillerOffer, isFillerOffer, namedTreatmentRequest, fillerArea, browsesWholeArea, catalogueReply, consultationFee, matchesArea, priceWhenDeferring, zonePrice, hyaluronicClarification, choseFacialOffer, promotionNames, campaignOptionReply, pricePerVial };

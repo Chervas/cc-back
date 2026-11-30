@@ -2,12 +2,12 @@
 
 const { normalize } = require('./leadAssistantCalendar.service');
 const { areaIn, areaByName } = require('./leadAssistantConversationPolicy.service');
-const { matchesArea, listedPosition } = require('./leadAssistantOfferDiscovery.service');
+const { matchesArea, listedPosition, asksOfferPrice } = require('./leadAssistantOfferDiscovery.service');
 const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
 
 const more = /\b(?:otras?|mas|distintas?|diferentes?) (?:promos?|promocion(?:es)?|ofertas?|descuentos?)\b|\b(?:promos?|promocion(?:es)?|ofertas?) (?:mas|distintas?|diferentes?)\b/;
 const browsing = /^(?:(?:hola|pues|si|no|pero|y) )*(?:busco|quiero (?:ver|conocer)|ensename|muestrame) (?:una?s?|alguna?s?|las) (?:promos?|promocion(?:es)?|ofertas?)(?: (?:que (?:hay|teneis)|activas?|vigentes?|por favor))?$/;
-const followup = /^(?:(?:y|pero|si|vale|entonces) )*(?:precio|(?:que|cual es el) precio(?: tiene)?|cuanto (?:cuesta|vale|sale)|(?:quiero|dame) (?:una )?cita|que horarios hay(?: para (?:una )?valoracion)?)(?: por favor)?$/;
+const bookingFollowup = /^(?:(?:y|pero|si|vale|entonces) )*(?:(?:quiero|dame) (?:una )?cita|que horarios hay(?: para (?:una )?valoracion)?)(?: por favor)?$/;
 const titles = sections => new Intl.ListFormat('es').format(sections.map(([,s])=>'«'+s.title.split(' · ')[0]+'»'));
 
 // Store only published offer keys. Ordinals and prices after a list refer to
@@ -20,7 +20,7 @@ function browseOffers(fields, message, previous, timezone, readOriginKey) {
   if (declines) return {reply:'De acuerdo, dejamos las demás promociones aquí.'};
   const asksMore = (more.test(text) || ((previous?.promotionKey || prior) && /^(?:no |mejor |prefiero |quiero )*(?:otra|otras)(?: por favor)?$/.test(text))) && !/\b(?:si elijo|compara\w*|diferencias? entre|caduca\w*|vence\w*|financi\w*)\b/.test(text);
   const asksToBrowse = browsing.test(text);
-  const needsChoice = prior && followup.test(text);
+  const needsChoice = prior && (asksOfferPrice(text) || bookingFollowup.test(text));
   const position = prior ? listedPosition(message) : -1;
   if (!asksMore && !asksToBrowse && !needsChoice && position < 0) return null;
 

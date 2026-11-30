@@ -211,7 +211,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const choice = trackPackage && entry.type === 'dm' &&
     offerChoice(fields,entry.text,previousChoice,previous?.promotionKey,previousAnswer,timezone);
   let chosen = !newSource && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
-  if (!chosen && !newSource && previousAnswer && /precio.{0,20}por sesi[oó]n.{0,32}bono/iu.test(entry.text)) {
+  const pricesListedOffer = !previous?.promotionKey && discovery.asksOfferPrice(entry.text) &&
+    /(?:tenemos|está la promoción|está en promoción) «/iu.test(previousAnswer || '');
+  if (!chosen && !newSource && previousAnswer && (pricesListedOffer || /precio.{0,20}por sesi[oó]n.{0,32}bono/iu.test(entry.text))) {
     const recentOffers = discovery.listedOffers(fields,previousAnswer,{timezone});
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
@@ -258,7 +260,7 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
     choiceExplanation = 'El anuncio era de «'+offer.originTitle+'». Cuando me dijiste que querías trabajar '+zones+
       ', te hablé de «'+offer.title.split(' · ')[0]+'» como otra opción.';
   }
-  if (!bookingChange?.key && offer && (offer.key === chosen || (browser?.selectedByPosition && offer.key === browser.selectedKey))) offer.selectedFromList = true;
+  if (!bookingChange?.key && !pricesListedOffer && offer && (offer.key === chosen || (browser?.selectedByPosition && offer.key === browser.selectedKey))) offer.selectedFromList = true;
   if (recalledOrigin && offer?.key === recalledOrigin) offer.recalledOrigin = true;
   const requestedArea = distinctTreatment ? areaIn(selectedTreatment.name) : positive ? areaIn(positive) : mentioned;
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)

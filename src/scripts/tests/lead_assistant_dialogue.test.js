@@ -1091,3 +1091,17 @@ test('asking the price of the first visit keeps the offer to check the calendar 
     history.push({role:'user',text:message},{role:'assistant',text:reply});
   }
 });
+
+test('a short price question follows the offer and a named extra charge stays a separate question', () => {
+  const {assessmentQuote,asksAboutArea}=require('../../services/leadAssistantOfferDiscovery.service');
+  const {areaIn}=require('../../services/leadAssistantConversationPolicy.service');
+  const offer={title:'Aumento de pecho',terms:['Presupuesto tras valoración.']};
+  for (const question of ['¿Me podéis decir cuánto cuesta aproximadamente?','¿Qué precio tiene el aumento?','¿Qué cuesta?', 'Y el importe total de la anestesia']) {
+    const answer=assessmentQuote(offer,question);
+    if(question.includes('anestesia'))assert.equal(answer,null);
+    else assert.match(answer,/presupuesto.*después de la valoración/i);
+  }
+  const enquiry='¿Y para el pecho qué opciones hay?';
+  assert(asksAboutArea(enquiry,areaIn(enquiry)));
+  assert(!asksAboutArea('¿Para el pecho hace falta anestesia?',areaIn(enquiry)));
+});
