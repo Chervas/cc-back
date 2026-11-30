@@ -65,9 +65,17 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   await assert.rejects(sql.transaction(t=>attention.assertManualSender(db,assignedThread,colleague,t)),/attention_take_first/);
   const request = await apply(colleague,'request',current.revision);
   assert.equal(request.requestMine,true);
+  assert.equal(request.name, 'Cuenta de prueba #' + holder);
+  assert.equal(request.requestedBy, 'Cuenta de prueba #' + colleague);
+  assert.equal(request.nameRole,'reception');
+  assert.equal(request.requestedByRole,'reception');
+  await assert.rejects(sql.transaction(t=>attention.assertManualSender(db,assignedThread,colleague,t)),/attention_take_first/);
   const accepted = await apply(holder,'accept',request.revision);
   assert.equal(accepted.mine,false);
+  assert.equal(accepted.name, 'Cuenta de prueba #' + colleague);
+  assert.equal(accepted.requestedBy,null);
   await sql.transaction(t=>attention.assertManualSender(db,assignedThread,colleague,t));
+  await assert.rejects(sql.transaction(t=>attention.assertManualSender(db,assignedThread,holder,t)),/attention_take_first/);
   await assert.rejects(apply(holder,'reception',current.revision),/attention_changed/);
   const directorTurn = await turn(7);
   for (const invalid of [{clinicId:8}, {messageId:999}, {version:3}, {templateId:12}]) {

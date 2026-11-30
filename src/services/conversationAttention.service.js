@@ -1,6 +1,8 @@
 'use strict';
 
 const { canUserAccessFeature } = require('../lib/access-policy');
+const { isGlobalAdmin } = require('../lib/role-helpers');
+const { TEMPORARY_DIRECTOR_CLINICS, isTemporaryQuickChatFocusUser } = require('../lib/temporary-quickchat-focus');
 const { refreshAfterCommit } = require('./leadAssistantHandoff.service');
 const fail = (code, status) => { throw Object.assign(new Error(code), { code, status }); };
 const openStates = ['active', 'human', 'unassigned', 'operator'];
@@ -22,22 +24,52 @@ async function directory(db, clinicId, transaction) {
     designated: Number(clinic?.configuracion?.leadAssistantHandoffUserId) || null };
 }
 
-function present(session, data, people, names, actor, canManage) {
+// Use the clinic role to distinguish namesakes. Staff with the same name and
+// role also need a surname (or their account number if the full names match).
+function attentionParticipants(rows, people, clinicId) {
+  const groups = new Map();
+  for (const row of rows) {
+    const id = Number(row.id_usuario);
+    const temporaryDirector = !people.director && TEMPORARY_DIRECTOR_CLINICS.includes(Number(clinicId))
+      && isTemporaryQuickChatFocusUser({ userId: id, email: row.email_usuario });
+    const role = id === people.director || temporaryDirector ? 'director'
+      : people.reception.includes(id) ? 'reception' : isGlobalAdmin(id) ? 'admin' : 'team';
+    const name = row.nombre.trim();
+    const key = name.toLocaleLowerCase('es');
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push({ id, name, fullName: [name, row.apellidos?.trim()].filter(Boolean).join(' '), role });
+  }
+  const participants = new Map();
+  for (const group of groups.values()) {
+    for (const person of group) {
+      const peers = group.filter(other => other.id !== person.id && other.role === person.role);
+      let name = person.name;
+      if (peers.length) {
+        name = person.fullName;
+        if (peers.some(other => other.fullName.localeCompare(name, 'es', { sensitivity: 'base' }) === 0)) name += ' #' + person.id;
+      }
+      participants.set(person.id, { name, role: person.role, qualifier: group.length > 1 ? person.role : null });
+    }
+  }
+  return participants;
+}
+
+function present(session, data, people, participants, actor, canManage) {
   const assigned = session.state === 'operator' ? Number(data.assistantOperator?.actorId) || null : null;
   const attention = data.conversationAttention || {};
-  const director = people.director || (!people.reception.length && names.has(people.designated) ? people.designated : null);
+  const director = people.director || (!people.reception.length && participants.has(people.designated) ? people.designated : null);
   const directed = (attention.destination || (people.director ? 'patient_director' :
     people.reception.length ? 'reception' : director ? 'designated_staff' : 'unassigned'));
   const pending = ['human','unassigned'].includes(session.state);
-  const isDirector = !!director && (pending ? ['patient_director','designated_staff'].includes(directed) : assigned === director);
   const holder = session.state === 'active' ? 'assistant' : pending ? 'pending' :
     assigned ? 'person' : 'reception';
-  const isMine = assigned === actor;
+  const isMine = !!assigned && assigned === actor;
   const requester = session.state === 'operator' && Number(attention.requester) || null;
-  const label = id => names.get(id) || null;
+  const label = id => participants.get(id)?.name || null;
   const recipient = pending && attention.recipientIds?.length ? Number(attention.recipientIds[0]) : director;
-  const targetName = isDirector ? label(recipient) : null;
-  const acceptor = isDirector ? recipient === actor :
+  const namedRecipient = ['patient_director','designated_staff'].includes(directed);
+  const ownerId = pending ? (namedRecipient ? recipient : null) : assigned;
+  const acceptor = director && namedRecipient ? recipient === actor :
     (directed === 'unassigned' || people.reception.includes(actor) || !people.reception.length);
   const actions = [];
   if (canManage) {
@@ -49,10 +81,11 @@ function present(session, data, people, names, actor, canManage) {
       else if (people.reception.some(id => id !== actor)) actions.push('reception');
     } else if (assigned && !requester) actions.push('request');
   }
-  return { state: session.state, holder, mine: isMine, director: isDirector,
-    name: pending ? targetName : label(assigned), directorName: label(director),
+  return { state: session.state, holder, mine: isMine, director: participants.get(ownerId)?.role === 'director',
+    name: label(ownerId), nameRole: participants.get(ownerId)?.qualifier || null,
+    directorName: label(director), directorNameRole: participants.get(director)?.qualifier || null,
     unassigned: pending && directed === 'unassigned', reason: pending ? attention.reason || 'help' : null, requestedBy: label(requester),
-    requestMine: !!requester && requester === actor, actions,
+    requestedByRole: participants.get(requester)?.qualifier || null, requestMine: !!requester && requester === actor, actions,
     revision: [session.origin_message_id, session.state, attention.revision || 0].join('.') };
 }
 
@@ -67,12 +100,12 @@ async function inspect(db, thread, actor, transaction, lock = false, canAccess =
   const data = origin.metadata || {};
   const [people, manager] = await Promise.all([directory(db, thread.clinic_id, transaction),
     canAccess({ actorId: actor, clinicId: thread.clinic_id, featureKey: 'leads.manage', transaction })]);
-  const ids = [people.director, people.designated, data.assistantOperator?.actorId, data.conversationAttention?.requester, ...(data.conversationAttention?.recipientIds || [])]
+  const ids = [actor, people.director, people.designated, data.assistantOperator?.actorId, data.conversationAttention?.requester, ...(data.conversationAttention?.recipientIds || [])]
     .map(Number).filter(id=>id>0);
   const rows = ids.length ? await db.Usuario.findAll({ where: { id_usuario: [...new Set(ids)], estado_cuenta: 'activo' },
-    attributes: ['id_usuario','nombre'], raw: true, transaction }) : [];
-  const names = new Map(rows.map(r=>[Number(r.id_usuario),r.nombre]));
-  return { view: present(session,data,people,names,actor,manager || people.director === actor || people.reception.includes(actor) || (!people.director && !people.reception.length && names.has(people.designated) && people.designated === actor)), session, origin, data, people };
+    attributes: ['id_usuario','nombre','apellidos','email_usuario'], raw: true, transaction }) : [];
+  const participants = attentionParticipants(rows, people, thread.clinic_id);
+  return { view: present(session,data,people,participants,actor,manager || people.director === actor || people.reception.includes(actor) || (!people.director && !people.reception.length && participants.has(people.designated) && people.designated === actor)), session, origin, data, people };
 }
 
 async function view(db, thread, actor) {
@@ -128,4 +161,4 @@ async function assertManualSender(db, thread, actor, transaction) {
     attributes:['metadata'],raw:true,transaction,lock:transaction.LOCK.UPDATE });
   if (Number(origin?.metadata?.assistantOperator?.actorId) !== Number(actor)) fail('attention_take_first',409);
 }
-module.exports = { view, act, present, assertManualSender };
+module.exports = { view, act, present, attentionParticipants, assertManualSender };
