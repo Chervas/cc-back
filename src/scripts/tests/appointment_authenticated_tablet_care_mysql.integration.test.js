@@ -52,6 +52,8 @@ withIsolatedCampaignMysql(async owned => {
     require('../../services/appointmentConsentEligibility.service').assessAppointmentClinicalConsent({ db,
       appointment: await db.CitaPaciente.findByPk(appointmentId, { transaction }), transaction }));
   try {
+    await db.Usuario.update({ isProfesional: true }, { where: { id_usuario: ids.assistant } });
+    await db.DoctorClinica.create({ clinica_id: ids.clinic, doctor_id: ids.assistant, activo: true, recibe_citas: false });
     // Separate human sign-in sessions. This circuit does not certify concurrent
     // first email challenges; the initial four-way setup returned503 and its
     // failed OWNED report is retained for a separate auth-concurrency audit.
