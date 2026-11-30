@@ -33,10 +33,12 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.7';
+const policyVersion = '2026.11.30.8';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Si pides otra promoción, Cleo te muestra otras ofertas vigentes y recuerda cuál eliges. Explica las técnicas del bono con la información que ha publicado tu clínica.',
+      'Cuando la clínica prepara el presupuesto tras una valoración, Cleo distingue el coste de la visita del precio del tratamiento. Si escribes un móvil incompleto al reservar, puedes corregirlo y conservar la hora elegida.',
       'En conversaciones largas, Cleo conserva hasta 128 intercambios de la consulta. Al cambiar de tratamiento o de franja horaria, consulta los huecos de la nueva opción.',
       'Cuando aceptas una valoración, Cleo busca los huecos del servicio que te acaba de proponer. Las consultas al modelo incluyen el historial comercial reciente de esa conversación.',
       'Al comparar programas, Cleo conserva la opción elegida y las zonas que indicas. Puedes preguntar otra cosa y retomar la elección antes de ver horarios.',
@@ -315,6 +317,17 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   if (technical) return {reply:technical,imageId:null,source:'rules'};
   const discovery = require('./leadAssistantOfferDiscovery.service');
   const treatments = require('./leadAssistantTreatmentExplanation.service');
+  const quote = !ordinaryPrice && discovery.assessmentQuote(offer,userText,history);
+  if (quote) return {reply:quote,imageId:null,source:'catalog'};
+  const explicitArea = require('./leadAssistantConversationPolicy.service').areaIn(userText);
+  if (offer && discovery.asksAboutArea(userText,explicitArea) && discovery.matchesArea(offer,explicitArea)) {
+    const {offerSections,isOfferActive} = require('./leadAssistantPromotionImages.service');
+    const inArea = [...offerSections(fields.promotions)].filter(([,section])=>discovery.matchesArea(section,explicitArea) && isOfferActive(section,{timezone}));
+    if (inArea.length === 1 && inArea[0][0] === offer.key) {
+      return {reply:discovery.introduceOffer(fields,offer),imageId:history.length ? null : offer.images?.[0]?.id,source:'catalog'};
+    }
+    if (inArea.length > 1) return {reply:'Para '+explicitArea.label+' tenemos '+discovery.treatmentAlternatives(inArea.slice(0,4).map(([,section])=>section),false)+'. ¿Cuál te interesa?',imageId:null,source:'catalog'};
+  }
   if (!ordinaryPrice && !discovery.asksConsultationFee(userText, history)) {
     const overview = treatments.overviewAndPrice(offer, userText);
     if (overview) return {reply:overview,imageId:null,source:'catalog'};

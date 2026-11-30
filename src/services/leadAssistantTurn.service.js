@@ -178,15 +178,16 @@ async function attend({
     let turn = message.metadata.leadAssistantTurn;
     // Retries finish the selection that was persisted before sending.
     const trackPackage = !turn || Object.hasOwn(turn,'packageChoice');
-    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
+    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, offerBrowser, browseReply, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:correctedOffer || priorTurn?.promotionKey,
       bookingStage:previous?.id>=humanBoundary && previous?.metadata?.assistantBooking?.stage,
+      offerBrowser:previous?.id>=humanBoundary && !correctedOffer ? priorTurn?.offerBrowser : null,
       bookingChoices:previous?.id>=humanBoundary && !correctedOffer ? priorTurn?.bookingChoices : null,
       originPromotionKey:priorTurn?.originPromotionKey,
       subjectArea:correctedOffer ? null : (previous?.id >= humanBoundary && previous?.metadata?.assistantBooking?.suggestedRoute?.area) || priorTurn?.subjectArea,
       packageChoice:previous?.id >= humanBoundary && !correctedOffer ? priorTurn?.packageChoice : null,
       postReference:priorTurn?.postReference || (campaignFromLegacyTurn ? postReference(entry) : postReference(previous?.metadata?.social)),
-    }, timezone, previousReply, {trackPackage});
+    }, timezone, previousReply, {trackPackage,trackBrowser:!turn || Object.hasOwn(turn,'offerBrowser')});
     const contextStartId = changed ? message.id : priorTurn?.contextStartId || session.origin_message_id;
     // A different offer invalidates its booking steps. The commercial dialogue
     // still belongs to this enquiry until another referral or operator takes over.
@@ -198,7 +199,7 @@ async function attend({
         publicationVersion: scope.version,
         executionId: execution.id,
         promotionKey: offer?.key || null,
-        originPromotionKey,
+        originPromotionKey, offerBrowser,
         subjectArea: subjectArea?.name || null,
         postReference: post,
         contextStartId,
@@ -217,7 +218,7 @@ async function attend({
       transaction.afterCommit(() => processing.publish(scope, turn.processingUntil));
     }
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
-    return { turn, offer, replyEntry, correctedArea, choiceReply, bookingChange, selectedTreatment, subjectArea:savedArea, sessionStartId:session.origin_message_id,
+    return { turn, offer, replyEntry, correctedArea, choiceReply, browseReply, bookingChange, selectedTreatment, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       dialogueStartId:turn.dialogueStartId || turn.contextStartId || dialogueStartId,
       previousProposal:!changed && previous?.id >= humanBoundary && previousReply === priorTurn?.answer?.reply ? priorTurn?.answer?.assessmentProposal : null,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
@@ -317,7 +318,7 @@ async function attend({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
     offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, previousProposal:lockTurn.previousProposal, post:turn.postReference,
-    choiceReply:lockTurn.choiceReply, packageChoice:turn.packageChoice, bookingChange:lockTurn.bookingChange, selectedTreatment:lockTurn.selectedTreatment,
+    choiceReply:lockTurn.choiceReply, browseReply:lockTurn.browseReply, packageChoice:turn.packageChoice, bookingChange:lockTurn.bookingChange, selectedTreatment:lockTurn.selectedTreatment,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,
     beforeDispatch:async () => { if (await stillOwnsTurn()) throw Error('assistant_turn_unavailable'); },

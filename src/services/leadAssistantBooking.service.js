@@ -8,7 +8,7 @@ const { normalizeHumanName } = require('../lib/name');
 const { assistantCommercialText, explicitOptOut } = require('./socialLeadInterestClassification.service');
 const { areaByName, areaIn, goal, wantsVolumeReduction } = require('./leadAssistantConversationPolicy.service');
 const { bookingSubjectQuestion, bookingAreaQuestion } = require('./leadAssistantBookingInvitation.service');
-const { backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
+const { bookingPhone, invalidBookingPhone, backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
 function readContact(text) {
@@ -19,8 +19,8 @@ function readContact(text) {
   const email = validContactEmail(address) ? address : null;
   const withoutEmail = address ? value.replace(address, '') : value;
   if (withoutEmail.includes('@')) return null;
-  const phoneText = withoutEmail.match(/(?:\+\d{1,3}[ -]?)?(?:\d[ -]?){8,14}\d/);
-  const phone = phoneText ? normalizePhoneE164(phoneText[0].trim()) : null;
+  const phoneText = withoutEmail.match(/(?:\+|00)?\d(?:[ ().-]*\d){7,}/);
+  const phone = phoneText ? bookingPhone(phoneText[0])?.phone || null : null;
   const raw = withoutEmail
     .replace(phoneText?.[0] || '\u0000', '')
     .replace(/\b(?:mi )?(?:tel[eé]fono|m[oó]vil)(?: es)?\b\s*:?/gi, '')
@@ -194,9 +194,11 @@ async function processTurn({
   if (waitingOnContact && unclear && !resumeContact) {
     return { stop:'assistant_waiting_for_contact' };
   }
+  const phoneAnswer = pending?.stage === 'contact' && (pending.requestedContact === 'phone' ||
+    (!pending.requestedContact && pending.contact?.name && !pending.contact?.phone)) ? bookingPhone(raw) : null;
   const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
   const contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
-    ((awaitingAnswer && unclear) || resumeContact || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
+    ((awaitingAnswer && unclear) || resumeContact || phoneAnswer || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
   const explicitlyConfirms = /^(?:si )?confirmo (?:la |mi )?cita$/.test(replyWords) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const choice =
     pending?.slots?.length &&
@@ -379,7 +381,7 @@ async function processTurn({
   }
   if (clarifyDay) return materialize(async () => ({...pending,stage:'service',slots:[],reply:'¿Qué día te vendría mejor para la valoración?'}));
   if (feeQuestion) {
-    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
+    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || offer?.saleTerms?.valuationText || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
     const clarifying = /\b(?:digo|decia|me refiero)\b/.test(replyWords);
     const reply = followupFee && fee.startsWith('La valoración es gratuita.')
       ? 'Sí, la cita de valoración es gratuita aunque después decidas no hacerte el tratamiento.'
@@ -658,7 +660,7 @@ async function processTurn({
     selected: index,
   };
   const knownPhone = thread.channel === 'whatsapp' ? normalizePhoneE164(thread.contact_id) : null;
-  const entered = contactTurn && !unclear && !choice ? details : null;
+  const entered = contactTurn && !unclear && !choice ? phoneAnswer || details : null;
   // An acceptance belongs to the slot in this proposal. Keep it while collecting
   // missing contact details, and discard it when the person makes a fresh choice.
   const accepted = choice ? choice.confirmed :
@@ -686,7 +688,7 @@ async function processTurn({
   } else if (!thread.patient_id && !contact.phone) {
     requestedContact = 'phone';
     need = 'tu número de móvil';
-    question = 'Ahora necesito tu número de móvil para enviarte el recordatorio.';
+    question = phoneAnswer?.invalid ? invalidBookingPhone : 'Ahora necesito tu número de móvil para enviarte el recordatorio.';
   }
   if (requestedContact) {
     const clarification = contactTurn && unclear;

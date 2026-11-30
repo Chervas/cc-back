@@ -349,3 +349,46 @@ test('long enquiries keep both speakers, the first request and the latest correc
   assert(payload.commercialHistory.some(m=>m.role==='user' && m.text.includes('autobús')));
   assert(payload.commercialHistory.length>16);
 });
+
+test('offer browsing keeps the referral for an explicit return and stays within the active clinic catalogue', async () => {
+  const {simulator,draft,calls}=fixture();
+  draft.fields.promotions=[
+    '## Programa original','70 € por dos visitas.',
+    '## Bono de ondas acústicas','85 € por tres sesiones.','Qué se hace. En la sesión se aplican pulsos mecánicos.',
+    '## Otra opción facial','55 € por una sesión.',
+    '## Paquete antiguo','90 €. Sin vigencia.'
+  ].join('\n');
+  const session=await simulator.start(41,3);
+  const promotion=session.promotions[0].key;
+  const ask=message=>simulator.turn(41,3,session.id,{id:randomUUID(),promotion,message});
+  const first=await ask('¿Tenéis otra promoción?');
+  assert.doesNotMatch(first.reply,/original|antiguo|70 €|90 €/);
+  assert.match(first.reply,/Bono de ondas acústicas.*Otra opción facial/);
+  assert.match((await ask('¿Qué horarios hay para una valoración?')).reply,/Cuál de estas promociones/);
+  assert.match((await ask('la primera')).reply,/ondas acústicas.*85 €/);
+  assert.match((await ask('que son als ondas acusticas')).reply,/pulsos mecánicos/);
+  assert.match((await ask('la del anuncio')).reply,/Programa original.*70 €/);
+  assert.equal(calls.length,0);
+});
+
+test('a mistyped mobile can be corrected without repeating the name, changing the slot or exposing the contact to the model', async()=>{
+  const sim=bookingSimulator({options:{booking:'Servicio de agenda: VAL\nPide nombre y un apellido. Pide el correo electrónico para el recordatorio.'},now:new Date('2030-01-06T12:00:00Z')});
+  const {id}=await sim.start(1,42);
+  const ask=message=>sim.turn(1,42,id,{id:randomUUID(),channel:'instagram',message,promotion:'',calendar:'demo'});
+  const slots=await ask('Quiero reservar el 2030-01-07');
+  const selected=slots.slots[0].label.match(/\d{2}:\d{2}/)[0];
+  assert.match((await ask('La primera')).reply,/nombre y un apellido/);
+  assert.match((await ask('Juan')).reply,/apellido/);
+  assert.match((await ask('Cruz')).reply,/móvil/);
+  for (const text of ['32343423','mi móvil es +34 612 345 67','123456789012345678']) {
+    const answer=await ask(text);
+    assert.equal(answer.event,'reply');
+    assert.match(answer.reply,/9 cifras.*prefijo/);
+    assert.doesNotMatch(answer.reply,/nombre|equipo/i);
+    assert.equal(answer.trace.calls.length,0);
+  }
+  const confirmation=await ask('+44 7700 900321');
+  assert.match(confirmation.reply,/Confirmas.*Juan Cruz/);
+  assert(confirmation.reply.includes(selected));
+  assert.equal((await ask('sí')).event,'booked');
+});

@@ -69,20 +69,20 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
-    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, {...s.context,bookingStage:s.booking?.stage}, s.timezone, s.lastReply);
+    const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, offerBrowser, browseReply, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, {...s.context,bookingStage:s.booking?.stage}, s.timezone, s.lastReply);
     if (newSource) s.history = [];
     if (changed) {
       s.booking = null;
       s.contextStartId = index;
     }
     const alreadyBooked = s.booking?.stage === 'booked';
-    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice, bookingChoices:bookingChange?.keys || null };
+    s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice, offerBrowser, bookingChoices:bookingChange?.keys || null };
     let exchange = [];
     let proposal = null;
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
     const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,s.clinicId,kind,question,history,fields,offer),
-      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, packageChoice, bookingChange, selectedTreatment,
+      entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, browseReply, packageChoice, bookingChange, selectedTreatment,
       previousAnswer:changed ? null : s.lastReply, previousProposal:changed ? null : s.lastProposal, analyze:async request => {
         const result = await analyze(request);
         trace.calls.push({model:result?._ai_model || require('./aiOrchestrator.service').routeFor({useCase:request.useCase}).primary,

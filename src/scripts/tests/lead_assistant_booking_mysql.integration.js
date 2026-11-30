@@ -666,6 +666,18 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const asksPhone=await expression('Prueba');
   assert.match((await asksPhone.booking()).reply,/número de móvil/);
   assert.doesNotMatch((await asksPhone.booking()).reply,/correo/);
+  for (const invalid of ['32343423','Mi móvil es +34 612 345 67','12345678901234567']) {
+    const attempt=await expression(invalid);
+    const state=await attempt.booking();
+    assert.equal(state.stage,'contact');
+    assert.equal(state.requestedContact,'phone');
+    assert.equal(state.contact.name,'Ana Prueba');
+    assert.equal(state.contact.phone,null);
+    assert.equal(state.slots[state.selected].receipt,eyeOffer.slots[0].receipt);
+    assert.match(state.reply,/mal escrito.*9 cifras/);
+    await attempt.run();
+    assert.equal(await db.CitaPaciente.count(),beforeStatus);
+  }
   assert.match((await (await expression('+34600223997')).booking()).reply,/Confirmas.*Ana Prueba/);
   assert.equal(await db.CitaPaciente.count(),beforeStatus,'offering a slot and providing details do not make a booking');
   const eyeConfirmed = await expression('Confirmo la cita');
@@ -948,7 +960,51 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert(payload.commercialHistory.at(-1).text.includes('139'));
     assert(payload.commercialHistory.length<=256);
   }
+  {
+    const version=15;
+    const fieldsForTest={...fields,promotions:[
+      '## Higiene facial de prueba','50 € por una sesión.',
+      '## Aumento de pecho','Presupuesto tras valoración. El cirujano explica las opciones.',
+      '## Bono de ondas acústicas','65 € por dos sesiones.','- **Qué se hace.** Se aplican pulsos mecánicos en la zona.',
+      '## Programa Azul','49 € por dos sesiones.',
+      '## Bono retirado','99 €. Sin vigencia.'
+    ].join('\n')};
+    await db.LeadAssistantPublication.create({clinic_id:100,version,approved_by:1,approved_at:new Date(),fields:fieldsForTest});
+    await db.LeadAssistantDraft.update({version,fields:fieldsForTest},{where:{clinic_id:100}});
+    const origin='Higiene facial de prueba';
+    for (const channel of ['instagram','whatsapp']) {
+      const t=await thread(channel,channel==='instagram'?'qa-rotacion-promos':'+34600001192');
+      const session=await simulator.start(100,1);
+      const promo=session.promotions.find(p=>p.title===origin).key;
+      async function say(message) {
+        const preview=await simulator.turn(100,1,session.id,{id:randomUUID(),channel,calendar:'clinic',message,promotion:promo});
+        const live=await enter(t,message,{version,ad:{id:'anuncio-estable',title:origin}});
+        assert.equal(preview.event,'reply',message);
+        assert.equal(preview.reply,questions.at(-1),message);
+        return {text:preview.reply,turn:(await live.initial.reload()).metadata.leadAssistantTurn};
+      }
+      await say('info');
+      const other=await say('busno alguna otra promo');
+      assert.doesNotMatch(other.text,/Higiene|retirado|99 €/);
+      assert.deepEqual(other.turn.offerBrowser.keys,['aumento-de-pecho','bono-de-ondas-acusticas','programa-azul']);
+      assert.equal(other.turn.promotionKey,null);
+      assert.match((await say('cuánto vale?')).text,/Cuál de estas promociones/);
+      assert.match((await say('la segunda')).text,/ondas acústicas.*65 €/);
+      assert.match((await say('que son als ondas acusticas')).text,/pulsos mecánicos/);
+      assert.match((await say('para pecho qué teneis?')).text,/Aumento de pecho.*presupuesto/i);
+      for (const question of ['precio','¿y cuánto cuesta la operación?']) {
+        const answer=await say(question);
+        assert.equal(answer.turn.promotionKey,'aumento-de-pecho');
+        assert.match(answer.text,/presupuesto.*(?:después de la|en la) valoración/i);
+        assert.doesNotMatch(answer.text,/€|sin coste|gratuita/);
+      }
+      const recalled=await say('la del anuncio');
+      assert.equal(recalled.turn.promotionKey,promo);
+      assert.match(recalled.text,/Higiene facial de prueba|50 €/);
+    }
+  }
   report.assertions = [
+    'El cambio de promoción, el presupuesto tras valoración y el móvil incompleto se resuelven en QuickChat y el simulador con el anuncio de origen conservado.',
     'Un hilo de 142 intercambios recupera su inicio y la última preferencia. Al cambiar de tratamiento, QuickChat y el simulador cambian de profesional y combinan mañana con mediodía.',
     'Una invitación libre conserva el motivo y la profesional de la clínica. QuickChat, el simulador y los hilos abiertos antes de publicar ofrecen los huecos correctos.',
     'La selección del programa y la zona persisten en QuickChat y en el simulador. Un cambio de oferta conserva la conversación comercial y otro anuncio inicia un contexto independiente.',

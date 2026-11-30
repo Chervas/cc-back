@@ -1,9 +1,28 @@
 'use strict';
 
+const { DEFAULT_COUNTRY_CODE, normalizePhoneE164 } = require('../lib/phone');
 const { normalize } = require('./leadAssistantCalendar.service');
 
 const backupEmailPrompt = ' Si quieres, déjame tu correo por si falla el recordatorio por móvil.';
 const invalidBackupEmail = 'Ese correo parece estar mal escrito. ¿Me lo pasas de nuevo? Tu cita sigue confirmada.';
+
+// Interpret a number as contact data only while collecting a booking contact.
+function bookingPhone(value) {
+  const text = String(value || '').trim().replace(/^(?:perd[oó]n|perdona|disculpa)[, ]+/iu,'')
+    .replace(/^(?:(?:te (?:doy|dejo|paso) )?(?:mi |el )?(?:n[uú]mero(?: de (?:tel[eé]fono|m[oó]vil))?|tel[eé]fono|m[oó]vil)(?: es)?|es(?: el)?)[: ]+/iu,'');
+  if (!/^(?:\+|00)?[\d(][\d ().-]*\d$/.test(text)) return null;
+  const digits = text.replace(/\D/g,'').replace(/^00/,'');
+  const international = /^(?:\+|00)/.test(text);
+  const localSpanish = DEFAULT_COUNTRY_CODE === '34' && !international;
+  const spanish = international && digits.startsWith('34');
+  const valid = digits.length >= 9 && digits.length <= 15 &&
+    (!spanish || digits.length === 11) &&
+    (!localSpanish || digits.length === 9 || (digits.length === 11 && digits.startsWith('34')));
+  return valid ? {phone:normalizePhoneE164((international ? '+' : '')+digits)} : {invalid:true};
+}
+
+const invalidBookingPhone = 'Ese número parece incompleto o mal escrito. ¿Me lo envías de nuevo? '+
+  (DEFAULT_COUNTRY_CODE === '34' ? 'Si es español, son 9 cifras. Si es de otro país, incluye el prefijo.' : 'Incluye el prefijo del país.');
 
 function offersBackupEmail(booking) {
   return (booking || '').split(/\r?\n/).some(line =>
@@ -29,4 +48,4 @@ function backupEmailAnswer(value) {
   return null;
 }
 
-module.exports = { offersBackupEmail, backupEmailAnswer, backupEmailPrompt, invalidBackupEmail, validContactEmail };
+module.exports = { bookingPhone, invalidBookingPhone, offersBackupEmail, backupEmailAnswer, backupEmailPrompt, invalidBackupEmail, validContactEmail };

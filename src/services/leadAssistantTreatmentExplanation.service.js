@@ -2,7 +2,7 @@
 
 const {normalize} = require('./leadAssistantCalendar.service');
 const {offerSections} = require('./leadAssistantPromotionImages.service');
-const {namedDefinition,definitionSubject,definitionOffers,treatmentFamily,fillerComparison,namedClinicTreatment,listedOffers,currentPrice} = require('./leadAssistantOfferDiscovery.service');
+const {namedDefinition,definitionSubject,definitionOffers,treatmentFamily,fillerComparison,namedClinicTreatment,listedOffers,currentPrice,packagedTreatment} = require('./leadAssistantOfferDiscovery.service');
 
 const purpose = /\b(?:para (?:que|q) (?:me )?(?:sir[vb]es?|sirven|sirbe|sirben|es (?:el|este|ese) tratamiento)|(?:esto|eso|ese tratamiento|el tratamiento) que hace|que (?:hace|beneficios tiene)(?: el| este| ese)? tratamiento|cual es (?:su|el) objetivo)\b/;
 const treatmentCorrection = /^(?:(?:perdon|perdona|no|yo no|tu no|eso no) )*(?:(?:me (?:refiero|referia)|pregunto|decia|digo)(?: (?:a|por))? )?(?:el|al|del) tratamiento(?: digo| decia| me refiero| no tu| no yo)?$/;
@@ -74,6 +74,13 @@ function explainNamedTreatment({fields,offer,userText,history,prior,timezone,con
     const named = namedDefinition(fields,subject);
     if (named) return named.description;
     return 'No identifico ese nombre en los tratamientos que me ha indicado la clínica. ¿Puedes decirme cómo aparece escrito o para qué zona preguntas?';
+  }
+  if (items.length === 1 && packagedTreatment(items[0].title) === subject) {
+    const item = items[0];
+    const detail = guideSentences(item,definitionHeading)[0] || guideSentences(item,procedureHeading)[0];
+    if (detail && !prior.includes(detail)) return detail;
+    const benefit = guideSentences(item,benefitHeading)[0];
+    return (benefit && !prior.includes(benefit) ? benefit+' ' : '')+'El personal sanitario puede explicarte en la valoración cómo se realiza el tratamiento.';
   }
   const titles = items.map(s => s.title.split(' · ')[0]);
   const variants = titles.map(t => t.match(/^(.+?) para (.+)$/iu));
