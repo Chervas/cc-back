@@ -394,6 +394,9 @@ async function mutateAppointmentBooking({ db, appointmentValues, existingAppoint
     const treatment = await loadScopedTreatment({ db, treatmentId: values.tratamiento_id, clinic, transaction: tx });
     const bookingEligibility = await assertTreatmentBookingVisibility({ db, treatment, appointmentValues: values, existingAppointmentId,
       programSessionId: trustedProgramSession?.id, transaction: tx });
+    await require('./bookingEntry.service').assertTreatmentEntry({
+      db, clinic, treatment, patientId: values.paciente_id, existingAppointmentId, voucherId: values.voucher_id, transaction: tx,
+    });
     // Continuation proof returns the ledger row, not the caller's snapshot.
     if (trustedProgramSession && bookingEligibility?.programSession) trustedProgramSession = bookingEligibility.programSession;
     const previousMetadata = metadataObject(previous.import_metadata);

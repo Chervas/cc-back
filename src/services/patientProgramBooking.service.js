@@ -148,7 +148,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         name: [row.doctor?.nombre, row.doctor?.apellidos].filter(Boolean).join(' ') || `Profesional ${row.doctor_id}` })) };
     return { voucher, budget, operationallyAuthorized, origin, clinic, snapshot, sessions, resourceOptions, readableBlockClinicIds, timeZone: resolveClinicTimezone(clinic) };
   }
-  function assertSchedulable(plan) {
+  async function assertSchedulable(plan, transaction = null) {
     if (!plan.operationallyAuthorized || plan.voucher.status !== 'active'
       || (plan.voucher.expires_at && new Date(plan.voucher.expires_at) <= now())) fail('program_purchase_not_schedulable', plan.origin === 'program_enrollment'
         ? 'La asignación clínica debe estar activa y sin caducar.' : 'El programa debe estar aceptado, activo y sin caducar.');
@@ -156,6 +156,14 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
     // writer. No client checkbox or payment inference can activate this unit.
     const reserved = plan.sessions.filter(row => row.scheduling_status === 'reserved').length;
     if (Number(plan.voucher.available_units) < reserved) fail('program_units_inconsistent', 'Revisa las sesiones disponibles de este programa.');
+    if (plan.snapshot.assessment_treatment_id
+      && !plan.sessions.some(row => ['reserved', 'completed', 'unrecorded'].includes(row.scheduling_status))) {
+      const entry = require('./bookingEntry.service');
+      entry.rejectIfAssessmentPending(await entry.proposeEntry({
+        db, clinic: plan.clinic, assessmentId: plan.snapshot.assessment_treatment_id,
+        patientId: plan.voucher.patient_id, transaction, now: now(),
+      }));
+    }
   }
   function dto(plan, { resumeFromKey = null } = {}) {
     const asOf = now();
@@ -220,7 +228,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
   async function read(options) { return dto(await load(options)); }
 
   async function availabilityGrid(options) {
-    const plan = await load(options); assertSchedulable(plan);
+    const plan = await load(options); await assertSchedulable(plan);
     const payload = options.payload || {};
     if (payload.mode != null && !['initial', 'resume', 'reschedule'].includes(payload.mode)) fail('program_grid_invalid', 'Actualiza el modo de planificación.', null, 400);
     const reschedule = payload.mode === 'reschedule' ? rescheduleInput(payload) : null;
@@ -287,7 +295,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
   }
 
   async function propose(options) {
-    const plan = await load(options); assertSchedulable(plan);
+    const plan = await load(options); await assertSchedulable(plan);
     const payload = options.payload || {};
     if (payload.draft_strategy != null) {
       const resume = resumeInput(payload);
@@ -466,7 +474,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         if (prior.request_sha256 !== request.request_sha256) fail('program_booking_request_conflict', 'La referencia de reserva ya se utilizó con otras fechas.');
         return { ...json(prior.result), replayed: true };
       }
-      assertSchedulable(plan);
+      await assertSchedulable(plan, transaction);
       if (request.snapshot_sha256 !== plan.snapshot.sha256) fail('program_snapshot_changed', 'El programa ha cambiado. Actualiza el plan.');
       const reschedule = request.mode === 'reschedule';
       const resume = request.mode === 'resume';
@@ -613,7 +621,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         if (prior.request_sha256 !== request.request_sha256) fail('program_booking_request_conflict', 'Esta referencia ya se utilizó con otra cita o sesión.');
         return { ...json(prior.result), replayed: true };
       }
-      assertSchedulable(plan);
+      await assertSchedulable(plan, transaction);
       if (request.snapshot_sha256 !== plan.snapshot.sha256) fail('program_snapshot_changed', 'Actualiza la composición comprada del programa.');
       assertRevision(plan, request.expected_plan_revision);
       const session = plan.sessions.find(row => row.key === request.session_key);

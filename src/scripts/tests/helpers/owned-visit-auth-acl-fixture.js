@@ -113,6 +113,7 @@ async function createOwnedVisitAuthAclFixture({ sql, models: db, report, registe
   await require('../../../../migrations/20260731150000-create-patient-operational-events').up(qi, S);
   await require('../../../../migrations/20260907001500-create-treatment-protocols').up(qi, S.DataTypes);
   await require('../../../../migrations/20260907020000-allow-system-import-protocol-actors').up(qi, S.DataTypes);
+  await require('../../../../migrations/20261130231100-keep-published-protocols-while-editing').up(qi, S);
   for (const file of ['patientoperationalevent', 'treatmentprotocol', 'treatmentprotocolrevision']) {
     const model = require('../../../../models/' + file)(sql, S.DataTypes); db[model.name] = model;
   }

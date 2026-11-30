@@ -80,7 +80,7 @@ withIsolatedCampaignMysql(async owned => {
     assert.equal(protocol.status, 201, JSON.stringify(protocol));
     report.checks.push('Actual owner bcrypt/MFA/session authoring routes create two hard clinical requirements with Spanish published versions and one synthetic approved protocol; non-global employee tokens are native');
 
-    const created = await request('POST', '/api/citas', f.body(), assistant);
+    const created = await request('POST', '/api/citas', f.body({ inicio: new Date().toISOString() }), assistant);
     assert.equal(created.status, 201, JSON.stringify(created));
     const appointmentId = created.body.id_cita;
     const arrived = await request('POST', '/api/citas/' + appointmentId + '/care/arrive', { clinic_id: ids.clinic }, reception);
@@ -145,7 +145,7 @@ withIsolatedCampaignMysql(async owned => {
     await deniedUnchanged('POST', '/api/consentimientos/documents/' + professionalDocument.id + '/sign-professional',
       { accepted_statement: true }, reception, 403, 'Reception cannot forge clinical professional countersignature');
     const countersigned = await request('POST', '/api/consentimientos/documents/' + professionalDocument.id + '/sign-professional',
-      { accepted_statement: true, professional_signed_by: 1 }, assistant);
+      { accepted_statement: true, professional_signed_by: 1, expected_snapshot_hash: professionalDocument.snapshot_hash }, assistant);
     assert.equal(countersigned.status, 200, JSON.stringify(countersigned));
     assert.equal((await professionalDocument.reload()).professional_signed_by, ids.assistant);
     report.checks.push('Actual public tablet sign routes validate drawn evidence, selected documents and hard countersignature gate; reception denied clinical signing; assistant attribution comes from authenticated session, not forged actor1');
@@ -159,9 +159,18 @@ withIsolatedCampaignMysql(async owned => {
     const beforeRepeat = await fingerprint();
     assert.equal((await request('POST', '/api/citas/' + appointmentId + '/care/start', { clinic_id: ids.clinic }, assistant)).status, 200);
     assert.deepEqual(await fingerprint(), beforeRepeat);
-    const changedTemplate = await request('PUT', '/api/consentimientos/clinic/templates/' + templates[0].id,
-      { name: 'OWNED later template', body_html: '<p>OWNED later content, not clinical instructions.</p>', version_status: 'published' }, owner);
+    const templateUrl = '/api/consentimientos/clinic/templates/' + templates[0].id;
+    const newText = { name: 'OWNED later template', body_html: '<p>OWNED later content, not clinical instructions.</p>', authoring_mode: 'versioned' };
+    const working = await request('PUT', templateUrl, { ...newText, status: 'draft', expected_version: 1, tratamiento_ids: [] }, owner);
+    assert.equal(working.status, 200, JSON.stringify(working));
+    assert.equal(working.body.status, 'active');
+    assert.notEqual(working.body.name, newText.name);
+    assert.equal(working.body.versions.find(version => version.version === 2).draft_settings.template.name, newText.name);
+    assert.equal(await db.TreatmentConsentRequirement.count({ where: { tratamiento_id: ids.treatment, clinic_template_id: templates[0].id } }), 1);
+    await deniedUnchanged('PUT', templateUrl, { ...newText, status: 'active', expected_version: 1 }, owner, 409, 'Consent publication checks writer version');
+    const changedTemplate = await request('PUT', templateUrl, { ...newText, status: 'active', expected_version: 2, tratamiento_ids: [ids.treatment] }, owner);
     assert.equal(changedTemplate.status, 200, JSON.stringify(changedTemplate));
+    assert.equal(changedTemplate.body.versions.find(version => version.version === 3).status, 'published');
     for (const doc of signedState) {
       const actual = await db.PatientConsentDocument.findByPk(doc.id);
       assert.equal(typeof doc.snapshot_html, 'string');

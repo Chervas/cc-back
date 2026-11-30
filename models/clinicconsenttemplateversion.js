@@ -25,6 +25,7 @@ module.exports = (sequelize, DataTypes) => {
     body_json: { type: DataTypes.JSON, allowNull: true },
     body_html: { type: DataTypes.TEXT('medium'), allowNull: true },
     variable_schema: { type: DataTypes.JSON, allowNull: true },
+    draft_settings: { type: DataTypes.JSON, allowNull: true },
     status: {
       type: DataTypes.ENUM('draft', 'published', 'archived'),
       allowNull: false,

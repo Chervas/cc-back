@@ -478,9 +478,12 @@ async function processTurn({
   const choices = mapping ? catalog.filter(item => [item.name, item.code].some(name => cal.normalize(name) === cal.normalize(mapping[1]))) : catalog;
   if (mapping && choices.length !== 1) return { review: true };
   const assessmentOnly = !!(entry.assessmentOnly || volumeRoute || pending?.assessmentOnly);
-  if (assessmentOnly && choices.some(t => !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
+  if (assessmentOnly && choices.some(t => t.entry
+    ? t.entry.kind !== 'assessment' && !t.entry.assessment_treatment_id
+    : !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
   if (!choices.length) return { review: true };
-  const treatment = cal.pickTreatment(choices, raw, offer, pending?.treatment?.id);
+  const requestedTreatment = cal.pickTreatment(choices, raw, offer, pending?.requestedTreatmentId || pending?.treatment?.id);
+  let treatment = requestedTreatment;
   if (!treatment && lastRequest) return {review:true, routeFor:lastRequest.name};
   if (!treatment && pending?.stage === 'service' && !requestBooking && !subject.area) return null;
   if (!treatment)
@@ -490,6 +493,27 @@ async function processTurn({
         ? 'Claro, una cita. ¿Qué te gustaría tratar?'
         : bookingAreaQuestion,
     }));
+  let assessmentRouted = false;
+  if (treatment.entry?.assessment_treatment_id) {
+    try {
+      const recommendation = await require('./bookingEntry.service').proposeEntry({
+        db, clinic, assessmentId: treatment.entry.assessment_treatment_id, patientId: thread.patient_id, now,
+      });
+      if (recommendation.state === 'assessment_pending') return { review: true, routeFor: recommendation.assessment.name };
+      assessmentRouted = recommendation.state === 'assessment_required';
+      if (assessmentRouted) treatment = {
+        id: recommendation.assessment.id, name: recommendation.assessment.name, code: null, entry: { kind: 'assessment' },
+      };
+      if (assessmentOnly && !assessmentRouted) return { review: true, routeFor: 'una consulta de valoración' };
+    } catch (error) {
+      if (error.code !== 'booking_assessment_unavailable') throw error;
+      return { review: true, routeFor: requestedTreatment.name };
+    }
+  }
+  if (choice && pending?.requestedTreatmentId === requestedTreatment.id && pending.treatment?.id !== treatment.id) {
+    return { review: true, routeFor: requestedTreatment.name };
+  }
+  const requestedEntry = assessmentRouted ? { requestedTreatmentId: requestedTreatment.id } : {};
   const lead = preview ? { es_paciente:false } :
     thread.lead_id &&
     (await db.LeadIntake.findOne({
@@ -515,8 +539,8 @@ async function processTurn({
     pending?.treatment?.id === treatment.id && (!pending.area || !subject.area || pending.area === subject.area.name) && pending.stage !== 'booked' && pending.slots?.length;
   const professional = await localProfessional(db, thread.clinic_id, raw);
   if (professional.unclear) return { review: true };
-  const assigned = mapping ? await localProfessional(db, thread.clinic_id, 'Profesional de agenda: ' + mapping[2]) : null;
-  if (mapping && (!assigned?.id || (professional.id && professional.id !== assigned.id))) return { review: true };
+  const assigned = mapping && !assessmentRouted ? await localProfessional(db, thread.clinic_id, 'Profesional de agenda: ' + mapping[2]) : null;
+  if (mapping && !assessmentRouted && (!assigned?.id || (professional.id && professional.id !== assigned.id))) return { review: true };
   const professionalId = assigned?.id || professional.id || (currentOffer ? pending.professionalId : null);
   const calendar = cal.requestedCalendar(statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : raw, timezone, now,
     fields.prioritizeEarliestBooking === true);
@@ -541,6 +565,7 @@ async function processTurn({
     return materialize(async () => ({
       stage: 'service',
       treatment,
+      ...requestedEntry,
       ...(assessmentOnly ? {assessmentOnly:true} : {}),
       ...(suggested ? {suggestedRoute:suggested} : {}),
       reply: '¿Qué día futuro te vendría bien para la cita?',
@@ -592,7 +617,8 @@ async function processTurn({
     }
     const slots = /\b(?:dos|2) (?:alternativas|opciones|huecos)\b/i.test(fields.booking) ? available.slice(0, 2) : available;
     const repeated = currentOffer && !afterConflict;
-    const assessment = /\b(?:valoracion|primera visita|evaluacion)\b/.test(cal.normalize(treatment.name));
+    const assessment = treatment.entry ? treatment.entry.kind === 'assessment'
+      : /\b(?:valoracion|primera visita|evaluacion)\b/.test(cal.normalize(treatment.name));
     const assessmentIntroduction = suggested && subject.area
       ? 'Para valorar '+(suggested.areas?.length ? suggested.name : subject.area.label)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : 'Para una primera valoración puedo ofrecerte ';
@@ -612,6 +638,7 @@ async function processTurn({
             ...(suggested ? {suggestedRoute:suggested} : {}),
             offerMessageId: entry.messageId,
             treatment,
+            ...requestedEntry,
             professionalId,
             calendar: range,
             ...(offerLabel ? {offerLabel} : {}),
@@ -628,9 +655,10 @@ async function processTurn({
             ...(assessmentOnly ? {assessmentOnly:true} : {}),
             ...(suggested ? {suggestedRoute:suggested} : {}),
             treatment,
+            ...requestedEntry,
             reply:
               prefix +
-              'No tengo hueco para '+(assessmentOnly ? 'esa valoración' : 'tu tratamiento')+' en esas fechas. ¿Qué otro día te iría bien?',
+              'No tengo hueco para '+(assessment ? 'esa valoración' : 'tu tratamiento')+' en esas fechas. ¿Qué otro día te iría bien?',
           }
     );
   }
@@ -667,6 +695,7 @@ async function processTurn({
     slots: pending.slots,
     requestKey: pending.requestKey,
     treatment,
+    ...requestedEntry,
     professionalId,
     calendar: pending.calendar,
     selected: index,
@@ -824,7 +853,8 @@ async function processTurn({
         chosen: selected,
         allowLeadPair: !!allowLeadPair,
         contact,
-        assessmentArea: original.assessmentOnly || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.suggestedRoute?.areas || original.assessmentAreas || original.area : null,
+        assessmentArea: original.assessmentOnly || treatment.entry?.kind === 'assessment'
+          || /\b(?:valoracion|primera visita)\b/.test(cal.normalize(treatment.name)) ? original.suggestedRoute?.areas || original.assessmentAreas || original.area : null,
         requestKey: pending.requestKey,
         transaction,
         now,

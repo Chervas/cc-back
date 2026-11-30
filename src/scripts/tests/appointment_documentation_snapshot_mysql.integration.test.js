@@ -33,7 +33,8 @@ test('clinical start preserves exact approved protocol references atomically in 
       const first = await f.start(cita);
       assert.equal(first.replayed, false);
       const started = (await db.CitaPaciente.findByPk(cita.id_cita)).toJSON();
-      for (const key of ['inicio', 'fin', 'estado', 'notas', 'precio_final', 'tratamiento_id', 'voucher_id', 'import_metadata']) {
+      assert.equal(started.estado, 'en_atencion');
+      for (const key of ['inicio', 'fin', 'notas', 'precio_final', 'tratamiento_id', 'voucher_id', 'import_metadata']) {
         assert.deepEqual(started[key], startBefore[key], key + ' is not a clinical-start mutation');
       }
       const op = await db.PatientOperationalEvent.findOne({ where: { patient_id: 1, clinic_id: 100,
@@ -53,8 +54,20 @@ test('clinical start preserves exact approved protocol references atomically in 
         { references: 12, page_sizes: [5, 5, 2], draft_count: 1, source: pages[0].context_source });
 
       const oldRevision = (await db.TreatmentProtocolRevision.findOne({ where: { protocol_id: approved[0].id, version: 1 }, raw: true })).snapshot;
-      await docs.save({ clinicId: 100, actorId: 7, id: approved[0].id, payload: { expected_version: 1,
+      const another = await f.appointment(17);
+      const draft = await docs.save({ clinicId: 100, actorId: 7, id: approved[0].id, payload: { expected_version: 1,
         content: 'NUEVO_BORRADOR_NO_CAMBIAR_CITA_INICIADA' } });
+      assert.equal(draft.item.active_version, 1);
+      assert.equal(draft.item.version, 2);
+      const currentAtDraft = await docs.forAppointment({ clinicId: 100, appointmentId: another.id_cita });
+      assert.equal(currentAtDraft.items[0].version, 1);
+      assert.equal(currentAtDraft.items[0].content, oldRevision.content);
+      const history = await docs.history({ clinicId: 100, id: draft.item.id, query: {} });
+      assert.deepEqual(history.items.map(revision => [revision.version, revision.status]), [[2, 'draft'], [1, 'approved']]);
+      await docs.save({ clinicId: 100, actorId: 7, id: draft.item.id, payload: { expected_version: 2, status: 'approved' } });
+      const currentAtApproval = await docs.forAppointment({ clinicId: 100, appointmentId: another.id_cita });
+      assert.equal(currentAtApproval.items[0].version, 3);
+      assert.equal(currentAtApproval.items[0].content, draft.item.content);
       await save([17], 20);
       await db.Tratamiento.update({ nombre: 'Nombre nuevo posterior', activo: false, eliminado_por_clinica: [100] }, { where: { id_tratamiento: 17 } });
       const afterEdit = await docs.forAppointment({ clinicId: 100, appointmentId: cita.id_cita });
@@ -134,12 +147,12 @@ test('clinical start preserves exact approved protocol references atomically in 
       await f.arrive(combined); await f.start(combined);
       const combinedOp = await db.PatientOperationalEvent.findOne({ where: { metadata: { appointment_id: combined.id_cita, action: 'start' } }, raw: true });
       assert.deepEqual(combinedOp.metadata.documentation_snapshot.treatment_ids, [12, 17]);
-      assert.equal(combinedOp.metadata.documentation_snapshot.revisions.length, 13);
+      assert.equal(combinedOp.metadata.documentation_snapshot.revisions.length, 14);
       assert.equal(String((await db.PatientVoucher.findByPk(voucher.id)).available_units), '3.00');
       assert.deepEqual((await db.PatientProgramSession.findByPk(session.id)).snapshot, purchasedSnapshot);
       assert.equal((await db.PatientProgramSession.findByPk(session.id)).consumption_movement_id, null);
       check('Purchased session captures both explicit treatment protocol sets with actual consent/sign/start, without consuming units or changing session position/snapshot',
-        { treatment_ids: [12, 17], protocol_references: 13, available_units: '3.00', source: 'native_purchased_session' });
+        { treatment_ids: [12, 17], protocol_references: 14, available_units: '3.00', source: 'native_purchased_session' });
 
       context.report.boundaries = { actual_care_and_documentation_services: true, native_protocol_revision_care_event_models: true,
         ancillary_clinic_patient_treatment_scaffolds: true, synthetic_approvals_only: true, external_sends: 0,

@@ -1949,6 +1949,52 @@ exports.getAttendanceIncident = asyncHandler(async (req, res) => {
     return res.json({ incident, attendance: incident?.kind === 'attendance' ? incident : null });
 });
 
+exports.getBookingEntry = asyncHandler(async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    try {
+        const clinicId = normalizeAppointmentClinicId(req.query.clinica_id);
+        await assertAppointmentManageAccess(req, clinicId);
+        const clinic = await Clinica.findByPk(clinicId);
+        if (!clinic) throw require('../services/treatmentBookingProfile.service').bookingError(
+            'clinic_not_found', 'Clínica no encontrada.', null, 404);
+        const { program_id, treatment_id, patient_id } = req.query;
+        if (!!program_id === !!treatment_id || program_id && (typeof program_id !== 'string' || program_id.length > 36)) {
+            return res.status(400).json({ message: 'Selecciona un servicio, bono o programa.' });
+        }
+        let target, assessmentId;
+        if (program_id) {
+            const program = await db.TreatmentProgram.findOne({ where: { clinic_id: clinicId, public_id: program_id, status: 'active' },
+                attributes: ['public_id', 'name', 'kind', 'assessment_treatment_id'] });
+            if (!program) return res.status(404).json({ message: 'Este programa o bono no está activo en esta clínica.' });
+            target = { id: program.public_id, name: program.name, kind: program.kind };
+            assessmentId = program.assessment_treatment_id;
+        } else {
+            const treatment = await loadScopedTreatment({ db, clinic, treatmentId: treatment_id });
+            const entry = require('../lib/booking-entry').bookingEntry(treatment);
+            target = { id: Number(treatment.id_tratamiento), name: treatment.nombre, kind: entry?.kind || null };
+            assessmentId = entry?.assessment_treatment_id;
+        }
+        let patientId = null;
+        if (assessmentId && patient_id) {
+            for (const featureKey of ['patients.view', 'patients.sensitive.view']) {
+                await assertUserCanAccessFeature({ actorId: Number(req.userData?.userId), featureKey, clinicId });
+            }
+            const patient = await require('../services/patientPrivacyStatus.service').patientForPrivacyClinic({
+                db, identifier: patient_id, clinicId,
+            });
+            if (!await actorCanReadPatientSensitive(req, patient)) return res.status(404).json({ message: 'Paciente no encontrado.' });
+            patientId = patient.id_paciente;
+        }
+        const entry = await require('../services/bookingEntry.service').proposeEntry({ db, clinic, assessmentId, patientId });
+        res.json({ ...entry, target });
+    } catch (error) {
+        const status = Number(error.statusCode || error.status);
+        if (!(status >= 400 && status < 500)) throw error;
+        const message = status === 403 ? 'No tienes permiso para consultar la primera cita en esta clínica.' : error.message;
+        return res.status(status).json({ message, code: error.code || 'booking_entry_request_rejected' });
+    }
+});
+
 exports.createCita = asyncHandler(async (req, res) => {
     try {
         const {
@@ -2239,6 +2285,9 @@ exports.createCita = asyncHandler(async (req, res) => {
                             const treatment = await loadScopedTreatment({ db, treatmentId: values.tratamiento_id, clinic: clinica, transaction });
                             requireOperationalProfile(treatment, { durationSelection });
                             await assertTreatmentBookingVisibility({ db, treatment, appointmentValues: values, transaction });
+                            await require('../services/bookingEntry.service').assertTreatmentEntry({
+                                db, clinic: clinica, treatment, patientId: values.paciente_id, transaction,
+                            });
                         }
                         return CitaPaciente.create(values, { transaction });
                     } },
