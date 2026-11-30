@@ -689,7 +689,8 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
     if (options.length) return 'Para '+area.label+' tenemos '+treatmentAlternatives(options.slice(0,5))+'. ¿Qué te gustaría saber?';
   }
   const previous = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
-  const wantsComparison = /(?:recomiend|aconsej|compar|diferenc|para (?:que|cada)|mejor)/.test(text);
+  const comparesProperties = /\b(?:comparar\w*|compara(?:n|s|me|is)?|comparacion\w*|disting\w*|diferenc\w*)\b/.test(text);
+  const wantsComparison = comparesProperties || /(?:recomiend|aconsej|compar|para (?:que|cada)|mejor)/.test(text);
   const foreheadLines = area?.name==='frente' && /arrugas?|lineas/.test(text);
   const listed = wantsComparison || foreheadLines ? listedOffers(fields,previous,{timezone}) : [];
   if (wantsComparison && listed.length >= 2) {
@@ -726,6 +727,7 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
       return 'Puedes elegir entre '+treatmentAlternatives(family.map(([,section])=>section))+'. ¿Quieres que mire horarios para una valoración?';
   }
   if ((asksOffer || (foreheadLines && listed.length) || browsing.test(text) || browsesWholeArea(userText,area) || (asksFiller && pricing)) &&
+      (!comparesProperties || asksOffer || pricing) &&
       (!offer || browsesUnspecifiedOffers(text) || (asksFiller && !filler.test(words(offer.title)))) && (!/\b(?:anuncio|publicacion|reel)\b/.test(text) || (area && asksOffer))) {
     const entries = activeInArea(offerSections(fields.promotions), contextArea, { timezone }).map(([, section]) => section);
     const forLines = (asksOffer || (foreheadLines && listed.length)) && !asksFiller && linesOffer(fields,entries,text);

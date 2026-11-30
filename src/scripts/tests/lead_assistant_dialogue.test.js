@@ -149,6 +149,22 @@ test('an affirmative accepts a specific offer to check times',()=>{
   assert(!acceptsOfferedTimes('No','¿Quieres que miremos horarios?'));
 });
 
+test('a treatment comparison recovers an incomplete draft or an unsolicited tariff within two attempts',async()=>{
+  const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
+  const fields={tone:'Breve',context:'Ofrecemos Brisa para hidratación y Alba para textura.',booking:'Agenda de la clínica.',guardrails:'Usa las opciones documentadas.',promotions:''};
+  const reply='Brisa se centra en la hidratación. Alba se orienta a la textura de la piel.';
+  async function compare(first,second) {
+    const calls=[];
+    const result=await generateAnswer({fields,clinicName:'Centro de prueba',userText:'Para la textura, ¿en qué se distinguen las opciones que tenéis?',
+      readHistory:async()=>[],analyze:async request=>{calls.push(request);return calls.length===1 ? first : second;}});
+    assert.equal(calls.length,2);assert.match(calls[1].prompt,/sin importes ni enlaces/);
+    return result;
+  }
+  assert.equal((await compare({}, {reply})).reply,reply);
+  assert.equal((await compare({reply:'Alba cuesta 900 €.'}, {reply})).reply,reply);
+  assert.equal(await compare({}, {reply:'Alba cuesta 900 €.'}),null);
+});
+
 test('the approved benefits answer a volume question and its repair without inventing an alternative treatment', async()=>{
   const {generateAnswer,acceptsOfferedTimes}=require('../../services/leadAssistantDialogue.service');
   const h=[{role:'user',text:'INFO'},{role:'assistant',text:'Una sesión por 260 €.'}];

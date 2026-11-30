@@ -32,10 +32,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.3';
+const policyVersion = '2026.11.30.4';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Cuando se comparan tratamientos, Cleo explica hasta dos opciones de la clínica y comprueba que la respuesta esté completa antes de mostrarla.',
       'Si respondes «bueno» o «dale» a la propuesta de mirar horarios, Cleo muestra los huecos. Una duda o un aplazamiento se atienden antes de continuar con la cita.',
       'Si alguien pide cita y después aclara su objetivo y la zona, Cleo conserva la solicitud y ofrece horarios de la valoración configurada por la clínica.',
       'Si alguien cita el nombre de un bono de un envío por WhatsApp, Cleo compara el precio y el número de citas con tus promociones antes de explicarlo y ofrecer una valoración.',
@@ -392,6 +393,12 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     : history.length ? 'Es un seguimiento. Contesta únicamente a esta nueva pregunta; no reinicies la presentación de la promoción.' : '';
   const task = [focus, 'Pregunta a resolver (texto del contacto): '+JSON.stringify(question)].filter(Boolean).join(' ');
   request.prompt += ' ' + task;
+  const comparesOptions = !priceQuestion && !askPromotion &&
+    /\b(?:opciones|alternativas?|compar\w*|disting\w*|diferenc\w*)\b/.test(normalize(question));
+  if (comparesOptions) {
+    request.prompt += ' Explica hasta dos opciones documentadas para lo que busca ahora y la diferencia entre ellas, en dos o tres frases cortas. Omite precios que no haya pedido y cualquier técnica o beneficio que la clínica no haya indicado.';
+    request.maxTokens = 440;
+  }
   if (ordinaryPrice) request.prompt += ' Preguntan por la tarifa habitual. Solo cita importes identificados expresamente como habituales para ese servicio. Un importe de oferta o un precio anterior no prueba la tarifa habitual.';
   if (generalPromo) request.prompt += ' El origen identifica la oferta '+JSON.stringify(offer.title)+'. Explica qué incluye esa oferta y su tarifa documentada. La persona ya está preguntando por ella.';
   if (suitability) {
@@ -406,7 +413,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   let generatedFromModel = !askPromotion;
   let generated = askPromotion ? {reply:'¿Qué promoción has visto?'} : await invoke(request.prompt);
   if (generated?.missingClinicalDetail === true) return missingClinicalAnswer();
-  if (!permitted(generated)) return null;
+  const validDraft = permitted(generated);
+  if (!validDraft && !comparesOptions) return null;
   const previous = history.at(-1);
   const addressesReduction = reply => /\b(?:reduc\w*|disminu\w*|volumen|papada|afinar|adelgazar|grasa)\b/i.test(reply);
   const asksForContact = reply => /\b(?:ind[ií]came|facil[ií]tame|dame|me (?:das|indicas|dices)|necesito|necesitar[ií]a)\b[^.?!]{0,110}\b(?:tu nombre|correo electr[oó]nico|m[oó]vil|n[uú]mero de tel[eé]fono)\b/i.test(reply);
@@ -420,9 +428,10 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   const offTopic = reply => (generalPromo && /qu[eé] (?:promo|anuncio)|cu[aá]l (?:promo|anuncio)/i.test(reply)) || undeservedPromise(reply) || unsafeRecommendation(reply) || (reduction && !addressesReduction(reply)) || (suitability && !priceQuestion && /[€$£]|\b(?:euros?|descuento)\b/i.test(reply)) ||
     (previous?.role === 'assistant' && !wantsImage && !genericInfoRequest(userText)
       && repeatsReply(previous.text,reply));
-  if (offTopic(generated.reply)) {
+  if (!validDraft || offTopic(generated.reply)) {
     generated = await invoke(request.prompt + ' El borrador anterior no resolvió la pregunta. Contesta en una o dos frases.' +
-      (reduction ? ' Di expresamente si la ficha presenta la reducción de volumen como objetivo. Si no figura, contrástalo con el beneficio que sí está descrito. No repitas los ml, el precio ni la foto.' : ' Si faltan datos, explica qué falta y ofrece una valoración.'));
+      (comparesOptions ? ' Describe una diferencia concreta entre las opciones de la clínica, sin importes ni enlaces. Devuelve la respuesta completa.' :
+        reduction ? ' Di expresamente si la ficha presenta la reducción de volumen como objetivo. Si no figura, contrástalo con el beneficio que sí está descrito. No repitas los ml, el precio ni la foto.' : ' Si faltan datos, explica qué falta y ofrece una valoración.'));
     if (generated?.missingClinicalDetail === true) return missingClinicalAnswer();
     if (!permitted(generated)) return null;
     if (offTopic(generated.reply)) {
