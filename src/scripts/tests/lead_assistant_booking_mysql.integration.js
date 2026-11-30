@@ -840,7 +840,62 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert.deepEqual(probe.at(-1).commercialHistory,[]);
     assert.equal(await db.CitaPaciente.count(),before);
   }
+  {
+    const version = 13;
+    await db.LeadAssistantPublication.create({clinic_id:100,version,approved_by:1,approved_at:new Date(),fields:eyeFields});
+    await db.LeadAssistantDraft.update({version,fields:eyeFields},{where:{clinic_id:100}});
+    const before = await db.CitaPaciente.count();
+    const contact = await thread('instagram','qa-respuesta-corta-facial');
+    await db.LeadIntake.update({external_source:'quickchat_social',nombre:contact.contact_id},{where:{id:contact.lead_id}});
+    await contact.update({social_alias:contact.contact_id});
+    const trial = await simulator.start(100,1);
+    let offered;
+    for (const message of ['algo para las arrugas de expresión','vale','La primera']) {
+      const preview = await simulator.turn(100,1,trial.id,{id:randomUUID(),channel:'instagram',calendar:'clinic',message,promotion:''});
+      const actual = await enter(contact,message,{version});
+      assert.equal(actual.result.outcome,'sent');
+      assert.equal(questions.at(-1),preview.reply);
+      assert.equal(preview.trace.calls.length,0);
+      if (message.startsWith('algo')) {
+        const data=(await actual.initial.reload()).metadata.leadAssistantTurn;
+        assert.equal(data.subjectArea,'expression_lines');
+        assert.deepEqual(data.answer.assessmentProposal,{
+          name:'Neuromoduladores · Líneas de expresión',service:'Valoración de prueba',person:'Irene',area:'expression_lines',
+        });
+      } else if (message==='vale') {
+        offered=await actual.booking();
+        assert.equal(offered.stage,'offered');
+        assert.equal(offered.professionalId,1);
+        assert.match(preview.reply,/líneas de expresión con Irene/);
+        assert.equal(preview.slots.length,2);
+        assert.deepEqual(preview.slots.map(s=>s.label),offered.slots.map(s=>
+          require('../../services/leadAssistantCalendar.service').display(s,'Europe/Madrid')));
+      } else assert.match(preview.reply,/nombre/);
+    }
+    // A contact who received the old, free-form offer can answer after deployment.
+    const earlier = await thread('instagram','qa-invitacion-anterior');
+    const sent = await enter(earlier,'algo para las arrugas de expresión',{version});
+    const original = (await sent.initial.reload()).metadata;
+    const previousReply = 'Las líneas de expresión son las que aparecen al gesticular. Para valorarlas se usan neuromoduladores tras una primera consulta. ¿Quieres que mire horarios para una valoración?';
+    const legacyTurn = {...original.leadAssistantTurn,subjectArea:'rostro',commercialQuestion:'expresion',
+      answer:{reply:previousReply,imageId:null,source:'model'}};
+    await sent.initial.update({metadata:{...original,leadAssistantTurn:legacyTurn}});
+    await db.Message.update({content:previousReply},{where:{conversation_id:earlier.id,direction:'outbound'}});
+    const accepted = await enter(earlier,'vale',{version});
+    const oldOffer = await accepted.booking();
+    assert.equal(oldOffer.stage,'offered');
+    assert.equal(oldOffer.area,'expression_lines');
+    assert.equal(oldOffer.professionalId,offered.professionalId);
+    assert.match(oldOffer.reply,/líneas de expresión con Irene/);
+    await accepted.run();
+    const selection = await enter(earlier,'La primera',{version});
+    const continued=(await selection.initial.reload()).metadata;
+    assert.equal(continued.leadAssistantTurn.subjectArea,'expression_lines');
+    assert.equal(continued.assistantBooking.area,'expression_lines');
+    assert.equal(await db.CitaPaciente.count(),before);
+  }
   report.assertions = [
+    'Una invitación libre conserva el motivo y la profesional de la clínica. QuickChat, el simulador y los hilos abiertos antes de publicar ofrecen los huecos correctos.',
     'La selección del programa y la zona persisten en QuickChat y en el simulador. Un cambio de oferta conserva la conversación comercial y otro anuncio inicia un contexto independiente.',
     'Un asentimiento coloquial tras preguntar por el resultado muestra los mismos dos huecos en QuickChat y en el simulador, sin reservar ni llamar al modelo.',
     'Una solicitud de cita sin anuncio conserva el objetivo y la zona hasta una reserva única. QuickChat y el simulador ofrecen los mismos huecos.',

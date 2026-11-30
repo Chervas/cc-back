@@ -7,7 +7,7 @@ const invitations = require('./leadAssistantBookingInvitation.service');
 const clinicFacts = require('./leadAssistantClinicFacts.service');
 const calendar = require('./leadAssistantCalendar.service');
 const {offerChoice} = require('./leadAssistantPackageChoice.service');
-const { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, correctsVolumeGoal } = require('./leadAssistantConversationPolicy.service');
+const { areaIn, contextualArea, areaByName, eyeExpression, expressionTreatment, isExpressionArea, correctsVolumeGoal } = require('./leadAssistantConversationPolicy.service');
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
@@ -211,7 +211,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
     const recentOffers = discovery.listedOffers(fields,previousAnswer,{timezone});
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
   }
-  const mentioned = areaIn(entry.text);
+  const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
+  const mentioned = contextualArea(entry.text,priorArea,previousAnswer);
+  const inferredConcern = mentioned && !areaIn(entry.text);
   const areaFollowup = !newSource && previous?.promotionKey && !isExpressionArea(mentioned) &&
     /(?:dos|tres|cuatro|\d+) zonas|lista (?:confirmada )?de zonas|esa zona tendría/i.test(previousAnswer || '') &&
     /^(?:(?:y |pero )?(?:en|para) (?:el|la|los|las|mi|mis) [a-z ]{2,45})$/.test(calendar.normalize(entry.text));
@@ -222,10 +224,9 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   const comparesToAd = /\b(?:por que (?:me|nos|has|hablamos)|diferenc\w*|compar\w*|distint\w*|en vez de|en lugar de|no (?:quiero|me interesa))\b/.test(words);
   const goesBackToAd = !mentioned && referencesAd && !comparesToAd;
   const recalledOrigin = goesBackToAd && previous?.originPromotionKey;
-  const identifier = chosen || recalledOrigin || choice?.select || (areaFollowup ? previous.promotionKey : null) || positive;
+  const identifier = chosen || recalledOrigin || choice?.select || (areaFollowup ? previous.promotionKey : null) || positive || (inferredConcern ? mentioned.label : null);
   // Conversations started before the subject was stored can still have the
   // referral's key on a reply that was explicitly about another treatment.
-  const priorArea = areaByName(previous?.subjectArea) || options.subjectOfPreviousReply(previousAnswer);
   const rejectsUnderEye = /^(?:no (?:tengo|busco|quiero) (?:las )?ojeras?|ojeras? no (?:tengo|busco|quiero))$/.test(calendar.normalize(entry.text));
   const priorOffer = rejectsUnderEye || (!mentioned && priorArea === eyeExpression && !previous?.subjectArea) ? null : previous?.promotionKey;
   const recoverOrigin = samePublication && entry.ad?.groupTitle && !priorOffer && !priorArea &&
@@ -249,10 +250,12 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   }
   if (chosen && offer?.key === chosen) offer.selectedFromList = true;
   if (recalledOrigin && offer?.key === recalledOrigin) offer.recalledOrigin = true;
-  const requestedArea = areaIn(positive || entry.text);
+  const requestedArea = positive ? areaIn(positive) : mentioned;
   const currentArea = areaFollowup || (requestedArea === expressionTreatment && priorArea === eyeExpression)
     ? priorArea : requestedArea;
-  const changed = !!(newSource || newGoal ||
+  const differentOffer = !previous?.promotionKey && priorArea && !currentArea && offer?.title &&
+    !discovery.matchesArea({title:offer.title,lines:offer.terms,guide:offer.guide},priorArea);
+  const changed = !!(newSource || newGoal || differentOffer ||
     (previous?.promotionKey && offer?.key !== previous.promotionKey) ||
     (!offer && priorArea && currentArea && currentArea !== priorArea));
   const subjectArea = currentArea || areaIn(offer?.title) || (rejectsUnderEye ? areaByName('rostro')
@@ -270,7 +273,13 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
 // Decide one turn for a lead that has reached Cleo. Callers provide the conversation's
 // version, its recent messages and its calendar. Delivery and recording a handoff happen afterwards.
 async function respondToLead(input) {
-  const plan = await planLeadReply(input);
+  const plan = await planLeadReply({...input, saveAnswer:(answer,userText)=>{
+    if (!input.offer && input.entry.type === 'dm' && dialogue.acceptsOfferedTimes('sí',answer.reply)) {
+      const proposal = options.proposedAssessment(input.fields,answer.reply,input.subjectArea,userText);
+      if (proposal) answer = {...answer,assessmentProposal:proposal};
+    }
+    return input.saveAnswer(answer,userText);
+  }});
   if (!input.entry.unansweredAddress || clinicFacts.ownLocality(input.entry.text) || !['reply','booking'].includes(plan.kind)) return plan;
   const {fields,offer,readClinicFact} = input;
   const address = clinicFacts.writtenAnswer('address', fields, offer) ||
@@ -283,7 +292,7 @@ async function respondToLead(input) {
 }
 
 async function planLeadReply({
-  entry, fields, clinicName, timezone, offer, subjectArea, correctedArea, firstTurn, previousAnswer, post, decisionKind, choiceReply, packageChoice,
+  entry, fields, clinicName, timezone, offer, subjectArea, correctedArea, firstTurn, previousAnswer, previousProposal, post, decisionKind, choiceReply, packageChoice,
   analyze, clinicId, groupId, beforeDispatch, readHistory, readDialogueHistory, readClinicFact, book, checkWindow, cachedAnswer, saveAnswer,
 }) {
   const raw = String(entry.text || '').trim();
@@ -477,16 +486,20 @@ async function planLeadReply({
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
       const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer) ||
         discovery.choseFacialOffer(offer,previousAnswer,raw);
+      // Existing conversations have the delivered text. New turns additionally carry
+      // the clinic-verified route alongside that text for the same invitation.
+      const acceptedProposal = !offer && acceptsInvitation && (previousProposal ||
+        options.proposedAssessment(fields,previousAnswer,subjectArea,(await history()).findLast(row=>row.role==='user')?.text));
       const expressionAssessment = !offer && isExpressionArea(subjectArea) && (acceptsInvitation || explicitBooking);
-      const assessmentRoute = expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea);
+      const assessmentRoute = acceptedProposal || (expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea));
       if (expressionAssessment && !assessmentRoute)
         return handoff('assistant_handoff_recorded','una valoración para '+subjectArea.label);
       if (acceptsInvitation) {
         const suggestedRoute = assessmentRoute || options.invitedRoute(fields,previousAnswer);
         const offeredName = previousAnswer.match(/(?:la clínica ofrece|nos escribiste por|para) «([^»]+)»/iu)?.[1];
         const offeredTreatment = offeredName && discovery.namedClinicTreatment(fields,offeredName);
-        bookingEntry = {...bookingEntry, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
-          assessmentOnly: expressionAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
+        bookingEntry = {...bookingEntry, subjectArea:acceptedProposal?.area || bookingEntry.subjectArea, text:answersInvitation ? 'Quiero consultar horarios '+raw : 'Quiero consultar horarios', answersScheduleInvitation:answersInvitation, suggestedRoute, offeredTreatment:offeredTreatment?.name,
+          assessmentOnly: !!acceptedProposal || expressionAssessment || previousAnswer.endsWith(invitations.bookingQuestion) ||
             previousAnswer.startsWith('¿Quieres que mire horarios para una valoración de «')};
       } else if (assessmentRoute) {
         bookingEntry = {...bookingEntry,suggestedRoute:assessmentRoute,assessmentOnly:true};
@@ -541,8 +554,11 @@ async function planLeadReply({
 
   let answer = cachedAnswer;
   if (!answer) {
+    const explanation = !offer && options.expressionOverview(fields,raw,subjectArea);
     const generated = askBookingService
       ? {reply:invitations.bookingSubjectQuestion,imageId:null,source:'rules'}
+      : explanation
+      ? {reply:explanation,imageId:null,source:'catalog'}
       : correctedArea && !offer && entry.type === 'dm'
       ? {reply:'Podemos valorar '+subjectArea.label+'. ¿Quieres que mire horarios para una primera valoración?',imageId:null,source:'rules'}
       : await dialogue.generateAnswer({ fields, clinicName, timezone, offer, subjectArea, userText,

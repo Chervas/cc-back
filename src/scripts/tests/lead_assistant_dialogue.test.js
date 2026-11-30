@@ -726,6 +726,38 @@ test('addresses the treatment being discussed, a repair, a question about the as
   assert.equal(ask('sí',[{role:'assistant',text:'¿Qué hora prefieres?'}]),null);
 });
 
+test('short answers resolve the choice just offered and only one published first visit can fulfil it', () => {
+  const {areaByName,contextualArea} = require('../../services/leadAssistantConversationPolicy.service');
+  const {proposedAssessment} = require('../../services/leadAssistantTreatmentOptions.service');
+  const face = areaByName('rostro'), lines = areaByName('expression_lines');
+  const options = 'Para el rostro, ¿te interesan los labios, las ojeras o las líneas de expresión?';
+  for (const answer of ['expresion','las de expresión','las líneas']) assert.equal(contextualArea(answer,face,options),lines);
+  assert.equal(contextualArea('expresion',null,null),null);
+  assert.equal(contextualArea('líneas',areaByName('abdomen'),'¿Qué zona te interesa?'),null);
+  assert.equal(contextualArea('labios',face,options),areaByName('labios'));
+
+  const fields = {
+    context:'| Tratamiento | Casos | Servicio de primera cita | Profesional |\n|---|---|---|---|\n'+
+      '| Luz de invierno · Fotoluz | Piel | Consulta inicial de prueba | Irene |\n'+
+      '| Brisa corporal | Volumen | Primera visita corporal | Marina |',
+    booking:'| Promoción | Servicio | Profesional |\n|---|---|---|\n'+
+      '| Luz de invierno · Fotoluz | Valoración de luz | Alba |',
+  };
+  const invitation = '¿Quieres que consulte los horarios para una valoración?';
+  const expected = {name:'Luz de invierno · Fotoluz',service:'Valoración de luz',person:'Alba'};
+  assert.deepEqual(proposedAssessment(fields,'Podemos valorar Fotoluz. '+invitation),expected);
+  assert.deepEqual(proposedAssessment(fields,invitation,null,'Me interesa Fotoluz'),expected);
+  assert.equal(proposedAssessment(fields,'Tenemos Fotoluz y Brisa corporal. '+invitation),null);
+  assert.equal(proposedAssessment(fields,'Podemos valorar Fotoluz. '+invitation,null,'Brisa corporal'),null);
+  assert.equal(proposedAssessment(fields,'No ofrecemos Fotoluz. '+invitation),null);
+  assert.equal(proposedAssessment(fields,invitation,null,'No quiero Fotoluz'),null);
+  assert.equal(proposedAssessment(fields,'Te puede recibir Irene. '+invitation),null);
+  const another = {...fields,booking:fields.booking.replace('Valoración de luz | Alba','Primera visita de piel | Sol')};
+  assert.equal(proposedAssessment(another,'Podemos valorar Fotoluz. '+invitation).person,'Sol');
+  assert(!acceptsOfferedTimes('vale','¿Te cuento más o miro los horarios de una cita?'));
+  assert(!acceptsOfferedTimes('vale','¿Te explico el tratamiento o buscamos una valoración?'));
+});
+
 test('device and ingredient follow-ups use affirmative evidence for this clinic, offer and component', async()=>{
   const {generateAnswer}=require('../../services/leadAssistantDialogue.service');
   const fields={context:'| Tratamiento | Descripción |\n| --- | --- |\n| Drenaje manual | Se realizan maniobras manuales. |',booking:'',tone:'Breve',guardrails:'',promotions:''};
@@ -752,6 +784,17 @@ test('device and ingredient follow-ups use affirmative evidence for this clinic,
     return {sentence:index,detail:value};
   };
   assert.match((await ask('¿Qué equipo usáis para los drenajes?',named,extract('Nube LX'))).reply,/Se utiliza Nube LX/);
+  let fullReads=0;
+  const full=[{role:'user',text:'Antes pregunté por otra promoción.',privateContact:'never-send'},...h];
+  await generateAnswer({fields,offer:named,userText:'¿Qué equipo usáis para los drenajes?',clinicName:'Ficticia',
+    readHistory:async()=>h,readDialogueHistory:async()=>{fullReads++;return full;},analyze:async req=>{
+      const data=JSON.parse(req.inputText);
+      assert.deepEqual(data.commercialHistory,full.map(({role,text})=>({role,text})));
+      assert(!req.inputText.includes('never-send'));
+      return extract('Nube LX')(req);
+    }});
+  assert.equal(fullReads,1);
+
   assert.match((await ask('¿Qué equipo usáis para los drenajes?',named,extract('Solar F'))).reply,/personal sanitario/);
   const denied={...offer,guide:'En los drenajes no se utiliza Nube LX.'};
   assert.match((await ask('¿Qué aparato usáis?',denied,extract('Nube LX'))).reply,/personal sanitario/);

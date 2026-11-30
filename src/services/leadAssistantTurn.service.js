@@ -181,7 +181,7 @@ async function attend({
     const { offer, changed, newSource, correctedArea, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(publication.fields, replyEntry, {
       promotionKey:correctedOffer || priorTurn?.promotionKey,
       originPromotionKey:priorTurn?.originPromotionKey,
-      subjectArea:correctedOffer ? null : priorTurn?.subjectArea,
+      subjectArea:correctedOffer ? null : (previous?.id >= humanBoundary && previous?.metadata?.assistantBooking?.suggestedRoute?.area) || priorTurn?.subjectArea,
       packageChoice:previous?.id >= humanBoundary && !correctedOffer ? priorTurn?.packageChoice : null,
       postReference:priorTurn?.postReference || (campaignFromLegacyTurn ? postReference(entry) : postReference(previous?.metadata?.social)),
     }, timezone, previousReply, {trackPackage});
@@ -216,6 +216,7 @@ async function attend({
     const savedArea = turn.subjectArea === undefined ? subjectArea : areaByName(turn.subjectArea);
     return { turn, offer, replyEntry, correctedArea, choiceReply, subjectArea:savedArea, sessionStartId:session.origin_message_id,
       dialogueStartId:turn.dialogueStartId || turn.contextStartId || dialogueStartId,
+      previousProposal:!changed && previous?.id >= humanBoundary && previousReply === priorTurn?.answer?.reply ? priorTurn?.answer?.assessmentProposal : null,
       previousAnswer: changed ? null : previousReply, originMessageId: turn.contextStartId || contextStartId };
   });
   if (!lockTurn) return stopped('assistant_turn_unavailable');
@@ -286,7 +287,7 @@ async function attend({
   const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
-    offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, post:turn.postReference,
+    offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, previousProposal:lockTurn.previousProposal, post:turn.postReference,
     choiceReply:lockTurn.choiceReply, packageChoice:turn.packageChoice,
     decisionKind:saved.decision.kind, analyze, clinicId:scope.clinicId, groupId:execution.group_id,
     cachedAnswer:turn.answer,

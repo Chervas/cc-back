@@ -58,6 +58,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       if (reply) {
         s.reminded = true;
         s.lastReply = reply;
+        s.lastProposal = null;
         s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}].slice(-8);
       }
       return {event:'reply',reply:reply || 'Cleo no enviaría un seguimiento en este punto.',
@@ -76,11 +77,12 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     const alreadyBooked = s.booking?.stage === 'booked';
     s.context = { promotionKey:offer?.key || null, postReference:post, subjectArea:subjectArea?.name || null, originPromotionKey, packageChoice };
     let exchange = [];
+    let proposal = null;
     const trace = {version:dialogue.policyVersion,draft:s.version,promotion:offer?.title || null,calls:[]};
     const plan = await respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,s.clinicId,kind,question,history,fields,offer),
       entry, fields, clinicName:s.clinicName, timezone:s.timezone, offer, subjectArea, correctedArea, firstTurn, post, choiceReply, packageChoice,
-      previousAnswer:changed ? null : s.lastReply, analyze:async request => {
+      previousAnswer:changed ? null : s.lastReply, previousProposal:changed ? null : s.lastProposal, analyze:async request => {
         const result = await analyze(request);
         trace.calls.push({model:result?._ai_model || require('./aiOrchestrator.service').routeFor({useCase:request.useCase}).primary,
           prompt:request.prompt, extra:request.systemPrompt.slice(dialogue.systemPrompt.length).trim()});
@@ -91,6 +93,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       readHistory:async () => s.history.filter(turn=>turn.id>=s.contextStartId).slice(-6).flatMap(turn=>turn.messages).slice(-16),
       readDialogueHistory:async () => s.history.flatMap(turn=>turn.messages).slice(-16),
       saveAnswer:async (answer,userText) => {
+        proposal = answer.assessmentProposal || null;
         exchange = [{role:'user',text:userText}, {role:'assistant',text:answer.reply}];
         return answer;
       },
@@ -102,7 +105,11 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
         blockReason:async () => null, availability:async () => true,
       }),
     });
-    if (plan.kind === 'booking') exchange = require('./leadAssistantBooking.service').bookingHistory(s.booking);
+    if (plan.kind === 'booking') {
+      exchange = require('./leadAssistantBooking.service').bookingHistory(s.booking);
+      if (s.booking?.suggestedRoute?.area) s.context.subjectArea = s.booking.suggestedRoute.area;
+    }
+    s.lastProposal = plan.kind === 'reply' ? proposal : null;
     s.lastReply = plan.kind === 'booking' ? plan.text : exchange.at(-1)?.text;
     s.history = [...s.history,{id:index,messages:exchange}].slice(-8);
     trace.source = ({booking:'calendar',handoff:'handoff',silent:'opt_out'})[plan.kind] || plan.source || 'rules';
@@ -158,7 +165,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       // Commit only completed turns, so a failed model/availability call leaves the conversation retryable.
       const next = {...s,calendar,channel};
       const result = await respond(next, draft.fields, message.trim(), promotion, s.count+1);
-      Object.assign(s, {history:next.history,lastReply:next.lastReply,booking:next.booking,context:next.context,contextStartId:next.contextStartId,origin:promotion,calendar,channel,
+      Object.assign(s, {history:next.history,lastReply:next.lastReply,lastProposal:next.lastProposal,booking:next.booking,context:next.context,contextStartId:next.contextStartId,origin:promotion,calendar,channel,
         count:s.count+1,reminder:next.reminder,reminded:next.reminded,closed:!(result.canContinue ?? result.event==='reply'),
         until:now()+ttl+(next.reminder ? invitations.delayMs : 0)});
       s.receipts.set(id,{fingerprint,result});

@@ -406,7 +406,7 @@ async function processTurn({
   if (entry.askBookingSubject) return materialize(async () => ({
     stage:'service', awaitingSubject:true, reply:bookingSubjectQuestion,
   }));
-  const reducingForAssessment = !offer && requestBooking && (reduceVolume || (answersSubject && (pending?.reduceVolume || legacyReduction)));
+  const reducingForAssessment = !offer && !entry.suggestedRoute && requestBooking && (reduceVolume || (answersSubject && (pending?.reduceVolume || legacyReduction)));
   if (reducingForAssessment) subject.reducing = true;
   if (reducingForAssessment && !subject.area) return materialize(async () => ({
     stage:'service', awaitingSubject:true, reduceVolume:true, reply:'¿En qué zona te gustaría reducir volumen?',
@@ -425,7 +425,7 @@ async function processTurn({
   // A named non-promotional service may have its own booking instructions.
   // If the clinic has several agendas but no route for that known service, the
   // team can resolve it without asking the contact to repeat the treatment.
-  if (!offer && requestBooking && (!pending || pending.stage === 'service')) {
+  if (!offer && !entry.suggestedRoute && requestBooking && (!pending || pending.stage === 'service')) {
     const sections = require('./leadAssistantPromotionImages.service').offerSections(fields.promotions);
     const lastSubject = [...historical].reverse().find(m => m.role === 'user')?.text || '';
     const namedOptions = discovery.treatmentFamily(sections,raw,{timezone});

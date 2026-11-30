@@ -5,7 +5,7 @@ const {normalize,defersBooking,bookingRequest} = require('./leadAssistantCalenda
 const {areaIn,eyeExpression,expressionTreatment,goal,declines} = require('./leadAssistantConversationPolicy.service');
 const {assistantCommercialText,genericInfoRequest} = require('./socialLeadInterestClassification.service');
 const {offerSections,isOfferActive} = require('./leadAssistantPromotionImages.service');
-const {zonePrice,asksConsultationFee} = require('./leadAssistantOfferDiscovery.service');
+const {zonePrice,asksConsultationFee,namedClinicTreatment} = require('./leadAssistantOfferDiscovery.service');
 const {bookingQuestion:firstAssessment} = require('./leadAssistantBookingInvitation.service');
 const {namedTariff} = require('./leadAssistantClinicFacts.service');
 
@@ -89,6 +89,59 @@ function invitedRoute(fields,previousAnswer) {
     previousAnswer.includes(row.name+' es la opción que figura en la ficha'));
 }
 
+// A reply can phrase an invitation freely. Only clinic-authored first-visit
+// routes can turn that invitation into a calendar action.
+function proposedAssessment(fields, reply, topic, userSelection) {
+  if (!reply) return null;
+  const words = ' '+normalize(reply)+' ';
+  const selection = ' '+normalize(userSelection)+' ';
+  if (/\bno (?:ofrecemos|hacemos|realizamos|trabajamos|disponemos de|se (?:ofrece|realiza)|(?:esta|tenemos) confirmad[oa])\b/.test(words) ||
+      /\b(?:no (?:quiero|busco|me interesa)|descarto|en vez de|en lugar de)\b/.test(selection)) return null;
+  const instructions = tableRows(fields.booking || '', [/promocion|oferta/, /tratamiento|servicio/, /persona|profesional/])
+    .map(([name,service,person])=>({name,service,person}));
+  const routes = catalogueRoutes(fields);
+  const names = route => route.name.split(/\s+[·–—]\s+/u).map(normalize)
+    .filter(name=>name.length>=4 && !/^(?:tratamiento|promocion|servicio|consulta|valoracion|primera visita|facial|corporal)$/.test(name));
+  // A selection can be in the contact's question and the actual invitation can
+  // simply be “¿Quieres que mire horarios?”. Conflicting routes stay unresolved.
+  let candidates = [...instructions,...routes].filter(route=>names(route).some(name=>
+    words.includes(' '+name+' ') || selection.includes(' '+name+' ')));
+  // A colloquial name can identify a recognised concern even when the published
+  // treatment label is different (e.g. the lines that appear on gesturing).
+  if (!candidates.length && (topic === expressionTreatment || topic === eyeExpression)) {
+    const matching = expressionAssessmentRoute(fields,topic);
+    if (matching) candidates = [matching];
+  }
+  const verified = new Map();
+  for (const candidate of candidates) {
+    const overrides = instructions.filter(row=>normalize(row.name) === normalize(candidate.name));
+    for (const route of overrides.length ? overrides : [candidate]) {
+      if (!route.person || !/\b(?:valoracion|evaluacion|primera (?:visita|consulta)|consulta inicial)\b/.test(normalize(route.service))) return null;
+      verified.set(JSON.stringify([normalize(route.service),normalize(route.person)]),route);
+    }
+  }
+  if (verified.size !== 1) return null;
+  const {name,service,person} = verified.values().next().value;
+  const namedArea = areaIn(name);
+  const area = (topic && !['rostro','cutis'].includes(topic.name) ? topic : namedArea || topic)?.name;
+  return {name,service,person,...(area ? {area} : {})};
+}
+
+function expressionOverview(fields, question, area) {
+  if (area !== expressionTreatment || /[¿?]/u.test(question)) return null;
+  const words = normalize(question);
+  if (!/^(?:(?:hola|pues|busco|quiero|algo|para|me interesan?|me preocupan?|son|las?|los?|de|lineas|arrugas) )*(?:e[xs]pre[cs]ion(?:es)?|botox|neuromoduladores?)$/.test(words)) return null;
+  const route = expressionAssessmentRoute(fields,area);
+  if (!route) return null;
+  const treatment = namedClinicTreatment(fields,route.name);
+  const description = treatment?.description?.replace(/[.\s]+$/u,'');
+  const indication = description?.match(/^Consulta para valorar (.+)$/iu)?.[1];
+  const technique = route.name.match(/\b(?:neuromoduladores|b[oó]tox|toxina botul[ií]nica)\b/iu)?.[0];
+  if (technique && (indication || !description))
+    return 'Para '+(indication || area.label)+', el equipo puede valorar el uso de '+technique.toLocaleLowerCase('es')+'. '+firstAssessment;
+  const explanation = description && !/[?¿]/u.test(description) ? description.replace(/^Consulta para valorar /iu,'En consulta podemos valorar ') : 'En una primera visita podemos valorar '+area.label;
+  return explanation+'. '+firstAssessment;
+}
 function expressionEnquiry({raw,fields,history,previousAnswer,subjectArea,offer}) {
   if (subjectArea !== eyeExpression || bookingRequest(raw) || declines(raw) || asksConsultationFee(raw,history)) return null;
   const text = normalize(raw);
@@ -169,4 +222,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute};
+module.exports = {commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,expressionOverview};

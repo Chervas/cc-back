@@ -43,6 +43,19 @@ function areaIn(text) {
   return areas.find(area => area.words.test(positive));
 }
 
+// A fragment is meaningful when the other person has already been asked about
+// a facial concern. Outside that exchange it is not an appointment indication.
+function contextualArea(text, previousArea, previousReply) {
+  const explicit = areaIn(text);
+  if (explicit) return explicit;
+  const fragment = normalize(text).replace(/^(?:(?:pues|las?|los?|de|las de|me interesan|me preocupan|las que son de) )+/, '');
+  if (!/^(?:e[xs]pre[cs]ion(?:es)?|lineas|arrugas)$/.test(fragment)) return null;
+  const offered = expressionTreatment.words.test(normalize(previousReply));
+  const facial = ['rostro','cutis','frente','expression_lines','expression_around_eyes'].includes(previousArea?.name);
+  if (!offered && !(facial && /ion(?:es)?$/.test(fragment))) return null;
+  return expressionTreatment;
+}
+
 function areaByName(name) {
   return areas.find(area => area.name === name);
 }
@@ -211,4 +224,4 @@ function groundedFollowup({userText,history,offer,fields,timezone}) {
   return 'Para reducir '+target+', el equipo tendría que valorar qué opción encaja contigo antes de recomendarte un tratamiento.'+propose;
 }
 
-module.exports = { areaIn, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, wantsVolumeReduction, correctsVolumeGoal, groundedFollowup, unresolvedAd, declines, sameVisit };
+module.exports = { areaIn, contextualArea, areaByName, eyeExpression, expressionTreatment, isExpressionArea, goal, wantsVolumeReduction, correctsVolumeGoal, groundedFollowup, unresolvedAd, declines, sameVisit };

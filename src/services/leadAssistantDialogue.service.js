@@ -33,10 +33,11 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.5';
+const policyVersion = '2026.11.30.6';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
+      'Cuando aceptas una valoración, Cleo busca los huecos del servicio que te acaba de proponer. Las consultas al modelo incluyen el historial comercial reciente de esa conversación.',
       'Al comparar programas, Cleo conserva la opción elegida y las zonas que indicas. Puedes preguntar otra cosa y retomar la elección antes de ver horarios.',
       'Cuando se comparan tratamientos, Cleo explica hasta dos opciones de la clínica y comprueba que la respuesta esté completa antes de mostrarla.',
       'Si respondes «bueno» o «dale» a la propuesta de mirar horarios, Cleo muestra los huecos. Una duda o un aplazamiento se atienden antes de continuar con la cita.',
@@ -87,6 +88,13 @@ function list(value, limit, map) {
   return value.map(map);
 }
 
+function projectedHistory(messages) {
+  return list(messages,16,item=>{
+    if (item.role !== 'user' && item.role !== 'assistant') throw new Error('assistant_commercial_context_invalid');
+    return {role:item.role,text:text(item.text,1000)};
+  });
+}
+
 function buildDraftRequest(turn) {
   const { clinicName, tone, approvedFacts, matchedPromotion, commercialHistory, userText, availableSlots } = turn;
   const context = {
@@ -101,10 +109,7 @@ function buildDraftRequest(turn) {
       description: text(matchedPromotion.description, 120000),
       ...(matchedPromotion.guide ? { treatmentGuide:text(matchedPromotion.guide,120000) } : {}),
     } : null,
-    commercialHistory: list(commercialHistory, 16, item => {
-      if (item.role !== 'user' && item.role !== 'assistant') throw new Error('assistant_commercial_context_invalid');
-      return { role: item.role, text: text(item.text, 1000) };
-    }),
+    commercialHistory: projectedHistory(commercialHistory),
     userText: text(userText, 1000),
     availableSlots: list(availableSlots, 8, slot => text(slot.label, 200)),
   };
@@ -175,7 +180,7 @@ function acceptsOfferedTimes(message, previous) {
   if (!/\b(?:quieres|gustaria|apetece|parece|va bien|puedo|podemos|te (?:doy|ofrezco|miro|busco|ayudo)|miramos|buscamos|agendamos|reservamos|concertamos)\b/.test(last)) return false;
   if (/\b(?:por telefono|llamada|correo|recordatorio|prefieres|o prefieres|no (?:puedo|podemos|hay)|sin disponibilidad)\b/.test(last)) return false;
   if (/\bconfirm\w*\b|\b\d{1,2}:\d{2}\b/.test(last)) return false;
-  if (/\b(?:te explique|te cuente|quieres (?:mas )?informacion|saber como)\b/.test(last)) return false;
+  if (/\b(?:te expli(?:co|que)|te cuent[eo]|quieres (?:mas )?informacion|saber como)\b/.test(last)) return false;
   if (/\b(?:quieres|gustaria|apetece) (?:una |la primera |una primera )(?:cita|consulta|valoracion|visita)\b/.test(last)) return true;
   if (/\b(?:horarios?|huecos?|disponibilidad|opciones de cita)\b/.test(last)) return true;
   return /\b(?:pedir|pida|reservar|reserve|solicitar|agendar|agende|concertar|programar|organizar|organice|buscar|busco|busque|buscamos|busquemos|mirar|miro|mire|miramos|miremos|conseguir|consigo|consiga|agendamos|concertamos|reservamos) (?:tu |la |un[ao]? |una primera |la primera )?(?:cita|valoracion|consulta|visita)\b/.test(last);
@@ -242,6 +247,8 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   const facts = [fields.guardrails, fields.booking].filter(Boolean)
     .flatMap(value => value.replace(/https?:\/\/\S+/g, '').match(/[\s\S]{1,1000}/g) || []);
   const history = await readHistory();
+  let allMessages;
+  const recentDialogue = () => allMessages ??= (readDialogueHistory ? readDialogueHistory() : history);
   const normalize = require('./leadAssistantCalendar.service').normalize;
   const spoken = normalize(userText).replace(/\bnoe res\b/g,'no eres');
   if (/\b(?:eres|estoy hablando con) (?:tu )?(?:(?:una?|la|el) )?(?:humano|humana|persona(?: real)?|maquina|robot|bot|ia|inteligencia artificial)\b/.test(spoken)) {
@@ -298,10 +305,10 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
       /(?:personal sanitario|el equipo|en la valoración).*?(?:valoración|pueden confirmarte)[^.]*\.$/iu.test(history.at(-1)?.text || '')) {
     return {reply:require('./leadAssistantBookingInvitation.service').bookingQuestion,imageId:null,source:'rules'};
   }
-  const technical = await technicalDetail.answerTechnicalDetail({fields,offer,userText,history,ask: input => analyze({
+  const technical = await technicalDetail.answerTechnicalDetail({fields,offer,userText,history,ask: async input => analyze({
     systemPrompt, useCase:'lead_assistant_reply',clinicId,groupId,beforeDispatch,analysisMode:'assistant',
-    requireBroker:true,coerceOutput:false,maxTokens:120,inputText:JSON.stringify(input),
-    prompt:'Identifica el detalle técnico solicitado por question para el componente de este tratamiento. previous solo aclara el referente. facts son las únicas fuentes. Elige la frase que AFIRMA el dato para ese componente y copia en detail el nombre exacto, marca, técnica, sustancia o parámetro. Para una pregunta por la marca/modelo, el tipo de técnica no basta. Una pregunta, una lista de prestaciones, un objetivo, la sugerencia del contacto y «tecnología médica» no identifican el detalle. Si falta, si hay dudas o si la frase habla de otro componente, devuelve sentence 0 y detail vacío.',
+    requireBroker:true,coerceOutput:false,maxTokens:120,inputText:JSON.stringify({...input,commercialHistory:projectedHistory(await recentDialogue())}),
+    prompt:'Identifica el detalle técnico solicitado por question para el componente de este tratamiento. previous y commercialHistory aclaran a qué se refiere la pregunta. facts contiene las únicas fuentes del dato técnico. Elige la frase que AFIRMA el dato para ese componente y copia en detail el nombre exacto, marca, técnica, sustancia o parámetro. Para una pregunta por la marca/modelo, el tipo de técnica no basta. Una pregunta, una lista de prestaciones, un objetivo, la sugerencia del contacto y «tecnología médica» no identifican el detalle. Si falta, si hay dudas o si la frase habla de otro componente, devuelve sentence 0 y detail vacío.',
     outputFormat:{sentence:{type:'number',description:'Número de frase en facts, empezando por 1; 0 si ninguna responde.'}, detail:{type:'string',description:'Dato específico copiado literalmente de la frase o cadena vacía.'}},
   })});
   if (technical) return {reply:technical,imageId:null,source:'rules'};
@@ -368,7 +375,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     return {reply:'Claro, lo dejamos para otro día.',imageId:null};
   const retryQuestion = /(?:no (?:me )?(?:est[aá]s |has )?(?:respond|contest)|no era (?:eso|mi pregunta)|eso no (?:es |responde)|te (?:he )?pregunt)/i;
   const repair = retryQuestion.test(userText);
-  const dialogueHistory = readDialogueHistory ? await readDialogueHistory() : history;
+  const dialogueHistory = await recentDialogue();
   const previousQuestion = dialogueHistory.findLast(m => m.role === 'user' && !retryQuestion.test(m.text));
   const genericInfoRequest = require('./socialLeadInterestClassification.service').genericInfoRequest;
   if (repair && (!previousQuestion || genericInfoRequest(previousQuestion.text)))
