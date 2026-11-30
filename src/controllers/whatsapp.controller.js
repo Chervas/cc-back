@@ -20,6 +20,8 @@ const { buildWhatsappProfileAlignment } = require('../lib/whatsapp-profile-align
 const { filterEffectiveWhatsappPhoneAssets } = require('../lib/effective-whatsapp-phone');
 const whatsappDeliveryGovernanceService = require('../services/whatsappDeliveryGovernance.service');
 const { buildWhatsappTemplateVariableContract } = require('../lib/whatsapp-template-contract');
+const { buttonIndex: bulkOptOutButtonIndex } = require('../lib/whatsapp-bulk-opt-out');
+const { haveSameTemplateComponents } = require('../lib/whatsapp-template-components');
 const { isPropdentalAvailabilityInstance, templateBelongsToClinic } = require('../lib/whatsapp-propdental-availability');
 const { filterTemplatesForClinic } = require('../services/whatsappTemplateScope.service');
 const {
@@ -2056,8 +2058,8 @@ exports.createCustomTemplate = async (req, res) => {
       )
       : null;
     const replacementIds = [...new Set([
-      ...(Array.isArray(req.body?.replace_template_ids) ? req.body.replace_template_ids : []),
       req.body?.replace_template_id || req.body?.replaceTemplateId,
+      ...(Array.isArray(req.body?.replace_template_ids) ? req.body.replace_template_ids : []),
     ].filter(value => value != null).map(Number))];
     if (replacementIds.length > 4 || replacementIds.some(id => !Number.isSafeInteger(id) || id <= 0)) {
       return res.status(400).json({ error: 'template_replacements_invalid' });
@@ -2074,7 +2076,7 @@ exports.createCustomTemplate = async (req, res) => {
         return res.status(400).json({ error: 'template_replacements_invalid' });
       }
       sourceTemplate ||= previous;
-      replacements.set(String(previous.waba_id), id);
+      replacements.set(String(previous.waba_id), previous);
     }
     if (sourceTemplate && assets.length > replacements.size) {
       const clinic = Number(clinicId || sourceTemplate.clinic_id || assets[0].clinicaId);
@@ -2085,9 +2087,13 @@ exports.createCustomTemplate = async (req, res) => {
         waba_id: { [Op.in]: assets.map(asset => String(asset.wabaId)).filter(waba => !replacements.has(waba)) },
       } });
       for (const sibling of siblings) {
-        if (!isPropdentalAvailabilityInstance(sibling)) replacements.set(String(sibling.waba_id), Number(sibling.id));
+        if (!isPropdentalAvailabilityInstance(sibling)) replacements.set(String(sibling.waba_id), sibling);
       }
     }
+    const previousCopies = [...replacements.values()];
+    const predecessorIds = previousCopies.map(row => Number(row.id)).sort((a, b) => a - b);
+    const preserveBulkOptOut = previousCopies.some(row => bulkOptOutButtonIndex(row) >= 0);
+    const copiesDiffer = previousCopies.some(row => !haveSameTemplateComponents(sourceTemplate.components, row.components));
     const results = [];
     let sharedTechnicalName = null;
     for (const asset of assets) {
@@ -2106,16 +2112,18 @@ exports.createCustomTemplate = async (req, res) => {
           variables: req.body?.variables || [],
           buttons: req.body?.buttons,
           bulkOptOut: req.body?.bulk_opt_out === true,
+          preserveBulkOptOut,
+          divergentSourceId: copiesDiffer ? Number(sourceTemplate.id) : null,
           templateUsage: templateUsage || null,
-          replaceTemplateId: replacements.get(String(asset.wabaId)) || null,
+          replaceTemplateId: replacements.get(String(asset.wabaId))?.id || null,
           createdByUserId: userId,
           technicalName: sharedTechnicalName,
           requestId: req.body?.request_id || null,
           targetWabaIds: assets.map(item => String(item.wabaId)),
           replicaTargets: assets.filter(item => item !== asset).map(item => ({
-            wabaId: String(item.wabaId), replaceTemplateId: replacements.get(String(item.wabaId)) || null,
+            wabaId: String(item.wabaId), replaceTemplateId: replacements.get(String(item.wabaId))?.id || null,
           })),
-          replacementTemplateIds: [...replacements.values()].sort((a, b) => a - b),
+          replacementTemplateIds: predecessorIds,
         });
         const raw = result.row.get ? result.row.get({ plain: true }) : result.row;
         sharedTechnicalName = sharedTechnicalName || raw.name;

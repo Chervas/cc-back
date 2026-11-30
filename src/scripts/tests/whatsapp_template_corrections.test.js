@@ -6,7 +6,10 @@ function sourceFunction(file,name,dependencies){
   assert(start>=0,'Native function must exist');
   const boundaries=(assignment>=0?['\nexports.']:['\nasync function ','\nfunction ']).map(marker=>source.indexOf(marker,start+10)).filter(index=>index>=0);
   const code=source.slice(start,Math.min(...boundaries)).trim().replace(/;$/,'');
-  return vm.runInNewContext('('+code+')',{console:{error(){},warn(){}},structuredClone,Map,Set,Date,...dependencies});
+  return vm.runInNewContext('('+code+')',{console:{error(){},warn(){}},structuredClone,Map,Set,Date,
+    bulkOptOutButtonIndex: require('../../lib/whatsapp-bulk-opt-out').buttonIndex,
+    haveSameTemplateComponents: require('../../lib/whatsapp-template-components').haveSameTemplateComponents,
+    ...dependencies});
 }
 function response(){return {statusCode:200,status(v){this.statusCode=v;return this;},json(v){this.body=v;return this;}};}
 const ownership=require('../../lib/whatsapp-template-ownership');
@@ -187,6 +190,39 @@ test('editing just the secondary retains its owner, source content and the corre
   assert.equal(res.statusCode,201);assert.deepEqual(inputs.map(i=>[i.wabaId,i.replaceTemplateId]),[['b',12],['a',11]]);
   assert.deepEqual(inputs[1].sourceComponents,source.components);
   assert.deepEqual(JSON.parse(JSON.stringify(inputs[0].replicaTargets)),[{wabaId:'a',replaceTemplateId:11}]);
+});
+test('a selected version repairs divergent buttons on both accounts and retains the original opt-out',async()=>{
+  const targets=[{wabaId:'a',phoneNumberId:'p',waAccessToken:'TESTONLY'},{wabaId:'b',phoneNumberId:'s',waAccessToken:'TESTONLY'}];
+  const copies=targets.map((asset,i)=>({id:11+i,waba_id:asset.wabaId,origin:'custom',clinic_id:72,
+    name:'TESTONLY_previous',language:'es',created_by_user_id:44,components:[{type:'BUTTONS',buttons:[
+      {type:'QUICK_REPLY',text:i?'Elegir hora':'Pedir baja'}]}]}));
+  const inputs=[];
+  const create=sourceFunction('../../controllers/whatsapp.controller','createCustomTemplate',{
+    assertWhatsappTemplateClinicAccess:async()=>{},resolveClinicTemplateAccounts:submissionTargets(targets),
+    isPropdentalAvailabilityInstance:()=>false,WhatsappTemplate:{findByPk:async id=>copies.find(row=>row.id===id)},
+    getWhatsappTemplateUsages:()=>[],buildWhatsappTemplateVariableContract:()=>[],
+    require:()=>({createCustomTemplateForClinic:async input=>{inputs.push(input);return {submitted:true,row:{id:32,name:'TESTONLY_new'}};}}),
+  });
+  const res=response();await create({query:{},userData:{userId:44},body:{clinic_id:72,phone_number_id:'s',
+    display_name:'Editada',body_text:'Texto nuevo',replace_template_id:12,replace_template_ids:[11,12]}},res);
+  assert.equal(res.statusCode,201);assert.equal(inputs.length,2);
+  for (const input of inputs) {
+    assert.deepEqual(input.sourceComponents,copies[1].components);assert.equal(input.preserveBulkOptOut,true);
+    assert.equal(input.divergentSourceId,12);
+  }
+  const { customSubmissionName } = require('../../lib/whatsapp-custom-submission');
+  assert.notEqual(customSubmissionName(inputs[0]),customSubmissionName({...inputs[0],divergentSourceId:11}));
+  const submit=sourceFunction('../../services/whatsappTemplates.service','createCustomTemplateWithLease',{
+    cleanString:v=>String(v??'').trim(),templateConnectionAvailable:async()=>true,WhatsappTemplate:{
+      findByPk:async()=>copies[0],create:async draft=>({...draft,id:42,update:async()=>{}})},
+    buildVariableContractFromBody:body=>({body,variables:[]}),validateTemplateBodyForMeta:()=>[],
+    normalizeTemplateComponentsForMeta:components=>components||[],normalizeTemplateKey:s=>s,
+    prepareTemplateImageHeaderForMeta:async({template})=>({template}),annotateTemplateVariables:v=>v,
+    WHATSAPP_TEMPLATE_STATUS:{LOCAL_PENDING:'PENDING_LOCAL',PENDING:'PENDING'},enqueueCustomSubmissionSync:async()=>{},
+    createTemplateInMeta:async({template})=>{assert.deepEqual(Array.from(template.components.find(c=>c.type==='BUTTONS').buttons,b=>b.text),['Elegir hora','Pedir baja']);return {id:'TESTONLY_42'};},
+    reconcileCustomReplacement:async()=>{},require:name=>require(name.replace('../lib/','../../lib/')),
+  });
+  assert.equal((await submit({...inputs[1],technicalName:'testonly_common'})).submitted,true);
 });
 test('native catalog provisioning checkpoints before POST, never repeats unknown result, continues other names and resumes only proven not-started work',async()=>{
   const rows=[],events=[],templates=[{id:1,name:'TESTONLY_a'},{id:2,name:'TESTONLY_b'}];let calls=0,failJob=false;

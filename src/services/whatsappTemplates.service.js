@@ -2324,6 +2324,7 @@ async function createCustomTemplateWithLease({
   existingRow = null,
   buttons = undefined,
   bulkOptOut = false,
+  preserveBulkOptOut = false,
 }) {
   const safeClinicId = Number(clinicId || 0) || null;
   const safeWabaId = cleanString(wabaId);
@@ -2385,7 +2386,9 @@ async function createCustomTemplateWithLease({
       },
     } : {}),
   };
-  const previousComponents = replacedTemplate?.components || sourceComponents;
+  // An edit applies the selected version to every account, including older copies
+  // whose buttons or header were changed independently.
+  const previousComponents = sourceComponents || replacedTemplate?.components;
   let extraComponents = buttons === undefined && previousComponents
     ? normalizeTemplateComponentsForMeta(previousComponents).filter(component => String(component.type).toUpperCase() === 'BUTTONS')
     : buildCustomTemplateExtraComponents({ templateUsage: safeTemplateUsage });
@@ -2394,7 +2397,7 @@ async function createCustomTemplateWithLease({
     if (replies.length) extraComponents.push({ type: 'BUTTONS', buttons: replies });
   }
   const bulkOptOutButtons = require('../lib/whatsapp-bulk-opt-out');
-  if (bulkOptOut || bulkOptOutButtons.buttonIndex({ language, components: previousComponents }) >= 0) {
+  if (bulkOptOut || preserveBulkOptOut || bulkOptOutButtons.buttonIndex({ language, components: previousComponents }) >= 0) {
     extraComponents = bulkOptOutButtons.requireOptOutButton(extraComponents, language);
   }
   const safeTechnicalName = cleanString(technicalName)

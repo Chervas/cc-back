@@ -22,6 +22,7 @@ function customSubmissionName(input) {
     ...(input.buttons !== undefined ? { buttons: require('./whatsapp-template-buttons').normalizeQuickReplyButtons(input.buttons) } : {}),
     ...(input.bulkOptOut === true ? { bulkOptOut: true } : {}),
     usage: input.templateUsage || null,
+    ...(input.divergentSourceId ? { source: input.divergentSourceId } : {}),
     replacement: (input.replacementTemplateIds || [input.replaceTemplateId || null]).slice().sort(),
     targets: [...new Set(input.targetWabaIds || [input.wabaId])].map(String).sort(),
   }))).digest('hex').slice(0, 40);
