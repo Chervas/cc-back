@@ -122,6 +122,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       jobs.add(input.dedupeScope);
       return queue.enqueueUniqueJobRequest(input);
     },
+    resolveDirectOwner: async () => 44,
     publishLead: async (e) => published.push(e.lead.id),
     restrictions: async () => ({}),
     classify: async (entry) => {
@@ -438,6 +439,15 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await send('disabled', timestamp - 5000, 'wamid.nochoices', recipient, chooser, offer);
   assert.equal((await perform(await inbound(chooser, 'De rostro', {context:{id:'wamid.nochoices'}}))).result.leadId, null);
   assert.equal(await db.Message.count({where:{direction:'outbound', message_type:'text'}}), 0);
+  const requested = await contact('whatsapp','31600000101');
+  const consultation = await inbound(requested,'¿Es posible concertar una cita para la explicación sobre el trasplante capilar el lunes 21 o el martes 22 de diciembre?');
+  const bookedInterest = await perform(consultation);
+  assert.equal(bookedInterest.result.outcome,'created');
+  const captured = await db.LeadIntake.findByPk(bookedInterest.result.leadId);
+  assert.equal(captured.asignado_a,44); assert.equal(captured.source,'whatsapp'); assert.equal(captured.campana_id,null);
+  const receipt = await db.LeadAttributionAudit.findOne({where:{lead_intake_id:captured.id,'attribution_steps.inbound_capture.lead_id':captured.id}});
+  assert.equal(receipt.attribution_steps.inbound_capture.director_user_id,44);
+  assert.equal((await requested.reload()).lead_id, captured.id);
   const paused = await config.save(db, 41, 'whatsapp', 11, false);
   assert.equal(paused.active, false);
   const legacy = await db.MarketingPatientList.create({
@@ -480,11 +490,11 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(classicFresh.duplicate, true);
   assert.equal(await attributeClassic({}, 'wamid.disabled'), null);
   assert.equal(await attributeClassic({}, 'wamid.active'), null);
-  assert.equal(await db.LeadIntake.count(), 5);
+  assert.equal(await db.LeadIntake.count(), 6);
   report.capture = {
     queueToEngineToExecutionListing: true,
     campaignOptionCapture: true,
-    distinctLeads: 5,
+    distinctLeads: 6,
     historicalCampaignStillCapturesWhilePaused: true,
     unconfiguredSocialReplySkipped: true,
     messengerInbox: true,

@@ -23,17 +23,32 @@ async function persistedLeadPatientId({ models, leadId, transaction = null }) {
 // Exact stored identity, never a name, phone suffix or a freshly inferred family
 // match. The caller already owns the booking resources. Keep the established
 // patient -> conversation -> lead lock order before linking or recording CRM.
-async function assertAppointmentLeadPatientConsistency({ models, lead, appointment, transaction }) {
+async function assertAppointmentLeadPatientConsistency({ models, lead, appointment, transaction, groupBooking = null }) {
   if (!lead) return;
   if (!transaction || !positive(appointment?.paciente_id)) throw Error('appointment_lead_transaction_required');
   const patientId = positive(appointment.paciente_id), clinicId = positive(appointment.clinica_id);
-  const patient = await models.Paciente.findByPk(patientId, { attributes:['id_paciente'], transaction, lock: transaction.LOCK.UPDATE });
+  const sourceClinicId = groupBooking ? groupBooking.sourceClinicId : clinicId;
+  const patient = await models.Paciente.findByPk(patientId, { attributes:groupBooking
+    ? ['id_paciente','telefono_movil','telefono_secundario','email'] : ['id_paciente'], transaction, lock: transaction.LOCK.UPDATE });
   if (!patient) conflict();
-  const conversations = await models.Conversation.findAll({ where: { clinic_id: clinicId, lead_id: positive(lead.id) },
+  const conversations = await models.Conversation.findAll({ where: { clinic_id: sourceClinicId, lead_id: positive(lead.id) },
     attributes: ['id', 'patient_id'], order: [['id', 'ASC']], limit: 21, transaction, lock: transaction.LOCK.UPDATE });
   const fresh = await models.LeadIntake.findByPk(lead.id, { transaction, lock: transaction.LOCK.UPDATE });
-  if (!fresh || fresh.archived_at || fresh.clinica_id != null && positive(fresh.clinica_id) !== clinicId) conflict();
+  if (!fresh || fresh.archived_at || fresh.clinica_id != null && positive(fresh.clinica_id) !== sourceClinicId) conflict();
   const canonicalPatientId = await persistedLeadPatientId({ models, leadId: fresh.id, transaction });
+  if (groupBooking) {
+    if (positive(fresh.id) !== groupBooking.leadId || clinicId !== groupBooking.targetClinicId) conflict();
+    const policy = require('./leadGroupBooking.service');
+    await policy.authorize({db:models, lead:fresh, actorId:groupBooking.actorId,
+      originId:sourceClinicId, targetId:clinicId, transaction});
+    await policy.assertClinicResources(models,appointment,transaction);
+    if (!canonicalPatientId && !conversations.some(c => positive(c.patient_id) === patientId) &&
+        !policy.sameContact(fresh, patient)) conflict();
+    const other = await models.CitaPaciente.findOne({where:{lead_intake_id:fresh.id,
+      id_cita:{[Op.ne]:appointment.id_cita}, estado:{[Op.in]:[...ACTIVE_APPOINTMENTS]}, inicio:{[Op.gte]:new Date()}},
+      attributes:['id_cita'], transaction, lock:transaction.LOCK.UPDATE});
+    if (other) conflict();
+  }
   if (conversations.length > 20 || canonicalPatientId && canonicalPatientId !== patientId
     || conversations.some(row => positive(row.patient_id) && positive(row.patient_id) !== patientId)) {
     throw Object.assign(new Error('Esta solicitud ya está vinculada a otra ficha. Selecciona el paciente de la solicitud o agenda a la otra persona sin asociar este lead.'),
@@ -73,12 +88,14 @@ async function findUniqueAppointmentLead({ models, clinicId, phone, patientId = 
 // Called inside the appointment transaction, before any automation can observe
 // the new booking. A concurrent manual contact uses the same lead row lock.
 async function recordCreatedAppointmentLead({ models, lead, appointment, transaction,
-  autoLinkPhone = null, explicitLeadIntakeId = null, actorId = null }) {
+  autoLinkPhone = null, explicitLeadIntakeId = null, actorId = null, groupBooking = null }) {
   if (!lead) return null;
   if (!transaction) throw Error('appointment_lead_transaction_required');
   const fresh = await models.LeadIntake.findByPk(lead.id, { transaction, lock: transaction.LOCK.UPDATE });
   if (!fresh || positive(appointment.lead_intake_id) !== positive(fresh.id)
-    || fresh.clinica_id != null && positive(fresh.clinica_id) !== positive(appointment.clinica_id)
+    || groupBooking && (positive(explicitLeadIntakeId) !== groupBooking.leadId || positive(actorId) !== groupBooking.actorId
+      || positive(appointment.clinica_id) !== groupBooking.targetClinicId || groupBooking.sourceClinicId !== positive(fresh.clinica_id))
+    || fresh.clinica_id != null && positive(fresh.clinica_id) !== (groupBooking?.sourceClinicId || positive(appointment.clinica_id))
     || fresh.clinica_id == null && positive(fresh.grupo_clinica_id) !== positive(lead.grupo_clinica_id)
     || fresh.archived_at) conflict();
   if (autoLinkPhone !== null) {
@@ -109,6 +126,11 @@ async function recordCreatedAppointmentLead({ models, lead, appointment, transac
           clinic_id: positive(appointment.clinica_id), previous_status: previousStatus, next_status: 'citado' },
       }, { transaction });
     }
+  }
+  if (groupBooking) {
+    await models.LeadAttributionAudit.create({lead_intake_id:fresh.id, raw_payload:{appointment_id:appointment.id_cita},
+      attribution_steps:{action:'group_clinic_appointment', userId:groupBooking.actorId,
+        source_clinic_id:groupBooking.sourceClinicId, destination_clinic_id:groupBooking.targetClinicId}}, {transaction});
   }
   if (autoLinkPhone !== null && models.LeadAttributionAudit) {
     await models.LeadAttributionAudit.create({ lead_intake_id: fresh.id,

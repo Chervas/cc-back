@@ -28,6 +28,7 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
     const model = require('../../../models/' + file)(sql, D); db[model.name] = model;
   }
   db.PatientOperationalEvent.options.indexes.forEach((index, i) => { index.name = 'temporary_attention_poe_' + i; });
+  db.LeadAssistantSession = require('../../../models/leadassistantsession')(sql, D);
   await sql.sync();
   await sql.models.Clinica.bulkCreate([66, 72, 77, 35].map(id_clinica => ({ id_clinica })));
   await db.Campana.bulkCreate([66, 72, 77].map(id => ({ id_campana: id, clinica_id: id })));
@@ -480,6 +481,38 @@ test('temporary attention: actual models, SQL locks, commit/rollback and list pr
   assert.deepEqual(afterVisibility, beforeVisibility, 'list, DTO and responsibility reads change no lead, conversation, audit, message or appointment');
   report.checks.push('Navae WhatsApp visibility only: real COUNT=168, four ordered pages and batched DTO agree; BS66/72 and Navae Instagram excluded, normal scope remains restrictive, closed/handoff responsibility and all stored rows unchanged.');
 
+  // Replay an inbound handoff before capture has created a lead. The list
+  // and badge must agree by account ID, including after another actor takes it.
+  const orphan = await db.Conversation.create({clinic_id:72,channel:'whatsapp',contact_id:'31000000123'});
+  const origin = await db.Message.create({conversation_id:orphan.id,direction:'inbound',message_type:'text',content:'Solicitud de prueba',
+    metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[44]}}});
+  const session = await db.LeadAssistantSession.create({conversation_id:orphan.id,clinic_id:72,origin_message_id:origin.id,
+    template_id:1,publication_version:1,origin_input:'whatsapp_dm',state:'human',updated_at:new Date()});
+  const listed = async () => {
+    const [[row]] = await sql.query('SELECT ' + predicate + ' AS eligible FROM Conversations AS Conversation WHERE id=:id',
+      {replacements:{id:orphan.id}});
+    const [dto] = await attachTemporaryQuickChatEligibility([orphan.toJSON()],
+      {userId:44,email:'maria.gonzalez@modmarketing.net'}, db.CitaPaciente);
+    assert.equal(dto.quickchat_list_eligible, Boolean(row.eligible));
+    return dto.quickchat_list_eligible;
+  };
+  assert.equal(await listed(), true);
+  await origin.update({metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[1]}}});
+  assert.equal(await listed(), false);
+  await session.update({state:'operator'});
+  await origin.update({metadata:{assistantOperator:{actorId:44}}}); assert.equal(await listed(), true);
+  await origin.update({metadata:{assistantOperator:{actorId:1}}}); assert.equal(await listed(), false);
+  await session.update({state:'active'});
+  await origin.update({metadata:{conversationAttention:{destination:'designated_staff',recipientIds:[44]}}});
+  assert.equal(await listed(), false);
+  const capturedDirect = await db.LeadIntake.create({clinica_id:72,grupo_clinica_id:48,asignado_a:44,external_source:'quickchat_whatsapp',
+    channel:'unknown',source:'whatsapp',status_lead:'nuevo'});
+  await orphan.update({lead_id:capturedDirect.id});
+  await db.LeadAttributionAudit.create({lead_intake_id:capturedDirect.id,raw_payload:{message_id:origin.id},
+    attribution_steps:{inbound_capture:{lead_id:capturedDirect.id,clinic_id:72,director_user_id:44,execution_id:33}}});
+  assert.equal(await listed(),true);
+  await capturedDirect.update({asignado_a:1}); assert.equal(await listed(),false);
+  report.checks.push('Named assistant handoff and actual operator visible without a lead, with no access for a different recipient or stale session.');
   await db.LeadAttributionAudit.drop();
   await sql.transaction(async transaction => {
     await appointment.update({ nota: 'Synthetic clinical operation committed' }, { transaction });

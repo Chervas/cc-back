@@ -42,6 +42,13 @@ function manualDirectionEligibilitySql(alias = 'LeadIntake') {
       AND ${data('decided_at')} REGEXP '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}([.][0-9]{3})?Z$'
       AND LEFT(${data('decided_at')}, 19) = DATE_FORMAT(${row}.created_at, '%Y-%m-%dT%H:%i:%s'))`;
   };
+  const captured = row => `(${field('external_source')} IN ('quickchat_whatsapp','quickchat_social')
+    AND ${field('campana_id')} IS NULL AND ${field('channel')} <> 'paid'
+    AND JSON_CONTAINS(${row}.attribution_steps, '44', '$.inbound_capture.director_user_id') = 1
+    AND JSON_CONTAINS(${row}.attribution_steps, CAST(${field('clinica_id')} AS JSON), '$.inbound_capture.clinic_id') = 1
+    AND JSON_CONTAINS(${row}.attribution_steps, CAST(${field('id')} AS JSON), '$.inbound_capture.lead_id') = 1
+    AND JSON_TYPE(${j(row,'raw_payload','message_id')}) = 'INTEGER'
+    AND JSON_TYPE(${j(row,'attribution_steps','inbound_capture.execution_id')}) = 'INTEGER')`;
   const typed = row => `(${s(row, 'attribution_steps', 'type')} = '${KEY}' AND ${actor(row)}
     AND ${integer(row, 'version')} AND ${value(row, 'version')} = '1'
     AND ${integer(row, 'clinic_id')} AND ${value(row, 'clinic_id')} = CAST(${field('clinica_id')} AS CHAR)
@@ -69,7 +76,7 @@ function manualDirectionEligibilitySql(alias = 'LeadIntake') {
   return `(${field('asignado_a')} = 44 AND ${field('archived_at')} IS NULL
     AND ${field('status_lead')} NOT IN ('descartado','acudio_cita','convertido')
     AND EXISTS (SELECT 1 FROM LeadAttributionAudits md_proof WHERE md_proof.lead_intake_id = ${field('id')}
-      AND ${currentDate('md_proof')} AND (${native('md_proof')} OR ${typed('md_proof')} OR ${attention('md_proof')})
+      AND ${currentDate('md_proof')} AND (${native('md_proof')} OR ${typed('md_proof')} OR ${attention('md_proof')} OR ${captured('md_proof')})
       AND NOT EXISTS (SELECT 1 FROM LeadAttributionAudits md_later WHERE md_later.lead_intake_id = ${field('id')}
         AND md_later.id > md_proof.id AND ${assignment('md_later')})))`;
 }

@@ -105,7 +105,8 @@ async function handoff(db, { clinicId, conversationId, messageId, templateId, ve
     const origin = session.origin_message_id === messageId ? message : await db.Message.findOne({
       where:{id:session.origin_message_id,conversation_id:conversationId}, ...locked,
     });
-    if (origin) await origin.update({metadata:{...origin.metadata, conversationAttention:{
+    if (!origin) throw new Error('assistant_handoff_scope');
+    await origin.update({metadata:{...origin.metadata, conversationAttention:{
       revision:(origin.metadata?.conversationAttention?.revision || 0)+1, destination:route.destination, recipientIds:route.ids,
       reason: typeof message.content === 'string' && message.content.trim() && message.content.length <= 1000 &&
         require('./leadAssistantDialogue.service').requestedHumanHandoff(message.content, null) ? 'patient' : 'help',

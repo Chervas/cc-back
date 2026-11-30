@@ -218,7 +218,10 @@ function protectAppointmentPayload(citaLike, capabilities = {}, timeZone) {
         protectedPayload.payment_summary = null;
         protectedPayload.privacy_redacted = true;
     }
-    if (!capabilities.leadSensitive) {
+    if (capabilities.foreignLeadHidden) {
+        protectedPayload.lead = null;
+        protectedPayload.lead_intake_id = null;
+    } else if (!capabilities.leadSensitive) {
         protectedPayload.lead = redactAppointmentLead(plain.lead);
     }
     if (!capabilities.consentView) {
@@ -243,7 +246,7 @@ async function protectAppointmentsForRequest(req, citas) {
     }
     const capabilities = await appointmentPrivacyCapabilities(
         req,
-        list.map((cita) => cita?.clinica_id ?? cita?.clinic_id),
+        list.flatMap(cita => [cita?.clinica_id ?? cita?.clinic_id, cita?.lead?.clinica_id]),
     );
     // Detail/list paths do not all include the clinic relation. Resolve missing
     // care capabilities in one bounded clinic read, also for a group view.
@@ -256,7 +259,11 @@ async function protectAppointmentsForRequest(req, citas) {
         capabilities.get(Number(cita?.clinica_id ?? cita?.clinic_id))?.patientSensitive));
     const protectedList = list.map((cita) => protectAppointmentPayload(
         cita,
-        capabilities.get(Number(cita?.clinica_id ?? cita?.clinic_id)) || {},
+        {
+            ...capabilities.get(Number(cita?.clinica_id ?? cita?.clinic_id)),
+            foreignLeadHidden: !!cita?.lead?.clinica_id && Number(cita.lead.clinica_id) !== Number(cita.clinica_id) &&
+                !capabilities.get(Number(cita.lead.clinica_id))?.leadSensitive,
+        },
         careTimeZones.get(Number(cita?.clinica_id)),
     ));
     return Array.isArray(citas) ? protectedList : (protectedList[0] || null);
@@ -1997,42 +2004,58 @@ exports.createCita = asyncHandler(async (req, res) => {
         // Resolver lead si viene
         let lead = null;
         const explicitLeadIntakeId = parsePositiveInt(lead_intake_id);
+        let groupBooking = null;
+        const groupRequest = Object.hasOwn(req.body || {}, 'lead_booking_origin_clinic_id');
+        if (groupRequest && (!explicitLeadIntakeId || !['number','string'].includes(typeof req.body.lead_booking_origin_clinic_id) || historical_registration || source_system || source_reference))
+            return res.status(400).json({message:'La reserva de grupo requiere una cita nueva y un lead.'});
         let resolvedLeadIntakeId = explicitLeadIntakeId;
         if (explicitLeadIntakeId) {
-            const [canManageLead, canReadLead] = await Promise.all([
-                canUserAccessFeature({
-                    actorId: Number(req.userData?.userId),
-                    featureKey: 'leads.manage',
-                    clinicId: Number(clinica_id),
-                }).catch(() => false),
-                canUserAccessFeature({
-                    actorId: Number(req.userData?.userId),
-                    featureKey: 'leads.sensitive.view',
-                    clinicId: Number(clinica_id),
-                }).catch(() => false),
-            ]);
-            if (!canManageLead || !canReadLead) {
-                return res.status(403).json({ message: 'No tienes permiso para vincular este lead' });
-            }
-            lead = await LeadIntake.findByPk(explicitLeadIntakeId);
-            if (!lead) {
-                return res.status(404).json({ message: 'Lead no encontrado' });
-            }
-            const leadClinicId = parsePositiveInt(lead.clinica_id);
-            const leadGroupId = parsePositiveInt(lead.grupo_clinica_id);
-            const clinicGroupId = parsePositiveInt(clinica.grupoClinicaId);
-            const leadBelongsToClinic = leadClinicId === Number(clinica_id);
-            const unassignedLeadBelongsToGroup = !leadClinicId
-                && !!leadGroupId
-                && leadGroupId === clinicGroupId;
-            if (!leadBelongsToClinic && !unassignedLeadBelongsToGroup) {
-                // Respuesta indistinguible de un ID inexistente para no filtrar
-                // la existencia de leads de otra clínica o grupo.
-                return res.status(404).json({ message: 'Lead no encontrado' });
+            if (groupRequest) {
+                lead = await LeadIntake.findOne({where:{id:explicitLeadIntakeId,clinica_id:parsePositiveInt(req.body.lead_booking_origin_clinic_id) || null}});
+                groupBooking = await require('../services/leadGroupBooking.service').authorize({db, lead,
+                    actorId:req.userData?.userId, originId:req.body.lead_booking_origin_clinic_id, targetId:clinica_id});
+            } else {
+                const [canManageLead, canReadLead] = await Promise.all([
+                    canUserAccessFeature({
+                        actorId: Number(req.userData?.userId),
+                        featureKey: 'leads.manage',
+                        clinicId: Number(clinica_id),
+                    }).catch(() => false),
+                    canUserAccessFeature({
+                        actorId: Number(req.userData?.userId),
+                        featureKey: 'leads.sensitive.view',
+                        clinicId: Number(clinica_id),
+                    }).catch(() => false),
+                ]);
+                if (!canManageLead || !canReadLead) {
+                    return res.status(403).json({ message: 'No tienes permiso para vincular este lead' });
+                }
+                lead = await LeadIntake.findByPk(explicitLeadIntakeId);
+                if (!lead) {
+                    return res.status(404).json({ message: 'Lead no encontrado' });
+                }
+                const leadClinicId = parsePositiveInt(lead.clinica_id);
+                const leadGroupId = parsePositiveInt(lead.grupo_clinica_id);
+                const clinicGroupId = parsePositiveInt(clinica.grupoClinicaId);
+                const leadBelongsToClinic = leadClinicId === Number(clinica_id);
+                const unassignedLeadBelongsToGroup = !leadClinicId
+                    && !!leadGroupId
+                    && leadGroupId === clinicGroupId;
+                if (!leadBelongsToClinic && !unassignedLeadBelongsToGroup) {
+                    // Respuesta indistinguible de un ID inexistente para no filtrar
+                    // la existencia de leads de otra clínica o grupo.
+                    return res.status(404).json({ message: 'Lead no encontrado' });
+                }
             }
         }
 
-        const explicitPatientIdentifier = datosPaciente.id_paciente || datosPaciente.id;
+        let explicitPatientIdentifier = datosPaciente.id_paciente || datosPaciente.id;
+        if (groupBooking && !explicitPatientIdentifier) {
+            const sourceThread = await db.Conversation.findOne({where:{clinic_id:groupBooking.sourceClinicId,
+                lead_id:groupBooking.leadId,patient_id:{[Op.ne]:null}},attributes:['patient_id'], raw:true});
+            explicitPatientIdentifier = sourceThread?.patient_id || await require('../services/appointmentLeadLink.service')
+                .persistedLeadPatientId({models:db,leadId:groupBooking.leadId});
+        }
         let explicitPatient = null;
         if (explicitPatientIdentifier) {
             explicitPatient = await findPacienteByIdentifier(explicitPatientIdentifier);
@@ -2171,7 +2194,7 @@ exports.createCita = asyncHandler(async (req, res) => {
                 apellidos: datosPaciente.apellidos,
                 telefono: datosPaciente.telefono,
                 email: datosPaciente.email,
-                id_paciente: datosPaciente.id_paciente || datosPaciente.id,
+                id_paciente: explicitPatientIdentifier,
                 transaction,
             }),
             work: async ({ patient: paciente, prospectivePatientIdentity, transaction }) => {
@@ -2245,7 +2268,7 @@ exports.createCita = asyncHandler(async (req, res) => {
                     patient: paciente,
                     requestedLanguage: datosPaciente.idioma_preferido,
                     afterPersist: async (appointment, transaction) => {
-                        await assertAppointmentLeadPatientConsistency({ models: db, lead, appointment, transaction });
+                        await assertAppointmentLeadPatientConsistency({ models: db, lead, appointment, transaction, groupBooking });
                         await require('../services/newPatientWhatsappConversation.service').link({
                             db, patient: paciente, clinicId: clinica_id, transaction, appointment,
                         });
@@ -2254,10 +2277,10 @@ exports.createCita = asyncHandler(async (req, res) => {
                         }
                         lead = await recordCreatedAppointmentLead({ models: db, lead, appointment, transaction,
                             autoLinkPhone: !explicitLeadIntakeId && lead ? autoLinkPhone : null,
-                            explicitLeadIntakeId,
+                            explicitLeadIntakeId, groupBooking,
                             actorId: req.userData?.userId,
                         });
-                        await enqueueCreatedAppointmentCrmSignals({ lead, appointment, transaction });
+                        if (!groupBooking) await enqueueCreatedAppointmentCrmSignals({ lead, appointment, transaction });
                     },
                 };
                 const visitBirth = hasBookingRequestKey
@@ -2399,6 +2422,7 @@ exports.createCita = asyncHandler(async (req, res) => {
             return res.status(409).json({ code: err.code, message: err.message, ...bookingIncident,
                 attendance: err.bookingIncident.kind === 'attendance' ? err.bookingIncident : null });
         }
+        if (err?.code === 'group_booking_unavailable') return res.status(404).json({code:err.code, message:err.message});
         if (['appointment_lead_link_changed', 'appointment_lead_patient_mismatch'].includes(err?.code)) {
             return res.status(409).json({ code: err.code, message: err.message });
         }
@@ -2443,7 +2467,7 @@ exports.getAppointmentHubList = asyncHandler(async (req, res) => {
         include: [
             // Only card identity; contact/clinical data still belongs to detail.
             { model: Paciente, as: 'paciente', required: false, attributes: ['id_paciente', 'public_id', 'nombre', 'apellidos', 'numero_historia'] },
-            { model: LeadIntake, as: 'lead', required: false, attributes: ['id', 'nombre'] },
+            { model: LeadIntake, as: 'lead', required: false, attributes: ['id', 'nombre', 'clinica_id'] },
             { model: Tratamiento, as: 'tratamiento', required: false, attributes: ['id_tratamiento', 'nombre', 'clinical_config'] },
             { model: Instalacion, as: 'instalacion', required: false, attributes: ['id', 'nombre'] },
             ...(db.Usuario ? [{ model: db.Usuario, as: 'doctor', required: false, attributes: ['id_usuario', 'nombre', 'apellidos'] }] : []),

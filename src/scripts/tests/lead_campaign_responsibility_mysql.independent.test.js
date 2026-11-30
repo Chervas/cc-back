@@ -25,6 +25,7 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
     const model = require('../../../models/' + file)(sql, D); db[model.name] = model;
   }
   db.PatientOperationalEvent.options.indexes.forEach((index, i) => { index.name = 'campaign_responsibility_event_' + i; });
+  db.LeadAssistantSession = require('../../../models/leadassistantsession')(sql, D);
   await sql.sync();
   await sql.models.Clinica.bulkCreate([66, 72].map(id_clinica => ({ id_clinica, grupoClinicaId: 48 })));
   await sql.models.Paciente.create({ id_paciente: 100 });

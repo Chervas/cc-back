@@ -45,6 +45,7 @@ router.post('/leads/auto-reply/pending/send', intakeController.startLeadAutoRepl
 router.get('/leads/auto-reply/pending/:jobId', intakeController.getLeadAutoReplyPendingProgress);
 router.patch('/leads/auto-reply', intakeController.updateLeadAutoReply);
 router.get('/leads/:id', intakeController.getLeadById);
+router.get('/leads/:id/booking-clinics', intakeController.getLeadBookingClinics);
 router.get('/leads/:id/activity', intakeController.getLeadActivity);
 router.get('/leads/:id/candidate-appointments', intakeController.getCandidateAppointments);
 router.patch('/leads/:id', intakeController.updateLeadStatus);

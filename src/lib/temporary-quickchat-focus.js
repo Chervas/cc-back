@@ -46,6 +46,14 @@ function temporaryQuickChatEligibilitySql() {
   return `(\`Conversation\`.\`clinic_id\` NOT IN (${clinicIds})
     OR \`Conversation\`.\`channel\` = 'internal'
     OR (\`Conversation\`.\`clinic_id\` = 77 AND \`Conversation\`.\`channel\` = 'whatsapp')
+    OR EXISTS (SELECT 1 FROM LeadAssistantSessions qs
+      JOIN Messages qm ON qm.id = qs.origin_message_id AND qm.conversation_id = qs.conversation_id AND qm.direction = 'inbound'
+      WHERE qs.conversation_id = Conversation.id AND qs.clinic_id = Conversation.clinic_id
+        AND ((qs.state = 'human'
+          AND JSON_UNQUOTE(JSON_EXTRACT(qm.metadata, '$.conversationAttention.destination')) IN ('patient_director','designated_staff')
+          AND JSON_CONTAINS(qm.metadata, '${TEMPORARY_FOCUSED_ACCOUNT.userId}', '$.conversationAttention.recipientIds') = 1)
+        OR (qs.state = 'operator'
+          AND JSON_CONTAINS(qm.metadata, '${TEMPORARY_FOCUSED_ACCOUNT.userId}', '$.assistantOperator.actorId') = 1)))
     OR (Conversation.lead_id IS NOT NULL AND EXISTS (
         SELECT 1 FROM LeadIntakes AS qc_lead WHERE qc_lead.id = \`Conversation\`.\`lead_id\`
           AND qc_lead.clinica_id = \`Conversation\`.\`clinic_id\`

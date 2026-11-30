@@ -3,6 +3,8 @@ const { Op } = require('sequelize');
 const db = require('../../models');
 const capturePresentation = require('../services/inboundLeadCapturePresentation.service');
 const leadAssistantProcessing = require('../services/leadAssistantProcessing.service');
+const groupBookingPolicy = require('../services/leadGroupBooking.service');
+const groupBookingFields = ['campana_id','channel','source','external_source','utm_campaign','google_ads_campaign_id','gclid','gbraid','wbraid','ttclid','archived_at'];
 const contactIdentity=require('../services/whatsappContactIdentity.service');
 const { queues } = require('../services/queue.service');
 const { getIO } = require('../services/socket.service');
@@ -903,7 +905,7 @@ async function enrichConversationUnreadForUser(userId, conversationLike) {
       plain.whatsapp_service_window_phone_number_id = null;
     }
   }
-  const [withLeadAppointment] = await enrichQuickChatLeadAppointments([plain]);
+  const [withLeadAppointment] = await enrichQuickChatLeadAppointments([plain], userId);
   const [hydrated] = await hydrateMarketingContactFallbacks([withLeadAppointment || plain]);
   return hydrated || plain;
 }
@@ -1262,7 +1264,7 @@ async function hydrateMarketingContactFallbacks(conversations = [], options = {}
   return plainRows;
 }
 
-async function enrichQuickChatLeadAppointments(conversations = []) {
+async function enrichQuickChatLeadAppointments(conversations = [], actorId = null) {
   const rows = Array.isArray(conversations)
     ? conversations.map((conversation) => toPlain(conversation))
     : [];
@@ -1325,7 +1327,7 @@ async function enrichQuickChatLeadAppointments(conversations = []) {
     }
   }
 
-  return rows.map((row) => {
+  const enriched = rows.map((row) => {
     if (!row?.lead) return row;
     const leadId = parsePositiveInt(row.lead.id || row.lead_id);
     const explicitAppointmentId = parsePositiveInt(row.lead.call_outcome_appointment_id);
@@ -1336,12 +1338,17 @@ async function enrichQuickChatLeadAppointments(conversations = []) {
     return {
       ...row,
       lead: {
-        ...row.lead,
+        ...Object.fromEntries(Object.entries(row.lead).filter(([field]) => !groupBookingFields.includes(field))),
+        group_booking_candidate: groupBookingPolicy.eligibleLead({...row.lead,clinica_id:row.clinic_id}),
         linked_appointment: linkedAppointment,
         recent_appointment: recentAppointment,
       },
     };
   });
+  const leadRows = enriched.filter(row => row.lead).map(row => ({...row.lead, clinica_id:row.clinic_id}));
+  const protectedLeads = await groupBookingPolicy.protectLinkedAppointments(leadRows, actorId);
+  const byId = new Map(protectedLeads.map(lead => [Number(lead.id), lead]));
+  return enriched.map(row => row.lead ? {...row,lead:byId.get(Number(row.lead.id))} : row);
 }
 
 async function enrichLeadPatientAttention(conversations, actorId) {
@@ -1612,7 +1619,7 @@ exports.listConversations = async (req, res) => {
       offset,
       include: [
         { model: Paciente, as: 'paciente', attributes: ['id_paciente', 'public_id', 'nombre', 'apellidos', 'foto', 'telefono_movil', 'email'] },
-        { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id'] },
+        { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id', ...groupBookingFields] },
         {
           model: Message,
           as: 'messages',
@@ -1656,7 +1663,7 @@ exports.listConversations = async (req, res) => {
       return data;
     }));
     const withRestrictions = await attachContactRestrictions(rawPayload);
-    const withLeadAppointments = await enrichQuickChatLeadAppointments(withRestrictions);
+    const withLeadAppointments = await enrichQuickChatLeadAppointments(withRestrictions, userId);
     const withPatientDirection = await enrichPatientDirectionAssignments(withLeadAppointments, userId);
     const withRouting = await attachRoutingReviews(await hydrateMarketingContactFallbacks(withPatientDirection, { searchQuery }), userId);
     const payload = await contactIdentity.enrich(temporaryFocusSql
@@ -1749,7 +1756,7 @@ exports.getMessages = async (req, res) => {
     let conversation = await Conversation.findByPk(conversationId, {
       include: [
         { model: Paciente, as: 'paciente', attributes: ['id_paciente', 'public_id', 'nombre', 'apellidos', 'foto', 'telefono_movil', 'email'] },
-        { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id'] },
+        { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id', ...groupBookingFields] },
       ],
     });
     if (!conversation) {
@@ -1769,7 +1776,7 @@ exports.getMessages = async (req, res) => {
         conversation = await Conversation.findByPk(canonical.id, {
           include: [
             { model: Paciente, as: 'paciente', attributes: ['id_paciente', 'public_id', 'nombre', 'apellidos', 'foto', 'telefono_movil', 'email'] },
-            { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id'] },
+            { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id', ...groupBookingFields] },
           ],
         });
       }

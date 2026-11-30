@@ -722,7 +722,8 @@ const protectLeadRowsForRequest = async (req, rows = []) => {
   const enriched = await require('../services/leadPatientAttention.service').enrich(rows, { actorId: req.userData?.userId });
   const visible = await Promise.all(enriched.map(async lead => await canAccessLeadFeature(req, lead, 'leads.sensitive.view')
     ? toPlain(lead) : redactLeadForPrivacy(lead)));
-  return require('../services/leadPatientNameProjection.service').fillExistingPatientNames(visible, {
+  const scoped = await require('../services/leadGroupBooking.service').protectLinkedAppointments(visible, req.userData?.userId);
+  return require('../services/leadPatientNameProjection.service').fillExistingPatientNames(scoped, {
     canSeePatientDetails: clinicId => canAccessLeadFeature(req, { clinica_id: clinicId }, 'patients.sensitive.view'),
     loadPatients: ids => Paciente.findAll({
       where: { id_paciente: { [Op.in]: ids } },
@@ -6910,6 +6911,15 @@ exports.searchLeads = asyncHandler(async (req, res) => {
   res.status(200).json(payload);
 });
 
+exports.getLeadBookingClinics = asyncHandler(async (req, res) => {
+  const id = parseInteger(req.params.id);
+  const lead = id && await LeadIntake.findByPk(id);
+  if (!lead) return res.status(404).json({message:'Lead no encontrado'});
+  if (!(await ensureLeadFeatureAccess(req, res, lead, 'leads.manage'))) return;
+  const clinics = await require('../services/leadGroupBooking.service').destinations({db,lead,actorId:req.userData.userId});
+  return res.json({clinics});
+});
+
 exports.getLeadById = asyncHandler(async (req, res) => {
   const leadId = parseInteger(req.params.id);
   if (!leadId) {
@@ -6968,6 +6978,7 @@ exports.getLeadById = asyncHandler(async (req, res) => {
     out.conversation_id = conversation?.id || null;
   }
 
+  out.group_booking_candidate = require('../services/leadGroupBooking.service').eligibleLead(out);
   const [enrichedLead] = await enrichLeadsForUi([out]);
   const [protectedLead] = await protectLeadRowsForRequest(req, [enrichedLead || out]);
 

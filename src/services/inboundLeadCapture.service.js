@@ -77,6 +77,7 @@ function create({
   publishLead,
   restrictions,
   notifyConversation,
+  resolveDirectOwner,
   resolveRoute = routes.resolveRoute,
 }) {
   async function verified(claim, message, thread, transaction) {
@@ -387,7 +388,9 @@ function create({
           });
           if (lead.archived_at || lead.clinica_id !== clinicId) lead = null;
           if (lead) await thread.update({ lead_id: lead.id }, { transaction });
-          if (lead && created)
+          if (lead && created) {
+            const ownerId = !entry.ad && resolveDirectOwner ? await resolveDirectOwner(clinicId, transaction) : null;
+            if (ownerId) await lead.update({ asignado_a: ownerId }, { transaction });
             await db.LeadAttributionAudit.create(
               {
                 lead_intake_id: lead.id,
@@ -398,11 +401,13 @@ function create({
                     kind: entry.type,
                     conversation_id: thread.id,
                     execution_id: execution.id,
+                    ...(ownerId ? { clinic_id: clinicId, director_user_id: ownerId, lead_id: lead.id } : {}),
                   },
                 },
               },
               { transaction },
             );
+          }
         }
         record.leadId = lead?.id || null;
         if (!lead) reason = 'lead_link_requires_review';
@@ -434,6 +439,14 @@ function current() {
     enqueueJob: require('./jobRequests.service').enqueueUniqueJobRequest,
     notifyConversation: (clinicId, packet) =>
       require('./socket.service').emit('message:refresh', packet, [`clinic:${clinicId}`]),
+    resolveDirectOwner: async (clinicId, transaction) => {
+      const { destination, ids } = await require('./leadAssistantHandoff.service').recipients(require('../../models'), clinicId, transaction);
+      if (!['patient_director', 'designated_staff'].includes(destination) || ids.length !== 1) return null;
+      const allowed = await require('../lib/access-policy').canUserAccessFeature({
+        actorId: ids[0], clinicId, featureKey: 'leads.manage', transaction,
+      });
+      return allowed ? ids[0] : null;
+    },
     restrictions: require('./marketingOptOut.service').getActiveContactRestrictionsForPatient,
     publishLead: require('./leadCreatedRealtime.service').publishLeadCreated,
   }));

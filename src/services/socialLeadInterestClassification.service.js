@@ -61,6 +61,15 @@ function genericInfoRequest(raw) {
   return typeof raw === 'string' && INFO.test(normalize(raw).replace(/^[\s¡!¿?.,:;]+|[\s!?.,:;]+$/gu, ''));
 }
 
+// A new informational appointment may include dates and a signature. A request
+// about an existing appointment, symptoms or follow-up goes to the normal triage.
+function requestsInitialConsultation(body) {
+  const request = /\b(?:concertar|solicitar|reservar|pedir|agendar|quisiera|quiero|querria|me gustaria)\s+(?:(?:una?|la|mi)\s+)?(?:primera\s+)?(?:cita|consulta|visita|valoracion)\b/u;
+  const assessment = /\b(?:primera (?:consulta|visita|valoracion)|valoracion (?:inicial|de|para)|(?:para|de) (?:una? |la |recibir )?(?:explicacion|informacion|informarme|valoracion|conocer las opciones)\s+(?:sobre|del?|para|acerca de)\s+\S+)/u;
+  const followUp = /\b(?:revision|seguimiento|pos(?:t)?operatori\w*|despues de mi|resultado de mi|mi operacion|mi tratamiento)\b/u;
+  return request.test(body) && assessment.test(body) && !followUp.test(body);
+}
+
 function shortPriceQuestion(raw) {
   const words = normalize(raw).replace(/[\p{P}\p{S}\u200D\uFE0F]+/gu, ' ').replace(/\s+/g, ' ').trim();
   return /^(?:(?:hola|buenas) )?(?:el precio|precios?|que precio(?: tiene)?|cuanto (?:es|cuesta|vale|sale)(?: esto)?)(?: (?:porfi|porfa|por favor|gracias))?$/.test(words);
@@ -78,6 +87,7 @@ function asksForCommercialInformation(raw) {
   // An affirmative answer with a time constraint is distinct from declining the offer.
   if (/^(?:si[, ]+)?(?:me interesa|nos interesa|estoy interesad[oa]|estamos interesad[oa]s)[,.! ]+pero (?:hasta .{1,25} no (?:puedo|podemos)|no (?:puedo|podemos)(?: ir| venir)? (?:hasta|antes de) (?:el |la |las )?[a-z0-9 :]+)[.! ]*$/.test(body)) return true;
   if (NEGATION.test(body)) return false;
+  if (requestsInitialConsultation(body)) return true;
   if (genericInfoRequest(raw) || shortPriceQuestion(raw) || EXPLICIT_INFO.test(body)) return true;
   if (/\b(?:huecos?|disponibilidad) para (?:una? |la )?(?:primera (?:consulta|valoracion|visita)|valoracion inicial)\b/.test(body)
     && !/\b(?:cambiar|cancelar|mover|reprogramar|anular|mi cita)\b/.test(body)
@@ -99,6 +109,7 @@ async function classifyInterest(entry, { clinicId, groupId, beforeDispatch, anal
   if (campaignCopy(entry.text).quoted || appointmentIntent(entry.text)) return verdict('review');
   if (INSTRUCTIONS.test(original) || EMBEDDED_COMMAND.test(original) || NEGATION.test(original) || sensitive(original)) return verdict('review');
   if (!text) return verdict('review');
+  if (requestsInitialConsultation(original)) return verdict('interest', privateMessage);
 
   const rawCaption = !privateMessage && typeof entry.post?.caption === 'string' ? entry.post.caption : '';
   const normalizedCaption = normalize(rawCaption);
