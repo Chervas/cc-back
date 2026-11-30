@@ -46,6 +46,23 @@ async function resolveTemplateInWaba({ template, wabaId, clinicId, transaction, 
   return selectTemplateInWaba(template, await filterTemplatesForClinic(candidates, clinicId, transaction), scope);
 }
 
+// The picker can hold an ID from the clinic's other line. Use it only as a
+// reference. The caller still verifies ownership and resolves the identical
+// approved contract in the actual sender's WABA before queueing anything.
+async function findOtherLineTemplateReference({ id, clinicId, wabaId, transaction }) {
+  const whatsapp = require('./whatsapp.service');
+  const [primary, secondary] = await Promise.all([
+    whatsapp.getClinicConfig(clinicId, { primaryOnly: true }),
+    whatsapp.getClinicConfig(clinicId, { secondaryOnly: true }),
+  ]);
+  const otherWabas = [...new Set([primary?.wabaId, secondary?.wabaId])].filter(value => value && value !== wabaId);
+  if (!otherWabas.length) return null;
+  return WhatsappTemplate.findOne({ where: {
+    id, status: 'APPROVED', is_active: true, waba_id: { [Op.in]: otherWabas },
+    [Op.or]: [{ clinic_id: null }, { clinic_id: clinicId }],
+  }, transaction });
+}
+
 async function assertTemplateInWaba({ wabaId, clinicId, name, language }) {
   const row = wabaId && await WhatsappTemplate.findOne({
     where: {
@@ -76,4 +93,4 @@ async function filterClinicsForWaba(clinicIds, wabaId) {
   return result;
 }
 
-module.exports = { resolveTemplateInWaba, assertTemplateInWaba, filterClinicsForWaba, filterTemplatesForClinic };
+module.exports = { resolveTemplateInWaba, assertTemplateInWaba, filterClinicsForWaba, filterTemplatesForClinic, findOtherLineTemplateReference };

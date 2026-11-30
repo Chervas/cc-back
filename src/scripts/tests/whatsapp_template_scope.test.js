@@ -15,6 +15,24 @@ const local = { id: 10, clinic_id: 35, waba_id: null, catalog_template_id: 108,
 const remote = { ...local, id: 20, clinic_id: null, waba_id: 'sender-waba', name: 'primera_visita_v40', meta_template_id: 'correct-remote-id' };
 const scope = { clinicId: 35, wabaId: 'sender-waba' };
 
+test('a picker ID from another line must be an approved reference belonging to this clinic or its shared account', async t => {
+  const transaction = {};
+  t.mock.method(whatsapp, 'getClinicConfig', async (clinic, options) => {
+    assert.equal(clinic, 35);
+    return { wabaId: options.primaryOnly ? 'picker-waba' : scope.wabaId };
+  });
+  t.mock.method(db.WhatsappTemplate, 'findOne', async options => {
+    assert.equal(options.transaction, transaction);
+    assert.deepEqual(options.where.waba_id[Op.in], ['picker-waba']);
+    assert.deepEqual(options.where[Op.or], [{ clinic_id: null }, { clinic_id: 35 }]);
+    assert.equal(options.where.status, 'APPROVED');
+    assert.equal(options.where.is_active, true);
+    assert.equal(options.where.id, 10);
+    return local;
+  });
+  assert.equal(await service.findOtherLineTemplateReference({ id: 10, ...scope, transaction }), local);
+});
+
 test('an override approved in another account resolves to identical content in the actual sender account', () => {
   assert.equal(selectTemplateInWaba(local, [{ ...remote, id: 99, waba_id: 'other-waba' }, remote], scope), remote);
   assert.equal(isApprovedTemplateInWaba(local, scope), false);

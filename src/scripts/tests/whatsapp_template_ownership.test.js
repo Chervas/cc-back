@@ -410,8 +410,8 @@ test('una plantilla de reseña sin número explícito usa el remitente efectivo 
     waAccessToken: 'test-only-token',
     metaConnection: { userId: 1 },
   };
-  let resolvedPurpose = null;
-  let submittedWabaId = null;
+  const calls = [];
+  const submittedWabas = [];
 
   db.Clinica.findAll = async (options = {}) => {
     const attributes = options.attributes || [];
@@ -422,11 +422,11 @@ test('una plantilla de reseña sin número explícito usa el remitente efectivo 
   db.Clinica.findOne = async () => ({ grupoClinicaId: 5 });
   db.ClinicMetaAsset.findOne = async () => asset;
   whatsappService.resolvePhoneAssetByClinic = async (_clinicId, options) => {
-    resolvedPurpose = options?.purpose || null;
-    return asset;
+    calls.push(options?.purpose || null);
+    return options?.purpose || options?.secondaryOnly ? asset : { ...asset, phoneNumberId:'phone-review-primary',wabaId:'waba-review-primary' };
   };
   templateService.createCustomTemplateForClinic = async (input) => {
-    submittedWabaId = input.wabaId;
+    submittedWabas.push(input.wabaId);
     return {
       submitted: true,
       row: {
@@ -462,8 +462,8 @@ test('una plantilla de reseña sin número explícito usa el remitente efectivo 
       userData: { userId: 1 },
     }, res);
     assert.equal(res.statusCode, 201);
-    assert.equal(resolvedPurpose, 'review_requests');
-    assert.equal(submittedWabaId, 'waba-review-secondary');
+    assert.ok(calls.includes('review_requests'));
+    assert.deepEqual(submittedWabas, ['waba-review-secondary','waba-review-primary']);
     assert.equal(res.body?.replicas?.[0]?.phone_number_id, 'phone-review-secondary');
   } finally {
     db.Clinica.findAll = originals.clinicFindAll;
@@ -942,6 +942,8 @@ test('el envío directo no permite una plantilla personal de otro autor', async 
 });
 
 test('QuickChat solo resuelve plantillas APPROVED al enviar fuera de ventana', async (t) => {
+  t.mock.method(require('../../services/patientIncidents.service'), 'unwantedRecipient', async () => null);
+  t.mock.method(require('../../services/conversationAttention.service'), 'assertManualSender', async () => {});
   t.mock.method(require('../../services/whatsapp.service'), 'assertRecipientCanReceive', async () => {});
   t.mock.method(require('../../services/patientDirection.service'),'resolveOutboundPolicy',async()=>({mode:'clinic_default',clinicConfig:await require('../../services/whatsapp.service').getClinicConfig(19),assignment:null,requiresTakeConfirmation:false}));
   const conversationController = require('../../controllers/conversation.controller');
@@ -1025,6 +1027,8 @@ test('QuickChat solo resuelve plantillas APPROVED al enviar fuera de ventana', a
 });
 
 test('QuickChat bloquea una plantilla que requiere iniciar el flujo de resenas', async (t) => {
+  t.mock.method(require('../../services/patientIncidents.service'), 'unwantedRecipient', async () => null);
+  t.mock.method(require('../../services/conversationAttention.service'), 'assertManualSender', async () => {});
   t.mock.method(require('../../services/whatsapp.service'), 'assertRecipientCanReceive', async () => {});
   t.mock.method(require('../../services/patientDirection.service'),'resolveOutboundPolicy',async()=>({mode:'clinic_default',clinicConfig:await require('../../services/whatsapp.service').getClinicConfig(19),assignment:null,requiresTakeConfirmation:false}));
   const conversationController = require('../../controllers/conversation.controller');

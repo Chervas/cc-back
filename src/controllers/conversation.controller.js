@@ -31,6 +31,7 @@ const {
 } = require('../services/conversationPendingReply.service');
 const {
   resolveWhatsappReplySender,
+  resolveWhatsappTemplateSender,
 } = require('../services/whatsappServiceWindow.service');
 const {
   startPatientWhatsappConversation,
@@ -842,7 +843,17 @@ async function resolveConversationWhatsappRoute(conversation, {
     allowTake,
     previewOnly,
   });
-  if (isTemplate || (senderPolicy.requiresTakeConfirmation && !previewOnly)) return senderPolicy;
+  if (senderPolicy.requiresTakeConfirmation && !previewOnly) return senderPolicy;
+  if (isTemplate) {
+    // Dedicated director bindings are verified again by the dispatcher. Ordinary
+    // patient care templates retain their existing clinical sender.
+    if (!conversation.lead_id || senderPolicy.mode === 'patient_director') return senderPolicy;
+    const clinicConfig = await resolveWhatsappTemplateSender({
+      conversation, clinicConfig: senderPolicy.clinicConfig, transaction,
+      getClinicConfig: options => whatsappService.getClinicConfig(conversation.clinic_id, options),
+    });
+    return { ...senderPolicy, clinicConfig };
+  }
   const reply = await resolveWhatsappReplySender({
     conversation,
     clinicConfig: senderPolicy.clinicConfig,
@@ -2547,6 +2558,11 @@ exports.postMessage = async (req, res) => {
           ...(!hasTemplateId && safeTemplateLanguage ? { language: safeTemplateLanguage } : {}),
         };
         resolvedTemplate = await WhatsappTemplate.findOne({ where: templateWhere, transaction });
+        if (!resolvedTemplate && hasTemplateId && conversation.lead_id && effectiveWabaId) {
+          resolvedTemplate = await require('../services/whatsappTemplateScope.service').findOtherLineTemplateReference({
+            id: safeTemplateId, clinicId: conversation.clinic_id, wabaId: effectiveWabaId, transaction,
+          });
+        }
         if (!resolvedTemplate) {
           await transaction.rollback();
           return res.status(404).json({ error: 'whatsapp_template_not_available' });

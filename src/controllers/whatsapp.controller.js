@@ -1363,6 +1363,47 @@ async function resolveWabaFromContext({ clinicId, phoneNumberId, wabaId, userId 
   return asset;
 }
 
+async function resolveClinicTemplateAccounts({ clinicId, userId, requestedPhoneIds = [] }) {
+  const forbidden = () => Object.assign(new Error('whatsapp_asset_scope_forbidden'), {
+    code: 'whatsapp_asset_scope_forbidden', statusCode: 403,
+  });
+  if (!clinicId) {
+    const first = await resolveWabaFromContext({ clinicId, userId, phoneNumberId: requestedPhoneIds[0] });
+    if (!first) throw forbidden();
+    if (first.assignmentScope === 'group' && first.grupoClinicaId) {
+      const clinics = await Clinica.findAll({ where: { grupoClinicaId: first.grupoClinicaId },
+        attributes: ['id_clinica'], limit: 2, raw: true });
+      if (clinics.length !== 1) throw Object.assign(new Error('Selecciona una clínica para sincronizar los números del grupo.'), {
+        code: 'whatsapp_template_clinic_required', statusCode: 409,
+      });
+      clinicId = Number(clinics[0].id_clinica);
+    } else if (first.assignmentScope === 'clinic' && first.clinicaId) {
+      clinicId = Number(first.clinicaId);
+    } else {
+      if (requestedPhoneIds.length > 1) throw forbidden();
+      return [first];
+    }
+    await assertWhatsappTemplateClinicAccess({ clinicId, userId });
+  }
+  const [primary, secondary] = await Promise.all([
+    whatsappService.resolvePhoneAssetByClinic(clinicId),
+    whatsappService.resolvePhoneAssetByClinic(clinicId, { secondaryOnly: true }),
+  ]);
+  const usable = [primary, secondary].filter(asset => asset?.phoneNumberId && asset.wabaId
+    && !asset.additionalData?.routing_disabled && !asset.additionalData?.whatsappArchive?.archivedAt
+    && !require('../lib/whatsappManualDisconnect').current(asset, asset.whatsappAuthorizedBinding)
+    && (asset.whatsappAuthorizedBinding ? asset.whatsappAuthorizedBinding.sendEnabled === true : !!asset.waAccessToken));
+  const byPhone = new Map(usable.map(asset => [String(asset.phoneNumberId), asset]));
+  if (requestedPhoneIds.some(id => !byPhone.has(id))) throw forbidden();
+  // Return the calling editor's account first so it receives its own template ID.
+  const accounts = new Map();
+  for (const id of [...requestedPhoneIds, ...byPhone.keys()]) {
+    const asset = byPhone.get(id);
+    if (!accounts.has(String(asset.wabaId))) accounts.set(String(asset.wabaId), { ...asset, templateClinicId: clinicId });
+  }
+  return [...accounts.values()];
+}
+
 async function resolveAuthorizedWhatsappTemplateForSend({
   wabaId,
   userId,
@@ -1931,24 +1972,31 @@ exports.createTemplatesFromCatalog = async (req, res) => {
       await assertWhatsappTemplateClinicAccess({ clinicId, userId });
     }
 
-    const asset = await resolveWabaFromContext({ clinicId, phoneNumberId, userId });
-    if (!asset || !asset.wabaId) {
+    // An administrative repair is explicitly scoped to the requested account.
+    const assets = catalogTemplateIds !== undefined
+      ? [await resolveWabaFromContext({ clinicId, phoneNumberId, userId })].filter(Boolean)
+      : await resolveClinicTemplateAccounts({ clinicId, userId, requestedPhoneIds: phoneNumberId ? [String(phoneNumberId)] : [] });
+    if (!assets.length || assets.some(asset => !asset.wabaId)) {
       return res.status(404).json({ error: 'waba_not_found' });
     }
 
     const { enqueueCreateTemplatesJob } = require('../services/whatsappTemplates.service');
-    const job = await enqueueCreateTemplatesJob({
-      wabaId: asset.wabaId,
-      clinicId: asset.clinicaId || null,
-      groupId: asset.grupoClinicaId || null,
-      assignmentScope: asset.assignmentScope || 'clinic',
-      ...(catalogTemplateIds !== undefined ? { catalogTemplateIds: [...new Set(catalogTemplateIds)] } : {}),
-    });
-    return res.json({ success: true, jobId: job?.id || null });
+    const jobs = [];
+    for (const asset of assets) {
+      jobs.push(await enqueueCreateTemplatesJob({
+        wabaId: asset.wabaId,
+        clinicId: asset.clinicaId || null,
+        groupId: asset.grupoClinicaId || null,
+        assignmentScope: asset.assignmentScope || 'clinic',
+        ...(catalogTemplateIds !== undefined ? { catalogTemplateIds: [...new Set(catalogTemplateIds)] } : {}),
+      }));
+    }
+    return res.json({ success: true, jobId: jobs[0]?.id || null, jobIds: jobs.map(job => job?.id).filter(Boolean) });
   } catch (err) {
-    if (err?.code === 'whatsapp_template_clinic_scope_forbidden') {
+    if (err?.code === 'whatsapp_template_clinic_scope_forbidden' || err?.code === 'whatsapp_asset_scope_forbidden') {
       return res.status(403).json({ error: err.code });
     }
+    if (err?.statusCode) return res.status(err.statusCode).json({ error: err.code, message: err.message });
     console.error('Error createTemplatesFromCatalog', err);
     return res.status(500).json({ error: 'Error creando plantillas' });
   }
@@ -1956,7 +2004,7 @@ exports.createTemplatesFromCatalog = async (req, res) => {
 
 exports.createCustomTemplate = async (req, res) => {
   try {
-    const clinicId = req.body?.clinic_id ? Number(req.body.clinic_id) : (req.query.clinic_id ? Number(req.query.clinic_id) : null);
+    let clinicId = req.body?.clinic_id ? Number(req.body.clinic_id) : (req.query.clinic_id ? Number(req.query.clinic_id) : null);
     const phoneNumberId = req.body?.phone_number_id || req.query.phone_number_id || null;
     let requestedPhoneNumberIds = Array.from(new Set([
       ...(Array.isArray(req.body?.phone_number_ids) ? req.body.phone_number_ids : []),
@@ -1995,35 +2043,12 @@ exports.createCustomTemplate = async (req, res) => {
       if (reviewPhoneNumberId) requestedPhoneNumberIds = [reviewPhoneNumberId];
     }
 
-    if (clinicId && !requestedPhoneNumberIds.length && !req.body?.replace_template_id && !req.body?.replaceTemplateId
-      && !req.body?.replace_template_ids?.length && !['solicitud_resena','resena','review_request','reviews'].includes(templateUsage)) {
-      for (const binding of await whatsappChannelBindingsService.listClinicBindings(clinicId)) {
-        const asset=await ClinicMetaAsset.findByPk(binding.asset_id);
-        if (asset?.isActive && asset.phoneNumberId && !require('../lib/whatsappManualDisconnect').current(asset)
-          && !asset.additionalData?.whatsappArchive?.archivedAt) requestedPhoneNumberIds.push(String(asset.phoneNumberId));
-      }
-      requestedPhoneNumberIds=[...new Set(requestedPhoneNumberIds)].slice(0,4);
-    }
-
-    const assets = [];
-    if (requestedPhoneNumberIds.length) {
-      for (const targetPhoneNumberId of requestedPhoneNumberIds) {
-        const asset = await resolveWabaFromContext({ clinicId, phoneNumberId: targetPhoneNumberId, userId });
-        if (!asset) {
-          return res.status(403).json({ error: 'whatsapp_asset_scope_forbidden' });
-        }
-        if (asset && !assets.some((item) => String(item.wabaId) === String(asset.wabaId))) {
-          assets.push(asset);
-        }
-      }
-    } else {
-      const asset = await resolveWabaFromContext({ clinicId, phoneNumberId: null, userId });
-      if (asset) assets.push(asset);
-    }
+    const assets = await resolveClinicTemplateAccounts({ clinicId, userId, requestedPhoneIds: requestedPhoneNumberIds });
     if (!assets.length || assets.some((asset) => !asset.wabaId || (!asset.waAccessToken && !asset.whatsappAuthorizedBinding))) {
       return res.status(404).json({ error: 'waba_not_found' });
     }
 
+    clinicId ||= Number(assets[0].templateClinicId || assets[0].clinicaId) || null;
     const { createCustomTemplateForClinic } = require('../services/whatsappTemplates.service');
     const campaignImage = req.body?.header_image_asset_id != null
       ? await require('../lib/whatsapp-campaign-image').resolveCampaignImage(
@@ -2038,13 +2063,30 @@ exports.createCustomTemplate = async (req, res) => {
       return res.status(400).json({ error: 'template_replacements_invalid' });
     }
     const replacements = new Map();
+    let sourceTemplate = null;
     for (const id of replacementIds) {
       const previous = await WhatsappTemplate.findByPk(id);
       if (!previous || isPropdentalAvailabilityInstance(previous) || Number(previous.created_by_user_id) !== Number(userId)
         || Number(previous.clinic_id || clinicId) !== Number(clinicId)
         || !assets.some(asset => String(asset.wabaId) === String(previous.waba_id))
         || replacements.has(String(previous.waba_id))) return res.status(403).json({ error: 'template_owner_forbidden' });
+      if (sourceTemplate && (sourceTemplate.name !== previous.name || sourceTemplate.language !== previous.language)) {
+        return res.status(400).json({ error: 'template_replacements_invalid' });
+      }
+      sourceTemplate ||= previous;
       replacements.set(String(previous.waba_id), id);
+    }
+    if (sourceTemplate && assets.length > replacements.size) {
+      const clinic = Number(clinicId || sourceTemplate.clinic_id || assets[0].clinicaId);
+      // Keep the same predecessors on retries even if one account already superseded its row.
+      const siblings = await WhatsappTemplate.findAll({ where: {
+        clinic_id: clinic, created_by_user_id: userId, origin: 'custom', catalog_template_id: null,
+        name: sourceTemplate.name, language: sourceTemplate.language,
+        waba_id: { [Op.in]: assets.map(asset => String(asset.wabaId)).filter(waba => !replacements.has(waba)) },
+      } });
+      for (const sibling of siblings) {
+        if (!isPropdentalAvailabilityInstance(sibling)) replacements.set(String(sibling.waba_id), Number(sibling.id));
+      }
     }
     const results = [];
     let sharedTechnicalName = null;
@@ -2058,6 +2100,7 @@ exports.createCustomTemplate = async (req, res) => {
           bodyText: req.body?.body_text || req.body?.contenido || req.body?.body,
           headerImageUrl: campaignImage?.url || req.body?.header_image_url || req.body?.headerImageUrl || null,
           campaignImage,
+          sourceComponents: sourceTemplate?.components,
           category: req.body?.category || (req.body?.template_commercial ? 'MARKETING' : 'UTILITY'),
           language: req.body?.language || 'es',
           variables: req.body?.variables || [],
@@ -2069,6 +2112,9 @@ exports.createCustomTemplate = async (req, res) => {
           technicalName: sharedTechnicalName,
           requestId: req.body?.request_id || null,
           targetWabaIds: assets.map(item => String(item.wabaId)),
+          replicaTargets: assets.filter(item => item !== asset).map(item => ({
+            wabaId: String(item.wabaId), replaceTemplateId: replacements.get(String(item.wabaId)) || null,
+          })),
           replacementTemplateIds: [...replacements.values()].sort((a, b) => a - b),
         });
         const raw = result.row.get ? result.row.get({ plain: true }) : result.row;
@@ -2102,8 +2148,8 @@ exports.createCustomTemplate = async (req, res) => {
       },
       message: allSubmitted
         ? (assets.length > 1
-          ? 'Plantilla enviada a los números configurados. Meta suele aprobarla en unos 15 minutos.'
-          : 'Plantilla enviada a WhatsApp. Meta suele aprobarla en unos 15 minutos.')
+          ? 'Plantilla enviada a revisión en los números de la clínica.'
+          : 'Plantilla enviada a revisión en WhatsApp.')
         : 'No se ha confirmado el envío de todas las copias. Consulta el estado de cada número; no repitas el envío.',
       ...(result.error ? { error: result.error } : {}),
       replicas: results.map((item) => ({

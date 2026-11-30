@@ -7,6 +7,7 @@ const {
   evaluateWhatsappServiceWindow,
   extractWhatsappPhoneNumberId,
   resolveWhatsappReplySender,
+  resolveWhatsappTemplateSender,
 } = require('../../services/whatsappServiceWindow.service');
 
 const NOW = '2026-07-27T16:30:00.000Z';
@@ -151,4 +152,40 @@ test('la marca de línea sigue solo respuestas enlazadas al mismo número y conv
   assert.deepEqual(withRecordedReplyRoles(rows).map(r=>r.metadata.whatsapp_channel_role),
     ['secondary','secondary','secondary',undefined,undefined,undefined]);
   assert.equal(rows[2].metadata.whatsapp_channel_role,undefined);
+});
+
+test('la plantilla comparte la ruta de primeros contactos y conserva cada línea histórica fuera de ventana', async t => {
+  const identity = require('../../services/whatsappContactIdentity.service');
+  const db = require('../../../models');
+  const transaction = {};
+  const notBefore = new Date('2026-07-01T00:00:00Z');
+  t.mock.method(identity, 'windowContext', async (conversation, options) => {
+    assert.equal(conversation.id, 17);
+    assert.equal(options.transaction, transaction);
+    return { ids: [17, 32], notBefore };
+  });
+  let last = null;
+  t.mock.method(db.sequelize, 'query', async (sql, options) => {
+    assert.deepEqual(options.replacements, { ids: [17, 32], notBefore });
+    assert.equal(options.transaction, transaction);
+    assert.match(sql, /status <> 'failed'/);
+    assert.match(sql, /ORDER BY \(direction = 'inbound'\) DESC/);
+    return last ? [{ phone: last }] : [];
+  });
+  const primary = { phoneNumberId: CURRENT_PHONE }, secondary = { phoneNumberId: PREVIOUS_PHONE };
+  const options = {
+    conversation: { id: 17, lead_id: 8 }, clinicConfig: primary, transaction,
+    getClinicConfig: async choice => choice.secondaryOnly || choice.purpose === 'lead_first_contact' ? secondary : primary,
+  };
+  assert.equal(await resolveWhatsappTemplateSender(options), secondary);
+  assert.equal(await resolveWhatsappTemplateSender({ ...options, conversation: { id: 17 } }), primary);
+  last = CURRENT_PHONE;
+  assert.equal(await resolveWhatsappTemplateSender(options), primary);
+  last = PREVIOUS_PHONE;
+  assert.equal(await resolveWhatsappTemplateSender(options), secondary);
+  const stopped = { ...secondary, routingUnavailable: true };
+  assert.equal(await resolveWhatsappTemplateSender({ ...options, getClinicConfig: async () => stopped }), stopped);
+  last = 'disconnected-or-foreign';
+  assert.equal(await resolveWhatsappTemplateSender(options), null);
+  assert.equal(await resolveWhatsappTemplateSender({ ...options, getClinicConfig: async () => null }), null);
 });

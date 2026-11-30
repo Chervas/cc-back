@@ -26,9 +26,9 @@ function templateAssetsForClinic({ clinic, assets = [], channelBindings = [], au
           purposes: binding.purposes, unavailableAction: binding.unavailable_action }) } : asset;
     });
   const selected = new Map();
-  for (const purpose of [null, 'bulk_campaigns', 'review_requests']) {
+  for (const secondaryOnly of [false, true]) {
     const row = selectWhatsappPhoneAsset({ clinicAssets: candidates.filter(row => row.assignmentScope === 'clinic'),
-      groupAssets: candidates.filter(row => row.assignmentScope === 'group'), purpose });
+      groupAssets: candidates.filter(row => row.assignmentScope === 'group'), secondaryOnly });
     if (row) selected.set(Number(row.id), row);
   }
   return [...selected.values()].filter(row => {

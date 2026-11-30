@@ -208,6 +208,32 @@ async function resolveWhatsappServiceWindow({ activePhoneNumberId, ...options } 
   return evaluateWhatsappServiceWindow({ ...evidence, activePhoneNumberId });
 }
 
+// A template can continue a conversation after its free-text window has closed.
+// Use the patient's last incoming line, or the last actual dispatch if they never replied.
+async function resolveWhatsappTemplateSender({ conversation, clinicConfig, getClinicConfig, transaction = null }) {
+  const { ids, notBefore } = await require('./whatsappContactIdentity.service').windowContext(conversation, { transaction });
+  const phoneFields = ['phoneNumberId', 'phoneId', 'phone_number_id', 'phone_id', 'whatsapp.phoneNumberId', 'whatsapp.phone_number_id'];
+  const phone = "COALESCE(" + phoneFields.map(field =>
+    `NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.${field}')), 'null'), '')`).join(', ') + ")";
+  const [last] = await db.sequelize.query(`
+    SELECT ${phone} AS phone FROM Messages
+    WHERE conversation_id IN (:ids) AND message_type <> 'event' AND status <> 'failed'
+      AND ${phone} IS NOT NULL
+      AND (direction = 'inbound' OR status IN ('sent', 'delivered', 'read')
+        OR NULLIF(NULLIF(JSON_UNQUOTE(JSON_EXTRACT(metadata, '$.wamid')), 'null'), '') IS NOT NULL)
+      ${notBefore ? 'AND COALESCE(sent_at, createdAt) >= :notBefore' : ''}
+    ORDER BY (direction = 'inbound') DESC, COALESCE(sent_at, createdAt) DESC, id DESC
+    LIMIT 1`, {
+    replacements: { ids, notBefore }, type: db.Sequelize.QueryTypes.SELECT, transaction,
+  });
+  if (!last) return conversation.lead_id ? getClinicConfig({ purpose: 'lead_first_contact' }) : clinicConfig;
+  if (last.phone === clinicConfig?.phoneNumberId) return clinicConfig;
+  const secondary = await getClinicConfig({ secondaryOnly: true });
+  if (last.phone === secondary?.phoneNumberId) return secondary;
+  const primary = await getClinicConfig({ primaryOnly: true });
+  return last.phone === primary?.phoneNumberId ? primary : null;
+}
+
 async function resolveWhatsappReplySender({ clinicConfig, getSecondaryConfig, ...options }) {
   const evidence = await loadWhatsappServiceWindowEvidence(options);
   const window = { nowMs: timestampMs(evidence.now) || Date.now(), windowMs: evidence.windowMs };
@@ -234,5 +260,6 @@ module.exports = {
   extractWhatsappPhoneNumberId,
   withRecordedReplyRoles,
   resolveWhatsappReplySender,
+  resolveWhatsappTemplateSender,
   resolveWhatsappServiceWindow,
 };

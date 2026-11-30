@@ -17,7 +17,8 @@ function nativeFunction(name, deps, service = 'whatsappTemplates') {
   const start = asyncStart >= 0 ? asyncStart : text.indexOf('function ' + name + '('); assert(start >= 0);
   const end = ['\nasync function ', '\nfunction ', '\nmodule.exports'].map(mark => text.indexOf(mark, start + 15)).filter(at => at >= 0);
   return vm.runInNewContext('(' + text.slice(start, Math.min(...end)).trim().replace(/;$/, '') + ')', {
-    require: name => { assert.equal(name, '../lib/whatsapp-clinic-template-reconciliation'); return rules; },
+    require: name => { if (name === '../lib/whatsapp-campaign-image') return require('../../lib/whatsapp-campaign-image');
+      assert.equal(name, '../lib/whatsapp-clinic-template-reconciliation'); return rules; },
     console, structuredClone, ...deps,
   });
 }
@@ -133,4 +134,17 @@ test('routing uses the current primary and secondary with exact broker grants, n
   assert.equal(templateAssetsForClinic({ ...input, clinic: { id_clinica: 59, grupoClinicaId: 5 } }).length, 0);
 });
 
+test('the submission follow-up repairs just the missing sibling and never resubmits an accepted one', async () => {
+  const original=source(), existing={...original,id:2,waba_id:'accepted'}, calls=[];
+  const run=nativeFunction('recoverCustomTemplateReplicas',{
+    WhatsappTemplate:{findByPk:async()=>original,findOne:async({where})=>where.waba_id==='accepted'?existing:null},
+    reconcileClinicCustomTemplates:async input=>calls.push(['copy',input]),
+    reconcileCustomReplacement:async(row,input)=>calls.push(['link',input.replaceTemplateId,row.id]),
+  });
+  const targets=[{wabaId:'accepted',replaceTemplateId:7},{wabaId:'missing',replaceTemplateId:9}];
+  await run('old',1,targets);
+  assert.deepEqual(JSON.parse(JSON.stringify(calls)),[['link',7,2],['copy',{wabaId:'missing',clinicId:58,
+    assignmentScope:'clinic',sourceTemplateId:1,replaceTemplateId:9}]]);
+  original.retired_at=new Date();await run('old',1,targets);assert.equal(calls.length,2);
+});
 module.exports = { nativeFunction, source };

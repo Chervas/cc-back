@@ -44,7 +44,7 @@ function fixture({ unavailable = false, stale = false, omitSelection = false, re
       if (socketFailed) throw Error('Socket offline');
       calls.realtime.push({ room, event, payload, committed: calls.committed });
     } }) }),
-    patientDirectionService: { resolveOutboundPolicy: async () => ({ clinicConfig: { authorizedBroker: {}, phoneNumberId: '401', wabaId: '301' } }) },
+    resolveConversationWhatsappRoute: async () => ({ clinicConfig: { authorizedBroker: {}, phoneNumberId: '401', wabaId: '301' } }),
     isWhatsappRoutingConfigAvailable: () => true, canUserSelectWhatsappTemplate: () => true, isReviewWorkflowWhatsappTemplate: () => false,
     extractWhatsappTemplateDisplayButtons: () => [],
     whatsappService: { normalizePhoneNumber: v => v, assertRecipientCanReceive: async () => {
@@ -54,6 +54,8 @@ function fixture({ unavailable = false, stale = false, omitSelection = false, re
     markBufferedResponseExecutionsForHumanReply: async () => {}, completeAutomationStateAfterHumanReplyForConversation: async () => ({}),
     resolveAutomationAttentionForConversation: async () => ({}), process: { env: {} },
     require: name => {
+      if (name === '../services/patientIncidents.service') return { unwantedRecipient: async () => false };
+      if (name === '../services/conversationAttention.service') return { assertManualSender: async () => {} };
       if (name === '../lib/whatsapp-contact-identity') return require('../../lib/whatsapp-contact-identity');
       if (name === '../lib/socket-view-invalidation') return require('../../lib/socket-view-invalidation');
       if (name === '../services/whatsappTemplateScope.service') return { resolveTemplateInWaba: async () => template };

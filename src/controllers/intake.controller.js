@@ -6982,6 +6982,13 @@ exports.getLeadById = asyncHandler(async (req, res) => {
   const [enrichedLead] = await enrichLeadsForUi([out]);
   const [protectedLead] = await protectLeadRowsForRequest(req, [enrichedLead || out]);
 
+  // A new lead can already have a commercial preference before a WhatsApp thread exists.
+  // Existing threads expose their own current restrictions through /conversations/by-lead.
+  if (protectedLead && !protectedLead.privacy_redacted && !out.conversation_id && protectedLead.telefono) {
+    protectedLead.contact_restrictions = await require('../services/marketingOptOut.service').getActiveContactRestrictionsForPatient({
+      clinicIds: [out.clinica_id], phone: protectedLead.telefono,
+    });
+  }
   res.status(200).json(protectedLead || redactLeadForPrivacy(out));
 });
 

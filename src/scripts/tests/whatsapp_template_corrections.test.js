@@ -10,9 +10,18 @@ function sourceFunction(file,name,dependencies){
 }
 function response(){return {statusCode:200,status(v){this.statusCode=v;return this;},json(v){this.body=v;return this;}};}
 const ownership=require('../../lib/whatsapp-template-ownership');
+function submissionTargets(assets) {
+  return sourceFunction('../../controllers/whatsapp.controller','resolveClinicTemplateAccounts',{
+    whatsappService: { resolvePhoneAssetByClinic: async (_clinicId, opts) => opts?.secondaryOnly ? assets[1] : assets[0] },
+    resolveWabaFromContext: async ({phoneNumberId}) => assets.find(asset => asset.phoneNumberId === phoneNumberId),
+    assertWhatsappTemplateClinicAccess: async () => {},
+    require: name => { assert.equal(name,'../lib/whatsappManualDisconnect'); return require('../../lib/whatsappManualDisconnect'); },
+  });
+}
 test('administrative selective preparation preserves exact sender scope and uses the existing checkpointed catalog job',async()=>{
   let admin=true,accesses=0,resolutions=0;const queued=[];
   const prepare=sourceFunction('../../controllers/whatsapp.controller','createTemplatesFromCatalog',{
+    resolveClinicTemplateAccounts: async () => [{ wabaId:'TESTONLY_waba',clinicaId:72 },{wabaId:'TESTONLY_second',clinicaId:72}],
     assertAdmin:(_req,res)=>{if(!admin)res.status(403).json({error:'forbidden'});return admin;},
     assertWhatsappTemplateClinicAccess:async()=>{accesses++;},
     resolveWabaFromContext:async input=>{resolutions++;assert.equal(input.clinicId,72);return {
@@ -31,7 +40,7 @@ test('administrative selective preparation preserves exact sender scope and uses
   admin=false;const denied=response();await prepare(req,denied);assert.equal(denied.statusCode,403);
   assert.equal(queued.length,1);assert.equal(accesses,1);assert.equal(resolutions,1);
   const ordinary=response();await prepare({...req,body:{}},ordinary);assert.equal(ordinary.statusCode,200);
-  assert.equal(queued[1].catalogTemplateIds,undefined);
+  assert.equal(queued[1].catalogTemplateIds,undefined);assert.equal(queued[2].wabaId,'TESTONLY_second');
 });
 test('native job routes custom reconciliation only to the scoped reconciler, never to catalog propagation',async()=>{
   const calls=[];
@@ -93,7 +102,7 @@ test('native all-sender listing identifies both roles/WABAs, merges same-WABA co
     {id:13,waba_id:'waba2',origin:'catalog',catalog_template_id:1,catalog:{is_active:false}}];
   let authorized=0,scopeAllowed=true;
   const list=sourceFunction('../../controllers/whatsapp.controller','listTemplatesForClinic',{
-    ...ownership,isWhatsappGlobalAdmin:()=>false,assertWhatsappTemplateClinicAccess:async()=>{if(!scopeAllowed)throw Object.assign(Error('scope'),{code:'whatsapp_template_clinic_scope_forbidden'});},
+    ...ownership,filterTemplatesForClinic:async rows=>rows,isPropdentalAvailabilityInstance:()=>false,isWhatsappGlobalAdmin:()=>false,assertWhatsappTemplateClinicAccess:async()=>{if(!scopeAllowed)throw Object.assign(Error('scope'),{code:'whatsapp_template_clinic_scope_forbidden'});},
     whatsappService:{resolvePhoneAssetByClinic:async()=>assets[0]},ClinicMetaAsset:{findByPk:async id=>assets.find(a=>a.id===id)},
     whatsappChannelBindingsService:{listClinicBindings:async()=>[{asset_id:1,role:'primary'},{asset_id:2,role:'secondary'}],applyBindingToAsset:(a,b)=>({...a,role:b.role})},
     resolveWabaFromContext:async({phoneNumberId})=>{authorized++;return assets.find(a=>a.phoneNumberId===phoneNumberId);},
@@ -113,8 +122,8 @@ test('native custom controller authorizes each exact predecessor and reports par
   const assets=[{wabaId:'101',phoneNumberId:'first',waAccessToken:'TESTONLY'},{wabaId:'102',phoneNumberId:'second',waAccessToken:'TESTONLY'}];
   let foreign=false;const inputs=[];
   const create=sourceFunction('../../controllers/whatsapp.controller','createCustomTemplate',{
-    assertWhatsappTemplateClinicAccess:async()=>{},isWhatsappGlobalAdmin:()=>false,
-    resolveWabaFromContext:async({phoneNumberId})=>assets.find(a=>a.phoneNumberId===phoneNumberId),
+    assertWhatsappTemplateClinicAccess:async()=>{},isWhatsappGlobalAdmin:()=>false,isPropdentalAvailabilityInstance:()=>false,
+    resolveClinicTemplateAccounts:submissionTargets(assets),
     WhatsappTemplate:{findByPk:async id=>({id,created_by_user_id:foreign?2:1,clinic_id:1,waba_id:id===11?'101':'102'})},
     buildWhatsappTemplateVariableContract:()=>[],getWhatsappTemplateUsages:()=>[],
     require:name=>{assert.equal(name,'../services/whatsappTemplates.service');return {createCustomTemplateForClinic:async input=>{
@@ -139,7 +148,7 @@ test('new custom templates default to configured active phones, excluding a manu
     assertWhatsappTemplateClinicAccess:async()=>{},isWhatsappGlobalAdmin:()=>false,
     whatsappChannelBindingsService:{listClinicBindings:async()=>assets.map(a=>({asset_id:a.id}))},
     ClinicMetaAsset:{findByPk:async id=>assets.find(a=>a.id===id)},
-    resolveWabaFromContext:async({phoneNumberId})=>assets.find(a=>a.phoneNumberId===phoneNumberId),
+    resolveClinicTemplateAccounts:submissionTargets(assets),
     buildWhatsappTemplateVariableContract:()=>[],getWhatsappTemplateUsages:()=>[],
     require:name=>name==='../lib/whatsappManualDisconnect'?{current:asset=>asset.manual}:name==='../services/whatsappTemplates.service'
       ?{createCustomTemplateForClinic:async input=>{targets.push(input.wabaId);return {submitted:true,row:{id:targets.length,name:'TESTONLY shared'}};}}:assert.fail(name),
@@ -147,9 +156,42 @@ test('new custom templates default to configured active phones, excluding a manu
   const res=response();await create({query:{},userData:{userId:76},body:{clinic_id:1,display_name:'TESTONLY',body_text:'TESTONLY test'}},res);
   assert.equal(res.statusCode,201);assert.deepEqual(targets,['101','102']);assert.equal(res.body.submitted,true);
 });
+test('requesting one phone always includes its counterpart, while a shared account submits only once', async () => {
+  const assets = [{ wabaId:'a',phoneNumberId:'primary',waAccessToken:'TESTONLY',assignmentScope:'clinic',clinicaId:72 },
+    { wabaId:'b',phoneNumberId:'secondary',whatsappAuthorizedBinding:{sendEnabled:true} }];
+  const resolve = submissionTargets(assets);
+  assert.deepEqual(Array.from(await resolve({clinicId:72, requestedPhoneIds:['secondary']}), a=>a.wabaId), ['b','a']);
+  assert.deepEqual(Array.from(await resolve({requestedPhoneIds:['primary']}), a=>a.wabaId), ['a','b']);
+  await assert.rejects(resolve({clinicId:72,requestedPhoneIds:['another-clinic']}), {code:'whatsapp_asset_scope_forbidden'});
+  assets[1].wabaId='a';
+  assert.deepEqual(Array.from(await resolve({clinicId:72,requestedPhoneIds:['secondary']}), a=>a.phoneNumberId), ['secondary']);
+  assets[1].additionalData={whatsappArchive:{archivedAt:new Date()}};
+  assert.equal((await resolve({clinicId:72})).length,1);
+  await assert.rejects(resolve({clinicId:72,requestedPhoneIds:['secondary']}), {code:'whatsapp_asset_scope_forbidden'});
+});
+test('editing just the secondary retains its owner, source content and the correct predecessor on both accounts',async()=>{
+  const assets=[{wabaId:'a',phoneNumberId:'p',waAccessToken:'TESTONLY'},{wabaId:'b',phoneNumberId:'s',waAccessToken:'TESTONLY'}];
+  const inputs=[], source={id:12,waba_id:'b',origin:'custom',clinic_id:72,name:'testonly_old',language:'es',created_by_user_id:44,
+    components:[{type:'HEADER',format:'IMAGE'},{type:'BUTTONS',buttons:[{type:'QUICK_REPLY',text:'Elegir'}]}]};
+  const create=sourceFunction('../../controllers/whatsapp.controller','createCustomTemplate',{
+    assertWhatsappTemplateClinicAccess:async()=>{}, resolveClinicTemplateAccounts:submissionTargets(assets),Op:{in:Symbol('in')},
+    isPropdentalAvailabilityInstance:()=>false,
+    WhatsappTemplate:{findByPk:async()=>source,findAll:async({where})=>{
+      assert.equal(where.name,source.name);assert.equal(where.created_by_user_id,44);assert.equal(where.clinic_id,72);
+      return [{...source,id:11,waba_id:'a'}];}},
+    getWhatsappTemplateUsages:()=>[],buildWhatsappTemplateVariableContract:()=>[],
+    require:name=>({createCustomTemplateForClinic:async input=>{inputs.push(input);return {submitted:true,row:{id:32,name:'testonly_new'}};}}),
+  });
+  const res=response();await create({query:{},userData:{userId:44},body:{clinic_id:72,phone_number_id:'s',
+    display_name:'Editada',body_text:'Texto nuevo',replace_template_id:12}},res);
+  assert.equal(res.statusCode,201);assert.deepEqual(inputs.map(i=>[i.wabaId,i.replaceTemplateId]),[['b',12],['a',11]]);
+  assert.deepEqual(inputs[1].sourceComponents,source.components);
+  assert.deepEqual(JSON.parse(JSON.stringify(inputs[0].replicaTargets)),[{wabaId:'a',replaceTemplateId:11}]);
+});
 test('native catalog provisioning checkpoints before POST, never repeats unknown result, continues other names and resumes only proven not-started work',async()=>{
   const rows=[],events=[],templates=[{id:1,name:'TESTONLY_a'},{id:2,name:'TESTONLY_b'}];let calls=0,failJob=false;
   const create=sourceFunction('../../services/whatsappTemplates.service','createTemplatesFromCatalogWithLease',{
+    Clinica:{count:async()=>0},Op:{in:Symbol('in')},PROPDENTAL_GROUP_ID:1,
     CATALOG_SUBMISSION_UNCONFIRMED:'unknown',CATALOG_SUBMISSION_NOT_STARTED:'not_started',
     WHATSAPP_TEMPLATE_STATUS:{LOCAL_PENDING:'PENDING_LOCAL',PENDING:'PENDING',REJECTED:'REJECTED'},
     resolveDisciplines:async()=>[],selectCatalogTemplatesByDisciplines:async()=>templates,

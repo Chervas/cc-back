@@ -2268,6 +2268,7 @@ async function replaceTemplateInEditableBulkSends({ oldTemplateId, newTemplate, 
 async function enqueueCustomSubmissionSync(row, input) {
   return enqueueSyncTemplatesJob({ wabaId: row.waba_id,
     customSubmissionId: Number(row.id),
+    replicaTargets: input.replicaTargets,
     customReplacement: input.replaceTemplateId ? { oldTemplateId: Number(input.replaceTemplateId),
       newTemplateId: Number(row.id), createdByUserId: Number(input.createdByUserId), clinicId: Number(input.clinicId) || null } : null,
   }, { delayMs: 15 * 60 * 1000 });
@@ -2311,6 +2312,8 @@ async function createCustomTemplateWithLease({
   bodyText,
   headerImageUrl = null,
   campaignImage = null,
+  sourceComponents = null,
+  replicaTargets = [],
   category = 'UTILITY',
   language = DEFAULT_LANGUAGE,
   variables = [],
@@ -2382,15 +2385,16 @@ async function createCustomTemplateWithLease({
       },
     } : {}),
   };
-  let extraComponents = buttons === undefined && replacedTemplate
-    ? normalizeTemplateComponentsForMeta(replacedTemplate.components).filter(component => String(component.type).toUpperCase() === 'BUTTONS')
+  const previousComponents = replacedTemplate?.components || sourceComponents;
+  let extraComponents = buttons === undefined && previousComponents
+    ? normalizeTemplateComponentsForMeta(previousComponents).filter(component => String(component.type).toUpperCase() === 'BUTTONS')
     : buildCustomTemplateExtraComponents({ templateUsage: safeTemplateUsage });
   if (buttons !== undefined) {
     const replies = require('../lib/whatsapp-template-buttons').normalizeQuickReplyButtons(buttons);
     if (replies.length) extraComponents.push({ type: 'BUTTONS', buttons: replies });
   }
   const bulkOptOutButtons = require('../lib/whatsapp-bulk-opt-out');
-  if (bulkOptOut || bulkOptOutButtons.buttonIndex(replacedTemplate) >= 0) {
+  if (bulkOptOut || bulkOptOutButtons.buttonIndex({ language, components: previousComponents }) >= 0) {
     extraComponents = bulkOptOutButtons.requireOptOutButton(extraComponents, language);
   }
   const safeTechnicalName = cleanString(technicalName)
@@ -2402,13 +2406,18 @@ async function createCustomTemplateWithLease({
     error.statusCode = 400;
     throw error;
   }
-  const imageHeaderComponents = safeHeaderImageUrl ? [{
+  const previousHeader = normalizeTemplateComponentsForMeta(previousComponents)
+    .find(component => String(component.type).toUpperCase() === 'HEADER');
+  const { imageHeader, withCampaignImage } = require('../lib/whatsapp-campaign-image');
+  const retainedImage = campaignImage || (!safeHeaderImageUrl && imageHeader(previousComponents)?.campaign_image) || null;
+  const imageUrl = safeHeaderImageUrl || retainedImage?.url;
+  const imageHeaderComponents = imageUrl ? [{
     type: 'HEADER',
     format: 'IMAGE',
     example: {
-      header_handle: [safeHeaderImageUrl],
+      header_handle: [imageUrl],
     },
-  }] : [];
+  }] : (previousHeader ? [previousHeader] : []);
   const draftTemplate = {
     name: safeTechnicalName,
     category: safeCategory,
@@ -2426,8 +2435,7 @@ async function createCustomTemplateWithLease({
     throw error;
   }
   const template = preparedTemplate.template;
-  const { withCampaignImage } = require('../lib/whatsapp-campaign-image');
-  const localComponents = withCampaignImage(template.components, campaignImage);
+  const localComponents = withCampaignImage(template.components, retainedImage);
 
   const row = existingRow || await WhatsappTemplate.create({
     waba_id: safeWabaId, clinic_id: safeClinicId, name: safeTechnicalName,
@@ -2437,7 +2445,7 @@ async function createCustomTemplateWithLease({
     created_by_user_id: safeCreatedByUserId, origin: 'custom',
     rejection_reason: 'custom_submission_not_started', is_active: true,
   });
-  const submission = { replaceTemplateId: safeReplaceTemplateId, createdByUserId: safeCreatedByUserId, clinicId: safeClinicId };
+  const submission = { replicaTargets, replaceTemplateId: safeReplaceTemplateId, createdByUserId: safeCreatedByUserId, clinicId: safeClinicId };
   // Persist the recovery job before contacting the provider. An interrupted
   // request is reconciled by its existing name, never by creating another name.
   await enqueueCustomSubmissionSync(row, submission);
@@ -2557,24 +2565,34 @@ async function reconcileClinicCustomTemplatesWithLease(input) {
     const planned = rules.planClinicTemplates({ clinicId, wabaId, sources, targets });
     result.reviews.push(...planned.reviews.map(row => ({ clinic_id: clinicId, ...row })));
     for (const { source, fingerprint, existing } of planned.plan) {
+      if (input.sourceTemplateId && Number(input.sourceTemplateId) !== Number(source.id)) continue;
+      const replacement = input.replaceTemplateId ? await WhatsappTemplate.findByPk(input.replaceTemplateId) : null;
+      if (input.replaceTemplateId && (!replacement || !replacement.is_active || replacement.retired_at
+        || replacement.superseded_by_template_id || String(replacement.waba_id) !== String(wabaId)
+        || Number(replacement.clinic_id || clinicId) !== Number(clinicId)
+        || Number(replacement.created_by_user_id) !== Number(source.created_by_user_id))) continue;
       const fresh = await WhatsappTemplate.findByPk(source.id, { raw: true });
       if (!rules.isSource(fresh, clinicId) || rules.contract(fresh) !== fingerprint
         || !(await customTemplateTargetClinics(input)).includes(clinicId)) {
         result.reviews.push({ clinic_id: clinicId, source_ids: [source.id], reason: 'clinic_template_source_or_routing_changed' }); continue;
       }
       const asset = await resolveWabaAssetById(wabaId);
+      const { imageHeader, withCampaignImage } = require('../lib/whatsapp-campaign-image');
+      const image = imageHeader(source.components)?.campaign_image;
+      const components = image?.url ? replaceImageHeaderHandleInComponents(source.components, image.url) : source.components;
       const prepared = await prepareTemplateImageHeaderForMeta({ wabaId, accessToken: asset?.waAccessToken,
-        template: { name: source.name, category: source.category, components: source.components } });
+        template: { name: source.name, category: source.category, components } });
       if (prepared.issue) {
         result.reviews.push({ clinic_id: clinicId, source_ids: [source.id], reason: prepared.issue }); continue;
       }
       const row = existing ? await WhatsappTemplate.findByPk(existing.id) : await WhatsappTemplate.create({
         waba_id: String(wabaId), clinic_id: clinicId, name: source.name, display_name: source.display_name,
-        language: source.language, category: source.category, components: prepared.template.components,
+        language: source.language, category: source.category, components: withCampaignImage(prepared.template.components, image),
         variables: source.variables, created_by_user_id: source.created_by_user_id, origin: 'custom',
         status: WHATSAPP_TEMPLATE_STATUS.LOCAL_PENDING, is_active: true, rejection_reason: 'custom_submission_not_started',
       });
-      await enqueueCustomSubmissionSync(row, { clinicId, createdByUserId: source.created_by_user_id });
+      const submission = { clinicId, createdByUserId: source.created_by_user_id, replaceTemplateId: input.replaceTemplateId || null };
+      await enqueueCustomSubmissionSync(row, submission);
       const beforeSend = await WhatsappTemplate.findByPk(source.id, { raw: true });
       if (!rules.isSource(beforeSend, clinicId) || rules.contract(beforeSend) !== fingerprint
         || !(await customTemplateTargetClinics(input)).includes(clinicId)) {
@@ -2586,6 +2604,7 @@ async function reconcileClinicCustomTemplatesWithLease(input) {
           template: prepared.template, language: source.language });
         if (!response?.id) { result.pending++; continue; }
         await row.update({ meta_template_id: response.id, status: WHATSAPP_TEMPLATE_STATUS.PENDING, rejection_reason: null });
+        if (input.replaceTemplateId) await reconcileCustomReplacement(row, submission);
         result.copied++;
       } catch (error) {
         if (error?.code === 'rate_limited' || error?.response?.status === 429 || templateSyncState.blockedCode(error)) {
@@ -2610,6 +2629,27 @@ async function reconcileClinicCustomTemplates(input) {
     await syncTemplatesForWaba({ wabaId: input.wabaId, accessToken: asset?.waAccessToken });
     return await reconcileClinicCustomTemplatesWithLease(input);
   } finally { await lease.release(); }
+}
+
+async function recoverCustomTemplateReplicas(sourceWabaId, sourceId, targets) {
+  const rules = require('../lib/whatsapp-clinic-template-reconciliation');
+  const source = await WhatsappTemplate.findByPk(sourceId, { raw: true });
+  if (!source || !source.clinic_id || String(source.waba_id) !== sourceWabaId
+    || !rules.isSource(source, source.clinic_id) || !source.meta_template_id
+    || !['APPROVED', 'PENDING', 'IN_REVIEW'].includes(source.status)) return;
+  for (const { wabaId, replaceTemplateId } of targets) {
+    const existing = await WhatsappTemplate.findOne({ where: { waba_id: wabaId, name: source.name, language: source.language }, raw: true });
+    if (existing?.meta_template_id) {
+      if (replaceTemplateId && rules.isSource(existing, source.clinic_id) && rules.contract(existing) === rules.contract(source)
+        && Number(existing.created_by_user_id) === Number(source.created_by_user_id)) {
+        await reconcileCustomReplacement(existing, { replaceTemplateId, createdByUserId: source.created_by_user_id, clinicId: source.clinic_id });
+      }
+      continue;
+    }
+    // Re-read provider state and current clinic routing under the target account's creation lease.
+    await reconcileClinicCustomTemplates({ wabaId, clinicId: source.clinic_id, assignmentScope: 'clinic',
+      sourceTemplateId: source.id, replaceTemplateId });
+  }
 }
 
 async function enqueueCustomTemplateReconciliation(data) {
@@ -3659,6 +3699,7 @@ async function enqueueSyncTemplatesJob(data, options = {}) {
         wabaId,
         trigger: String(data?.trigger || 'template_followup').trim() || 'template_followup',
         scheduled_for: nextRunAt.toISOString(),
+        ...(data.customSubmissionId && data.replicaTargets?.length ? { replicaTargets: data.replicaTargets } : {}),
         ...(data.customSubmissionId ? { customSubmissionId: Number(data.customSubmissionId), customReplacement: data.customReplacement || null } : {}),
       },
     });
@@ -3694,6 +3735,9 @@ async function runDelayedSyncTemplatesJob(payload = {}) {
       throw Object.assign(new Error('whatsapp_template_connection_unavailable'), { code: 'whatsapp_template_connection_unavailable' });
     }
     await syncTemplatesForWaba({ wabaId, accessToken: asset.waAccessToken });
+    if (payload.replicaTargets?.length && payload.customSubmissionId) {
+      await recoverCustomTemplateReplicas(wabaId, payload.customSubmissionId, payload.replicaTargets);
+    }
     if (payload.customReplacement) {
       const replacement = payload.customReplacement;
       const row = await WhatsappTemplate.findByPk(Number(replacement.newTemplateId));
