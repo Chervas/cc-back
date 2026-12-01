@@ -160,7 +160,7 @@ test('actual booking coordinator -> actual published appointment graph adapted -
     await run(rejected.result.execution_id);
     assert.equal((await resolution({ id: eventId })).metadata.reason, 'delivery_failed');
     assert.equal(await db.Message.count({where: {automation_delivery_key: 'program-booking-notice:100:' + eventId + ':outbound'}}), 0);
-    const retry = { clinicId: 100, patientId: 1, eventId, actorId: 1 };
+    const retry = { clinicId: 100, patientId: 1, eventId, actorId: 2 };
     await assert.rejects(runtime.retryChatConflict(retry), /program_details_conversation_conflict/);
     await assert.rejects(runtime.retryChatConflict({ ...retry, patientId: 2 }), /program_details_retry_scope/);
     const previousBooking = await f.appointment('s0');
@@ -172,6 +172,11 @@ test('actual booking coordinator -> actual published appointment graph adapted -
     const [recovery, duplicate] = await Promise.all([runtime.retryChatConflict(retry), runtime.retryChatConflict(retry)]);
     assert.equal(recovery.event_id, duplicate.event_id);
     assert.notEqual(recovery.event_id, eventId);
+    const retriedEvent = await db.PatientOperationalEvent.findByPk(recovery.event_id);
+    assert.equal(Number(retriedEvent.actor_user_id), 1); // Owner of the original booking receipt.
+    assert.equal(Number(retriedEvent.metadata.retry_requested_by), 2);
+    const retryJob = await db.JobRequest.findOne({where:{type:'patient_program_booking_notice_dispatch'},order:[['id','DESC']]});
+    assert.equal(Number(retryJob.requested_by), 2);
     const second = await send({ communication: recovery }); assert.equal(second.request.metadata.notice.appointment_count, 5); assert.equal(second.request.metadata.notice.pending_count, 25);
     assert((await reply(first, 'Confirmar datos', 'yes')).ignored);
     const beforePartial = await db.CitaPaciente.findAll({ raw: true });
