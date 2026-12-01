@@ -75,7 +75,6 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     const resolved = summarize(normalized, map);
     const commercial = contract.commercialReadiness({ ...normalized, appointments: resolved.appointments });
     return { id: value.public_id, clinic_id: Number(value.clinic_id), ...normalized, appointments: resolved.appointments, version: Number(value.version_number), price_semantics: 'gross_tax_included', currency: 'EUR', summary: resolved.summary, can_schedule: false,
-      ...(value.assessment_treatment_id ? { assessment_treatment_id: Number(value.assessment_treatment_id) } : {}),
       ...commercial, purchase_enabled: require('../lib/program-booking').programBookingEnabled() && value.status === 'active' && resolved.summary.issues.length === 0 && commercial.commercial_ready,
       created_at: value.created_at, updated_at: value.updated_at };
   }
@@ -85,9 +84,6 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     return row;
   }
   async function validateActive(values, clinic, transaction) {
-    if (values.assessment_treatment_id) await require('./bookingEntry.service').assessmentInCatalogue({
-      db, clinic, assessmentId: values.assessment_treatment_id, transaction,
-    });
     const map = await treatmentMap([values], clinic, transaction);
     const validation = summarize(values, map);
     if (values.status === 'active' && validation.summary.issues.length) throw domainError(422, 'program_not_ready', 'Completa las incidencias antes de activar el catálogo. Puedes guardarlo como borrador.', { issues: validation.summary.issues });
@@ -112,11 +108,11 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     if (bookingCatalogue) return require('../lib/appointment-program-catalog').appointmentProgramPage(items, paging);
     return { items, total: Number(total), page: paging.page, page_size: paging.pageSize };
   }
-  async function get({ id, clinicId, transaction }) {
+  async function get({ id, clinicId }) {
     clinicId = positiveInteger(clinicId, 'clinic_id');
-    const clinic = await clinicContext(clinicId, transaction);
-    const row = await scopedRow(id, clinicId, transaction);
-    return { item: serialize(row, await treatmentMap([row], clinic, transaction)) };
+    const clinic = await clinicContext(clinicId);
+    const row = await scopedRow(id, clinicId);
+    return { item: serialize(row, await treatmentMap([row], clinic)) };
   }
   async function resolveForBudget({ id, clinicId, version, transaction }) {
     require('../lib/economicProgramSnapshot').assertIntegrationEnabled([{ program_id: id }]);
@@ -183,7 +179,7 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
       if (Number(row.version_number) !== expected) throw domainError(409, 'program_version_conflict', 'Otra persona ha modificado este catálogo. Actualiza antes de guardar.', { current_version: Number(row.version_number) });
       const values = normalizeValues(payload, { current: { ...plain(row), appointments: decode(row.appointments, []) } });
       const map = await validateActive(values, clinic, transaction);
-      await row.update({ assessment_treatment_id: null, ...values, version_number: expected + 1, updated_by: actorId }, { transaction });
+      await row.update({ ...values, version_number: expected + 1, updated_by: actorId }, { transaction });
       await revision(row, actorId, transaction);
       return { item: serialize(row, map) };
     });

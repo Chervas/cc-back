@@ -247,7 +247,7 @@ async function services(db, clinic, fields, offer) {
         ...(clinic.grupoClinicaId ? [{ origen: 'grupo', grupo_clinica_id: clinic.grupoClinicaId }] : []),
       ],
     },
-    attributes: ['id_tratamiento', 'nombre', 'codigo', 'eliminado_por_clinica', 'clinical_config'],
+    attributes: ['id_tratamiento', 'nombre', 'codigo', 'eliminado_por_clinica'],
     raw: true,
   });
   const source = normalize([fields.booking, offer?.title, offer?.description].filter(Boolean).join(' '));
@@ -266,11 +266,7 @@ async function services(db, clinic, fields, offer) {
           exact.length ? exact.includes(alias) : alias.length >= 3 && contains(source, alias)
         )
     )
-    .map((row) => {
-      const entry = require('../lib/booking-entry').bookingEntry(row);
-      return { id: row.id_tratamiento, name: row.nombre, code: row.codigo || null,
-        ...(entry ? { entry } : {}) };
-    });
+    .map((row) => ({ id: row.id_tratamiento, name: row.nombre, code: row.codigo || null }));
 }
 
 function pickTreatment(choices, text, offer, previous) {

@@ -58,8 +58,8 @@ function serviceFixture() {
   const db = { Sequelize,
     Clinica: { findByPk: async () => ({ id_clinica: 100 }) },
     Tratamiento: { findAll: async options => { calls.push(options); return [{ id_tratamiento: 11, nombre: 'Técnica ficticia' }]; } },
-    TreatmentProtocol: { findOne: async () => ({ id: 20 }), count: async options => { calls.push(options); return 1; },
-      findAll: async options => { calls.push(options); return revisions.map(row => ({ id: row.protocol_id, version: 2, status: 'approved' })); } },
+    TreatmentProtocol: { findOne: async () => ({ id: 20 }), findAll: async options => { calls.push(options); return [
+      ...revisions.map(row => ({ id: row.protocol_id, version: 2, status: 'approved' })), { id: 99, version: 1, status: 'draft' }]; } },
     TreatmentProtocolRevision: { findAll: async options => { calls.push(options); return revisions.filter(row =>
       options.where[Sequelize.Op.or].some(ref => ref.protocol_id === row.protocol_id && ref.version === row.version)); } },
     CitaPaciente: { findOne: async () => ({ ...context.appointment, tratamiento_id: 11 }) },

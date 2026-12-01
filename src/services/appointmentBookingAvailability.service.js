@@ -319,9 +319,6 @@ async function searchTreatmentSlots({ db, clinic, treatmentId, date, days = 1, s
   const treatment = await loadScopedTreatment({ db, treatmentId, clinic });
   await assertTreatmentBookingVisibility({ db, treatment, existingAppointmentId, now,
     appointmentValues: { clinica_id: clinic.id_clinica, paciente_id: patientId, tratamiento_id: treatmentId, voucher_id: voucherId } });
-  await require('./bookingEntry.service').assertTreatmentEntry({
-    db, clinic, treatment, patientId, existingAppointmentId, voucherId, now,
-  });
   const profile = await resolveAppointmentBookingProfile({ db, clinic, treatment, existingAppointmentId, capabilities, durationSelection });
   if (!profile) throw bookingError('booking_profile_missing', 'Este tratamiento todavía no tiene un perfil de agenda.');
   const timeZone = resolveClinicTimezone(clinic);

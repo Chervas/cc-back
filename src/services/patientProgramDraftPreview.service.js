@@ -1,7 +1,5 @@
 'use strict';
 
-const { canUseAt } = require('../lib/treatment-promotion-contract');
-
 // A draft is not an appointment, occupancy, entitlement or server reservation.
 // Only this scoped purchased plan supplies identities, durations and resources.
 const { domainError } = require('../lib/treatmentPrograms.contract');
@@ -133,7 +131,7 @@ async function preview({ plan, payload, actorId, now, contextFor, dto, solve, sl
         || (rows.some(pending => pending.key === item.key) ? { ...item, start_at: null, end_at: null } : item)), plan.snapshot.cadence, plan.timeZone).length;
     }
     function accept(row, solution) {
-      if (!solution || !withinYear(solution.start_at) || !canUseAt(plan.promotion, solution.start_at) || !allowedInterval(draft.preferences, solution.start_at, solution.end_at, plan.timeZone)
+      if (!solution || !withinYear(solution.start_at) || !allowedInterval(draft.preferences, solution.start_at, solution.end_at, plan.timeZone)
         || !supportAvailable(context, solution, supportIds(row)) || !validSeries(row, solution)
         || context.patientBusy.some(busy => +new Date(busy.start) < +new Date(solution.end_at) && +new Date(busy.end) > +new Date(solution.start_at))) return false;
       const messages=timeWarning(draft.preferences,solution,plan.timeZone);
@@ -165,7 +163,7 @@ async function preview({ plan, payload, actorId, now, contextFor, dto, solve, sl
       if (draft.preferences?.exclude_weekdays?.includes(new Date(day+'T12:00:00Z').getUTCDay())) return [];
       const preferred=preferredSelections(row), choices=JSON.stringify(preferred)===JSON.stringify(row.choice.selections) ? [preferred] : [preferred,row.choice.selections];
       const ranked=choices.flatMap((selections,rank)=>slots({profile:row.booking_profile,context:calendar,date:day,days:1,stepMinutes:15,limit:96,now,selections})
-        .filter(solution=>canUseAt(plan.promotion, solution.start_at) && allowedInterval(draft.preferences,solution.start_at,solution.end_at,plan.timeZone)
+        .filter(solution=>allowedInterval(draft.preferences,solution.start_at,solution.end_at,plan.timeZone)
           && (rank || choices.length===1 || preservesPriority(solution,row))).map(solution=>({solution,rank})));
       ranked.sort((a,b)=> Number(!preferredStart(draft.preferences,a.solution.start_at,plan.timeZone))
         -Number(!preferredStart(draft.preferences,b.solution.start_at,plan.timeZone))

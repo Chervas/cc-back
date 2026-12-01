@@ -28,9 +28,7 @@ function createService({ db = require('../../models'), coordinator = require('./
     if (result.line.program_id || result.progress.fulfillment_voucher_id || !Number.isSafeInteger(Number(result.line.treatment_id)) || Number(result.line.treatment_id) < 1) L.fail('budget_concept_planner_mismatch', 'Utiliza el planificador de este bono o programa.', 409);
     if (!Number.isSafeInteger(result.progress.contracted) || !Number.isSafeInteger(result.progress.pending) || !Number.isSafeInteger(result.progress.reserved)) L.fail('budget_concept_sessions_review', 'El número de sesiones de este concepto requiere revisión antes de agendar.', 409);
     return { ...result, record: { clinic_id: result.budget.clinic_id, patient_id: result.budget.patient_id,
-      treatment_id: result.line.treatment_id, name: result.line.name,
-      catalog_promotion: require('../lib/treatment-promotion-contract').acquiredAppointmentTerms(
-        result.line.promotion_snapshot, result.line.treatment_id, result.line.total) },
+      treatment_id: result.line.treatment_id, name: result.line.name },
       budgetConcept: { budget_id: result.budget.public_id, line_key: result.line.key, version: Number(result.budget.current_version) },
       reservedUnits: result.progress.reserved, availableToSchedule: result.progress.pending };
   }

@@ -33,13 +33,12 @@ function createService({ db = require('../../models'), concepts = require('./eco
   }
   async function load(input, writing = false, transaction = null) {
     const context = await identity(input, writing, transaction), { origin, actorId, clinicId, patientId } = context;
-    let treatmentId, pending, reserved = [], revisionEvidence, source, title, promotion = null;
+    let treatmentId, pending, reserved = [], revisionEvidence, source, title;
     if (input.kind === 'budget_concept') {
       const result = await concepts.bookingSource({ publicId: input.publicId, lineKey: input.lineKey, actorId,
         expectedVersion: input.payload?.expected_version, transaction });
       if (result.line.program_id || result.progress.fulfillment_voucher_id) fail('agenda_origin_planner_mismatch', 'Abre el planificador de su bono o programa.');
       treatmentId = positive(result.line.treatment_id); pending = result.progress.pending;
-      promotion = result.line.promotion_snapshot || null;
       source = { kind: 'budget_concept', budget_id: origin.public_id, line_key: result.line.key, version: Number(origin.current_version), clinic_id: clinicId, patient_id: patientId };
       reserved = result.progress.appointments.filter(row => !row.performed && !['cancelada', 'reprogramada', 'no_asistio'].includes(row.status))
         .map(row => ({ appointment_id: row.id, start_at: new Date(row.start_at).toISOString(), end_at: new Date(row.end_at).toISOString(), status: row.status }));
@@ -85,9 +84,8 @@ function createService({ db = require('../../models'), concepts = require('./eco
       requires_manual_date: true, appointment_id: null, start_at: null, end_at: null }));
     snapshot.appointments = sessions;
     const allowed = input.kind === 'budget_concept' || ['active', 'pending'].includes(origin.status) && (!origin.expires_at || new Date(origin.expires_at) > now());
-    return { ...context, readableBlockClinicIds: input.readableBlockClinicIds || [], source, treatment, profile, legacy, clinic, timeZone: timezone, snapshot, promotion, sessions, reserved, pending,
-      can_schedule: allowed && pending > 0 && require('../lib/treatment-promotion-contract').canUseAt(promotion, now()),
-      revision: replay.hash(JSON.parse(JSON.stringify({ source, snapshot: snapshot.sha256, revisionEvidence }))),
+    return { ...context, readableBlockClinicIds: input.readableBlockClinicIds || [], source, treatment, profile, legacy, clinic, timeZone: timezone, snapshot, sessions, reserved, pending,
+      can_schedule: allowed && pending > 0, revision: replay.hash(JSON.parse(JSON.stringify({ source, snapshot: snapshot.sha256, revisionEvidence }))),
       resourceOptions: { installations: resources.installations.map(row => ({ id: Number(row.id), name: row.name })),
         professionals: resources.doctors.map(row => ({ id: Number(row.id), name: row.name })) } };
   }

@@ -15,15 +15,6 @@ async function validateCatalogResources(treatment, db, { transaction, environmen
       && !(included && commercial.componentApproved(treatment))) {
     throw catalogError('El precio del archivo incluye impuestos. Completa su revisión fiscal antes de ofrecer el tratamiento; puedes conservarlo como Borrador.', 'imported_treatment_fiscal_review_pending', 422);
   }
-  const assessmentId = require('./booking-entry').bookingEntry(treatment)?.assessment_treatment_id;
-  if (assessmentId) {
-    if (treatment.origen !== 'clinica' || Number(treatment.id_tratamiento) === assessmentId) {
-      throw catalogError('Vincula la consulta de valoración a una ficha propia de la clínica.', 'booking_assessment_clinic_required', 422);
-    }
-    const clinic = await db.Clinica.findByPk(treatment.clinica_id, { transaction });
-    if (!clinic) throw catalogError('Selecciona la clínica de este servicio.', 'booking_assessment_clinic_required', 422);
-    await require('../services/bookingEntry.service').assessmentInCatalogue({ db, clinic, assessmentId, transaction });
-  }
   const suppliedProfile = treatment.clinical_config?.booking_profile;
   if (!suppliedProfile) return;
   const draft = treatment.clinical_config.catalog_status === 'draft';

@@ -42,7 +42,6 @@ function mergeClinicalConfig(previous, patch) {
   if (previous?.historical_reference) result.historical_reference = previous.historical_reference;
   if (result.catalog_status != null && !STATUSES.has(result.catalog_status)) throw catalogError('Estado de catálogo no válido.');
   if (Object.hasOwn(result, 'booking_visibility')) result.booking_visibility = require('./treatment-booking-visibility').normalizeBookingVisibility(result.booking_visibility);
-  if (Object.hasOwn(result, 'booking_entry')) result.booking_entry = require('./booking-entry').normalizeBookingEntry(result.booking_entry);
   if (result.catalog_badge != null) {
     if (typeof result.catalog_badge !== 'string' || result.catalog_badge.trim().length > 32 || /[\u0000-\u001f\u007f]/.test(result.catalog_badge)) {
       throw catalogError('La etiqueta debe ser un texto de hasta 32 caracteres.', 'invalid_catalog_badge');

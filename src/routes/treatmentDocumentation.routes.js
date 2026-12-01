@@ -25,9 +25,6 @@ router.get('/for-appointment/:id', asyncHandler(async (req, res) => {
 }));
 router.get('/treatments', asyncHandler(async (req, res) => res.json(await service.options({ ...req.documentationContext, query: req.query }))));
 router.get('/protocols', asyncHandler(async (req, res) => res.json(await service.list({ ...req.documentationContext, query: req.query }))));
-router.get('/protocols/:id/history', asyncHandler(async (req, res) => res.json(await service.history({
-  ...req.documentationContext, id: req.params.id, query: req.query,
-}))));
 router.get('/protocols/:id', asyncHandler(async (req, res) => res.json(await service.get({ ...req.documentationContext, id: req.params.id, version: req.query.version }))));
 router.post('/protocols', asyncHandler(async (req, res) => res.status(201).json(await service.save({ ...req.documentationContext, payload: req.body }))));
 router.patch('/protocols/:id', asyncHandler(async (req, res) => res.json(await service.save({ ...req.documentationContext, id: req.params.id, payload: req.body }))));
