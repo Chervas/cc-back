@@ -25,6 +25,8 @@ const { appointmentConversationUnreadCounts } = require('../lib/appointment-conv
 const appointmentAutomationV2Runtime = require('../services/appointmentAutomationV2Runtime.service');
 const { bookingCapabilities, loadScopedTreatment, requireOperationalProfile, bookingErrorPayload, assertTreatmentBookingVisibility } = require('../services/treatmentBookingProfile.service');
 const { mutateAppointmentBooking } = require('../services/appointmentBookingCommand.service');
+const promotionContract = require('../lib/treatment-promotion-contract');
+const { treatmentAppointmentPrice } = require('../lib/appointment-type-pricing');
 
 // Canonical compatibility branch when the booking-profile writer is closed.
 // A visit already enrolled cannot keep obsolete dispatch rights after moving
@@ -391,43 +393,18 @@ async function resolveAppointmentReadClinicIdsOrRespond(req, res, value) {
     }
 }
 
-function normalizeMoneyValue(value) {
-    if (value === null || value === undefined || value === '') {
-        return null;
-    }
-    const numeric = Number(value);
-    if (!Number.isFinite(numeric) || numeric < 0) {
-        return null;
-    }
-    return Math.round(numeric * 100) / 100;
-}
-
-function appointmentTypePriceCode(tipoCita) {
-    const tipo = String(tipoCita || '').trim().toLowerCase();
-    return ['primera_con_trat', 'continuacion', 'revision', 'urgencia'].includes(tipo)
-        ? tipo
-        : null;
-}
-
 function resolveCitaAppointmentPrice(cita) {
     const plain = plainCita(cita);
     if (plain?.source_system === 'treatment_program' || plain?.program_context?.kind === 'program') return null;
+    const promotion = promotionContract.appointmentTerms(plain);
+    if (promotion && Number(promotion.treatment_id) === Number(plain.tratamiento_id)) return promotion.appointment_price;
     const tratamiento = plain?.tratamiento;
     if (!tratamiento) {
         return null;
     }
     if (require('../lib/treatment-commercial-policy').saleMode(tratamiento) === 'program_component_only') return null;
 
-    const basePrice = normalizeMoneyValue(tratamiento.precio_base);
-    const priceCode = appointmentTypePriceCode(plain.tipo_cita);
-    if (!priceCode) {
-        return basePrice;
-    }
-
-    const configuredPrice = normalizeMoneyValue(
-        tratamiento.clinical_config?.appointment_type_prices?.[priceCode]
-    );
-    return configuredPrice !== null ? configuredPrice : basePrice;
+    return treatmentAppointmentPrice(tratamiento, plain.tipo_cita);
 }
 
 function attachResolvedAppointmentPricesToCitas(citas) {
@@ -1957,12 +1934,19 @@ exports.getBookingEntry = asyncHandler(async (req, res) => {
         const clinic = await Clinica.findByPk(clinicId);
         if (!clinic) throw require('../services/treatmentBookingProfile.service').bookingError(
             'clinic_not_found', 'Clínica no encontrada.', null, 404);
-        const { program_id, treatment_id, patient_id } = req.query;
-        if (!!program_id === !!treatment_id || program_id && (typeof program_id !== 'string' || program_id.length > 36)) {
-            return res.status(400).json({ message: 'Selecciona un servicio, bono o programa.' });
+        const { program_id, treatment_id, promotion_id, patient_id } = req.query;
+        if ([program_id, treatment_id, promotion_id].filter(Boolean).length !== 1
+            || program_id && (typeof program_id !== 'string' || program_id.length > 36)) {
+            return res.status(400).json({ message: 'Selecciona un servicio, bono, programa o promoción.' });
         }
-        let target, assessmentId;
-        if (program_id) {
+        let target, assessmentId, promotion;
+        if (promotion_id) {
+            promotion = await require('../services/treatmentPromotions.service').quote({
+                clinic, ...promotionContract.reference(req.query),
+            });
+            target = { id: promotion.id, name: promotion.name, kind: 'promotion' };
+            assessmentId = promotion.base.assessment_id;
+        } else if (program_id) {
             const program = await db.TreatmentProgram.findOne({ where: { clinic_id: clinicId, public_id: program_id, status: 'active' },
                 attributes: ['public_id', 'name', 'kind', 'assessment_treatment_id'] });
             if (!program) return res.status(404).json({ message: 'Este programa o bono no está activo en esta clínica.' });
@@ -1986,10 +1970,14 @@ exports.getBookingEntry = asyncHandler(async (req, res) => {
             patientId = patient.id_paciente;
         }
         const entry = await require('../services/bookingEntry.service').proposeEntry({ db, clinic, assessmentId, patientId });
-        res.json({ ...entry, target });
+        const standalone = promotion?.base.assessment_is_base;
+        res.json({
+            ...(standalone && entry.state === 'assessment_required' ? { state: 'direct' } : entry), target,
+            ...(promotion ? { promotion } : {}),
+        });
     } catch (error) {
         const status = Number(error.statusCode || error.status);
-        if (!(status >= 400 && status < 500)) throw error;
+        if (!(status >= 400 && status < 500) && error.code !== 'promotion_schema_pending') throw error;
         const message = status === 403 ? 'No tienes permiso para consultar la primera cita en esta clínica.' : error.message;
         return res.status(status).json({ message, code: error.code || 'booking_entry_request_rejected' });
     }
@@ -2045,6 +2033,8 @@ exports.createCita = asyncHandler(async (req, res) => {
         }
         await assertAppointmentManageAccess(req, clinica_id);
         require('../lib/appointment-source-provenance').assertGenericSourceIdentity(null, { source_system });
+        const promotion = req.body?.promotion_id != null || req.body?.promotion_version != null
+            ? promotionContract.reference(req.body) : null;
         const clinicTimezone = resolveClinicTimezone(clinica);
 
         // Resolver lead si viene
@@ -2156,6 +2146,9 @@ exports.createCita = asyncHandler(async (req, res) => {
         const pastBookingDay = !pastHistoryOnly && inicioDate < now
             && calendar.formatDateLocal(inicioDate, clinicTimezone) < calendar.formatDateLocal(now, clinicTimezone);
         const hasBookingRequestKey = bookingEnabled && !pastHistoryOnly && req.body?.booking_request_key !== undefined;
+        if (promotion && (pastHistoryOnly || !tratamiento_id)) {
+            throw promotionContract.invalid('promotion_wrong_appointment', 'Elige una cita nueva del catálogo para aplicar la promoción.');
+        }
         if (pastBookingDay && !hasBookingRequestKey) {
             return res.status(422).json({ code: 'booking_date_in_past', message: 'La cita es anterior a la fecha de hoy y no se puede citar.' });
         }
@@ -2289,6 +2282,11 @@ exports.createCita = asyncHandler(async (req, res) => {
                                 db, clinic: clinica, treatment, patientId: values.paciente_id, transaction,
                             });
                         }
+                        if (promotion) values.import_metadata = { ...values.import_metadata, source_catalog_promotion:
+                            await require('../services/treatmentPromotions.service').bookingQuote({
+                                clinic: clinica, patientId: values.paciente_id, treatmentId: values.tratamiento_id,
+                                startsAt: values.inicio, selection: promotion, transaction,
+                            }) };
                         return CitaPaciente.create(values, { transaction });
                     } },
                     appointmentValues: {
@@ -2335,7 +2333,7 @@ exports.createCita = asyncHandler(async (req, res) => {
                 const visitBirth = hasBookingRequestKey
                     ? await require('../services/appointmentVisitManaged.service').current().prepareBirth({
                         requestKey: req.body.booking_request_key, values: createOptions.appointmentValues, clinic: clinica,
-                        actorId: req.userData?.userId,
+                        actorId: req.userData?.userId, promotion,
                         profile: selectedDurationProfile || (bookingTreatment ? requireOperationalProfile(bookingTreatment, { durationSelection }) : null),
                     }) : null;
                 if (bookingEnabled && !pastHistoryOnly) await require('../services/appointmentPatientLinks.service').choiceRequired(
@@ -2354,6 +2352,7 @@ exports.createCita = asyncHandler(async (req, res) => {
                         selections: req.body?.booking_selection || {},
                         priorityAcknowledged: req.body?.booking_priority_acknowledged === true,
                         expectedPlanSha256: req.body?.booking_plan_sha256,
+                        promotion,
                         visitBirth,
                         replayOnly: pastBookingDay,
                         persist: async ({ values, existing, transaction, sealedBirth }) => {
@@ -2475,7 +2474,7 @@ exports.createCita = asyncHandler(async (req, res) => {
         if (['appointment_lead_link_changed', 'appointment_lead_patient_mismatch'].includes(err?.code)) {
             return res.status(409).json({ code: err.code, message: err.message });
         }
-        if (/^(care_|booking_|appointment_visit_|appointment_consent_|appointment_link_|appointment_same_day_|treatment_not_)/.test(String(err?.code || ''))) {
+        if (/^(care_|booking_|promotion_|appointment_visit_|appointment_consent_|appointment_link_|appointment_same_day_|treatment_not_)/.test(String(err?.code || ''))) {
             return res.status(err.statusCode || 409).json({ ...bookingErrorPayload(err), ...bookingIncident });
         }
         if (err.status === 400 && err.message === 'unsupported_patient_language') {
@@ -3679,6 +3678,7 @@ exports.reagendarCita = asyncHandler(async (req, res) => {
             previousSchedule = { inicio: locked.inicio, fin: locked.fin };
             changes.estado = statusForReschedule(rescheduleReason, estadoRaw, previousStatus);
             Object.assign(changes, preserveUnchangedReservation(locked, changes));
+            promotionContract.assertAppointmentChange(locked, { ...locked.toJSON(), ...changes });
             const clinic = await Clinica.findByPk(locked.clinica_id, { transaction });
             const receipt = await require('../lib/appointment-reschedule-notice').checkRescheduleNotice({
                 db, previous: locked, values: { ...locked.toJSON(), ...changes }, clinic,

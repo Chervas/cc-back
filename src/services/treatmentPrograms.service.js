@@ -112,11 +112,11 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     if (bookingCatalogue) return require('../lib/appointment-program-catalog').appointmentProgramPage(items, paging);
     return { items, total: Number(total), page: paging.page, page_size: paging.pageSize };
   }
-  async function get({ id, clinicId }) {
+  async function get({ id, clinicId, transaction }) {
     clinicId = positiveInteger(clinicId, 'clinic_id');
-    const clinic = await clinicContext(clinicId);
-    const row = await scopedRow(id, clinicId);
-    return { item: serialize(row, await treatmentMap([row], clinic)) };
+    const clinic = await clinicContext(clinicId, transaction);
+    const row = await scopedRow(id, clinicId, transaction);
+    return { item: serialize(row, await treatmentMap([row], clinic, transaction)) };
   }
   async function resolveForBudget({ id, clinicId, version, transaction }) {
     require('../lib/economicProgramSnapshot').assertIntegrationEnabled([{ program_id: id }]);

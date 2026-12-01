@@ -12,6 +12,7 @@ const { startConflict, appendStartInterval, incompatibleStart } = require('../li
 const { formatLocal } = require('../lib/availability-calendar');
 const { addDays, normalizeDateOnly } = require('../lib/personal-schedule-recurring');
 const { localInstant } = require('../lib/program-reschedule');
+const { canUseAt } = require('../lib/treatment-promotion-contract');
 const fail = (code, message, status = 400) => { throw domainError(status, code, message); };
 const object = value => value && typeof value === 'object' && !Array.isArray(value);
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -181,7 +182,10 @@ async function availabilityGrid({ db, plan, payload, eligible, revision, actorId
   }
   const cached = new Map();
   function pair(date, doctorId, roomId) {
-    const mismatch = doctorId && !scope.doctors.has(doctorId)
+    const outsidePromotion = plan.promotion?.redeem_until && !canUseAt(plan.promotion, localInstant(date + 'T00:00', plan.timeZone));
+    const mismatch = outsidePromotion
+      ? startConflict('promotion_outside_use_period', 'El día queda fuera del plazo de uso de la promoción.', 'clinic', null, active.duration_minutes)
+      : doctorId && !scope.doctors.has(doctorId)
       ? startConflict('resource_not_enabled', 'Este profesional no recibe citas o su asignación está inactiva.', 'staff', doctorId, active.duration_minutes)
       : roomId && !scope.rooms.has(roomId)
         ? startConflict('resource_not_enabled', 'Esta instalación está inactiva.', 'installation', roomId, active.duration_minutes)
@@ -206,7 +210,9 @@ async function availabilityGrid({ db, plan, payload, eligible, revision, actorId
       const series = plan.sessions.map(original => original.key === active.key ? { ...active, start_at: solution.start_at, end_at: solution.end_at }
         : rows.find(row => row.key === original.key) || original);
       const issues = seriesIssues(series, plan.snapshot.cadence, plan.timeZone);
-      const reason = issues[0] ? startConflict(issues[0].code, issues[0].message, 'clinic', null, active.duration_minutes)
+      const reason = !canUseAt(plan.promotion, solution.start_at)
+        ? startConflict('promotion_outside_use_period', 'El día queda fuera del plazo de uso de la promoción.', 'clinic', null, active.duration_minutes)
+        : issues[0] ? startConflict(issues[0].code, issues[0].message, 'clinic', null, active.duration_minutes)
         : !allowedInterval(preferences, solution.start_at, solution.end_at, plan.timeZone)
           ? startConflict('program_preference_excluded', 'La fecha queda fuera de las preferencias de esta planificación.', 'clinic', null, active.duration_minutes) : null;
       if (reason) failures.set(+new Date(solution.start_at), reason);

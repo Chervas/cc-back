@@ -361,6 +361,15 @@ async function buildPlan({ publicId, payload, transaction = null, lockVoucher = 
       });
     });
   }
+  if (planningSource && voucher.catalog_promotion?.redeem_until) {
+    const promotion = require('../lib/treatment-promotion-contract');
+    result.forEach(slot => {
+      if (!promotion.canUseAt(voucher.catalog_promotion, slot.start_at)) slot.conflicts.push({
+        code: 'PROMOTION_EXPIRED', resource: 'clinic', title: 'La cita queda fuera del plazo de uso de la promoción',
+        start_at: slot.start_at, end_at: slot.end_at,
+      });
+    });
+  }
   return {
     ...(planningSource ? { budget_concept: planningSource.budgetConcept } : { voucher: {
       id: voucher.public_id,
@@ -508,19 +517,21 @@ async function persistPlan({ plan, actorId, payload, transaction, durable = fals
         fin: slot.end_at,
       };
       const visitBirth = managed && !plan.rawVoucher ? await managed.prepareBirth({ values, clinic, actorId,
-        profile, requestKey: birthRequestKey(slot.sequence) })
+        profile, requestKey: birthRequestKey(slot.sequence), promotion: source.catalog_promotion || null })
         : managed ? await managed.prepareVoucherBirth({ values, clinic, actorId, profile,
         parentRequestKey: prepared.request_key, parentRequestSha256: prepared.request_sha256,
         sequence: slot.sequence, slotPlanSha256: slot.booking_plan_sha256, transaction }) : null;
       const appointment = bookingCapabilities().simple
         ? await mutateAppointmentBooking({ db, appointmentValues: values, transaction,
+          acquiredPromotion: source.catalog_promotion,
           selections: plan.selectionsBySequence.get(slot.sequence),
           priorityAcknowledged: payload.booking_priority_acknowledgements_by_sequence?.[String(slot.sequence)] === true || payload.booking_priority_acknowledged === true,
           durationSelection: plan.durationsBySequence?.get(slot.sequence)?.selection || plan.durationSelection,
           ...(visitBirth ? { visitBirth } : {}),
           ...(durable && slot.booking_plan_sha256 ? { expectedPlanSha256: slot.booking_plan_sha256 } : {}),
           persist: ({ values: resolved, existing, transaction: tx, sealedBirth }) => sealedBirth ? existing : CitaPaciente.create(resolved, { transaction: tx }) })
-        : await CitaPaciente.create(values, { transaction });
+        : await CitaPaciente.create(source.catalog_promotion
+          ? { ...values, import_metadata: { source_catalog_promotion: source.catalog_promotion } } : values, { transaction });
       if (afterPersist) await afterPersist(appointment, transaction);
       appointments.push(appointment);
     }

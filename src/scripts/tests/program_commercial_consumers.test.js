@@ -6,6 +6,7 @@ const serviceRequire = createRequire(require.resolve('../../services/patientEcon
 const financial = require('../../lib/economic-commercial-policy');
 const commercial = require('../../lib/treatment-commercial-policy');
 const economicPrices = require('../../lib/economicPriceProfile');
+const economicPromotions = require('../../lib/economic-promotions');
 const component = { id_tratamiento: 42, clinica_id: 72, origen: 'clinica', activo: true, precio_base: null,
   clinical_config: { commercial: { sale_mode: 'program_component_only' } } };
 const lines = [{ key: 'same-key', treatment_id: 42, product_type: 'voucher', unit_price: 99, quantity: 1 }];
@@ -16,7 +17,7 @@ const domainError = (statusCode, code, message) => Object.assign(new Error(messa
 function fn(name, bindings = {}) {
   const declaration = new RegExp(`(?:^|\\n)(?:async )?function ${name}\\(`).exec(source); assert(declaration, name);
   const rest = source.slice(declaration.index + 1), end = rest.search(/\n(?:async )?function \w+/);
-  return vm.runInNewContext(`${end < 0 ? rest : rest.slice(0, end)}\n${name}`, { require: serviceRequire, crypto: require('node:crypto'), parseJson, cleanString, domainError, economicPrices, ...bindings });
+  return vm.runInNewContext(`${end < 0 ? rest : rest.slice(0, end)}\n${name}`, { require: serviceRequire, crypto: require('node:crypto'), parseJson, cleanString, domainError, economicPrices, economicPromotions, ...bindings });
 }
 const transaction = { LOCK: { UPDATE: 'update' } };
 const sequelize = { transaction: async cb => cb(transaction) };

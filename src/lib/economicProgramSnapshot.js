@@ -5,7 +5,7 @@ const { domainError } = require('./treatmentPrograms.contract');
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const hash = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stable = (value) => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
-  ? Object.fromEntries(Object.keys(value).sort().filter((key) => !['program_snapshot', 'price_snapshot', 'entitlement_units', 'base', 'total', 'expected_version', 'source_reference'].includes(key)).map((key) => [key, stable(value[key])])) : value;
+  ? Object.fromEntries(Object.keys(value).sort().filter((key) => !['program_snapshot', 'price_snapshot', 'promotion_snapshot', 'entitlement_units', 'base', 'total', 'expected_version', 'source_reference'].includes(key)).map((key) => [key, stable(value[key])])) : value;
 const requestHash = (payload) => hash(stable(payload));
 const economicsEnabled = (environment = process.env) => environment.TREATMENT_PROGRAM_ECONOMICS_ENABLED === 'true';
 const { programBookingEnabled, composeAppointmentProfile, normalizeCadence, schedulingMode } = require('./program-booking');

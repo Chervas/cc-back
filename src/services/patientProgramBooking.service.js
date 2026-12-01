@@ -3,6 +3,7 @@
 const { domainError } = require('../lib/treatmentPrograms.contract');
 const { programBookingEnabled, bookingRequest, seriesIssues, schedulingMode, materializeSession, durationChoice } = require('../lib/program-booking');
 const { operationalSnapshot } = require('../lib/economicProgramSnapshot');
+const promotionContract = require('../lib/treatment-promotion-contract');
 const { resolveClinicTimezone, formatDateLocal } = require('../lib/availability-calendar');
 const { resolveLocalInstant } = require('../lib/voucher-schedule-calendar');
 const { addDays } = require('../lib/personal-schedule-recurring');
@@ -92,7 +93,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         ...(lock ? { lock: transaction.LOCK.UPDATE } : {}) }),
     ]);
     if (!clinic) fail('program_purchase_invalid', 'No se encuentra la clínica de este programa.');
-    let budget = null, operationallyAuthorized = false, snapshot, origin = 'budget';
+    let budget = null, operationallyAuthorized = false, snapshot, promotion = null, origin = 'budget';
     if (voucher.budget_id != null) {
       // Budget purchases NEVER fall back to clinical enrollment evidence. A
       // pending/missing budget cannot be made accepted by supplying this JSON.
@@ -107,6 +108,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         operationallyAuthorized = (json(event?.metadata || {})?.accepted_line_keys || []).includes(voucher.budget_line_key);
       }
       snapshot = operationalSnapshot(line?.program_snapshot);
+      promotion = line.promotion_snapshot || null;
     } else {
       snapshot = require('../lib/patient-program-enrollment').readProgramEnrollment(voucher, { required: true });
       operationallyAuthorized = true; origin = 'program_enrollment';
@@ -146,7 +148,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
     const resourceOptions = { installations: rooms.filter(row => roomIds.includes(Number(row.id))).map(row => ({ id: Number(row.id), name: row.nombre || `Instalación ${row.id}` })),
       professionals: doctors.filter(row => doctorIds.includes(Number(row.doctor_id))).map(row => ({ id: Number(row.doctor_id),
         name: [row.doctor?.nombre, row.doctor?.apellidos].filter(Boolean).join(' ') || `Profesional ${row.doctor_id}` })) };
-    return { voucher, budget, operationallyAuthorized, origin, clinic, snapshot, sessions, resourceOptions, readableBlockClinicIds, timeZone: resolveClinicTimezone(clinic) };
+    return { voucher, budget, operationallyAuthorized, origin, clinic, snapshot, promotion, sessions, resourceOptions, readableBlockClinicIds, timeZone: resolveClinicTimezone(clinic) };
   }
   async function assertSchedulable(plan, transaction = null) {
     if (!plan.operationallyAuthorized || plan.voucher.status !== 'active'
@@ -254,6 +256,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       }
       const instant = new Date(row.start_at);
       if (!Number.isFinite(instant.getTime()) || instant <= now() || instant - now() > 366 * 86400000) fail('program_search_invalid', 'Fecha conservada no válida.', null, 400);
+      promotionContract.assertUseDate(plan.promotion, instant);
       return { ...row, start_at: instant.toISOString() };
     });
     // Same selection/duration parser as confirmation; resource/phase identity
@@ -321,6 +324,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       const normalized = bookingRequest({ request_key: 'program-reschedule-preview', snapshot_sha256: plan.snapshot.sha256, sessions: choices }).sessions;
       const explicit = selected.map(session => {
         const choice = normalized.find(row => row.key === session.key), start = new Date(choice.start_at);
+        promotionContract.assertUseDate(plan.promotion, start);
         if (start <= now() || start - now() > 366 * 86400000) fail('program_booking_date_invalid', 'Reserva citas futuras, dentro del próximo año.');
         if (Object.keys(choice.selections).some(key => !session.booking_profile.phases.some(phase => phase.key === key))) fail('program_selection_invalid', 'La fase elegida no pertenece a esta cita.');
         return { ...session, choice, start_at: start.toISOString(), end_at: new Date(start.getTime() + session.duration_minutes * 60000).toISOString() };
@@ -389,6 +393,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/.test(choice.start_local || '')) fail('program_search_invalid', 'Elige una fecha y hora local válida.', null, 400);
         const instant = resolveLocalInstant(choice.start_local.slice(0, 10), `${choice.start_local.slice(11)}:00`, plan.timeZone);
         if (instant < start || instant >= end || instant <= now() || instant - now() > 366 * 86400000) fail('program_booking_date_invalid', 'Elige una cita futura dentro de los días consultados y del próximo año.', null, 400);
+        promotionContract.assertUseDate(plan.promotion, instant);
         const resolved = materializeSession(session, durationChoice(choice));
         const finish = new Date(instant.getTime() + resolved.duration_minutes * 60000);
         const normalizedChoice = bookingRequest({ request_key: 'program-manual-preview', snapshot_sha256: plan.snapshot.sha256,
@@ -448,6 +453,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         const slots = solutionsForCalendar({ profile: session.booking_profile, context: sessionContext, date: day, days: 1,
           stepMinutes: 15, limit: 96, now: now() });
         for (const slot of slots) {
+          if (!promotionContract.canUseAt(plan.promotion, slot.start_at)) continue;
           if (!supportAvailable(context, slot, staff)) continue;
           const candidateSeries = series.map(row => row.key === session.key ? { ...row, start_at: slot.start_at, end_at: slot.end_at } : row);
           if (!seriesIssues(candidateSeries, plan.snapshot.cadence, plan.timeZone).length) { chosen = slot; break; }
@@ -491,6 +497,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         if (Object.keys(row.selections).some(key => !session.booking_profile.phases.some(phase => phase.key === key))) fail('program_selection_invalid', 'La fase elegida no pertenece a esta cita.');
         const start = new Date(row.start_at), end = new Date(start.getTime() + session.duration_minutes * 60000);
         if (start <= now() || end - now() > 366 * 86400000) fail('program_booking_date_invalid', 'Reserva citas futuras, dentro del próximo año.');
+        promotionContract.assertUseDate(plan.promotion, start);
         return { ...session, choice: row, start_at: start.toISOString(), end_at: end.toISOString() };
       }).sort((a, b) => a.position - b.position);
       require('../lib/program-booking-preferences').assertAllowed(request.booking_preferences, selected, plan.timeZone);
@@ -567,6 +574,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
         const appointment = await mutateAppointmentBooking({ db, transaction, trustedProgramSeries, preparedContext: context,
           ...(moving ? { existingAppointmentId: session.appointment.id_cita } : { trustedProgramSession: record }),
           additionalStaffIds: staff,
+          acquiredPromotion: !moving && promotionContract.acquiredAppointmentTerms(plan.promotion, session.treatment_ids[0], null, 'session'),
           capabilities: capabilities(), selections: session.choice.selections,
           priorityAcknowledged: session.choice.priority_acknowledged,
           appointmentValues: moving ? { inicio: session.start_at, fin: session.end_at,
@@ -634,6 +642,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       const claimed = await db.PatientProgramSession.findOne({ where: { appointment_id: appointment.id_cita }, transaction, lock: transaction.LOCK.UPDATE });
       if (claimed) fail('program_link_appointment_claimed', 'Esta cita ya está vinculada a una sesión de programa.');
       const values = appointment.toJSON ? appointment.toJSON() : appointment;
+      promotionContract.assertUseDate(plan.promotion, values.inicio);
       if (require('../lib/appointment-import-review').importReviewVersion(values) !== request.expected_appointment_revision) {
         fail('program_link_appointment_changed', 'La cita ha cambiado desde que la abriste. Actualiza antes de vincularla; no se ha modificado ninguna cita.');
       }
