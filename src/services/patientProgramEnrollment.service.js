@@ -45,6 +45,12 @@ function createPatientProgramEnrollmentService({ db, programs = require('./treat
       if (Number(program.clinic_id) !== Number(clinicId) || program.id !== request.program_id || program.version !== request.program_version) {
         throw domainError(409, 'program_enrollment_catalog_changed', 'El catálogo ha cambiado. Vuelve a seleccionar el programa de esta clínica.');
       }
+      if (program.assessment_treatment_id && !request.start_from_position) {
+        const entry = require('./bookingEntry.service');
+        entry.rejectIfAssessmentPending(await entry.proposeEntry({
+          db, clinic, assessmentId: program.assessment_treatment_id, patientId: patient.id_paciente, transaction, now: now(),
+        }));
+      }
       const sealed = freezeProgramEnrollment(program, request, now());
       for (const session of require('../lib/economicProgramSnapshot').operationalSnapshot(sealed).appointments) {
         require('./treatmentBookingProfile.service').assertOperationalBookingProfile(session.booking_profile, { capabilities: capabilities() });

@@ -223,7 +223,7 @@ async function mutateAppointmentBooking({ db, appointmentValues, existingAppoint
   additionalStaffIds = undefined, supportOnly = false, expectedRange = null, importEquipmentAssignment = null,
   trustedProgramSeries = null, reschedulePatientOverlap = null, durationSelection, expectedPlanSha256,
   visitBirth = null, restrictionConfirmation = null, administrativeRestore = false, rescheduleNotice = null,
-  trustedDentalReservation = null, replayOnly = false, adjustLeadPair = null }) {
+  trustedDentalReservation = null, replayOnly = false, adjustLeadPair = null, promotion = null, acquiredPromotion = null }) {
   if (!capabilities.simple) throw bookingError('booking_profile_runtime_unavailable', 'La reserva de perfiles todavía no está activada.');
   durationSelection = normalizeDurationSelection(durationSelection);
   // Internal documentary reconciliation only, never forwarded from an HTTP
@@ -248,6 +248,8 @@ async function mutateAppointmentBooking({ db, appointmentValues, existingAppoint
     const previous = existing?.toJSON ? existing.toJSON() : (existing || {});
     assertGenericSourceIdentity(previous, appointmentValues);
     const values = { ...previous, ...appointmentValues };
+    const promotionContract = require('../lib/treatment-promotion-contract');
+    promotionContract.assertAppointmentChange(previous, values);
     const dentalContext=trustedDentalReservation?require('../lib/dental-booking-context').requireDentalBookingContext(trustedDentalReservation,{transaction:tx,values,existing}):null;
     if(dentalContext&&(!transaction||trustedProgramSession||trustedProgramSeries||stateOnly||supportOnly||force||visitBirth||restrictionConfirmation))throw Error('dental_booking_context_invalid');
     if(existing)require('../lib/dental-appointment-context').assertCoordinatedDentalScheduleChange(previous,values,!!dentalContext);
@@ -394,10 +396,20 @@ async function mutateAppointmentBooking({ db, appointmentValues, existingAppoint
     const treatment = await loadScopedTreatment({ db, treatmentId: values.tratamiento_id, clinic, transaction: tx });
     const bookingEligibility = await assertTreatmentBookingVisibility({ db, treatment, appointmentValues: values, existingAppointmentId,
       programSessionId: trustedProgramSession?.id, transaction: tx });
+    await require('./bookingEntry.service').assertTreatmentEntry({
+      db, clinic, treatment, patientId: values.paciente_id, existingAppointmentId, voucherId: values.voucher_id, transaction: tx,
+    });
     // Continuation proof returns the ledger row, not the caller's snapshot.
     if (trustedProgramSession && bookingEligibility?.programSession) trustedProgramSession = bookingEligibility.programSession;
     const previousMetadata = metadataObject(previous.import_metadata);
     const importMetadata = mergeAppointmentSourceMetadata(previousMetadata, metadataObject(values.import_metadata));
+    if (acquiredPromotion) {
+      promotionContract.assertUseDate(acquiredPromotion, start);
+      importMetadata.source_catalog_promotion = acquiredPromotion;
+    }
+    if (promotion) importMetadata.source_catalog_promotion = await require('./treatmentPromotions.service').bookingQuote({
+      clinic, patientId: values.paciente_id, treatmentId: values.tratamiento_id, startsAt: start, selection: promotion, transaction: tx,
+    });
     delete importMetadata.booking; // A request cannot author a trusted booking snapshot.
     delete importMetadata.program_session;
     delete importMetadata.dental_plan;

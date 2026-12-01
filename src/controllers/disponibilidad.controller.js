@@ -195,6 +195,9 @@ async function requestTreatmentBookingContext(req, treatment, clinic) {
   if (continuationOnly) await assertTreatmentBookingVisibility({ db, treatment, existingAppointmentId: context.existingAppointmentId,
       appointmentValues: { clinica_id: clinicId, paciente_id: patientId,
         tratamiento_id: treatment.id_tratamiento, voucher_id: voucherId } });
+  if (treatment) await require('../services/bookingEntry.service').assertTreatmentEntry({
+    db, clinic, treatment, patientId, existingAppointmentId: context.existingAppointmentId, voucherId,
+  });
   return context;
 }
 

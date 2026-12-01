@@ -6,6 +6,8 @@ const { Op } = require('sequelize');
 const db = require('../../models');
 const whatsappService = require('./whatsapp.service');
 const economicPrograms = require('../lib/economicProgramSnapshot');
+const economicPromotions = require('../lib/economic-promotions');
+const promotionContract = require('../lib/treatment-promotion-contract');
 const economicPrices = require('../lib/economicPriceProfile');
 const commercialPolicy = require('../lib/economic-commercial-policy');
 const budgetAmounts = require('../lib/economicBudgetAcceptance');
@@ -499,6 +501,24 @@ async function resolveCatalogItemForClinic(treatmentId, context) {
 
 async function listCatalog({ clinicId, patientIdentifier, query = {} }) {
   const { clinic, patient } = await loadContext(patientIdentifier, clinicId);
+  if (query.promotion_id) {
+    const promotion = await require('./treatmentPromotions.service').quote({ clinic, ...promotionContract.reference(query) });
+    const { base } = promotion;
+    const item = base.kind === 'service'
+      ? mapCatalogItem(await Tratamiento.findByPk(Number(base.id)))
+      : economicPrograms.catalogItem(await treatmentPrograms.resolveForBudget({
+        id: base.id, version: base.version, clinicId,
+      }));
+    return {
+      patient: mapPatientSnapshot(patient), clinic: await mapClinicSnapshot(clinic),
+      items: [{ ...item, id: 'promotion:' + promotion.id, name: promotion.name, description: base.name,
+        category: 'Promociones', base_price: promotion.price, default_units: 1,
+        promotion_id: promotion.id, promotion_version: promotion.version }],
+      pagination: { page: 1, page_size: 1, total: 1, pages: 1 },
+      filters: { categories: ['Promociones'], specialties: [] },
+      capabilities: economicPrograms.integrationCapabilities({ programsAvailable: base.kind !== 'service' }),
+    };
+  }
   const clinicConfig = parseJson(clinic.configuracion, {});
   const groupId = optionalPositiveInteger(clinic.grupoClinicaId);
   const requestedArea = normalizeAreaCode(query.area_code || query.area);
@@ -638,6 +658,8 @@ function normalizeLine(raw, index) {
     expires_in_months: optionalPositiveInteger(raw.expires_in_months),
     notes: cleanString(raw.notes || raw.notas, 500) || null,
     ...(raw.price_snapshot ? { price_snapshot: cloneJson(raw.price_snapshot) } : {}),
+    ...(raw.promotion_snapshot ? { promotion_id: raw.promotion_id, promotion_version: raw.promotion_version,
+      promotion_snapshot: cloneJson(raw.promotion_snapshot) } : {}),
     ...(raw.program_id ? { program_id: raw.program_id, program_version: Number(raw.program_version),
       program_snapshot: raw.program_snapshot, entitlement_units: raw.entitlement_units } : {}),
   };
@@ -924,7 +946,8 @@ async function createVersion({ budget, payload, patient, clinic, actorId, versio
   const previous = versionNumber > 1 ? await EconomicBudgetVersion.findOne({
     where: { budget_id: budget.id, version_number: versionNumber - 1 }, transaction,
   }) : null;
-  const programLines = await economicPrograms.resolveLines(payload.lines || payload.lineas || [], {
+  const catalogLines = await economicPromotions.resolveLines(payload.lines || payload.lineas || [], { clinic, transaction });
+  const programLines = await economicPrograms.resolveLines(catalogLines, {
     previousLines: parseJson(previous?.lines, []),
     resolve: (id, version) => treatmentPrograms.resolveForBudget({ id, version, clinicId: clinic.id_clinica, transaction }),
   });
@@ -947,7 +970,7 @@ async function createVersion({ budget, payload, patient, clinic, actorId, versio
   });
   const paymentProposal = normalizePaymentProposal(payload.payment_proposal, calculated.totals.total);
   const designConfig = normalizeDesignConfig(payload.design_config, template);
-  if (lines.some((line) => line.program_id)) designConfig.program_request_hash = economicPrograms.requestHash(payload);
+  if (lines.some((line) => line.program_id || line.promotion_id)) designConfig.program_request_hash = economicPrograms.requestHash(payload);
   return EconomicBudgetVersion.create({
     budget_id: budget.id,
     version_number: versionNumber,
@@ -980,9 +1003,9 @@ async function syncVoucherDefinitions({ budget, version, actorId, transaction })
       where: { budget_id: budget.id, budget_line_key: line.key },
       transaction,
     });
-    const expiry = line.expires_in_months
+    const expiry = promotionContract.expiry(line.promotion_snapshot, line.promotion_snapshot?.time_zone) || (line.expires_in_months
       ? new Date(new Date().setMonth(new Date().getMonth() + line.expires_in_months))
-      : null;
+      : null);
     const payload = {
       clinic_id: budget.clinic_id,
       patient_id: budget.patient_id,
@@ -1017,7 +1040,9 @@ async function createBudget({ patientIdentifier, clinicId, actorId, payload }) {
   const requestedStatus = cleanString(payload.status || 'draft', 30).toLowerCase();
   if (requestedStatus !== 'draft' && !economicPrograms.integrationCapabilities().program_batch_booking) economicPrograms.assertOperational(payload.lines || payload.lineas || []);
   const sourceSystem = cleanString(payload.source_system, 40) || 'clinicaclick';
-  if ((payload.lines || []).some((line) => line.program_id) && !cleanString(payload.source_reference, 120)) throw domainError(400, 'budget_program_request_key_required', 'Falta la clave de solicitud para guardar el programa sin duplicarlo.');
+  const hasPromotion = economicPromotions.hasReferences(payload);
+  const needsRequestKey = hasPromotion || (payload.lines || []).some((line) => line.program_id);
+  if (needsRequestKey && !cleanString(payload.source_reference, 120)) throw domainError(400, 'budget_program_request_key_required', 'Falta la clave de solicitud para guardar el presupuesto sin duplicarlo.');
   const sourceReference = cleanString(payload.source_reference, 120) || null;
   if (!['draft', 'presented'].includes(requestedStatus)) {
     throw domainError(400, 'budget_initial_status_invalid', 'Un presupuesto nuevo debe guardarse como borrador o presentado.');
@@ -1044,12 +1069,12 @@ async function createBudget({ patientIdentifier, clinicId, actorId, payload }) {
           transaction,
         });
         const requestHash = parseJson(version.design_config, {}).program_request_hash;
-        if (!requestHash && (payload.lines || []).some((line) => line.program_id)) throw domainError(409, 'budget_request_conflict', 'Esta referencia ya identifica otro presupuesto.');
+        if (!requestHash && needsRequestKey) throw domainError(409, 'budget_request_conflict', 'Esta referencia ya identifica otro presupuesto.');
         if (requestHash && requestHash !== economicPrograms.requestHash(payload)) throw domainError(409, 'budget_request_conflict', 'La solicitud ya se guardó con otros datos. Recarga el presupuesto antes de continuar.');
         return serializeBudget(existing, version, [], []);
       }
     }
-    await assertBudgetCommercial((payload.lines || payload.lineas || []).filter(line => !line.program_id), { clinic, transaction, selling: false });
+    await assertBudgetCommercial((payload.lines || payload.lineas || []).filter(line => !line.program_id && !line.promotion_id), { clinic, transaction, selling: false });
     const budget = await EconomicBudget.create({
       public_id: crypto.randomUUID(),
       clinic_id: clinic.id_clinica,
@@ -1075,6 +1100,9 @@ async function createBudget({ patientIdentifier, clinicId, actorId, payload }) {
       transaction,
       changeSummary: 'Versión inicial',
     });
+    if (hasPromotion) await budget.update({
+      valid_until: economicPromotions.limitValidity(parseJson(version.lines, []), budget.valid_until),
+    }, { transaction });
     if (requestedStatus !== 'draft') economicPrograms.assertOperational(parseJson(version.lines, []));
     await EconomicBudgetEvent.create({
       budget_id: budget.id,
@@ -1134,7 +1162,7 @@ async function updateDraftBudget({ publicId, actorId, payload }) {
     });
     await budget.update({
       current_version: versionNumber,
-      valid_until: dateOrNull(payload.valid_until) || budget.valid_until,
+      valid_until: economicPromotions.limitValidity(parseJson(version.lines, []), dateOrNull(payload.valid_until) || budget.valid_until),
       updated_by: actorId,
     }, { transaction });
     await EconomicBudgetEvent.create({
@@ -1278,6 +1306,7 @@ async function previewBudgetAcceptance({ publicId, payload = {} }) {
   const keys = payload.action === 'accept' ? lines.map(line => line.key)
     : [...new Set((Array.isArray(payload.accepted_line_keys) ? payload.accepted_line_keys : []).map(key => cleanString(key, 80)).filter(Boolean))];
   if (!keys.length) throw domainError(400, 'accepted_lines_required', 'Selecciona los conceptos que acepta el paciente.');
+  await economicPromotions.assertContractable(lines, { keys });
   return { budget_id: budget.public_id, version: Number(budget.current_version), currency: 'EUR',
     selected_payment_mode: mode || null, accepted_line_keys: keys, ...budgetAmounts.acceptanceQuote(version, keys, mode) };
 }
@@ -1306,9 +1335,15 @@ async function transitionBudget({ publicId, actorId, action, payload = {} }) {
       where: { budget_id: budget.id, version_number: budget.current_version },
       transaction,
     });
+    const versionLines = parseJson(version.lines, []);
     if (['present', 'present_again', 'accept', 'accept_partial'].includes(action)) {
-      economicPrograms.assertOperational(parseJson(version.lines, []));
-      await assertBudgetCommercial(parseJson(version.lines, []), { clinicId: budget.clinic_id, transaction });
+      economicPrograms.assertOperational(versionLines);
+      await assertBudgetCommercial(versionLines, { clinicId: budget.clinic_id, transaction });
+      if (['present', 'present_again'].includes(action) && versionLines.some(line => line.promotion_snapshot)) {
+        const clinic = await Clinica.findByPk(budget.clinic_id, { transaction });
+        await economicPromotions.assertContractable(versionLines, { clinic, transaction, revalidate: action === 'present' });
+        await budget.update({ valid_until: economicPromotions.limitValidity(versionLines, budget.valid_until) }, { transaction });
+      }
     }
     const totals = parseJson(version.totals, {});
     const proposal = parseJson(version.payment_proposal, {});
@@ -1347,6 +1382,7 @@ async function transitionBudget({ publicId, actorId, action, payload = {} }) {
       }
     }
     if (['accepted', 'partially_accepted'].includes(transition.to)) {
+      await economicPromotions.assertContractable(versionLines, { keys: acceptedLineKeys });
       const includedModes = Array.isArray(proposal.included_modes)
         ? proposal.included_modes.filter((mode) => PAYMENT_OPTION_MODES.has(mode))
         : PAYMENT_OPTION_MODES.has(proposal.mode) ? [proposal.mode] : [];
@@ -1871,6 +1907,10 @@ async function createBudgetSignatureRequest({ publicId, actorId, payload = {} })
     ? acceptedLineKeysForRequest({ request_type: requestType, accepted_line_keys: payload.accepted_line_keys }, version, payload)
     : parseJson(version.lines, []).map((line) => line.key);
   const acceptedAmount = amountForAcceptedLineKeys(version, acceptedLineKeys, selectedPaymentMode);
+  const promotionLines = parseJson(version.lines, []);
+  await economicPromotions.assertContractable(promotionLines, {
+    clinic, revalidate: budget.status === 'draft', keys: budget.status === 'draft' ? undefined : acceptedLineKeys,
+  });
   const signatureChannel = normalizedChannel === 'tablet' ? 'tablet' : 'mobile';
   const now = new Date();
   const snapshot = {
@@ -1898,7 +1938,10 @@ async function createBudgetSignatureRequest({ publicId, actorId, payload = {} })
     const lockedBudget = await EconomicBudget.findOne({ where: { id: budget.id }, transaction, lock: transaction.LOCK.UPDATE });
     if (!lockedBudget || Number(lockedBudget.current_version) !== Number(version.version_number)
       || !['draft', 'presented'].includes(lockedBudget.status)) throw domainError(409, 'budget_acceptance_changed', 'El presupuesto ha cambiado. Vuelve a abrirlo antes de enviar la firma.');
-    await assertBudgetCommercial(parseJson(version.lines, []), { clinic, transaction });
+    await assertBudgetCommercial(promotionLines, { clinic, transaction });
+    await economicPromotions.assertContractable(promotionLines, {
+      clinic, transaction, revalidate: lockedBudget.status === 'draft', keys: lockedBudget.status === 'draft' ? undefined : acceptedLineKeys,
+    });
     const startsSent = ['email', 'custom_email', 'tablet'].includes(normalizedChannel);
     const row = await EconomicBudgetSignatureRequest.create({
       public_id: crypto.randomUUID(),
@@ -2100,6 +2143,7 @@ async function applyBudgetSignatureAcceptance({ request, payload = {}, requestMe
       throw domainError(400, 'accepted_financing_term_invalid', 'Selecciona uno de los plazos de financiación ofrecidos.');
     }
     const acceptedLineKeys = acceptedLineKeysForRequest(lockedRequest, version, payload);
+    await economicPromotions.assertContractable(parseJson(version.lines, []), { keys: acceptedLineKeys });
     const acceptedAmount = amountForAcceptedLineKeys(version, acceptedLineKeys, selectedPaymentMode);
     if (payload.expected_version !== undefined && Number(payload.expected_version) !== Number(lockedRequest.budget_version)
       || payload.expected_accepted_amount !== undefined && (typeof payload.expected_accepted_amount !== 'number'

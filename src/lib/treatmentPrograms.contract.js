@@ -41,9 +41,14 @@ function normalizeValues(input, { current = null } = {}) {
   });
   const cadence = require('./program-booking').normalizeCadence(value('cadence', null));
   if (kind === 'voucher' && cadence) throw domainError(400, 'voucher_cadence_invalid', 'Un bono no tiene pauta semanal; utiliza Programa.');
+  const assessmentId = require('./booking-entry').optionalAssessmentId(value('assessment_treatment_id', null));
+  if (assessmentId && normalized.some(appointment => appointment.treatment_ids.includes(assessmentId))) {
+    throw domainError(422, 'program_assessment_in_sessions', 'La consulta de valoración debe quedar fuera de las sesiones del plan.');
+  }
   return { name: boundedText(value('name', ''), 'name', 255, true), kind, status, total_price: money(value('total_price', null)),
     price_profile: require('./economicPriceProfile').normalizeProfile(value('price_profile', null)),
-    notes: boundedText(value('notes', null), 'notes', 10000), cadence, appointments: normalized };
+    notes: boundedText(value('notes', null), 'notes', 10000), cadence, appointments: normalized,
+    ...(assessmentId ? { assessment_treatment_id: assessmentId } : {}) };
 }
 function filters(query = {}) {
   const page = query.page == null ? 1 : positiveInteger(query.page, 'page');

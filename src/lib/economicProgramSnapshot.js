@@ -5,7 +5,7 @@ const { domainError } = require('./treatmentPrograms.contract');
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const hash = (value) => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const stable = (value) => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
-  ? Object.fromEntries(Object.keys(value).sort().filter((key) => !['program_snapshot', 'price_snapshot', 'entitlement_units', 'base', 'total', 'expected_version', 'source_reference'].includes(key)).map((key) => [key, stable(value[key])])) : value;
+  ? Object.fromEntries(Object.keys(value).sort().filter((key) => !['program_snapshot', 'price_snapshot', 'promotion_snapshot', 'entitlement_units', 'base', 'total', 'expected_version', 'source_reference'].includes(key)).map((key) => [key, stable(value[key])])) : value;
 const requestHash = (payload) => hash(stable(payload));
 const economicsEnabled = (environment = process.env) => environment.TREATMENT_PROGRAM_ECONOMICS_ENABLED === 'true';
 const { programBookingEnabled, composeAppointmentProfile, normalizeCadence, schedulingMode } = require('./program-booking');
@@ -43,6 +43,7 @@ function snapshot(program) {
   const value = {
     schema_version: 2, program_id: program.id, program_version: program.version, cadence: normalizeCadence(program.cadence),
     kind: program.kind, name: program.name, currency: 'EUR',
+    ...(program.assessment_treatment_id ? { assessment_treatment_id: require('./booking-entry').optionalAssessmentId(program.assessment_treatment_id) } : {}),
     catalog_total_price: program.total_price, price_semantics: 'gross_tax_included',
     price_profile: program.price_profile ? require('./economicPriceProfile').normalizeProfile(program.price_profile)
       : require('./economicPriceProfile').commonProfile(program.appointments.flatMap(a => a.treatments.map(t => t.price_profile))),
@@ -62,6 +63,7 @@ function operationalSnapshot(value) {
   if (unsigned.schema_version !== 2 || canonicalHash(unsigned) !== sha256 || !Array.isArray(unsigned.appointments)
     || !unsigned.appointments.length || unsigned.appointments.length > 120) throw domainError(409, 'program_snapshot_not_operational', 'Actualiza el programa del borrador antes de presentarlo.');
   normalizeCadence(unsigned.cadence);
+  require('./booking-entry').optionalAssessmentId(unsigned.assessment_treatment_id);
   const keys = new Set();
   return { ...value, appointments: unsigned.appointments.map(appointment => {
     if (keys.has(appointment.key)) throw domainError(409, 'program_snapshot_not_operational', 'Las citas del programa deben tener claves únicas.');

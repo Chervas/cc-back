@@ -1195,7 +1195,7 @@ function normalizeTreatmentIds(value) {
     return Array.from(new Set(value.map(toIntOrNull).filter(Boolean)));
 }
 
-async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, treatmentIdsRaw = []) {
+async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, treatmentIdsRaw = [], transaction = null) {
     const templateId = toIntOrNull(templateIdRaw);
     const clinicId = toIntOrNull(clinicIdRaw);
     if (!templateId || !clinicId) return;
@@ -1206,6 +1206,7 @@ async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, trea
             clinic_template_id: templateId,
             clinica_id: clinicId,
         },
+        transaction,
     });
 
     if (!treatmentIds.length) return;
@@ -1222,7 +1223,7 @@ async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, trea
             blocking_policy: 'hard',
             sort_order: index,
         })),
-        { ignoreDuplicates: true }
+        { ignoreDuplicates: true, transaction }
     );
 }
 
@@ -1339,7 +1340,55 @@ async function createClinicTemplate(payload = {}, userId = null) {
     return createdTemplate;
 }
 
+async function saveClinicTemplateRevision(id, payload, userId) {
+    const failRevision = (code, statusCode) => Object.assign(new Error(code), { code, statusCode });
+    const expected = payload.expected_version;
+    if (!Number.isSafeInteger(expected) || expected < 0 || !['active', 'draft', 'archived'].includes(payload.status)) {
+        throw failRevision('clinic_consent_revision_invalid', 400);
+    }
+    const item = await db.sequelize.transaction(async transaction => {
+        const template = await db.ClinicConsentTemplate.findByPk(toIntOrNull(id), { transaction, lock: transaction.LOCK.UPDATE });
+        if (!template) throw failRevision('clinic_consent_template_not_found', 404);
+        const locale = toCleanString(payload.locale) || 'es';
+        const latest = await db.ClinicConsentTemplateVersion.findOne({
+            where: { clinic_template_id: template.id, locale }, order: [['version', 'DESC'], ['id', 'DESC']], transaction,
+        });
+        if (Number(latest?.version || 0) !== expected) throw failRevision('clinic_consent_revision_conflict', 409);
+
+        const data = normalizeTemplatePayload(payload, getPlain(template));
+        if (!data.name) throw failRevision('name_required', 400);
+        const version = normalizeVersionPayload({ ...payload, version: expected + 1,
+            version_status: { active: 'published', draft: 'draft', archived: 'archived' }[data.status] }, {
+            title: data.name, body_html: latest?.body_html || buildDefaultBodyHtml(data.name),
+            body_json: latest?.body_json || null, variable_schema: latest?.variable_schema || null,
+        });
+        documentCompletion.validateTemplate(version, data);
+        const selected = Array.isArray(payload.tratamiento_ids) ? normalizeTreatmentIds(payload.tratamiento_ids) : null;
+        if (selected?.length) {
+            const clinic = await db.Clinica.findByPk(template.clinic_id, { transaction });
+            for (const treatmentId of selected) await require('./treatmentBookingProfile.service').loadScopedTreatment({
+                db, clinic, treatmentId, transaction,
+            });
+        }
+        const keepPublished = template.status === 'active' && data.status === 'draft';
+        await db.ClinicConsentTemplateVersion.create({
+            clinic_template_id: template.id, source_catalog_version_id: template.source_catalog_version_id || null,
+            version: expected + 1, title: version.title, locale: version.locale, body_json: version.body_json,
+            body_html: version.body_html || buildDefaultBodyHtml(version.title), variable_schema: version.variable_schema,
+            status: version.status, published_at: version.published_at, created_by: userId,
+            draft_settings: keepPublished ? { template: data, treatment_ids: selected } : null,
+        }, { transaction });
+        if (!keepPublished) {
+            await template.update(data, { transaction });
+            if (selected) await syncClinicTemplateTreatmentLinks(template.id, template.clinic_id, selected, transaction);
+        }
+        return template;
+    });
+    return db.ClinicConsentTemplate.findByPk(item.id, { include: clinicTemplateInclude() });
+}
+
 async function updateClinicTemplate(id, payload = {}, userId = null) {
+    if (payload.authoring_mode === 'versioned') return saveClinicTemplateRevision(id, payload, userId);
     const templateId = toIntOrNull(id);
     const template = templateId ? await db.ClinicConsentTemplate.findByPk(templateId) : null;
     if (!template) {

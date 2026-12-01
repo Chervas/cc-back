@@ -328,6 +328,7 @@ app.use('/api/clinical-episode-template-defaults', require('./routes/clinicalTem
 app.use('/api/clinical-template-catalog', require('./routes/clinicalTemplateCatalog.routes'));
 app.use('/api/patient-follow-ups', patientFollowUpsRoutes);
 app.use('/api/treatment-programs', treatmentProgramsRoutes);
+app.use('/api/treatment-promotions', require('./routes/treatmentPromotions.routes'));
 console.log('Ruta /api/citas configurada');
 app.use('/api/instalaciones', instalacionesRoutes);
 app.use('/api/booking-equipment', require('./routes/bookingEquipment.routes'));

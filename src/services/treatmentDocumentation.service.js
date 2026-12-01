@@ -54,6 +54,16 @@ function normalizeProtocol(payload, previous = null) {
 
 function createTreatmentDocumentationService(db = require('../../models')) {
   const { Op } = db.Sequelize;
+  const linkedTo = (column, ids) => ids.map(id =>
+    db.Sequelize.where(db.Sequelize.fn('JSON_CONTAINS', db.Sequelize.col(column), JSON.stringify(Number(id))), 1));
+  const liveAssociations = ids => ({
+    [Op.or]: [
+      { active_version: { [Op.ne]: null }, status: { [Op.ne]: 'archived' }, [Op.or]: linkedTo('active_treatment_ids', ids) },
+      { active_version: null, status: 'approved', [Op.or]: linkedTo('treatment_ids', ids) },
+    ],
+  });
+  const activeVersion = row => row.status === 'archived' ? null : row.active_version || (row.status === 'approved' ? row.version : null);
+  const activeIds = row => activeVersion(row) ? row.active_treatment_ids || row.treatment_ids || [] : [];
   async function scope(clinicId, transaction = null) {
     if (!positive(clinicId)) throw fail(400, 'invalid_clinic', 'Selecciona una clínica válida.');
     const clinic = await db.Clinica.findByPk(clinicId, { attributes: ['id_clinica', 'grupoClinicaId'], raw: true, transaction });
@@ -167,11 +177,12 @@ function createTreatmentDocumentationService(db = require('../../models')) {
         throw fail(409, 'appointment_documentation_treatment_unavailable', 'No se puede verificar el tratamiento de esta cita en su clínica.');
       }
       await requireSchema(transaction);
-      const protocols = await db.TreatmentProtocol.findAll({ where: { clinic_id: clinicId,
-        kind: { [Op.in]: ['protocol', 'aftercare'] }, status: { [Op.in]: ['approved', 'draft'] },
-        [Op.or]: treatmentIds.map(id => db.Sequelize.where(db.Sequelize.fn('JSON_CONTAINS', db.Sequelize.col('treatment_ids'), JSON.stringify(id)), 1)) },
-        attributes: ['id', 'version', 'status'], order: [['id', 'ASC']], raw: true, transaction, lock: transaction.LOCK.SHARE });
-      const approved = protocols.filter(row => row.status === 'approved');
+      const documentScope = { clinic_id: clinicId, kind: { [Op.in]: ['protocol', 'aftercare'] } };
+      const protocols = await db.TreatmentProtocol.findAll({ where: { ...documentScope, ...liveAssociations(treatmentIds) },
+        attributes: ['id', 'version', 'status', 'active_version'], order: [['id', 'ASC']], raw: true, transaction, lock: transaction.LOCK.SHARE });
+      const approved = protocols.map(row => ({ id: row.id, version: activeVersion(row) }));
+      const draftCount = await db.TreatmentProtocol.count({ where: { ...documentScope, status: 'draft',
+        [Op.or]: linkedTo('treatment_ids', treatmentIds) }, transaction });
       const revisions = approved.length ? await db.TreatmentProtocolRevision.findAll({ where: {
         [Op.or]: approved.map(row => ({ protocol_id: row.id, version: row.version })) },
         attributes: ['protocol_id', 'version', 'snapshot'], order: [['protocol_id', 'ASC'], ['version', 'ASC']],
@@ -185,7 +196,7 @@ function createTreatmentDocumentationService(db = require('../../models')) {
       });
       return snapshots.sealSnapshot({ ...base, treatment_ids: treatmentIds,
         treatment_name: treatments.find(row => Number(row.id_tratamiento) === Number(clinicalAppointment.tratamiento_id)).nombre,
-        revisions: refs, draft_count: protocols.filter(row => row.status === 'draft').length });
+        revisions: refs, draft_count: draftCount });
     },
     async forAppointment({ clinicId, appointmentId, query = {} }) {
       if (!/^[1-9]\d*$/.test(String(appointmentId)) || !positive(appointmentId) || !positive(clinicId)) throw fail(400, 'invalid_appointment_context', 'Selecciona una cita y clínica válidas.');
@@ -231,14 +242,13 @@ function createTreatmentDocumentationService(db = require('../../models')) {
       const page = query.page == null ? 0 : Number(query.page);
       const pageSize = query.page_size == null ? 5 : Number(query.page_size);
       if (!Number.isSafeInteger(page) || page < 0 || page > 10000 || !Number.isSafeInteger(pageSize) || pageSize < 1 || pageSize > 10) throw fail(400, 'invalid_documentation_page', 'Página de documentos no válida.');
-      const where = { clinic_id: clinicId, kind: { [Op.in]: ['protocol', 'aftercare'] },
-        [Op.and]: [treatmentIds.length === 1 ? db.Sequelize.where(db.Sequelize.fn('JSON_CONTAINS', db.Sequelize.col('treatment_ids'), JSON.stringify(treatmentIds[0])), 1)
-          : { [Op.or]: treatmentIds.map(id => db.Sequelize.where(db.Sequelize.fn('JSON_CONTAINS', db.Sequelize.col('treatment_ids'), JSON.stringify(id)), 1)) }],
-      };
-      const [{ rows, count }, draftCount] = await Promise.all([
-        db.TreatmentProtocol.findAndCountAll({ where: { ...where, status: 'approved' }, attributes: ['id', 'version'], order: [['id', 'ASC']], limit: pageSize, offset: page * pageSize, raw: true }),
-        db.TreatmentProtocol.count({ where: { ...where, status: 'draft' } }),
+      const where = { clinic_id: clinicId, kind: { [Op.in]: ['protocol', 'aftercare'] } };
+      const [{ rows: current, count }, draftCount] = await Promise.all([
+        db.TreatmentProtocol.findAndCountAll({ where: { ...where, ...liveAssociations(treatmentIds) },
+          attributes: ['id', 'version', 'status', 'active_version'], order: [['id', 'ASC']], limit: pageSize, offset: page * pageSize, raw: true }),
+        db.TreatmentProtocol.count({ where: { ...where, status: 'draft', [Op.or]: linkedTo('treatment_ids', treatmentIds) } }),
       ]);
+      const rows = current.map(row => ({ id: row.id, version: activeVersion(row) }));
       const revisions = rows.length ? await db.TreatmentProtocolRevision.findAll({
         where: { [Op.or]: rows.map(row => ({ protocol_id: row.id, version: row.version })) }, attributes: ['protocol_id', 'version', 'snapshot'], raw: true,
       }) : [];
@@ -285,7 +295,7 @@ function createTreatmentDocumentationService(db = require('../../models')) {
         where[Op.and].push(db.Sequelize.literal(`NOT EXISTS (SELECT 1 FROM TreatmentConsentRequirements r WHERE r.tratamiento_id = Tratamiento.id_tratamiento AND (r.clinica_id = ${id} OR r.clinica_id IS NULL) AND ((r.clinic_template_id IS NOT NULL AND EXISTS (SELECT 1 FROM ClinicConsentTemplates c WHERE c.id = r.clinic_template_id AND c.clinic_id = ${id} AND c.purpose = 'clinical' AND c.status = 'active')) OR (r.clinic_template_id IS NULL AND EXISTS (SELECT 1 FROM ConsentTemplateCatalogs c WHERE c.id = r.catalog_template_id AND c.purpose = 'clinical' AND c.status = 'active'))))`));
       } else if (missing) {
         await requireSchema();
-        where[Op.and].push(db.Sequelize.literal(`NOT EXISTS (SELECT 1 FROM TreatmentProtocols p WHERE p.clinic_id = ${Number(clinicId)} AND p.kind = '${missing}' AND p.status <> 'archived' AND JSON_CONTAINS(p.treatment_ids, JSON_ARRAY(Tratamiento.id_tratamiento)))`));
+        where[Op.and].push(db.Sequelize.literal(`NOT EXISTS (SELECT 1 FROM TreatmentProtocols p WHERE p.clinic_id = ${Number(clinicId)} AND p.kind = '${missing}' AND p.status <> 'archived' AND (JSON_CONTAINS(p.treatment_ids, JSON_ARRAY(Tratamiento.id_tratamiento)) OR JSON_CONTAINS(p.active_treatment_ids, JSON_ARRAY(Tratamiento.id_tratamiento))))`));
       }
       const { rows, count } = await db.Tratamiento.findAndCountAll({ where, attributes: ['id_tratamiento', 'nombre', 'disciplina', 'clinical_config', 'activo'], order, limit: size, offset: page * size, raw: true });
       const ids = rows.map(row => row.id_tratamiento);
@@ -300,8 +310,8 @@ function createTreatmentDocumentationService(db = require('../../models')) {
       const catalogConsentById = new Map(catalogTemplates.map(row => [Number(row.id), row]));
       let protocols = [], protocolsAvailable = true;
       try { protocols = ids.length ? await db.TreatmentProtocol.findAll({ where: { clinic_id: clinicId, status: { [Op.ne]: 'archived' },
-        [Op.or]: ids.map(id => db.Sequelize.where(db.Sequelize.fn('JSON_CONTAINS', db.Sequelize.col('treatment_ids'), JSON.stringify(Number(id))), 1)),
-      }, attributes: ['id', 'title', 'kind', 'status', 'version', 'treatment_ids'], raw: true }) : []; }
+        [Op.or]: [...linkedTo('treatment_ids', ids), ...linkedTo('active_treatment_ids', ids)],
+      }, attributes: ['id', 'title', 'kind', 'status', 'version', 'treatment_ids', 'active_version', 'active_treatment_ids'], raw: true }) : []; }
       catch (error) { if (['ER_NO_SUCH_TABLE', '42P01'].includes(error.original?.code || error.parent?.code)) protocolsAvailable = false; else throw error; }
       const items = rows.map(row => {
         const consents = requirements.filter(req => Number(req.tratamiento_id) === Number(row.id_tratamiento)).map(req => {
@@ -309,7 +319,13 @@ function createTreatmentDocumentationService(db = require('../../models')) {
           if (!template) return null;
           return { id: template.id, name: template.name, purpose: template.purpose, status: template.status, source: req.clinic_template_id ? 'clinic' : 'catalog', required: req.required, blocking_policy: req.blocking_policy };
         }).filter(Boolean);
-        const linked = protocols.filter(doc => (doc.treatment_ids || []).map(Number).includes(Number(row.id_tratamiento))).map(({ treatment_ids, ...doc }) => doc);
+        const linked = protocols.flatMap(doc => {
+          const treatmentId = Number(row.id_tratamiento);
+          const used = activeIds(doc).map(Number).includes(treatmentId);
+          if (!used && !(doc.treatment_ids || []).map(Number).includes(treatmentId)) return [];
+          const { treatment_ids, active_treatment_ids, ...metadata } = doc;
+          return [{ ...metadata, active_version: used ? activeVersion(doc) : null }];
+        });
         const protocolDocs = linked.filter(p => p.kind === 'protocol'), aftercare = linked.filter(p => p.kind === 'aftercare');
         return { id: row.id_tratamiento, name: row.nombre, discipline: row.disciplina, ...catalogState(row), availability: treatmentAvailability(row), consents,
           has_active_clinical_consent: consents.some(c => c.purpose === 'clinical' && c.status === 'active'),
@@ -345,6 +361,20 @@ function createTreatmentDocumentationService(db = require('../../models')) {
       }
       return { item: (await hydrateProtocols([item], clinicId))[0] };
     },
+    async history({ clinicId, id, query }) {
+      await requireSchema();
+      const item = await db.TreatmentProtocol.findOne({ where: { id, clinic_id: clinicId },
+        attributes: ['id', 'version', 'status', 'active_version'] });
+      if (!item) throw fail(404, 'protocol_not_found', 'Documento no encontrado.');
+      const { page, size } = pagination(query);
+      const { rows, count } = await db.TreatmentProtocolRevision.findAndCountAll({
+        where: { protocol_id: item.id },
+        attributes: ['version', 'actor_id', 'created_at',
+          [db.Sequelize.literal("JSON_UNQUOTE(JSON_EXTRACT(`snapshot`, '$.status'))"), 'status']],
+        order: [['version', 'DESC']], limit: size, offset: page * size, raw: true,
+      });
+      return { active_version: activeVersion(item), version: item.version, items: rows, total: count, page, page_size: size };
+    },
     async save({ clinicId, actorId, id = null, payload, transaction: externalTransaction = null, importedSource = null }) {
       if (actorId == null) {
         const validSystemImport = !id && positive(clinicId) && externalTransaction && importedSource?.actor_kind === 'system_import'
@@ -361,11 +391,15 @@ function createTreatmentDocumentationService(db = require('../../models')) {
         if (id && !previous) throw fail(404, 'protocol_not_found', 'Documento no encontrado.');
         if (previous && Number(payload.expected_version) !== Number(previous.version)) throw fail(409, 'protocol_version_conflict', 'El documento ha cambiado. Recárgalo antes de guardar.');
         const normalized = normalizeProtocol(payload, previous);
+        if (previous && normalized.kind !== previous.kind) throw fail(422, 'protocol_kind_immutable', 'Crea otro documento para cambiar su tipo.');
         await validateTreatments(clinicId, normalized.treatment_ids, transaction);
         // Any substantive edit of an approved document becomes a new draft, never silently approved.
         const changed = previous && ['title', 'kind', 'content', 'source'].some(key => normalized[key] !== previous[key]);
         if (changed && previous.status === 'approved' && normalized.status === 'approved') normalized.status = 'draft';
-        const values = { ...normalized, clinic_id: clinicId, version: previous ? previous.version + 1 : 1, updated_by: actorId,
+        const version = previous ? previous.version + 1 : 1;
+        const active_version = normalized.status === 'approved' ? version : normalized.status === 'draft' && previous ? activeVersion(previous) : null;
+        const active_treatment_ids = normalized.status === 'approved' ? normalized.treatment_ids : active_version ? activeIds(previous) : null;
+        const values = { ...normalized, clinic_id: clinicId, version, active_version, active_treatment_ids, updated_by: actorId,
           approved_by: normalized.status === 'approved' ? actorId : null, approved_at: normalized.status === 'approved' ? new Date() : null };
         const item = previous ? await previous.update(values, { transaction }) : await db.TreatmentProtocol.create({ ...values, created_by: actorId }, { transaction });
         await db.TreatmentProtocolRevision.create({ protocol_id: item.id, version: item.version, snapshot: plain(item), actor_id: actorId }, { transaction });

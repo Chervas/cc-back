@@ -46,12 +46,12 @@ function createAppointmentVisitManagedService({ db, now = () => new Date(),
       return member && await db.AppointmentVisit.findByPk(member.visit_id);
     });
   }
-  async function prepareBirth({ requestKey, values, clinic, actorId, profile }) {
+  async function prepareBirth({ requestKey, values, clinic, actorId, profile, promotion = null }) {
     if (requestKey === undefined) return null;
     const receipt = v.uuid(requestKey) && await uninstalledClosed(() => db.AppointmentVisitBirthRequest.findOne({ where: { clinic_id: Number(values.clinica_id), request_key: requestKey } }));
     if (receipt) {
       const token = Object.freeze({ schema: 'appointment-visit-canonical-birth/1' });
-      births.set(token, { owner: api, requestKey, actorId, clinic, contract: null }); return token;
+      births.set(token, { owner: api, requestKey, actorId, clinic, contract: null, promotion }); return token;
     }
     if (enabled() !== true) return null;
     const metadata = v.object(values.import_metadata), suppress = v.object(metadata.notification_suppression || metadata.notificationSuppression);
@@ -62,7 +62,7 @@ function createAppointmentVisitManagedService({ db, now = () => new Date(),
     const contract = await reviewedBirthContract({ values, clinic, actorId, requestKey });
     if (!contract) return null;
     const token = Object.freeze({ schema: 'appointment-visit-canonical-birth/1' });
-    births.set(token, { owner: api, requestKey, actorId: Number(actorId), clinic, contract }); return token;
+    births.set(token, { owner: api, requestKey, actorId: Number(actorId), clinic, contract, promotion }); return token;
   }
   async function reviewedBirthContract({ values, clinic, actorId, requestKey }) {
     const configured = manifests();
@@ -140,6 +140,9 @@ function createAppointmentVisitManagedService({ db, now = () => new Date(),
     if (birth.voucherOriginProof) held('appointment_visit_runtime_voucher_parent_replay_required');
     const row = await db.CitaPaciente.findByPk(receipt.appointment_id, { transaction });
     if (!row || Number(receipt.patient_id) !== patientId) held('appointment_visit_runtime_birth_request_conflict');
+    const recordedPromotion = v.object(row.import_metadata).source_catalog_promotion;
+    if ((recordedPromotion?.id || null) !== (birth.promotion?.id || null)
+      || (recordedPromotion?.version || null) !== (birth.promotion?.version || null)) held('appointment_visit_runtime_birth_request_conflict');
     const booking = v.object(row.import_metadata).booking, phases = booking?.phases || [];
     if (v.instant(values.inicio) !== v.instant(row.inicio) || values.fin != null && v.instant(values.fin) !== v.instant(row.fin)
       || Number(values.tratamiento_id) !== Number(row.tratamiento_id)) held('appointment_visit_runtime_birth_request_conflict');
