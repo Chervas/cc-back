@@ -26,6 +26,14 @@ test('actual booking coordinator -> actual published appointment graph adapted -
       model.rawAttributes[name] = { type, allowNull: true }; model.refreshAttributes();
     }
   }
+  if (!db.CitaPaciente.rawAttributes.lead_intake_id) {
+    await sql.getQueryInterface().addColumn(db.CitaPaciente.getTableName(), 'lead_intake_id', { type: D.INTEGER });
+    db.CitaPaciente.rawAttributes.lead_intake_id = { type: D.INTEGER };
+    db.CitaPaciente.refreshAttributes();
+  }
+  const testLead = require('../../../models/leadintake')(sql, D);
+  await testLead.sync();
+  db.LeadIntake = testLead;
   const t = await modular(scope, { preserveClinicalModels: true });
   t.enabled = true; t.clock = new Date('2030-01-01T08:00:00Z'); f.advance(t.clock);
   await db.Clinica.update({ nombre_clinica: 'TESTONLY '.padEnd(80, 'C') }, { where: { id_clinica: 100 } });
@@ -38,6 +46,7 @@ test('actual booking coordinator -> actual published appointment graph adapted -
       template_key: source.template_key.replace(/__clinic_\d+$/, '__clinic_100'), is_active: true, published_at: t.clock, created_by: 1 });
     Object.assign(adapted.trigger_config[A.POLICY], { configured: true, enabled_after: '2030-01-01T07:00:00Z' });
     adapted.nodes.find(node => node.id === adapted.entry_node_id).config[A.POLICY] = structuredClone(adapted.trigger_config[A.POLICY]);
+    adapted.nodes.find(node => node.config?.template_name === C.TEMPLATE).config.catalog_template_id = 119;
     assert(A.graphValid(adapted), 'Persisted draft fixture must configure both trigger projections');
     templates[source.trigger_type] = await db.AutomationFlowTemplateV2.create(adapted);
   }
@@ -50,6 +59,12 @@ test('actual booking coordinator -> actual published appointment graph adapted -
   const filename = require.resolve('../../services/flowEngineV2.service'), local = createRequire(filename), module = { exports: {} };
   const dependencies = { ...t.dependencies, '../lib/automation-runtime-stop': stop, './patientProgramBookingNotice.service': { current: () => runtime },
     './appointmentPatientLinks.service': require('../../services/appointmentPatientLinks.service') };
+  dependencies['./whatsapp.service'] = { ...dependencies['./whatsapp.service'],
+    getClinicConfig: async (clinicId, options) => {
+      assert.equal(Number(clinicId), 100);
+      assert.equal(options.primaryOnly, true);
+      return t.sender;
+    } };
   const forbidden = new Proxy({}, { get: (_target, key) => () => { throw Error('UNEXPECTED_NATIVE_PROGRAM_DEPENDENCY:' + String(key)); } });
   vm.runInNewContext(fs.readFileSync(filename, 'utf8'), { module, exports: module.exports, Date: t.Clock, Buffer, URL, URLSearchParams,
     setTimeout, clearTimeout, setImmediate, clearImmediate, structuredClone, process: { env: { JOB_RUNTIME_NAMESPACE: 'TESTONLY' } },
@@ -71,7 +86,7 @@ test('actual booking coordinator -> actual published appointment graph adapted -
     const result = await engine.runExecution(id, row.status === 'waiting' ? { resumeMode: 'retry_current_node' } : {});
     if (result.status === 'failed') {
       const logs = await db.FlowExecutionLogV2.findAll({ where: { flow_execution_id: id, status: 'error' }, raw: true });
-      throw Error('TESTONLY_NATIVE_ENGINE:' + logs.map(row => row.error_message).join(','));
+      throw Error('TESTONLY_NATIVE_ENGINE:' + logs.map(row => row.node_type + ': ' + row.error_message).join(','));
     }
     return result;
   };
@@ -87,7 +102,10 @@ test('actual booking coordinator -> actual published appointment graph adapted -
     }
     await run(execution.id);
     const message = await db.Message.findOne({ where: { automation_delivery_key: `program-booking-notice:100:${request.id}:outbound` } });
-    assert(message, 'native message missing');
+    if (!message) {
+      const errors = await db.FlowExecutionLogV2.findAll({ where: { flow_execution_id: execution.id, status: 'error' }, raw: true });
+      assert.fail('native message missing: ' + errors.map(row => row.error_message).join(', '));
+    }
     await message.update({ status: 'sent', metadata: { ...message.metadata, wamid: 'wamid.TESTONLY.' + message.id, provider_acceptance_at: t.clock.toISOString() } });
     await run(execution.id);
     return { request, execution, message };
@@ -132,7 +150,29 @@ test('actual booking coordinator -> actual published appointment graph adapted -
     assert.equal((await f.appointment('s0')).estado, 'info_confirmada'); assert.equal((await f.appointment('s2')).estado, 'recordatorio_confirmado');
     assert.equal((await f.appointment('s4')).estado, 'info_confirmada');
     const more = await f.book({ request_key: 'TESTONLY-native-more', sessions: [{ key: 's1', start_at: '2030-03-11T09:00:00Z' }, { key: 's3', start_at: '2030-03-25T09:00:00Z' }] });
-    const second = await send(more); assert.equal(second.request.metadata.notice.appointment_count, 5); assert.equal(second.request.metadata.notice.pending_count, 25);
+    // A marketing contact that became a patient still owns its WhatsApp thread.
+    // Reproduce the original rejection with a lead that has no linked appointment.
+    const lead = await testLead.create({ clinica_id: 100, telefono: '34600000001' });
+    const chat = await db.Conversation.findByPk(first.message.conversation_id);
+    await chat.update({ lead_id: lead.id });
+    const eventId = more.communication.event_id;
+    const rejected = await runtime.dispatch({ request_event_id: eventId, clinic_id: 100 });
+    await run(rejected.result.execution_id);
+    assert.equal((await resolution({ id: eventId })).metadata.reason, 'delivery_failed');
+    assert.equal(await db.Message.count({where: {automation_delivery_key: 'program-booking-notice:100:' + eventId + ':outbound'}}), 0);
+    const retry = { clinicId: 100, patientId: 1, eventId, actorId: 1 };
+    await assert.rejects(runtime.retryChatConflict(retry), /program_details_conversation_conflict/);
+    await assert.rejects(runtime.retryChatConflict({ ...retry, patientId: 2 }), /program_details_retry_scope/);
+    const previousBooking = await f.appointment('s0');
+    await previousBooking.update({ lead_intake_id: lead.id });
+    await lead.update({ call_outcome_appointment_id: previousBooking.id_cita });
+    t.preferenceDenied = true;
+    await assert.rejects(runtime.retryChatConflict(retry), /TESTONLY_CHANNEL_DENIED/);
+    t.preferenceDenied = false;
+    const [recovery, duplicate] = await Promise.all([runtime.retryChatConflict(retry), runtime.retryChatConflict(retry)]);
+    assert.equal(recovery.event_id, duplicate.event_id);
+    assert.notEqual(recovery.event_id, eventId);
+    const second = await send({ communication: recovery }); assert.equal(second.request.metadata.notice.appointment_count, 5); assert.equal(second.request.metadata.notice.pending_count, 25);
     assert((await reply(first, 'Confirmar datos', 'yes')).ignored);
     const beforePartial = await db.CitaPaciente.findAll({ raw: true });
     t.aiOutput = { intent: 'changes', confidence: 0.98, unequivocal: true, evidence: 'menos el jueves' };

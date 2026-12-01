@@ -103,13 +103,14 @@ function createRuntime(deps) {
       origin: 'patient_program_booking_notice', dedupeScope: key(request), requestedBy: actorId, requestedByRole: 'system' }, { transaction });
     return C.publicState(request);
   }
-  async function recordNativeReceipt({ receipt, voucher, snapshot, clinic, actorId, transaction }) {
+  async function recordNativeReceipt({ receipt, voucher, snapshot, clinic, actorId, transaction, retryOf = null }) {
     if (!transaction || !C.id(actorId) || !C.id(receipt?.id)) C.fail('program_details_transactional_receipt_required');
     const op = A.operation(receipt);
     if (op.unchanged) return { status: 'not_requested', reason: 'appointment_time_unchanged', sent: false };
     if (op.reason === 'administrative_error' || op.declined) return { status: 'not_requested', reason: op.declined ? 'notice_declined_by_operator' : 'administrative_error', sent: false };
     const previous = await requestForVoucher(voucher.id, transaction, { clinicId: voucher.clinic_id, patientId: voucher.patient_id });
-    if (Number(previous?.metadata?.notice?.receipt_id) === Number(receipt.id)) return C.publicState(previous);
+    if (Number(previous?.metadata?.notice?.receipt_id) === Number(receipt.id) && !retryOf) return C.publicState(previous);
+    if (retryOf && Number(previous?.id) !== Number(retryOf)) C.fail('program_details_retry_superseded');
     const membership = await members(voucher, transaction), owner = membership.appointments.find(row => Number(row.id_cita) === op.ownerId);
     if (!owner || !deps.resolveAppointmentTemplate) C.fail('program_details_native_owner_missing');
     const template = await deps.resolveAppointmentTemplate(owner, op.event);
@@ -132,6 +133,7 @@ function createRuntime(deps) {
     const request = await db.PatientOperationalEvent.create({ patient_id: voucher.patient_id, clinic_id: voucher.clinic_id,
       actor_user_id: actorId, event_type: op.event, source: 'program_booking', channel: 'internal', occurred_at: occurred,
       metadata: { schema_version: C.SCHEMA, native_protocol: A.PROTOCOL, owner_appointment_id: op.ownerId, reschedule_reason: op.reason,
+        ...(retryOf ? { retry_of_event_id: Number(retryOf) } : {}),
         notice, phone: recipient, reply_token: randomBytes(18).toString('hex'), delivery_enabled: !blocked, review_only: !!blocked,
         delivery_disabled_reason: blocked, template_version_id: Number(template.id), response_timeout_minutes: timeout,
         graph_sha256: C.hash({ nodes: template.nodes, trigger_config: template.trigger_config, entry_node_id: template.entry_node_id }),
@@ -240,6 +242,72 @@ function createRuntime(deps) {
       requestedBy: request.actor_user_id, requestedByRole: 'system' });
     return { status: 'completed', result: { execution_id: Number(execution.id) } };
   }
+  async function matchesPatientChat(request, conversation) {
+    if (conversation?.channel !== 'whatsapp' || Number(conversation.clinic_id) !== Number(request.clinic_id)
+      || Number(conversation.patient_id) !== Number(request.patient_id)
+      || C.phone(conversation.contact_id) !== request.metadata.phone) return false;
+    if (conversation.lead_id == null) return true;
+
+    // A converted lead can share the patient's thread. Require a separate
+    // stored clinical link; a matching phone or a lead marked as a patient
+    // alone does not establish identity.
+    const lead = await db.LeadIntake.findByPk(conversation.lead_id, {
+      attributes: ['id', 'clinica_id', 'telefono', 'archived_at', 'call_outcome_appointment_id'],
+    });
+    if (!lead || lead.archived_at || Number(lead.clinica_id) !== Number(request.clinic_id)
+      || C.phone(lead.telefono) !== request.metadata.phone) return false;
+    const patientId = Number(request.patient_id);
+    const canonical = await require('./appointmentLeadLink.service').persistedLeadPatientId({ models: db, leadId: lead.id });
+    if (canonical && canonical !== patientId) return false;
+    const conflictingChat = await db.Conversation.findOne({ where: {
+      clinic_id: request.clinic_id, lead_id: lead.id, patient_id: { [Op.ne]: patientId },
+    }, attributes: ['id'] });
+    if (conflictingChat) return false;
+    const byLead = { clinica_id: request.clinic_id, lead_intake_id: lead.id };
+    if (await db.CitaPaciente.findOne({ where: { ...byLead, paciente_id: { [Op.ne]: patientId } }, attributes: ['id_cita'] })) return false;
+    if (lead.call_outcome_appointment_id) {
+      return !!await db.CitaPaciente.findOne({ where: { ...byLead, id_cita: lead.call_outcome_appointment_id,
+        paciente_id: patientId }, attributes: ['id_cita'] });
+    }
+    return canonical === patientId;
+  }
+  async function assertPatientChat(request) {
+    const candidates = await db.Conversation.findAll({ where: { clinic_id: request.clinic_id, channel: 'whatsapp',
+      contact_id: { [Op.in]: require('../lib/phone').getPhoneIdentityCandidates(request.metadata.phone) } }, limit: 2 });
+    if (candidates.length > 1 || (candidates.length === 1 && !await matchesPatientChat(request, candidates[0]))) C.fail('program_details_conversation_conflict');
+  }
+  // Operator-requested recovery of a rejection before a provider submission.
+  // Never rewind an execution or reuse its reply token.
+  async function retryChatConflict({ clinicId, patientId, eventId, actorId }) {
+    if (!native || !enabled() || !C.id(actorId)) C.fail('program_details_retry_unavailable');
+    const request = await db.PatientOperationalEvent.findByPk(eventId);
+    if (!isRequest(request) || Number(request.clinic_id) !== Number(clinicId)
+      || Number(request.patient_id) !== Number(patientId)) C.fail('program_details_retry_scope');
+    await deps.authorizeActor({ clinic_id: clinicId, actor_user_id: actorId });
+    return db.sequelize.transaction(async transaction => {
+      const scope = await current(request, transaction, true);
+      if (!scope) {
+        const latest = await requestForVoucher(request.metadata.notice.voucher_id, transaction, { clinicId, patientId, lock: true });
+        if (Number(latest?.metadata?.retry_of_event_id) === Number(eventId)) return C.publicState(latest, await resultFor(latest, transaction), await messageFor(latest, transaction));
+        C.fail('program_details_retry_superseded');
+      }
+      const result = await resultFor(request, transaction);
+      const execution = await db.FlowExecutionV2.findOne({ where: { idempotency_key: key(request) }, transaction });
+      if (result?.metadata?.reason !== 'delivery_failed' || execution?.status !== 'completed'
+        || await messageFor(request, transaction)) C.fail('program_details_retry_not_unsent');
+      const attempts = await db.FlowExecutionLogV2.findAll({ where: { flow_execution_id: execution.id, node_type: 'action/send_whatsapp' },
+        attributes: ['status', 'error_message'], limit: 2, transaction });
+      if (attempts.length !== 1 || attempts[0].status !== 'error'
+        || attempts[0].error_message !== 'program_details_conversation_conflict') C.fail('program_details_retry_not_unsent');
+      await deps.communicationAllowed({ clinicId, patientId, phone: request.metadata.phone, scope: 'care' });
+      await assertPatientChat(request);
+      const receipt = await db.PatientProgramBookingRequest.findByPk(request.metadata.notice.receipt_id, { transaction });
+      const next = await recordNativeReceipt({ receipt, voucher: scope.voucher, clinic: scope.clinic,
+        snapshot: await snapshotFor(scope.voucher, transaction), actorId, transaction, retryOf: request.id });
+      if (next.status !== 'queued') C.fail('program_details_retry_unavailable');
+      return next;
+    });
+  }
   async function sendPreflight({ execution }) {
     const request = await fromExecution(execution), scope = await current(request);
     const resolved = await resultFor(request);
@@ -247,9 +315,7 @@ function createRuntime(deps) {
     if (request.metadata.review_only) C.fail(request.metadata.delivery_disabled_reason);
     await communicationAllowed(request);
     if (!await deps.deliveryReady(request.clinic_id, scope.template, undefined, request.metadata.notice.language)) C.fail('program_details_sender_utility_unavailable');
-    const candidates = await db.Conversation.findAll({ where: { clinic_id: request.clinic_id, channel: 'whatsapp',
-      contact_id: { [Op.in]: require('../lib/phone').getPhoneIdentityCandidates(request.metadata.phone) } }, limit: 3 });
-    if (candidates.length > 1 || candidates.some(row => Number(row.patient_id) !== Number(request.patient_id) || row.lead_id)) C.fail('program_details_conversation_conflict');
+    await assertPatientChat(request);
     return { request, delivery_key: key(request), recipient: request.metadata.phone,
       language_code: ({ es: 'es_ES', ca: 'ca', en: 'en_US' })[request.metadata.notice.language],
       // Positional values belong to the frozen receipt, not to the generic
@@ -259,8 +325,7 @@ function createRuntime(deps) {
   async function sendEnvelope({ request, template, templateParams, sender, conversation, recipient }) {
     const stored = template?.id ? await db.WhatsappTemplate.findByPk(template.id) : null;
     if (!C.templateValid(stored, request.metadata.notice.language) || String(stored.waba_id) !== String(sender.wabaId)) C.fail('program_details_template_unavailable');
-    if (Number(conversation?.clinic_id) !== Number(request.clinic_id) || Number(conversation?.patient_id) !== Number(request.patient_id)
-      || conversation.lead_id || C.phone(conversation.contact_id) !== request.metadata.phone || C.phone(recipient) !== request.metadata.phone
+    if (!await matchesPatientChat(request, conversation) || C.phone(recipient) !== request.metadata.phone
       || !/^[a-f0-9]{36}$/.test(request.metadata.reply_token)) C.fail('program_details_recipient_or_payload_changed');
     if (!templateParams || C.hash(Object.keys(templateParams).sort()) !== C.hash(['1', '2', '3'])
       || C.hash([1, 2, 3].map(position => String(templateParams[position] ?? ''))) !== C.hash(request.metadata.notice.parameters)) C.fail('program_details_parameters_changed');
@@ -277,8 +342,7 @@ function createRuntime(deps) {
     const request = await fromExecution(execution), scope = await current(request), m = message.metadata || {};
     if (!scope || !request.metadata.delivery_enabled || request.metadata.review_only || await resultFor(request) || Number(m.program_booking_request_event_id) !== Number(request.id)
       || m.program_booking_notice_sha256 !== request.metadata.notice.snapshot_sha256 || message.automation_delivery_key !== messageKey(request)
-      || Number(conversation?.patient_id) !== Number(request.patient_id) || Number(conversation?.clinic_id) !== Number(request.clinic_id)
-      || conversation.lead_id || C.phone(conversation.contact_id) !== request.metadata.phone
+      || !await matchesPatientChat(request, conversation)
       || C.hash(payload.template.components) !== C.hash(m.template_components)) return false;
     const template = await db.WhatsappTemplate.findByPk(m.template_id);
     if (!C.templateValid(template, request.metadata.notice.language) || template.name !== payload.template.name
@@ -329,8 +393,7 @@ function createRuntime(deps) {
     const m = message?.metadata || {}, payload = m.button?.payload || m.interactive?.button_reply?.id || '';
     const button = /^ppb:([1-9]\d*):([a-f0-9]{36}):(yes|no)$/.exec(payload), at = C.time(message?.sent_at || message?.createdAt);
     if (!message || message.direction !== 'inbound' || conversation?.channel !== 'whatsapp'
-      || Number(message.conversation_id) !== Number(conversation.id) || Number(conversation.patient_id) !== Number(request.patient_id)
-      || Number(conversation.clinic_id) !== Number(request.clinic_id) || conversation.lead_id || C.phone(conversation.contact_id) !== request.metadata.phone
+      || Number(message.conversation_id) !== Number(conversation.id) || !await matchesPatientChat(request, conversation)
       || m.historical !== false || m.automatic_actions_allowed !== true || !m.inbox_receipt || !m.fresh_inbound_dispatched_at
       || m.recovery_without_automation || m.media_recovered_without_automation || !outbound?.metadata?.wamid
       || Number(outbound.conversation_id) !== Number(conversation.id) || outbound.automation_delivery_key !== messageKey(request)
@@ -505,7 +568,7 @@ function createRuntime(deps) {
     if (!request) return { status: 'not_available', reason: enabled() ? 'not_requested' : 'runtime_disabled', sent: false };
     return C.publicState(request, await resultFor(request), await messageFor(request));
   }
-  return { recordBookingReceipt, dispatch, sendPreflight, sendEnvelope, authorizeEligibility, authorizeTransport,
+  return { recordBookingReceipt, retryChatConflict, dispatch, sendPreflight, sendEnvelope, authorizeEligibility, authorizeTransport,
     waitContext, inbound, attestAnalysis, resolveAction, withNotification, view, current, fromExecution, delivery, replyProof, replyBatch };
 }
 function defaultDependencies(db) {
