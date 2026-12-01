@@ -4512,12 +4512,14 @@ async function handleSendWhatsapp(node, context, runtime) {
   const isolateAppointmentContact = !!targetPatientId && execution?.trigger_entity_type === 'appointment'
     && recipientData.recipient_mode === 'context_patient'
     && Number(targets.appointment_id) === Number(execution.trigger_entity_id);
+  const linkedAppointmentId = program?.request.metadata.owner_appointment_id
+    || (!operational && isolateAppointmentContact ? targets.appointment_id : null);
   let conversation = null;
 
   conversation = await findCanonicalWhatsappConversation({
     requireExactContact: true,
     isolatePatientContact: !!operational || isolateAppointmentContact,
-    linkedAppointmentId: !operational && isolateAppointmentContact ? targets.appointment_id : null,
+    linkedAppointmentId,
     clinicId,
     contactId: recipientData.recipient,
     patientId: targetPatientId,
@@ -4568,7 +4570,7 @@ async function handleSendWhatsapp(node, context, runtime) {
     conversation = await findCanonicalWhatsappConversation({
       requireExactContact: true,
       isolatePatientContact: !!operational || isolateAppointmentContact,
-      linkedAppointmentId: !operational && isolateAppointmentContact ? targets.appointment_id : null,
+      linkedAppointmentId,
       clinicId,
       contactId: recipientData.recipient,
       patientId: targetPatientId,

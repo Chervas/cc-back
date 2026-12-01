@@ -60,7 +60,7 @@ test('programme transport rejects a stale fourth parameter and binds exactly the
   const request = { id: 10, clinic_id: 66, patient_id: 123, metadata: { notice, phone, reply_token: 'a'.repeat(36) } };
   const parameters = Object.fromEntries(notice.parameters.map((value, index) => [String(index + 1), value]));
   const options = { request, template, templateParams: parameters, sender: { wabaId: 'TESTONLY' },
-    conversation: { clinic_id: 66, patient_id: 123, contact_id: phone, lead_id: null }, recipient: phone };
+    conversation: { channel: 'whatsapp', clinic_id: 66, patient_id: 123, contact_id: phone, lead_id: null }, recipient: phone };
   const envelope = await runtime.sendEnvelope(options);
   assert.equal(envelope.template_components[0].parameters.length, 3);
   assert.deepEqual(envelope.template_components[0].parameters.map(value => value.text), notice.parameters);
