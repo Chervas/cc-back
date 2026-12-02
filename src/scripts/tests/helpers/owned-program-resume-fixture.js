@@ -13,7 +13,7 @@ function scopedModule(filename, overrides) {
     require: name => Object.hasOwn(overrides, name) ? overrides[name] : local(name) }, { filename });
   return module.exports;
 }
-async function createOwnedProgramResumeFixture({ sql, models: db }, { bookingNoticeAdapter, sessionCount = 5, programName = 'Programa sintético de cinco sesiones' } = {}) {
+async function createOwnedProgramResumeFixture({ sql, models: db }, { bookingNoticeAdapter, sessionCount = 5, simpleProfile = false, programName = 'Programa sintético de cinco sesiones' } = {}) {
   const physical = await createOwnedBookingDurationFixture({ sql, models: db });
   const D = S.DataTypes;
   for (const file of ['economicbudget', 'economicbudgetversion', 'economicbudgetevent', 'economicpayment', 'patientvoucher',
@@ -45,7 +45,7 @@ async function createOwnedProgramResumeFixture({ sql, models: db }, { bookingNot
     await db.DoctorHorario.create({ doctor_clinica_id: member.id, dia_semana: day, hora_inicio: '09:00', hora_fin: '20:00' });
     await db.InstalacionHorario.create({ instalacion_id: 103, dia_semana: day, hora_inicio: '09:00', hora_fin: '20:00' });
   }
-  const profile = { version: 4, phases: [
+  const complexProfile = { version: 4, phases: [
     { key: 'one', label: 'Paso inicial ficticio', start_offset_minutes: 0, duration_minutes: 30, installation_ids: [101],
       professionals: { mode: 'any', ids: [1], preferred_id: 1 }, equipment_requirements: [{ equipment_ids: [401] }] },
     { key: 'two', label: 'Paso final ficticio', start_offset_minutes: 15, duration_minutes: 30, installation_ids: [102],
@@ -54,12 +54,13 @@ async function createOwnedProgramResumeFixture({ sql, models: db }, { bookingNot
   const single = (installation, doctor, machine = false) => ({ version: machine ? 2 : 1, phases: [{ key: 'peer', label: 'Paso ajeno ficticio',
     duration_minutes: 30, installation_ids: [installation], professionals: { mode: 'any', ids: [doctor], preferred_id: doctor },
     ...(machine ? { equipment_requirements: [{ equipment_ids: [401] }] } : {}) }] });
+  const profile = simpleProfile ? single(103, 3) : complexProfile;
   await db.Tratamiento.bulkCreate([[30, 100, profile], [31, 200, single(201, 2)], [32, 100, single(103, 3)], [33, 100, single(102, 2, true)]]
     .map(([id_tratamiento, clinica_id, booking_profile]) => ({ id_tratamiento, clinica_id, grupo_clinica_id: 50, origen: 'clinica', activo: true,
       nombre: 'Tratamiento ficticio ' + id_tratamiento, clinical_config: { catalog_status: 'active', booking_profile } })));
   const frozen = snapshot({ id: 'owned-selected-resume', version: 1, status: 'active', kind: 'program', name: programName,
     total_price: 121, summary: { issues: [] }, appointments: Array.from({ length: sessionCount }, (_, position) => ({ key: 's' + position, label: 'Sesión ' + (position + 1),
-      offset_days: null, treatment_ids: [30], duration_minutes: 45, treatments: [{ id: 30, name: 'Combinado ficticio', booking_profile: profile }] })) });
+      offset_days: null, treatment_ids: [30], duration_minutes: simpleProfile ? 30 : 45, treatments: [{ id: 30, name: 'Combinado ficticio', booking_profile: profile }] })) });
   const budget = await db.EconomicBudget.create({ public_id: 'owned-resume-budget', clinic_id: 100, patient_id: 1, number: 'OWNED-QA', status: 'accepted' });
   await db.EconomicBudgetVersion.create({ budget_id: budget.id, version_number: 1, lines: [{ key: 'line', program_snapshot: frozen }],
     totals: { total: 121 }, payment_proposal: {}, design_config: {}, clinic_snapshot: {}, patient_snapshot: {} });

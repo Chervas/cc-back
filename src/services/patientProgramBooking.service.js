@@ -1,6 +1,7 @@
 'use strict';
 
 const { domainError } = require('../lib/treatmentPrograms.contract');
+const { appointmentLinkRequest, compatibleLinkedAppointment } = require('../lib/program-appointment-link');
 const { programBookingEnabled, bookingRequest, seriesIssues, schedulingMode, materializeSession, durationChoice } = require('../lib/program-booking');
 const { operationalSnapshot } = require('../lib/economicProgramSnapshot');
 const { resolveClinicTimezone, formatDateLocal } = require('../lib/availability-calendar');
@@ -631,7 +632,6 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
 
   async function linkAppointment(options) {
     assertEnabled();
-    const { appointmentLinkRequest, compatibleLinkedAppointment } = require('../lib/program-appointment-link');
     const request = appointmentLinkRequest(options.payload);
     return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
       const plan = await load({ ...options, transaction, lock: true });
