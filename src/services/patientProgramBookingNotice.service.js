@@ -103,14 +103,14 @@ function createRuntime(deps) {
       origin: 'patient_program_booking_notice', dedupeScope: key(request), requestedBy: actorId, requestedByRole: 'system' }, { transaction });
     return C.publicState(request);
   }
-  async function recordNativeReceipt({ receipt, voucher, snapshot, clinic, actorId, transaction, retry = null }) {
+  async function recordNativeReceipt({ receipt, voucher, snapshot, clinic, actorId, transaction, retryOf = null }) {
     if (!transaction || !C.id(actorId) || !C.id(receipt?.id)) C.fail('program_details_transactional_receipt_required');
     const op = A.operation(receipt);
     if (op.unchanged) return { status: 'not_requested', reason: 'appointment_time_unchanged', sent: false };
     if (op.reason === 'administrative_error' || op.declined) return { status: 'not_requested', reason: op.declined ? 'notice_declined_by_operator' : 'administrative_error', sent: false };
     const previous = await requestForVoucher(voucher.id, transaction, { clinicId: voucher.clinic_id, patientId: voucher.patient_id });
-    if (Number(previous?.metadata?.notice?.receipt_id) === Number(receipt.id) && !retry) return C.publicState(previous);
-    if (retry && Number(previous?.id) !== Number(retry.eventId)) C.fail('program_details_retry_superseded');
+    if (Number(previous?.metadata?.notice?.receipt_id) === Number(receipt.id) && !retryOf) return C.publicState(previous);
+    if (retryOf && Number(previous?.id) !== Number(retryOf)) C.fail('program_details_retry_superseded');
     const membership = await members(voucher, transaction), owner = membership.appointments.find(row => Number(row.id_cita) === op.ownerId);
     if (!owner || !deps.resolveAppointmentTemplate) C.fail('program_details_native_owner_missing');
     const template = await deps.resolveAppointmentTemplate(owner, op.event);
@@ -133,7 +133,7 @@ function createRuntime(deps) {
     const request = await db.PatientOperationalEvent.create({ patient_id: voucher.patient_id, clinic_id: voucher.clinic_id,
       actor_user_id: actorId, event_type: op.event, source: 'program_booking', channel: 'internal', occurred_at: occurred,
       metadata: { schema_version: C.SCHEMA, native_protocol: A.PROTOCOL, owner_appointment_id: op.ownerId, reschedule_reason: op.reason,
-        ...(retry ? { retry_of_event_id: Number(retry.eventId), retry_requested_by: Number(retry.actorId) } : {}),
+        ...(retryOf ? { retry_of_event_id: Number(retryOf) } : {}),
         notice, phone: recipient, reply_token: randomBytes(18).toString('hex'), delivery_enabled: !blocked, review_only: !!blocked,
         delivery_disabled_reason: blocked, template_version_id: Number(template.id), response_timeout_minutes: timeout,
         graph_sha256: C.hash({ nodes: template.nodes, trigger_config: template.trigger_config, entry_node_id: template.entry_node_id }),
@@ -143,7 +143,7 @@ function createRuntime(deps) {
     // sender and no family/voucher lock inversion inside a booking transaction.
     await deps.enqueueJob({ type: 'patient_program_booking_notice_dispatch',
       payload: { request_event_id: Number(request.id), clinic_id: Number(voucher.clinic_id) }, priority: 'high', status: 'pending',
-      origin: 'appointment_automation_v2', dedupeScope: key(request), requestedBy: retry?.actorId || actorId, requestedByRole: 'system' }, { transaction });
+      origin: 'appointment_automation_v2', dedupeScope: key(request), requestedBy: actorId, requestedByRole: 'system' }, { transaction });
     return C.publicState(request);
   }
   async function fromExecution(execution, transaction) {
@@ -303,8 +303,7 @@ function createRuntime(deps) {
       await assertPatientChat(request);
       const receipt = await db.PatientProgramBookingRequest.findByPk(request.metadata.notice.receipt_id, { transaction });
       const next = await recordNativeReceipt({ receipt, voucher: scope.voucher, clinic: scope.clinic,
-        snapshot: await snapshotFor(scope.voucher, transaction), actorId: request.actor_user_id, transaction,
-        retry: { eventId: request.id, actorId } });
+        snapshot: await snapshotFor(scope.voucher, transaction), actorId, transaction, retryOf: request.id });
       if (next.status !== 'queued') C.fail('program_details_retry_unavailable');
       return next;
     });
