@@ -2220,10 +2220,21 @@ exports.createCita = asyncHandler(async (req, res) => {
                         code: 'patient_attendance_confirmation_required', bookingIncident: pendingIncident,
                     });
                 };
+                const requirePhoneConfirmation = () => {
+                    // The CRM requests this warning explicitly. Older clients omit the field.
+                    if (pastHistoryOnly || req.body?.patient_phone_acknowledged !== false
+                        || normalizePhoneDigits(paciente.telefono_movil)) return;
+                    throw Object.assign(new Error('La ficha del paciente no tiene un móvil válido para los avisos de cita.'), {
+                        code: 'patient_phone_confirmation_required',
+                    });
+                };
                 if (legacyConflict) {
                     throw Object.assign(new Error(legacyConflict.message), { legacyConflict, bookingIncident: pendingIncident });
                 }
-                if (!bookingEnabled || pastHistoryOnly) requireIncidentConfirmation();
+                if (!bookingEnabled || pastHistoryOnly) {
+                    requireIncidentConfirmation();
+                    requirePhoneConfirmation();
+                }
 
                 // La cita y un cambio explícito de idioma forman una única unidad. Si
                 // falla la actualización del paciente, la transacción elimina también
@@ -2315,6 +2326,7 @@ exports.createCita = asyncHandler(async (req, res) => {
                                 { ...values, patient_link_combined: (selectedDurationProfile?.phases?.length
                                     || bookingTreatment?.clinical_config?.booking_profile?.phases?.length || 0) > 1 },
                                 clinica, req.body?.same_day_choice, transaction);
+                            requirePhoneConfirmation();
                             const created = sealedBirth ? existing : await CitaPaciente.create(values, { transaction });
                             await applyExplicitPatientLanguage(paciente, datosPaciente.idioma_preferido, { transaction });
                             await createOptions.afterPersist(created, transaction);
@@ -2421,6 +2433,9 @@ exports.createCita = asyncHandler(async (req, res) => {
         if (err?.code === 'patient_attendance_confirmation_required') {
             return res.status(409).json({ code: err.code, message: err.message, ...bookingIncident,
                 attendance: err.bookingIncident.kind === 'attendance' ? err.bookingIncident : null });
+        }
+        if (err?.code === 'patient_phone_confirmation_required') {
+            return res.status(409).json({ code: err.code, message: err.message });
         }
         if (err?.code === 'group_booking_unavailable') return res.status(404).json({code:err.code, message:err.message});
         if (['appointment_lead_link_changed', 'appointment_lead_patient_mismatch'].includes(err?.code)) {
