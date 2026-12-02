@@ -34,3 +34,21 @@ test('group phone only applies to the current group and explicit clinic binding 
   assert.equal(resolve({assets:[group],bindings:[]}).whatsapp,'34600555666');
   assert.equal(resolve({assets:[{...group,grupoClinicaId:6}],bindings:[]}).whatsapp_source,'clinic_manual');
 });
+
+test('capture recognizes every active clinic-owned number independently of the sender role', () => {
+  const webNumber = asset(12, '600555666');
+  const result = resolve({
+    assets: [
+      ...assets, webNumber,
+      asset(13, '600777888', {isActive: 0}),
+      asset(14, '600222333', {clinicaId: 2}),
+      asset(15, '600222444', {assignmentScope: 'group', clinicaId: null}),
+      asset(16, '600222555', {additionalData: {routing_disabled: true}}),
+      asset(17, '600222666', {additionalData: {requireClinicSelection: true}}),
+    ],
+    bindings: [bindings[1]],
+  });
+  assert.equal(result.whatsapp, null);
+  assert.deepEqual(result.whatsapp_aliases, ['34600333444']);
+  assert.deepEqual(result.whatsapp_capture_aliases, ['34600111222', '34600333444', '34600555666']);
+});
