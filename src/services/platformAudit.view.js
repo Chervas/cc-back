@@ -2,19 +2,23 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { isGlobalAdmin } = require('../lib/role-helpers');
 const { UUID, unpack, receiptFor } = require('../../services/platform-audit/src/event');
-const { criteriaFor, cursorCodec } = require('../../services/platform-audit/src/view-contract');
+const { criteriaFor, cursorCodec, APPOINTMENT_FILTER_KEYS } = require('../../services/platform-audit/src/view-contract');
 function fail(code, status) { throw Object.assign(Error(code), { code, status }); }
-function createView({ model, audit, reader, codec, now = () => new Date() }) {
+function createView({ model, audit, reader, codec, now = () => new Date(),
+  appointmentFiltersEnabled = require('./platformAudit.appointmentDeletions').enabled }) {
   async function page(criteria, state) {
     // Untyped Date replacements in Sequelize/MySQL discard milliseconds. Keep the
     // validated UTC DATETIME(3) precision for snapshots and keyset boundaries.
     const sqlStamp = value => new Date(value).toISOString().replace('T', ' ').replace('Z', '');
     const replacements = { from: sqlStamp(criteria.from + 'T00:00:00Z'), to: sqlStamp(Date.parse(criteria.to) + 86400000),
-      snapshot: sqlStamp(state.snapshot), action: criteria.action, userId: criteria.userId, lastAt: state.lastAt && sqlStamp(state.lastAt), lastId: state.lastId };
+      snapshot: sqlStamp(state.snapshot), action: criteria.action, userId: criteria.userId,
+      clinicId: criteria.clinicId ?? null, appointmentId: criteria.appointmentId ?? null, lastAt: state.lastAt && sqlStamp(state.lastAt), lastId: state.lastId };
     const rows = await model.sequelize.query('SELECT /*+ MAX_EXECUTION_TIME(1500) */ event_id, occurred_at, body, digest, receipt '
       + 'FROM PlatformAuditEvents WHERE state=\'delivered\' AND delivered_at <= :snapshot AND occurred_at >= :from AND occurred_at < :to '
       + (criteria.action ? "AND JSON_UNQUOTE(JSON_EXTRACT(body,'$.action'))=:action " : '')
       + (criteria.userId ? "AND (JSON_UNQUOTE(JSON_EXTRACT(body,'$.actor.id'))=:userId OR JSON_UNQUOTE(JSON_EXTRACT(body,'$.subjectUserId'))=:userId OR JSON_UNQUOTE(JSON_EXTRACT(body,'$.effectiveActor.id'))=:userId OR JSON_UNQUOTE(JSON_EXTRACT(body,'$.adminUserId'))=:userId) " : '')
+      + (criteria.clinicId ? "AND JSON_UNQUOTE(JSON_EXTRACT(body,'$.scope.type'))='clinic' AND JSON_UNQUOTE(JSON_EXTRACT(body,'$.scope.id'))=:clinicId " : '')
+      + (criteria.appointmentId ? "AND JSON_UNQUOTE(JSON_EXTRACT(body,'$.resource.type'))='appointment' AND JSON_UNQUOTE(JSON_EXTRACT(body,'$.resource.id'))=:appointmentId " : '')
       + (state.lastAt ? 'AND (occurred_at < :lastAt OR (occurred_at = :lastAt AND event_id < :lastId)) ' : '')
       + 'ORDER BY occurred_at DESC,event_id DESC LIMIT 26', { replacements, type: model.sequelize.constructor.QueryTypes.SELECT, logging: false });
     return rows;
@@ -32,9 +36,12 @@ function createView({ model, audit, reader, codec, now = () => new Date() }) {
       if (!isGlobalAdmin(actorId)) return denied('access_denied', 'technical_admin_required', 403);
       if (typeof sessionRef !== 'string' || !UUID.test(sessionRef)) return denied('access_denied', 'managed_session_required', 403);
       let criteria; let state;
+      const appointmentFilters = appointmentFiltersEnabled();
       try {
-        if (!query || Object.keys(query).some(key => !['from', 'to', 'action', 'userId', 'cursor'].includes(key))) throw Error();
-        criteria = criteriaFor({ from: query.from, to: query.to, action: query.action || null, userId: query.userId || null });
+        const filterKeys = appointmentFilters ? APPOINTMENT_FILTER_KEYS : [];
+        if (!query || Object.keys(query).some(key => !['from', 'to', 'action', 'userId', 'cursor', ...filterKeys].includes(key))) throw Error();
+        criteria = criteriaFor({ from: query.from, to: query.to, action: query.action || null, userId: query.userId || null,
+          ...Object.fromEntries(filterKeys.filter(key => Object.hasOwn(query, key)).map(key => [key, query[key]])) });
         state = query.cursor ? codec.open(query.cursor, String(actorId), sessionRef, criteria, now().getTime())
           : { actorId: String(actorId), sessionRef, criteria, snapshot: now().toISOString(), expiresAt: now().getTime() + 600000, lastAt: null, lastId: null };
       } catch { return denied('query_invalid', 'audit_query_invalid', 400); }
@@ -67,9 +74,10 @@ function createView({ model, audit, reader, codec, now = () => new Date() }) {
         fail('audit_view_unavailable', 503);
       }
       return { version: 1, status: 'available', criteria, snapshot: state.snapshot, nextCursor,
-        coverage: 'confirmed_platform_index_only', events: verified.map(v => ({ eventId: v.eventId, occurredAt: v.occurredAt,
+        coverage: 'confirmed_platform_index_only', ...(appointmentFilters ? { appointmentFilters: true } : {}), events: verified.map(v => ({ eventId: v.eventId, occurredAt: v.occurredAt,
           action: v.action, stage: v.stage, outcome: v.outcome, reason: v.reason, actorType: v.actor.type, actorId: v.actor.id,
           correlationId: v.correlationId,
+          ...(v.version === 33 ? { appointmentDeletion: { appointmentId: v.resource.id, clinicId: v.scope.id, previousStatus: v.previousStatus } } : {}),
           delegation: v.version === 27 ? { adminUserId: v.adminUserId, effectiveUserId: v.effectiveActor.id,
             delegationId: v.delegationId, parentSessionRef: v.parentSessionRef, requestCorrelationId: v.requestCorrelationId,
             runtimeNamespace: v.runtimeNamespace, expiresAt: v.expiresAt, http: v.http, socket: v.socket, job: v.job, sourceEvent: v.sourceEvent } : null,

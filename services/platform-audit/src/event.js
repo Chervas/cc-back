@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { isIP } = require('node:net');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const uuid = value => typeof value === 'string' && UUID.test(value);
+const APPOINTMENT_DELETE_ACTION = 'appointment.deleted';
 const ACTIONS = new Set(['auth.sign_in', 'auth.token_sign_in', 'auth.unlock']);
 function fail(code = 'audit_event_invalid') { throw Object.assign(Error(code), { code }); }
 function exact(value, keys) {
@@ -11,6 +12,7 @@ function exact(value, keys) {
     || Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) fail();
 }
 function event(value) {
+  if (value?.version === 33) return require('./appointment-deletion-event').appointmentDeletionEvent(value);
   if (value?.version === 32) return require('./meta-active-inventory-event').metaActiveInventoryEvent(value);
   if (value?.version === 31) return require('./business-profile-association-event').associationEvent(value);
   if ([29,30].includes(value?.version)) return require('./meta-business-continuity-event').metaBusinessContinuityEvent(value);
@@ -94,4 +96,4 @@ function receiptFor(row, value) {
     || !/^[A-Za-z0-9_.+/=-]{1,1024}$/.test(value.versionId) || value.versionId === 'null') fail('audit_receipt_invalid');
   return { key: value.key, digest: value.digest, versionId: value.versionId };
 }
-module.exports = { UUID, ACTIONS, event, pack, unpack, keyFor, receiptFor, fail };
+module.exports = { UUID, ACTIONS, APPOINTMENT_DELETE_ACTION, event, pack, unpack, keyFor, receiptFor, fail };

@@ -3397,7 +3397,7 @@ exports.resolveRequestedAppointmentChange = asyncHandler(async (req, res) => {
 exports.deleteCita = asyncHandler(async (req, res) => {
     const { id } = req.params;
     const citaId = Number(id);
-    if (!Number.isFinite(citaId) || citaId <= 0) {
+    if (!Number.isSafeInteger(citaId) || citaId <= 0) {
         return res.status(400).json({ message: 'id inválido' });
     }
 
@@ -3431,6 +3431,9 @@ exports.deleteCita = asyncHandler(async (req, res) => {
         // cannot be removed by the report's legacy ON DELETE CASCADE.
         const locked = await CitaPaciente.findByPk(citaId, { transaction, lock: transaction.LOCK.UPDATE });
         if (!locked) throw Object.assign(new Error('Cita no encontrada'), { statusCode: 404 });
+        if (Number(locked.clinica_id) !== Number(cita.clinica_id)) {
+            throw Object.assign(new Error('La clínica de la cita ha cambiado. Actualiza la agenda.'), { statusCode: 409 });
+        }
         if (String(locked.estado || '').trim().toLowerCase() !== 'cancelada') {
             throw Object.assign(new Error('Solo se pueden eliminar citas canceladas'), { statusCode: 409 });
         }
@@ -3447,7 +3450,11 @@ exports.deleteCita = asyncHandler(async (req, res) => {
                 { where: { cita_id: citaId }, transaction }
             );
         }
-        await CitaPaciente.destroy({ where: { id_cita: citaId }, transaction });
+        const deleted = await CitaPaciente.destroy({ where: { id_cita: citaId }, transaction });
+        if (deleted !== 1) throw Object.assign(new Error('Cita no encontrada'), { statusCode: 404 });
+        await require('../services/platformAudit.appointmentDeletions').recordAppointmentDeletion({
+            req, appointment: locked, transaction, db,
+        });
     }); } catch (error) {
         if (error.code === PRESERVED_CODE || error.statusCode === 404 || error.statusCode === 409) {
             return res.status(error.statusCode).json({ ...(error.code ? { code: error.code } : {}), message: error.message });

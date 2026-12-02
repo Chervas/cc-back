@@ -1,6 +1,6 @@
 'use strict';
 // A separate generation: existing authentication/session contracts remain exact.
-const { UUID, fail } = require('./event');
+const { UUID, fail, APPOINTMENT_DELETE_ACTION } = require('./event');
 const ACTIONS = Object.freeze(['delegation.requested', 'delegation.started', 'delegation.revoked',
   'delegation.expired', 'delegation.http', 'delegation.socket', 'delegation.job', 'delegation.canonical']);
 const KEYS = ['version', 'eventId', 'correlationId', 'requestCorrelationId', 'occurredAt', 'action', 'stage', 'outcome',
@@ -56,8 +56,11 @@ function delegationEvent(v) {
         || v.outcome === 'error' && v.reason === 'job_handler_threw' && v.job.result === 'threw')) fail();
   } else {
     exact(v.sourceEvent, ['eventId', 'correlationId', 'version', 'action']);
+    const version = v.sourceEvent.version;
+    const supported = Number.isInteger(version) && version >= 1 && (version <= 26
+      || version === 33 && v.sourceEvent.action === APPOINTMENT_DELETE_ACTION);
     if (v.http !== null || v.socket !== null || v.job !== null || !uuid(v.sourceEvent.eventId) || !uuid(v.sourceEvent.correlationId)
-      || !Number.isInteger(v.sourceEvent.version) || v.sourceEvent.version < 1 || v.sourceEvent.version > 26
+      || !supported
       || !safeName(v.sourceEvent.action) || v.stage !== 'completed' || v.outcome !== 'observed'
       || v.reason !== 'canonical_event_recorded') fail();
   }

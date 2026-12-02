@@ -4,7 +4,7 @@ const {createRequire}=require('node:module');
 const file=require.resolve('../../controllers/citas.controller');
 const source=fs.readFileSync(file,'utf8');
 const method=source.slice(source.indexOf('exports.deleteCita ='),source.indexOf('exports.reagendarCita ='));
-function fixture({primary=false,linked=false,revision=false,arrivesOnLock=false,failDetach=false}={}){
+function fixture({primary=false,linked=false,revision=false,arrivesOnLock=false,failDetach=false,failAudit=false}={}){
   let report=primary,join=linked;const calls=[];
   const row={id_cita:42,clinica_id:72,paciente_id:9,estado:'cancelada',lead_intake_id:null};
   const tx={LOCK:{UPDATE:'UPDATE'}};
@@ -19,16 +19,19 @@ function fixture({primary=false,linked=false,revision=false,arrivesOnLock=false,
   const nativeRequire=createRequire(file),exports={};let status=200,body;
   const context={exports,db,asyncHandler:fn=>fn,denyAppointmentManageAccessIfNeeded:async()=>false,
     CitaPaciente:{findByPk:async(id,query)=>{if(query?.transaction){assert.equal(query.lock,'UPDATE');calls.push(['lock']);if(arrivesOnLock)report=true;}return row;},
-      destroy:async()=>calls.push(['destroy'])},
+      destroy:async()=>{calls.push(['destroy']);return 1;}},
     appointmentAutomationV2Runtime:{cancelActiveExecutionsForCita:async()=>calls.push(['cancel-flows'])},
     appointmentNotificationCleanup:{markAutomationNotificationsReadForAppointment:async()=>calls.push(['read-notifications'])},
     syncLeadStatusFromAppointments:async()=>calls.push(['lead']),emitAppointmentSocketEvent:()=>calls.push(['emit']),
-    require:name=>name==='../services/appointmentPatientLinks.service'?{membership:async()=>false}:
+    require:name=>name==='../services/platformAudit.appointmentDeletions'?{recordAppointmentDeletion:async input=>{
+      assert.equal(input.appointment,row);assert.equal(input.transaction,tx);assert.equal(input.req.userData.userId,12);calls.push(['audit']);
+      if(failAudit)throw Error('OWNED_AUDIT_FAILED');
+    }}:name==='../services/appointmentPatientLinks.service'?{membership:async()=>false}:
       name==='../lib/program-appointment-context'?{hasProgramAppointmentReference:()=>false}:nativeRequire(name),
   };
   vm.runInNewContext(method,context);
   const res={status:code=>{status=code;return res;},json:value=>{body=value;return res;}};
-  return{calls,row,execute:()=>exports.deleteCita({params:{id:'42'}},res),status:()=>status,body:()=>body};
+  return{calls,row,execute:()=>exports.deleteCita({params:{id:'42'},userData:{userId:12}},res),status:()=>status,body:()=>body};
 }
 for(const source of ['primary','linked','revision'])test('a '+source+' episode prevents deletion before notification or automation effects',async()=>{
   const f=fixture({[source]:true});await f.execute();assert.equal(f.status(),409);assert.equal(f.body().code,'appointment_clinical_history_preserved');
@@ -41,9 +44,14 @@ test('a first clinical save committed while deletion waits for the reservation l
 });
 test('a cancelled reservation without history can still be deleted after the locked checks',async()=>{
   const f=fixture();await f.execute();assert.equal(f.status(),200);assert.equal(f.body().success,true);
-  const at=action=>f.calls.findIndex(([name])=>name===action);assert(at('lock')<at('detach-package'));assert(at('detach-document')<at('destroy'));assert(at('commit')<at('emit'));
+  const at=action=>f.calls.findIndex(([name])=>name===action);assert(at('lock')<at('detach-package'));assert(at('detach-document')<at('destroy'));assert(at('destroy')<at('audit'));assert(at('audit')<at('commit'));assert(at('commit')<at('emit'));
 });
 test('a detach failure rolls back deletion and emits no false deletion receipt',async()=>{
   const f=fixture({failDetach:true});await assert.rejects(f.execute(),/OWNED_DETACH_FAILURE/);
   assert(f.calls.some(([action])=>action==='rollback'));assert(!f.calls.some(([action])=>['cancel-flows','read-notifications','destroy','emit'].includes(action)));
+});
+test('an audit append failure rolls back the cancellation deletion and prevents later side effects',async()=>{
+  const f=fixture({failAudit:true});await assert.rejects(f.execute(),/OWNED_AUDIT_FAILED/);
+  assert(f.calls.some(([action])=>action==='rollback'));
+  assert(!f.calls.some(([action])=>['commit','cancel-flows','read-notifications','emit'].includes(action)));
 });
