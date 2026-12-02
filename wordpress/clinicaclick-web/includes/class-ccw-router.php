@@ -112,11 +112,6 @@ final class CCW_Router
 
     public function measurement_tag()
     {
-        try {
-            CCW_Config::assert_cache_storage_safe();
-        } catch (CCW_Error $error) {
-            return;
-        }
         // During migration the legacy measurement plugin remains the single
         // owner of global tracking. The new publisher can still serve and
         // measure its signed /cita/ artifact, which embeds its own loader,
@@ -126,15 +121,41 @@ final class CCW_Router
         if ($this->legacy_measurement_plugin_active()) {
             return;
         }
+        echo $this->measurement_markup();
+    }
+
+    /**
+     * Adds the official runtime to HTML served outside the WordPress theme.
+     * The caller owns the HTML response and calls this before sending it.
+     */
+    public function with_measurement($html, $contact_cmp = '')
+    {
+        $head = stripos($html, '</head>');
+        if ($head === false || preg_match('~<script\b[^>]*\s+src\s*=\s*(["\'])[^"\']*/assets/(?:intake|loader)\.js(?:\?[^"\']*)?\1~i', $html)) {
+            return $html;
+        }
+        if ($contact_cmp !== '' && !in_array($contact_cmp, array('complianz', 'cookieyes'), true)) {
+            return $html;
+        }
+        return substr_replace($html, $this->measurement_markup($contact_cmp), $head, 0);
+    }
+
+    private function measurement_markup($contact_cmp = '')
+    {
+        try {
+            CCW_Config::assert_cache_storage_safe();
+        } catch (CCW_Error $error) {
+            return '';
+        }
         $runtime = CCW_Config::runtime_configuration();
         $measurement = is_array($runtime['measurement'] ?? null) ? $runtime['measurement'] : array();
         if (empty($measurement['enabled']) || !CCW_Config::is_configured()) {
-            return;
+            return '';
         }
         $scope_type = (string) ($measurement['scope_type'] ?? '');
         $scope_id = (int) ($measurement['scope_id'] ?? 0);
         if (!in_array($scope_type, array('clinic', 'group'), true) || $scope_id < 1) {
-            return;
+            return '';
         }
         $origin = CCW_Config::api_base();
         $src = $origin . '/assets/loader.js';
@@ -151,16 +172,20 @@ final class CCW_Router
             'data-consent-mode-enabled' => $consent_enabled ? 'true' : 'false',
             'data-consent-provider' => $provider,
         );
+        if ($contact_cmp !== '') {
+            // The host page retains ownership of consent and its existing tags.
+            $attributes['data-consent-mode-enabled'] = 'true';
+            $attributes['data-consent-provider'] = 'external_cmp';
+            $attributes['data-contact-cmp'] = $contact_cmp;
+        }
         $rendered = array();
         foreach ($attributes as $name => $value) {
             $rendered[] = esc_attr($name) . '="' . esc_attr($value) . '"';
         }
         // Only public browser configuration is rendered. The IntakeConfig
         // HMAC remains server-side for the same-origin bridge.
-        if ($consent_enabled) {
-            echo $this->consent_bootstrap($provider) . "\n";
-        }
-        echo '<script ' . implode(' ', $rendered) . ' async></script>' . "\n";
+        $bootstrap = $consent_enabled && $contact_cmp === '' ? $this->consent_bootstrap($provider) . "\n" : '';
+        return $bootstrap . '<script ' . implode(' ', $rendered) . ' async></script>' . "\n";
     }
 
     public function legacy_measurement_plugin_active()

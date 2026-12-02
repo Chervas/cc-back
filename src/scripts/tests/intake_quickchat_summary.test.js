@@ -378,12 +378,17 @@ function testPublicLocationAlias() {
       public_label: '  <strong>Barcelona - Sant Martí</strong>  ',
       phone: 'OLD-PHONE',
       whatsapp: 'OLD-WHATSAPP',
+      phone_aliases: ['CONFIGURED-PHONE'],
+      phone_capture_aliases: ['OLD-PHONE'],
+      whatsapp_capture_aliases: ['OLD-WHATSAPP'],
     }],
     [{
       id: 56,
       label: 'Propdental Glòries',
       phone: '934000000',
       whatsapp: '34600000000',
+      phone_capture_aliases: ['934000001'],
+      whatsapp_capture_aliases: ['34600000000', '34600000001'],
       address: 'Carrer de la Independència, 275',
     }]
   );
@@ -394,6 +399,9 @@ function testPublicLocationAlias() {
   assert.equal(normalized[0].label, 'Barcelona - Sant Martí');
   assert.equal(normalized[0].phone, '934000000');
   assert.equal(normalized[0].whatsapp, '34600000000');
+  assert.deepEqual(normalized[0].phone_aliases, ['CONFIGURED-PHONE']);
+  assert.deepEqual(normalized[0].phone_capture_aliases, ['934000001']);
+  assert.deepEqual(normalized[0].whatsapp_capture_aliases, ['34600000000', '34600000001']);
 
   const fallback = normalizeConfiguredLocations(
     [{ id: 56, public_label: { unsafe: true } }],

@@ -1514,6 +1514,30 @@ $tests['legacy plugin remains the only global measurement owner during migration
     ccw_test_assert(strpos($active, 'assets/loader.js') !== false, 'new global loader did not take ownership after the legacy plugin was disabled');
 };
 
+$tests['standalone HTML receives the official loader exactly once'] = static function () {
+    $setup = ccw_test_setup_intake('standalone-loader');
+    update_option('active_plugins', array('clinicaclick/clinicaclick.php', 'clinicaclick-web/clinicaclick.php'));
+    $router = new CCW_Router(new CCW_Cache());
+    $html = '<!doctype html><html><HEAD><title>Landing</title></HEAD><body>Contact</body></html>';
+    $result = $router->with_measurement($html);
+    ccw_test_assert(substr_count($result, '/assets/loader.js') === 1, 'standalone loader missing');
+    ccw_test_assert(strpos($result, '/assets/loader.js') < strpos($result, '</HEAD>'), 'loader outside the document head');
+    ccw_test_assert(strpos($result, $setup['secret']) === false, 'standalone loader exposes the site HMAC');
+    ccw_test_assert($router->with_measurement($result) === $result, 'standalone loader was duplicated');
+    $legacy = str_replace('</HEAD>', '<script src="/assets/intake.js?v=3"></script></HEAD>', $html);
+    ccw_test_assert($router->with_measurement($legacy) === $legacy, 'legacy loader was duplicated');
+    $contacts = $router->with_measurement($html, 'cookieyes');
+    ccw_test_assert(strpos($contacts, 'data-contact-cmp="cookieyes"') !== false, 'external choices were not passed to the loader');
+    ccw_test_assert(strpos($contacts, 'data-clinicaclick-consent-bootstrap') === false, 'host consent was overwritten');
+    ccw_test_assert($router->with_measurement($html, 'unknown') === $html, 'unknown cookie provider was accepted');
+    ccw_test_assert($router->with_measurement('<p>Fragment</p>') === '<p>Fragment</p>', 'fragment was modified');
+    $runtime = CCW_Config::runtime_configuration();
+    $runtime['measurement']['enabled'] = false;
+    CCW_Config::set_runtime_configuration($runtime);
+    ccw_test_assert($router->with_measurement($html) === $html, 'inactive tracking was inserted');
+    update_option('active_plugins', array('clinicaclick-web/clinicaclick.php'));
+};
+
 $tests['Clinicaclick consent ownership is temporary and fails open for the CMP UI'] = static function () {
     $setup = ccw_test_setup_intake('clinicaclick-consent-owner');
     $runtime = CCW_Config::runtime_configuration();

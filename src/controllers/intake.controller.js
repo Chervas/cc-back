@@ -4827,6 +4827,7 @@ const getIntakeConfig = async (
           phone,
           fixed_phone: fixedPhone,
           mobile_phone: mobilePhone,
+          phone_capture_aliases: [c.telefono, c.telefono_fijo, c.telefono_movil].filter(Boolean),
           phone_source: fixedPhone ? 'clinic_fixed' : (mobilePhone ? 'clinic_mobile' : null),
           ...whatsappContact,
           address: c.direccion || null,
@@ -4861,6 +4862,7 @@ const getIntakeConfig = async (
           phone: fixedPhone || mobilePhone || null,
           fixed_phone: fixedPhone,
           mobile_phone: mobilePhone,
+          phone_capture_aliases: [clinicRow.telefono, clinicRow.telefono_fijo, clinicRow.telefono_movil].filter(Boolean),
           phone_source: fixedPhone ? 'clinic_fixed' : (mobilePhone ? 'clinic_mobile' : null),
           ...whatsappContact,
           address: clinicRow.direccion || null,
@@ -6427,7 +6429,8 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   const consentRecord = cfg || finalClinicCfg || finalGroupCfg || null;
   const consentModeEnabled = [cfg, finalClinicCfg, finalGroupCfg].some(isConsentModeEnabledForRecord);
   const marketingConsent = normalizeMarketingConsent(body.consent || custom_data.consent || eventDataFromBody.consent || null);
-  const allowAdPlatformEvents = !consentModeEnabled || marketingConsent === true;
+  const allowAdPlatformEvents = body.first_party_only !== true
+    && (!consentModeEnabled || marketingConsent === true);
 
   try {
     await webEventsService.recordWebEvent({
