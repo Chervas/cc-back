@@ -15,6 +15,9 @@ function asksAboutCampaign(value) {
 function simpleDecision(entry, optedOut, existingVisit = false) {
   if (optedOut || explicitOptOut(entry.text)) return verdict('opt_out');
   if (campaignCopy(entry.text).quoted) return verdict('ignore', 'quoted_campaign');
+  const text = normalize(String(entry.text || '')).replace(greeting, '');
+  if (/^(?:dile|preguntale|comentale|avisale|confirma(?:le|les))\b.{0,65}\b(?:si (?:quiere|puede|prefiere)|que (?:venga|llame|le (?:damos|ofrecemos|informamos)))\b/.test(text))
+    return verdict('ignore', 'clinic_coordination');
   if (postTreatmentFollowUp(entry.text)) return verdict('ignore', 'post_treatment_follow_up');
   const appointment = appointmentIntent(entry.text) || (existingVisit && 'appointment_management');
   if (appointment) return verdict(appointment === 'appointment_management' ? 'ignore' : 'review', appointment);

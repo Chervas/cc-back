@@ -94,7 +94,7 @@ function treatmentFamily(sections, message, options) {
 function definitionSubject(message) {
   const enquiry = words(message).replace(/\bexplicam e\s*(?=que\b)|\bexplica me(?= que\b)/g, 'explicame ')
     .replace(/\bque (?:osn|sno)\b/g, 'que son')
-    .replace(/^(?:(?:hola|buenas|oye|y|pero|entonces|mejor|primero|una pregunta) )+/, '')
+    .replace(/^(?:(?:hola|buenas|oye|y|pero|entonces|mejor|primero|una pregunta|no (?:lo )?entiendo|me explico mal) )+/, '')
     .replace(/\s+/g,' ');
   if (/^(?:que|q) (?:son|es)(?: (?:eso|esto|exactamente|en realidad))?$/.test(enquiry)) return null;
   const match = enquiry.match(/^(?:(?:me puedes explicar|me podrias explicar|queria saber|quiero saber|me explicas|explicame) )?(?:(?:que|q) (?:es|son)|en que consisten?) (.+)$/) ||
@@ -102,7 +102,7 @@ function definitionSubject(message) {
     enquiry.match(/^(?:explicame|me (?:puedes |podrias )?explica[rs]|cuentame (?:un poco )?sobre) (.+)$/);
   if (!match) return null;
   const subject = match[1].replace(/^(?:als|lsa) /,'las ').replace(/^(?:exactamente |realmente )?(?:(?:el|la|los|las|un|una) )?(?:tratamiento (?:de|con) )?/, '');
-  if (subject.length > 100 || /\b(?:promo|promocion|oferta|programa|proceso|cita|valoracion|consulta|sesion|tratamiento|precio|eso|esto|lo que|mejor|diferencia|drenajes?)\b/.test(subject)) return null;
+  if (subject.length > 100 || /^(?:pack|bono|paquete)$/.test(subject) || /\b(?:promo|promocion|oferta|programa|proceso|cita|valoracion|consulta|sesion|tratamiento|precio|eso|esto|lo que|mejor|diferencia|drenajes?)\b/.test(subject)) return null;
   if (/\b(?:cuanto|cuesta|me sirve|para mi|quien|disponibilidad|que pasa)\b/.test(subject)) return null;
   return subject;
 }
@@ -716,7 +716,11 @@ function offerClarification(fields,offer,question,history,timezone,selectedPacka
   if (limit && (asksAreas || (suggested && /\b(?:zonas?|aplicar|cuales)\b/.test(previous)) || /\b(?:ojete|ano|perianal|genitales)\b/.test(text))) {
     const zones = content.match(/^(?:[-*]\s*)?zonas (?:incluidas|permitidas|aplicables|de aplicaci[oó]n)\s*[:.]\s*([^\n!?]{2,180})$/imu)?.[1]?.trim();
     if (zones) return 'Las zonas indicadas para la promoción son '+zones.replace(/[.]+$/,'')+'.';
-    if (asksAreas && /(?:no especifica|no tengo una lista|no aparece el listado)/i.test(history.filter(m=>m.role==='assistant').at(-1)?.text || '')) return 'No tengo una lista confirmada de zonas. ¿Quieres que mire horarios para que puedas consultarlo en una primera valoración?';
+    const lastAreaReply = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
+    if (asksAreas && /no tengo una lista confirmada de zonas/i.test(lastAreaReply))
+      return 'El programa abarca '+limit+'. El personal sanitario puede confirmar si se aplica a la zona que te interesa. ¿Qué zona tienes en mente?';
+    if (asksAreas && /(?:no especifica|no aparece el listado)/i.test(lastAreaReply))
+      return 'No tengo una lista confirmada de zonas. ¿Quieres que mire horarios para que puedas consultarlo en una primera valoración?';
     if (suggested) return 'Esa zona tendría que confirmártela el equipo en la valoración. ¿Quieres que mire horarios para una primera valoración?';
     return 'El programa permite tratar '+limit+', pero la clínica no especifica cuáles. En la valoración pueden confirmarte si incluye la zona que te interesa.';
   }

@@ -11,6 +11,7 @@ const bookingSubjectQuestion = '¿Para qué tratamiento te gustaría pedir cita?
 const bookingAreaQuestion = '¿Qué zona o tratamiento te gustaría valorar? Así puedo buscar la agenda adecuada.';
 function confirmationQuestion(raw) {
   const text = normalize(raw);
+  if (/^(?:(?:y|pero|entonces) )?como (?:se confirma|confirmo|puedo confirmar) (?:una |la )?(?:cita|reserva)(?: por whatsapp)?$/.test(text)) return true;
   return /\b(?:que diferencia|a partir de (?:que|cuando)|cuando (?:se |queda)|(?:solo )?por (?:preguntar|pedir informacion))\b/.test(text) &&
     /\b(?:inform(?:acion|arme)|preguntar|consultar)\b/.test(text) && /\b(?:confirm\w*|reservad[ao])\b/.test(text);
 }

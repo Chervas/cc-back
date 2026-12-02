@@ -23,6 +23,7 @@ const askTime = /\b(?:cuando|a que hora|que dia|donde)\b/;
 const mixed = /\b(?:precio\w*|presupuesto\w*|tarifa\w*|cuanto (?:cuestan?|valen?|salen?)|oferta\w*|bono\w*|promocion\w*|descuento\w*)\b/;
 function appointmentIntent(text) {
   const value = normalize(text);
+  if (/^(?:[¿?\s]*)(?:(?:que|como|cual) (?:recuerdas|recordais|te acuerdas)|(?:recuerdas|recordais|te acuerdas) (?:que|cual|como|lo que))\b[^?]{0,80}\bprefer\w*/.test(value)) return null;
   const existing = appointment.test(value) && (change.test(value) || (askTime.test(value) && /\b(?:mi|mis|tengo|tenia|tenemos|reservad\w*|programad\w*)\b/.test(value)));
   if (!existing || require('./lead-assistant-promotion-validity').isReservationPromotionQuestion(text)) return null;
   return mixed.test(value) ? 'mixed_appointment_interest' : 'appointment_management';
@@ -49,6 +50,7 @@ function postTreatmentFollowUp(text) {
   const receivedTreatment = /\b(?:me hice|me hicieron|me habeis hecho|me pusieron|me aplicaron|tras mi|desde (?:mi|la ultima))\b/.test(value);
   const reportsDiscomfort = /\b(?:me duele|sigo con|(?:sigue[n]?|tengo|noto) (?:la |las |una |unas )?(?:molestias?|dolor|hinchazon))\b/.test(value);
   if (receivedTreatment && reportsDiscomfort) return true;
+  if (/^(?:(?:y|pero) )?si (?:despues )?no (?:noto|veo|notara|viera)\b/.test(value)) return false;
   return /\b(?:no|apenas)\s+me\s+(?:ha\s+hecho|hizo|hace)\s+(?:ningun\s+|mucho\s+|apenas\s+)?efecto\b/.test(value)
     || /\b(?:no he notado|no noto|no he visto|sigo sin (?:notar|ver))\s+(?:(?:ningun(?:a)?|el|los|la)\s+)?(?:efecto|resultados?|mejoria|cambios?)\b/.test(value)
     || /\b(?:despues de|tras|desde)\s+(?:mi |el |la |la ultima |mi ultima )(?:tratamiento|sesion|inyeccion|intervencion)\b.{0,90}\b(?:me duele|me ha salido|tengo dolor|sigo con|me ha quedado)\b/.test(value);

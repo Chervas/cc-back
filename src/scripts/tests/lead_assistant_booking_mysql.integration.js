@@ -80,7 +80,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     c,
     text,
     { open = true, send = true, canManage = true, audience = 'leads', version = 3, beforeCheck, expiresAt, ad, campaign, analyze, imageDelivery,
-      bookingNow = new Date('2030-01-06T12:00:00Z') } = {}
+      bookingNow = new Date('2030-01-06T12:00:00Z'), inputTime } = {}
   ) {
     const execution = { id: ++sequence, template_version_id: 51, group_id: 50, created_by: 1 };
     const initial = await db.Message.create({
@@ -106,6 +106,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
         accountId: c.social_account_id,
         type: 'dm',
         channel: c.channel,
+        ...(inputTime ? {at:inputTime} : {}),
         expiresAt: expiresAt ?? new Date(Date.now() + 3600000).toISOString(),
         text,
       },
@@ -950,7 +951,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
         answer:{reply:'Respuesta de prueba '+i,source:'model',imageId:null}}}
     })));
     let payload;
-    await enter(older,'¿Cómo te dije que vendría?',{version,analyze:async request=>{
+    await enter(older,'¿Qué recuerdas que prefería para esta visita?',{version,analyze:async request=>{
       payload=JSON.parse(request.inputText);
       assert(!/raw-contact-canary|unrelated-canary/.test(request.inputText));
       return {reply:'Dijiste que preferías venir en autobús.'};
@@ -958,7 +959,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert(payload.commercialHistory.some(m=>m.text.includes('en tren')));
     assert(payload.commercialHistory.some(m=>m.text.includes('en autobús')));
     assert(payload.commercialHistory.at(-1).text.includes('139'));
-    assert(payload.commercialHistory.length<=256);
+    assert.equal(payload.commercialHistory.length,282);
   }
   {
     const version=15;
@@ -1003,7 +1004,32 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       assert.match(recalled.text,/Higiene facial de prueba|50 €/);
     }
   }
+  const grouped = await thread('instagram','qa-mensajes-consecutivos');
+  const verified = {source:'new',echo:false,type:'dm',channel:'instagram',accountId:grouped.social_account_id,senderId:grouped.contact_id};
+  async function part(text, social = verified) {
+    return db.Message.create({conversation_id:grouped.id,direction:'inbound',status:'delivered',message_type:'text',
+      sent_at:new Date(),content:text,metadata:{social}});
+  }
+  await part('Quiero reservar para el 2030-01-07');
+  await part('BAJA',{...verified,accountId:'cuenta-distinta'});
+  const splitRequest = await enter(grouped,'Gracias, si es posible',{inputTime:new Date().toISOString()});
+  const groupedOffer = await splitRequest.booking();
+  assert.equal(groupedOffer.stage,'offered');
+  assert(groupedOffer.slots.every(row=>row.local.startsWith('2030-01-07')));
+  const persistedGroup = (await splitRequest.initial.reload()).metadata.assistantBooking.historyQuestion;
+  assert.match(persistedGroup,/Quiero reservar/);
+  assert.doesNotMatch(persistedGroup,/BAJA/);
+  await part('La primera');
+  await part('Me llamo Mía Prueba');
+  const splitContact = await enter(grouped,'600000062',{inputTime:new Date().toISOString()});
+  const groupedConfirmation = await splitContact.booking();
+  assert.equal(groupedConfirmation.stage,'confirm');
+  assert.equal(groupedConfirmation.contact.name,'Mía Prueba');
+  assert.equal(groupedConfirmation.historyQuestion,null);
+  assert.equal(groupedConfirmation.slots[groupedConfirmation.selected].receipt,groupedOffer.slots[0].receipt);
+  assert.equal((await (await enter(grouped,'Sí, confirmo la cita')).booking()).stage,'booked');
   report.assertions = [
+    'Los mensajes consecutivos del mismo canal se leen juntos. Otra cuenta no altera el turno y un contacto enviado en partes confirma un único hueco.',
     'El cambio de promoción, el presupuesto tras valoración y el móvil incompleto se resuelven en QuickChat y el simulador con el anuncio de origen conservado.',
     'Un hilo de 142 intercambios recupera su inicio y la última preferencia. Al cambiar de tratamiento, QuickChat y el simulador cambian de profesional y combinan mañana con mediodía.',
     'Una invitación libre conserva el motivo y la profesional de la clínica. QuickChat, el simulador y los hilos abiertos antes de publicar ofrecen los huecos correctos.',

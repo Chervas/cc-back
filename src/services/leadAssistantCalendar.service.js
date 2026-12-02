@@ -18,6 +18,7 @@ const contains = (phrase, name) => !!name && (' ' + phrase + ' ').includes(' ' +
 function defersBooking(text) {
   const words = normalize(text);
   if (/^(?:que pasa |y )?si no confirmo/.test(words)) return false;
+  if (/^(?:(?:vale|bueno|entonces|gracias) )*(?:mejor (?:para )?otro dia|voy a pensarmelo|voy a pensarlo)\b/.test(words)) return true;
   if (/\bno (?:quiero|necesito|hace falta) que (?:me |nos )?(?:la )?(?:reserves|reserveis|agendes|agendeis|confirmes|confirmeis)\b/.test(words)) return true;
   return /\b(?:no (?:confirmo|confirmes|(?:me )?(?:la |lo )?(?:reserves|agendes|reserv[eé]is))|no (?:quiero|voy a|pienso) (?:reservar|agendar|pedir (?:una )?cita)|no quiero (?:una )?cita|(?:lo dejamos|dejemoslo|prefiero dejarlo) para (?:otro dia|mas adelante)|mejor no reservar|me lo (?:pienso|pensare)|prefiero pensarlo)\b/.test(words);
 }
@@ -36,8 +37,19 @@ function bookingRequest(text) {
   if (/^(?:cita|una cita|las alternativas de cita)$/.test(normalize(text))) return true;
   const value = withoutBookingAside(text).replace(/\bquerria\b/g, 'queria');
   if (defersBooking(text)) return false;
+  if (/^(?:(?:que|como|cual) .{0,55}(?:te (?:dije|dijimos|comente|mencione|conte)|(?:recuerdas|te acuerdas))|(?:recuerdas|te acuerdas de) (?:que|cual|como|lo que))\b/.test(value)) return false;
   if (bookingCorrection(text)) return true;
   if (/\b(?:hay|teneis|tienes|que|cuales son los) horarios? (?:disponibles? )?para (?:una? |la |mi )?(?:primera )?(?:cita|valoracion|consulta)\b/.test(value)) return true;
+  if (!/\b(?:de (?:apertura|atencion|recepcion|la clinica)|no (?:quiero|mirar|me mires))\b/.test(value) &&
+      /\b(?:(?:me )?(?:miras|buscas|das)|(?:quiero|quisiera|necesito)) (?:los? |algun[oa]s? |unas? )?(?:horarios?|horas?|huecos?) (?:libres? |disponibles? )?(?:para|el|este|hoy|manana|pasado)\b/.test(value)) return true;
+  if (/\b(?:horarios?|huecos?|horas?) (?:disponibles? )?para (?:(?:que )?(?:me|nos) (?:vea[n]?|valore[n]?|atienda[n]?)|valorar(?:me|nos))\b/.test(value)) return true;
+  if (!/\b(?:no quiero|no (?:me )?(?:des|deis|mires|mireis))\b/.test(value) &&
+      /\b(?:(?:me )?(?:puedes|podeis|podrias|podriais|quisiera|quiero|me gustaria|me interesa) (?:darme? |dar |ver |consultar |mirar(?:me)? |buscar(?:me)? )(?:los? |algun[oa]? |una? )?(?:horarios?|huecos?|horas?)(?! de (?:apertura|atencion|la clinica))|(?:mirad?|buscad?|da(?:d)?)(?:me)? (?:los? |unas? )?(?:horarios?|huecos?))\b/.test(value)) return true;
+  if (/^(?:(?:si|vale|pues|entonces) )?(?:quiero|quisiera|necesito) (?:los |unos )?(?:horarios?|huecos?)(?: para .+)?$/.test(value)) return true;
+  if (/\b(?:busco|me interesa|me gustaria|queria|quiero|quisiera|necesito|(?:me|nos) (?:das|dais)) (?:una )?primera (?:cita|consulta|visita|valoracion)\b/.test(value) ||
+      /\b(?:busco|me interesa) (?:una )?cita (?:para|de)\b/.test(value)) return true;
+  if (/\b(?:quiero|queria|quisiera|me gustaria|necesito) (?:pedir|solicitar|coger) (?:una |la )?(?:primera )?valoracion\b/.test(value)) return true;
+  if (/\b(?:quiero|quisiera|me gustaria) que (?:me |nos )?(?:mires|mireis|busques|busqueis) (?:una |la |los |unos )?(?:valoracion|cita|horarios?|huecos?)\b/.test(value)) return true;
   if (/^(?:(?:si|vale|ok|bueno|mejor) )*(?:quiero|quisiera|me gustaria|prefiero) (?:q|que) me (?:vea|vean|valore|valoren)(?: (?:por favor|para decidir|en consulta|en la clinica))?$/.test(value)) return true;
   // Only resolve a neighboring-key typo inside an unambiguous request form.
   if (/^(?:hola )?(?:queria|quiero|quisiera|necesito|me gustaria) (?:pedir )?(?:una )?(?:vita|cira|citta|citra)(?: por favor)?$/.test(value)) return true;
@@ -55,7 +67,8 @@ function bookingRequest(text) {
 
 function asksSessionAppointment(text) {
   const words = normalize(text);
-  if (/\b(?:ya tengo (?:una )?cita|tengo (?:una )?cita confirmada|llegaste a (?:reservarla|confirmarla)|(?:quedo|esta) (?:mi |la )?cita confirmada|si (?:te )?escribo info (?:ya )?estoy reservando)\b/.test(words) &&
+  if (/\b(?:cambi\w*|cancel\w*|anul\w*|reagend\w*|reprogram\w*|mover\w*|pospon\w*|aplaz\w*)\b/.test(words)) return false;
+  if (/\b(?:ya tengo (?:una )?cita|tengo (?:una )?cita confirmada|llegaste a (?:reservarla|confirmarla)|(?:quedo|esta) (?:(?:mi |la )?cita (?:confirmada|reservada)|(?:confirmada|reservada) (?:mi |la )?cita)|si (?:te )?escribo info (?:ya )?estoy reservando)\b/.test(words) &&
       !/\b(?:cancelar|cambiar|otra cita|ayer|anterior)\b/.test(words)) return true;
   return /\b(?:mi (?:cita|reserva)|la cita que (?:me has|hemos)|hemos (?:reservado|confirmado))\b/.test(words) &&
     /\b(?:cuando|que (?:dia|hora)|confirmad[ao]|reservad[ao]|hemos (?:reservado|confirmado)|ya tengo)\b/.test(words) &&
@@ -64,7 +77,11 @@ function asksSessionAppointment(text) {
 
 function selection(text, slots, selected, answeringOffer = false) {
   // An explicit correction selects an offered slot. It never confirms the booking.
-  const value = normalize(text).replace(/^(?:(?:volviendo|volvamos) a la cita|(?:para|sobre) la cita|de (?:las horas|los horarios|los huecos)(?: que me (?:diste|ofreciste))?) /,'').replace(/^(?:(?:no )?espera |no )?(?:mejor|cambio a) (la (?:primera|segunda|tercera))$/, '$1');
+  const correction = String(text || '').replace(/^no\s*[,.;]\s*(?=(?:prefiero|elijo|me quedo con)\b)/iu,'');
+  const value = normalize(correction)
+    .replace(/^(?:(?:volviendo|volvamos) a la cita|(?:para|sobre) la cita|de (?:las horas|los horarios|los huecos)(?: que me (?:diste|ofreciste))?) /,'')
+    .replace(/\b(primer[ao]?|segund[ao]|tercer[ao]?) (?:hueco|horario|hora|opcion|cita)(?= (?:por favor|gracias)$|$)/, '$1')
+    .replace(/^(?:(?:no )?espera |no )?(?:mejor|cambio a) (la (?:primera|segunda|tercera))$/, '$1');
   if (
     !value ||
     /\b(?:no|ni|quizas|tal vez|espera|luego|otro|otra|mejor|cancelar|cambiar|pero|aunque|si hay|si fuera)\b/.test(
@@ -129,6 +146,21 @@ function dayPeriod(text) {
   return value.match(/\b(?:por la|de la|esta) (manana|tarde)\b/)?.[1] || null;
 }
 
+function statedPreference(text) {
+  const words = normalize(text);
+  const choice = words.match(/\b(?:prefiero|preferiria|solo (?:puedo|podria)|me (?:va|viene|vendria) bien)\b(.{0,95})/)?.[1]
+    ?.split(/\b(?:porque|ya que|aunque|pero)\b/,1)[0].trim();
+  if (!choice) return null;
+  const nights = /\b(?:por la noche|de noche)\b/.test(choice);
+  const period = dayPeriod(choice) || (/\b(?:cita|hora|hueco) de tarde\b/.test(choice) ? 'tarde' : null);
+  const days = [...new Set(choice.match(/\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/g))];
+  if (!period && !days.length && !nights) return null;
+  const time = period === 'mediodia' ? 'al mediodía' : period === 'manana' ? 'por la mañana' : period ? 'por la tarde' : nights ? 'por la noche' : '';
+  const names = days.map(day=>({miercoles:'miércoles',sabado:'sábado'})[day] || day);
+  const when = names.length ? 'el '+new Intl.ListFormat('es',{type:'disjunction'}).format(names) : '';
+  return [when,time].filter(Boolean).join(' ');
+}
+
 function inDayPeriod(period,minutes) {
   if (period==='mediodia') return minutes>=12*60 && minutes<15*60;
   if (period==='manana') return minutes<14*60;
@@ -137,7 +169,7 @@ function inDayPeriod(period,minutes) {
 }
 
 function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
-  const raw = String(text || '');
+  const raw = schedulingCorrection(text);
   const value = normalize(raw);
   const today = formatDateLocal(now, timezone);
   const monthNames = [
@@ -202,7 +234,7 @@ function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
     date = addDays(today, current === 0 ? 1 : 8 - current);
   } else if (/\b(?:mes que viene|proximo mes|fin de semana|en \d+ dias|dia \d+)\b/.test(value)) return null;
   const period = dayPeriod(value);
-  const time = value.match(/\b(a partir de|desde|antes de|hasta|a) (?:las? )?(\d{1,2})(?::(\d{2}))?\b/);
+  const time = value.match(/\b(a partir de|desde|antes de|despues de|hasta|a) (?:las? )?(\d{1,2})(?::(\d{2}))?\b/);
   let hourMinute = null;
   if (time) {
     let hour = Number(time[2]),
@@ -216,6 +248,11 @@ function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
   }
   const earliestDay = prioritizeEarliest && days === 7 && !nextWeek && !period && !hourMinute;
   return { date, days, period, hourMinute, ...(earliestDay ? { earliestDay } : {}) };
+}
+
+function schedulingCorrection(text) {
+  const raw = String(text || '');
+  return raw.replace(/^.*?(?:\bno\s+(?=mejor\b)|[,.;]\s*)(?:mejor|prefiero)\s+(?:(?:para|el|este) )*(?=(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|hoy|ma[ñn]ana|pasado|por la|a las?|al mediod[ií]a|\d)\b)/iu,'');
 }
 
 function authorizedNames(booking) {
@@ -380,7 +417,9 @@ module.exports = {
   asksSessionAppointment,
   selection,
   requestedCalendar,
+  schedulingCorrection,
   dayPeriod,
+  statedPreference,
   inDayPeriod,
   services,
   pickTreatment,

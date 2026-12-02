@@ -80,6 +80,13 @@ function volumeAssessmentRoute(fields, area, mappings) {
   }
   return matches.size === 1 ? matches.values().next().value : null;
 }
+function sharesVolumeAssessment(fields, title, area) {
+  const mappings = tableRows(fields.booking || '',[/promocion|oferta/,/tratamiento|servicio/,/persona|profesional/]);
+  const route = volumeAssessmentRoute(fields,area,mappings);
+  return !!route && mappings.some(([name,service,person]) =>
+    normalize(name)===normalize(title) && normalize(service)===normalize(route.service) &&
+    normalize(person)===normalize(route.person));
+}
 function subjectOfPreviousReply(previousAnswer) {
   if (previousAnswer?.includes(eyeDefinition)) return eyeExpression;
   return null;
@@ -153,7 +160,7 @@ function listedAssessment(fields,treatment) {
 function expressionOverview(fields, question, area) {
   if (area !== expressionTreatment || /[¿?]/u.test(question)) return null;
   const words = normalize(question);
-  if (!/^(?:(?:hola|pues|busco|quiero|algo|para|me interesan?|me preocupan?|son|las?|los?|de|lineas|arrugas) )*(?:e[xs]pre[cs]ion(?:es)?|botox|neuromoduladores?)$/.test(words)) return null;
+  if (!/^(?:(?:hola|pues|busco|quiero|algo|para|me interesan?|me interesaria|me preocupan?|valorar|son|las?|los?|de|lineas|arrugas) )*(?:e[xs]pre[cs]ion(?:es)?|botox|neuromoduladores?)$/.test(words)) return null;
   const route = expressionAssessmentRoute(fields,area);
   if (!route) return null;
   const treatment = namedClinicTreatment(fields,route.name);
@@ -272,7 +279,9 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
       (areaIn(text)?.name === 'cejas' || browReply || /^(?:color|relleno|cita|manana|si|alernativas|alternativas)$/.test(text))) {
     if (browReply && /\b(?:no gracias|ahora no|otro dia)\b/.test(text)) return 'De acuerdo, lo dejamos aquí.';
     return (/\b(?:color|finas|pobladas|densidad)\b/.test(text)
-      ? 'Para el color o la densidad de las cejas, necesito que la clínica confirme qué servicio ofrece.'
+      ? /\b(?:finas?|pobladas?|densidad)\b/.test(text)
+        ? 'Entiendo, quieres que se vean más pobladas. El equipo puede confirmar qué opciones hay para las cejas.'
+        : 'Para el color o la densidad de las cejas, necesito que la clínica confirme qué servicio ofrece.'
       : 'No tengo un servicio de cejas con una agenda confirmada en esta clínica.')+' '+teamQuestion;
   }
   const alternate = requestsAlternative(raw);
@@ -290,4 +299,4 @@ function commercialOption({raw,fields,history,previousAnswer,timezone,subjectAre
     (area.name==='brazos' && /firmeza/i.test(purpose) ? 'El equipo puede valorar cuánto cambiaría el aspecto de la piel en tu caso. ' : '')+
     firstAssessment;
 }
-module.exports = {relatedEyeOffer,commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,invitedRoute,proposedAssessment,listedAssessment,expressionOverview};
+module.exports = {relatedEyeOffer,commercialOption,requestsAlternative,teamQuestion,simpleYes,catalogueRoutes,subjectOfPreviousReply,expressionAssessmentRoute,areaAssessmentMapping,concernAssessment,volumeAssessmentRoute,sharesVolumeAssessment,invitedRoute,proposedAssessment,listedAssessment,expressionOverview};

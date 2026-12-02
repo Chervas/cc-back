@@ -9,6 +9,7 @@ const { assistantCommercialText, explicitOptOut } = require('./socialLeadInteres
 const { areaByName, areaIn, goal, wantsVolumeReduction } = require('./leadAssistantConversationPolicy.service');
 const { bookingSubjectQuestion, bookingAreaQuestion } = require('./leadAssistantBookingInvitation.service');
 const { bookingPhone, invalidBookingPhone, backupEmailAnswer, offersBackupEmail, backupEmailPrompt, invalidBackupEmail, validContactEmail } = require('./leadAssistantBookingContact.service');
+const { commercialText, isConfirmation } = require('./leadAssistantRequest.service');
 const { reserve } = require('./leadAssistantReservation.service');
 
 function readContact(text) {
@@ -97,11 +98,15 @@ async function hasDelivered(db, thread, prior, transaction) {
   return manual.content.includes(cal.displayOptions(prior.slots,cal.resolveClinicTimezone(clinic)));
 }
 
-async function localProfessional(db, clinicId, text) {
-  const match = String(text).match(
+function requestedProfessional(text) {
+  return String(text).match(
     /\b(?:con (?:el |la )?(?:dr\.?|dra\.?|doctor|doctora|profesional)|(?:profesional|doctor[a]?) de agenda\s*:)\s+([\p{L}][\p{L} .'-]{1,65})/iu
-  );
-  if (!match) return { id: null };
+  )?.[1] || null;
+}
+
+async function localProfessional(db, clinicId, text) {
+  const requested = requestedProfessional(text);
+  if (!requested) return { id: null };
   const rows = await db.DoctorClinica.findAll({
     where: { clinica_id: clinicId, activo: true, recibe_citas: true },
     attributes: ['doctor_id'],
@@ -109,9 +114,9 @@ async function localProfessional(db, clinicId, text) {
     raw: true,
     nest: true,
   });
-  const request = ' ' + cal.normalize(match[1]) + ' ';
+  const request = ' ' + cal.normalize(requested) + ' ';
   const matches = rows.filter((r) =>
-    [r.doctor.nombre, r.doctor.apellidos, [r.doctor.nombre, r.doctor.apellidos].join(' ')].some(
+    [r.doctor.nombre, r.doctor.apellidos, ...(r.doctor.apellidos || '').split(/\s+/), [r.doctor.nombre, r.doctor.apellidos].join(' ')].some(
       (name) => name && request.includes(' ' + cal.normalize(name) + ' ')
     )
   );
@@ -123,10 +128,57 @@ async function localProfessional(db, clinicId, text) {
 function bookingHistory(state) {
   if (!state) return [];
   const area = areaByName(state.area) || areaIn(state.area);
-  const history = area ? [{role:'user',text:'Consulta sobre '+(state.volume ? 'volumen en ' : '')+area.label+'.'}] : [];
+  const history = state.historyQuestion ? [{role:'user',text:state.historyQuestion}] :
+    area ? [{role:'user',text:'Consulta sobre '+(state.volume ? 'volumen en ' : '')+area.label+'.'}] : [];
   if (state.awaitingSubject) history.push({role:'user',text:state.reduceVolume ? 'Pido cita para reducir volumen.' : 'Quiero pedir una cita.'});
   if (state.stage === 'offered') history.push({role:'assistant',text:'Se ofrecieron horarios. Aún no se ha confirmado la cita.'});
+  if (state.stage === 'booked' || state.stage === 'backup_email_done')
+    history.push({role:'assistant',text:'La cita quedó confirmada en esta conversación.'});
   return history;
+}
+
+const scheduleLanguage = /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana|tarde|semana|mediodia|medio dia)\b|\b(?:a las?|a partir de(?: las?)?|antes de las?|despues de las?|desde las?|hasta las?) \d{1,2}\b|\d{1,4}[/-]\d{1,2}|\b\d{1,2} de [a-z]+\b/;
+
+function schedulePreference(parts, timezone, now) {
+  let date, days, period, hourMinute, explicit = false;
+  const statements = parts.flatMap(part => part.split(/(?<=[.!?])\s+|,\s*(?=(?:el |la |mejor |por la |a las |antes |despu[eé]s |hoy|ma[ñn]ana))|\s+\b(?:no,?\s+mejor|pero mejor|en realidad mejor)\s+/iu));
+  for (const part of statements) {
+    const words = cal.normalize(part);
+    const flexible = /\b(?:cualquier hora|a la hora que sea|me da igual la hora)\b/.test(words);
+    if (!flexible && !cal.dayPeriod(part) && !scheduleLanguage.test(words)) continue;
+    if (/\b(?:no puedo|no me (?:va|viene) bien|(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo|hoy|manana) no)\b/.test(words)) continue;
+    explicit = true;
+    const range = cal.requestedCalendar(part, timezone, now);
+    if (!range) return { invalid:true };
+    if (range.days === 1 || /\b(?:proxima semana|semana que viene)\b/.test(words)) {
+      date = range.date;
+      days = range.days;
+    }
+    if (range.period || range.hourMinute) {
+      period = range.period || null;
+      hourMinute = range.hourMinute || null;
+    }
+    if (flexible) {
+      period = null;
+      hourMinute = null;
+    }
+  }
+  return explicit ? { date, days, period, hourMinute } : null;
+}
+
+function contactInGroup(parts, chosen) {
+  const fields = {};
+  for (const part of parts) {
+    if (part === chosen || /[?¿]/u.test(part) || scheduleLanguage.test(cal.normalize(part))) continue;
+    const contact = readContact(part);
+    if (!contact) continue;
+    if (contact.name && (/^(?:me llamo|mi nombre es|soy)\b/i.test(part) || /^\p{Lu}\p{Ll}+(?: \p{Lu}\p{Ll}+){0,3}$/u.test(part))) {
+      fields.name = fields.name && !fields.name.includes(' ') && !contact.name.includes(' ') ? fields.name+' '+contact.name : contact.name;
+    }
+    if (contact.phone) fields.phone = contact.phone;
+    if (contact.email) fields.email = contact.email;
+  }
+  return Object.keys(fields).length ? fields : null;
 }
 
 async function processTurn({
@@ -150,8 +202,11 @@ async function processTurn({
 }) {
   if (entry.type !== 'dm' || explicitOptOut(entry.text)) return null;
   const raw = String(entry.text || '').trim();
+  const parts = entry.parts || [raw];
+  const commercialInput = commercialText(entry);
   const statusRequest = cal.asksSessionAppointment(raw);
-  if (scope.originMessageId === scope.messageId && !statusRequest && !cal.bookingRequest(raw)) return null;
+  const asksToBook = parts.some(cal.bookingRequest) || cal.bookingRequest(raw);
+  if (scope.originMessageId === scope.messageId && !statusRequest && !asksToBook) return null;
   const searchSlots = preview?.calendar === 'demo'
     ? params => require('./leadAssistantSampleCalendar.service').sampleSlots(params)
     : findSlots || cal.available;
@@ -172,7 +227,7 @@ async function processTurn({
     (followupFee || discovery.asksConsultationFee(raw,[],true) || (comparesFees && /precio|cuesta|coste/.test(replyWords)));
 
   const postponed = pending && !['booked','deferred'].includes(pending.stage) &&
-    (cal.defersBooking(raw) || /^(?:(?:p+f+|bueno|gracias) )?(?:mejor (?:para )?otro dia|lo dejamos para otro dia|ahora no|lo pensare|me lo (?:pienso|pensare)|prefiero pensarlo)(?: gracias)?$/.test(replyWords));
+    (cal.defersBooking(raw) || /^(?:(?:p+f+|bueno|gracias|ahora) )?(?:mejor (?:para )?otro dia|lo dejamos para otro dia|ahora no|lo pensare|me lo (?:pienso|pensare)|prefiero pensarlo)(?: gracias)?$/.test(replyWords));
   // A pending slot can survive a side question. Only a reply to the actual
   // booking prompt can select or confirm it implicitly.
   const lastBooking = !!pending?.reply && (previousAnswer?.endsWith(pending.reply) ||
@@ -188,32 +243,47 @@ async function processTurn({
   const awaitingAnswer = lastBooking && (pending.stage === 'contact' || /[?¿]/u.test(pending.reply));
   const affirmative = /^(?:si|ok(?:ay|ey)?|vale|de acuerdo|me viene bien|que si(?: cone)?)$/.test(replyWords);
   const waitingOnContact = pending?.stage === 'contact' && pending.waitingForDetails && (!previousAnswer || lastBooking);
-  const resumeContact = waitingOnContact && /^(?:si|que si(?: cone)?|(?:si )?(?:quiero (?:la cita|reservar|seguir)|vamos a reservar|sigamos|continuemos|reservamela)|que (?:falta|datos (?:faltan|necesitas)))$/.test(replyWords);
+  const asksForContactStep = pending?.stage === 'contact' &&
+    /^(?:(?:y|entonces|ahora|pues|vale) )?(?:que (?:me )?(?:falta|pides|necesitas)|que datos? (?:(?:me|te) )?(?:faltan?|necesitas|pides|paso|doy|mando)|que te (?:doy|paso|mando)|te paso mis datos)(?: para (?:reservar|confirmar|la cita|la reserva))?$/.test(replyWords);
+  const resumeContact = asksForContactStep || (pending?.stage === 'contact' && isConfirmation(raw)) ||
+    (waitingOnContact && /^(?:si|que si(?: cone)?|(?:si )?(?:quiero (?:la cita|reservar|seguir)|vamos a reservar|sigamos|continuemos|reservamela)|que (?:falta|datos (?:faltan|necesitas)))$/.test(replyWords));
   const unclear = resumeContact || affirmative || /^(?:so|la que hemos dicho)$/.test(replyWords) ||
     (replyWords.split(' ').length === 1 && offer && areaIn(raw)?.words.test(cal.normalize(offer.title)));
   if (waitingOnContact && unclear && !resumeContact) {
     return { stop:'assistant_waiting_for_contact' };
   }
-  const phoneAnswer = pending?.stage === 'contact' && (pending.requestedContact === 'phone' ||
-    (!pending.requestedContact && pending.contact?.name && !pending.contact?.phone)) ? bookingPhone(raw) : null;
+  const asksForPhone = pending?.stage === 'contact' && (pending.requestedContact === 'phone' ||
+    (!pending.requestedContact && pending.contact?.name && !pending.contact?.phone));
+  const phoneFragments = parts.length > 1 && parts.every(part=>/^[\d+ ().-]+$/.test(part));
+  const lastPhone = asksForPhone && bookingPhone(parts.at(-1));
+  const phoneAnswer = asksForPhone && phoneFragments && !lastPhone?.phone ? bookingPhone(parts.join(' ')) : lastPhone;
   const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
-  const contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
+  let contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
     ((awaitingAnswer && unclear) || resumeContact || phoneAnswer || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
-  const explicitlyConfirms = /^(?:si )?confirmo (?:la |mi )?cita$/.test(replyWords) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
+  const explicitlyConfirms = isConfirmation(raw) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
+  const select = part => pending?.slots?.length &&
+    cal.selection(part,pending.slots,pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null,
+      lastBooking && ['offered','confirm'].includes(pending.stage));
+  const chosenPart = asksForPhone && phoneFragments ? null : parts.length > 1 ? parts.findLast(part => select(part)) : raw;
   const choice =
     pending?.slots?.length &&
-    (cal.selection(explicitlyConfirms ? 'confirmo' : raw, pending.slots, pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null, lastBooking && ['offered','confirm'].includes(pending.stage)) ||
+    (select(explicitlyConfirms ? 'confirmo' : chosenPart) ||
       (pending.stage === 'offered' && (pending.slots.length === 1 || pending.askedAboutFirst) && awaitingAnswer && affirmative
         ? { index: 0, confirmed: false } : null));
+  const groupedContact = parts.length > 1 && (choice || pending?.stage === 'contact') ? contactInGroup(parts,chosenPart) : null;
+  if (groupedContact && !postponed && pending?.stage === 'contact') contactTurn = true;
   const again = pending?.treatment && /^(?:(?:si|vale) )?(?:(?:y )?las al(?:t)?ernativas|(?:y )?las opciones|las de cita|las horas|dimel[oa]s|dime las horas|(?:me )?(?:recuerdas|repites) (?:las horas|los huecos|los horarios)(?: que me (?:diste|ofreciste))?)$/.test(cal.normalize(raw));
-  const commercial = assistantCommercialText(raw);
-  const reduceVolume = !!commercial && wantsVolumeReduction(raw);
+  const commercial = commercialInput;
   const mentionedArea = areaIn(raw);
+  const bodyVolume = ['abdomen','caderas','cintura','brazos','piernas','gluteos','muslos'].includes(mentionedArea?.name) &&
+    /\b(?:cita|valoracion) para (?:el |la )?volumen\b/.test(replyWords);
+  const reduceVolume = !!commercial && (wantsVolumeReduction(raw) || bodyVolume);
   const bareArea = mentionedArea && !/[?¿]/u.test(raw) &&
     replyWords.replace(/^(?:(?:pues|seria|para|en|el|la|los|las|mi|mis|la zona de|sobre todo) )+/, '') === mentionedArea.words.exec(replyWords)?.[0];
   // People sometimes send their contact details before choosing one of the offered times.
   // Retain control of the appointment here so those details never go to the language model.
   const offeredPhone = pending?.stage === 'offered' && /^\+?[\d() .-]{7,22}$/.test(raw) ? bookingPhone(raw) : null;
+  const offeredEmail = pending?.stage === 'offered' && raw.includes('@') ? backupEmailAnswer(raw) : null;
   const offeredName = awaitingAnswer && pending.stage === 'offered' && !choice && !mentionedArea &&
     (/^(?:me llamo|mi nombre es|a nombre de|soy) /iu.test(raw) ||
       (/^\p{Lu}\p{Ll}+(?: \p{Lu}\p{Ll}+)?$/u.test(raw) && !discovery.namedClinicTreatment(fields, raw) &&
@@ -230,21 +300,21 @@ async function processTurn({
   }
   const awaitingSubject = pending?.stage === 'service' && lastBooking && (pending.awaitingSubject || asksForSubject);
   const answersSubject = (awaitingSubject || legacySubject) && (reduceVolume || bareArea);
-  const requestBooking = !!commercial && (cal.bookingRequest(raw) || again || answersSubject);
+  const requestBooking = !!commercial && (asksToBook || again || answersSubject);
   if (wantsHumanInput(raw)) return null;
   const statedTime = pending?.stage === 'offered' && lastBooking &&
     /^(?:a las? )?(?:[01]?\d|2[0-3])(?::[0-5]\d)?$/.test(replyWords);
   const revisesDate =
     !!pending &&
-    ['service', 'offered', 'confirm'].includes(pending.stage) &&
-    !!assistantCommercialText(raw) &&
-    (requestBooking || (lastBooking && !/\b(?:efectos?|resultados?|notar\w*|sirv\w*|cuesta|precio|dura|incluye|venc\w*|caduc\w*)\b/.test(replyWords))) &&
-    (cal.dayPeriod(raw) || /\b(?:lunes|martes|mi[eé]rcoles|jueves|viernes|s[aá]bado|domingo|ma[ñn]ana|tarde|hoy|\d{1,4}[/-]\d{1,2})\b/i.test(raw));
+    ['service', 'offered', 'contact', 'confirm'].includes(pending.stage) && !!commercial &&
+    (requestBooking || ((lastBooking || cal.schedulingCorrection(raw) !== raw || /^(?:(?:no |si |vale )?mejor|prefiero|puede ser|me vendria mejor|podria ser|(?:(?:puedes|podeis|podria|podriais) )?(?:a partir de|antes de las?|despues de las?|desde las?))\b/.test(replyWords)) &&
+      !/\b(?:efectos?|resultados?|notar\w*|sirv\w*|cuesta|precio|dura|incluye|venc\w*|caduc\w*)\b/.test(replyWords))) &&
+    (cal.dayPeriod(raw) || scheduleLanguage.test(replyWords));
   const unspecifiedYes =
     pending?.stage === 'offered' && awaitingAnswer && (unclear || replyWords === 'confirmo');
   if (
     !postponed && !feeQuestion && !statusRequest && !requestBooking && !asksForAnotherDay && !clarifyDay && !backupEmail && !companion && !sameForCompanion &&
-    !choice && !offeredPhone && !offeredName &&
+    !choice && !offeredPhone && !offeredName && !offeredEmail &&
     !contactTurn &&
     !statedTime && !revisesDate &&
     !unspecifiedYes &&
@@ -272,6 +342,11 @@ async function processTurn({
     raw: true,
   });
   const timezone = cal.resolveClinicTimezone(clinic);
+  const statedPreference = (requestBooking || revisesDate || statedTime) && schedulePreference(parts, timezone, now);
+  const calendarPreference = statedPreference?.invalid ? null : {
+    ...(pending?.calendarPreference || entry.calendarPreference),
+    ...Object.fromEntries(Object.entries(statedPreference || {}).filter(([, value]) => value !== undefined)),
+  };
   const historical = earlierMessages || await readHistory();
   const earlier = bookingHistory(pending);
   const subject = goal([...earlier,...historical],raw);
@@ -283,10 +358,16 @@ async function processTurn({
   const assessmentAreas = (entry.assessmentAreas || []).map(areaByName).filter(Boolean).map(area => area.name);
   const assessmentDetails = assessmentAreas.length ? {assessmentAreas} : {};
   async function materialize(build) {
+    function context(state) {
+      const historyQuestion = (requestBooking || (state.stage === 'service' && bareArea)) && !offeredPhone && !offeredName && !offeredEmail && !details && !groupedContact
+        ? commercial : null;
+      return { ...state, ...assessmentDetails, area:subject.area?.name || null, volume:subject.reducing,
+        calendarPreference, historyQuestion };
+    }
     if (preview) {
       const state = await build({ current:thread });
       if (!state?.stage || state.review || state.stop) return state;
-      preview.booking = {...state, ...assessmentDetails, area:subject.area?.name || null, volume:subject.reducing};
+      preview.booking = context(state);
       return { reply:state.reply };
     }
     return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async (transaction) => {
@@ -325,7 +406,7 @@ async function processTurn({
         return { stop: unavailable || 'assistant_turn_unavailable' };
       const state = await build({ current, transaction });
       if (!state?.stage || state.review || state.stop) return state;
-      const complete = { ...state, ...assessmentDetails, area:subject.area?.name || null, volume:subject.reducing, executionId: execution.id, createdAt: now.toISOString() };
+      const complete = { ...context(state), executionId: execution.id, createdAt: now.toISOString() };
       const visible =
         complete.stage === 'booked'
           ? {
@@ -486,6 +567,7 @@ async function processTurn({
   if (!treatment)
     return materialize(async () => ({
       stage: 'service',
+      awaitingSubject:true,
       reply: cal.bookingCorrection(raw)
         ? 'Claro, una cita. ¿Qué te gustaría tratar?'
         : bookingAreaQuestion,
@@ -513,13 +595,28 @@ async function processTurn({
     && require('./leadAssistantOverlap.service').allowsLeadPair(fields.booking, fields.allowLeadAppointmentOverlap);
   const currentOffer =
     pending?.treatment?.id === treatment.id && (!pending.area || !subject.area || pending.area === subject.area.name) && pending.stage !== 'booked' && pending.slots?.length;
-  const professional = await localProfessional(db, thread.clinic_id, raw);
-  if (professional.unclear) return { review: true };
   const assigned = mapping ? await localProfessional(db, thread.clinic_id, 'Profesional de agenda: ' + mapping[2]) : null;
+  const requestedName = cal.normalize(requestedProfessional(raw));
+  const serviceProfessional = cal.normalize(mapping?.[1].match(/(?:^|·)\s*(?:dra?\.?|doctor[a]?)\s+([^·]+)\s*$/iu)?.[1]);
+  const matchesServiceProfessional = !!requestedName && !!serviceProfessional && requestedName === serviceProfessional && assigned?.id;
+  const professional = matchesServiceProfessional ? assigned : await localProfessional(db, thread.clinic_id, raw);
+  if (professional.unclear) return { review: true };
   if (mapping && (!assigned?.id || (professional.id && professional.id !== assigned.id))) return { review: true };
   const professionalId = assigned?.id || professional.id || (currentOffer ? pending.professionalId : null);
-  const calendar = cal.requestedCalendar(statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : raw, timezone, now,
+  const dateQuery = statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : parts.length > 1 && statedPreference ? '' : raw;
+  const calendar = cal.requestedCalendar(dateQuery, timezone, now,
     fields.prioritizeEarliestBooking === true);
+  if (calendar && calendarPreference && (requestBooking || revisesDate || statedTime)) {
+    if (calendarPreference.date >= cal.requestedCalendar('hoy', timezone, now).date) {
+      calendar.date = calendarPreference.date;
+      calendar.days = calendarPreference.days;
+    }
+    if (!statedTime && (calendarPreference.period || calendarPreference.hourMinute)) {
+      calendar.period = calendarPreference.period;
+      calendar.hourMinute = calendarPreference.hourMinute;
+    }
+    if (calendarPreference.date || calendarPreference.period || calendarPreference.hourMinute) delete calendar.earliestDay;
+  }
   // Combine successive preferences for the same unconfirmed visit. A new day
   // keeps the requested time band and a new time band keeps an explicit date.
   if (calendar && revisesDate && pending?.calendar && !entry.switchedOffer) {
@@ -537,7 +634,7 @@ async function processTurn({
     calendar.days = pending.calendar.days;
   }
   if (calendar && asksForAnotherDay) calendar.date = addDays(pending.slots.at(-1).local.slice(0,10),1);
-  if (!calendar)
+  if (!calendar || statedPreference?.invalid)
     return materialize(async () => ({
       stage: 'service',
       treatment,
@@ -545,7 +642,7 @@ async function processTurn({
       ...(suggested ? {suggestedRoute:suggested} : {}),
       reply: '¿Qué día futuro te vendría bien para la cita?',
     }));
-  async function propose({ range = calendar, prefix = '', afterConflict = false } = {}) {
+  async function propose({ range = calendar, prefix = '', afterConflict = false, contact = pending?.contact } = {}) {
     const search = requestedRange => searchSlots({
       db,
       clinic,
@@ -578,7 +675,8 @@ async function processTurn({
         prefix += afterConflict ? 'Si te encaja otro día, tengo estas alternativas. ' : range.period==='mediodia' ? 'Ese día no queda hueco al mediodía. ' : 'Ese día no quedan huecos. ';
       }
     }
-    if (!available.length && (statedTime || entry.answersScheduleInvitation) && range.hourMinute?.kind === 'at') {
+    if (!available.length && (statedTime || (revisesDate && !requestBooking) || entry.answersScheduleInvitation) && range.hourMinute?.kind === 'at' &&
+        !/\b(?:solo|unicamente|exactamente)\b/.test(replyWords)) {
       const nearby = {...range, hourMinute:null};
       available = await search(nearby);
       if (available.length) {
@@ -615,7 +713,7 @@ async function processTurn({
             professionalId,
             calendar: range,
             ...(offerLabel ? {offerLabel} : {}),
-            ...(afterConflict && pending.contact ? { contact: pending.contact } : {}),
+            ...(contact ? { contact } : {}),
             slots,
             requestKey: randomUUID(),
             reply: prefix + introduction + cal.displayOptions(slots, timezone) +
@@ -641,10 +739,16 @@ async function processTurn({
         'Tu cita ya está reservada para el ' + cal.display(pending.slots[pending.selected], timezone) + '.',
     }));
   }
-  if (currentOffer && (offeredPhone || offeredName) && !choice && !requestBooking && !revisesDate) {
-    const prefix = offeredPhone?.invalid ? 'Ese número parece incompleto. Primero elijamos la hora. ' :
-      'Gracias. Primero elijamos la hora de la cita. ';
-    return propose({range:pending.calendar,prefix});
+  if (currentOffer && (offeredPhone || offeredName || offeredEmail) && !choice && !requestBooking && !revisesDate) {
+    const contact = { ...pending.contact };
+    const surname = offeredName && contact.name && !contact.name.includes(' ') && !offeredName.includes(' ');
+    if (offeredName) contact.name = surname ? contact.name+' '+offeredName : offeredName;
+    if (offeredPhone?.phone) contact.phone = offeredPhone.phone;
+    if (offeredEmail?.email && offersBackupEmail(fields.booking)) contact.email = offeredEmail.email;
+    const prefix = offeredPhone?.invalid ? 'Ese número parece incompleto. Puedes corregirlo después de elegir hora. ' :
+      surname ? 'Gracias, guardo tu apellido. Nos falta elegir la hora. ' :
+      'Gracias, guardo ese dato. Primero elijamos la hora. ';
+    return propose({range:pending.calendar,prefix,contact});
   }
   if (unspecifiedYes && currentOffer && !choice) {
     return materialize(async () => ({
@@ -654,7 +758,7 @@ async function processTurn({
         '. ¿Te viene bien esa? Si prefieres otra, dime cuál.',
     }));
   }
-  if (again && pending.calendar) return propose({range:pending.calendar});
+  if (again && pending.calendar) return propose({range:pending.calendar,prefix:lastBooking ? 'Te repito los horarios. ' : ''});
   if (!currentOffer || (!choice && !contactTurn)) return propose();
   if (!preview && !(await hasDelivered(db, thread, pending))) return { review: true };
   const index = choice ? choice.index : pending.selected;
@@ -672,7 +776,7 @@ async function processTurn({
     selected: index,
   };
   const knownPhone = thread.channel === 'whatsapp' ? normalizePhoneE164(thread.contact_id) : null;
-  const entered = contactTurn && !unclear && !choice ? phoneAnswer || details : null;
+  const entered = groupedContact || (contactTurn && !unclear && !choice ? phoneAnswer || details : null);
   // An acceptance belongs to the slot in this proposal. Keep it while collecting
   // missing contact details, and discard it when the person makes a fresh choice.
   const accepted = choice ? choice.confirmed :

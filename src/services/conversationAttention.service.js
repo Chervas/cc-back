@@ -98,6 +98,7 @@ function present(session, data, people, participants, actor, canManage) {
     }
   }
   return { state: session.state, holder, mine: isMine, director: participants.get(ownerId)?.role === 'director',
+    ...(directed === 'clinic_team' ? {clinicTeam:true} : {}),
     name: label(ownerId), nameRole: participants.get(ownerId)?.qualifier || null,
     directorName: label(director), directorNameRole: participants.get(director)?.qualifier || null,
     unassigned: pending && (session.state === 'unassigned' || directed === 'unassigned' || (namedRecipient && !label(ownerId))),

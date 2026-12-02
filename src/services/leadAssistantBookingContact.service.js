@@ -10,7 +10,7 @@ const invalidBackupEmail = 'Ese correo parece estar mal escrito. ¿Me lo pasas d
 function bookingPhone(value) {
   const text = String(value || '').trim().replace(/^(?:perd[oó]n|perdona|disculpa)[, ]+/iu,'')
     .replace(/^(?:(?:te (?:doy|dejo|paso) )?(?:mi |el )?(?:n[uú]mero(?: de (?:tel[eé]fono|m[oó]vil))?|tel[eé]fono|m[oó]vil)(?: es)?|es(?: el)?)[: ]+/iu,'');
-  if (!/^(?:\+|00)?[\d(][\d ().-]*\d$/.test(text)) return null;
+  if (!/^(?:\+|00)?[\d(][\d ().-]*$/.test(text)) return null;
   const digits = text.replace(/\D/g,'').replace(/^00/,'');
   const international = /^(?:\+|00)/.test(text);
   const localSpanish = DEFAULT_COUNTRY_CODE === '34' && !international;
@@ -38,7 +38,7 @@ function validContactEmail(address) {
 function backupEmailAnswer(value) {
   const text = String(value || '').trim();
   if (text.length > 300) return null;
-  if (/^(?:no|ahora no|sin correo|solo (?:por |el )?movil|prefiero no (?:darlo|dejarlo|dar mi correo))(?: gracias)?$/.test(normalize(text)))
+  if (/^(?:no|ahora no|sin correo|solo (?:por )?(?:el )?movil|(?:no (?:gracias )?)?con (?:el |mi )?movil (?:me )?(?:basta|vale)|prefiero no (?:darlo|dejarlo|dar mi correo)|no (?:quiero|voy a|deseo) (?:dar|dejar|compartir) (?:mi |el )?(?:correo(?: electronico)?|email))(?: gracias)?$/.test(normalize(text)))
     return { declined:true };
   const withoutAcknowledgement = text.replace(/^(?:si|sí|claro|vale)[, .]+/iu,'');
   const labelled = withoutAcknowledgement.match(/^(?:(?:mi )?(?:correo(?: electr[oó]nico)?|e-?mail)(?: es)?|te dejo mi correo)[: ]+(.*)$/iu);

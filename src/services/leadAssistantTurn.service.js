@@ -7,6 +7,7 @@ const idleReminder = require('./leadAssistantIdleReminder.service');
 const {eligibleReminder} = require('./leadAssistantBookingInvitation.service');
 const { handoff, refreshAfterCommit, humanReplyBoundary } = require('./leadAssistantHandoff.service');
 const processing = require('./leadAssistantProcessing.service');
+const input = require('./leadAssistantTurnInput.service');
 
 async function attend({
   db,
@@ -20,7 +21,7 @@ async function attend({
   blockReason,
   analyze,
   bookingOptions,
-  recordHandoff = (scope, prepareReply) => handoff(db, scope, { prepareReply }),
+  recordHandoff = (scope, prepareReply, destination) => handoff(db, scope, { prepareReply, destination }),
 }) {
   const scope = {
     clinicId: thread.clinic_id,
@@ -32,7 +33,7 @@ async function attend({
   const stopped = (reason) => ({ reason, attention: false });
   const { excludedPatient } = require('./leadAssistantBooking.service');
   const bookingRule = {...rule,action:'assistant',templateId:scope.templateId};
-  if (await excludedPatient(db, bookingRule, thread, entry.messageId)) return stopped('assistant_audience_excluded');
+  if (!entry.patientManagement && await excludedPatient(db, bookingRule, thread, entry.messageId)) return stopped('assistant_audience_excluded');
   const publication = await db.LeadAssistantPublication.findOne({
     where: { clinic_id: scope.clinicId, version: scope.version },
     attributes: ['fields'],
@@ -55,7 +56,7 @@ async function attend({
       c.contact_id !== entry.senderId ||
       (entry.channel !== 'whatsapp' && c.social_account_id !== entry.accountId) ||
       c.channel !== entry.channel ||
-      (await excludedPatient(db, bookingRule, c, entry.messageId, transaction)) ||
+      (!entry.patientManagement && await excludedPatient(db, bookingRule, c, entry.messageId, transaction)) ||
       (await blockReason(transaction))
     )
       return null;
@@ -71,6 +72,7 @@ async function attend({
       return null;
     let session = await db.LeadAssistantSession.findByPk(c.id, locked);
     if (!session) {
+      if (entry.patientManagement) return null;
       session = await db.LeadAssistantSession.create(
         {
           conversation_id: c.id,
@@ -177,7 +179,7 @@ async function attend({
       priorCapture?.origin === 'whatsapp_campaign' && priorCapture.campaignId === entry.campaign.campaignId;
     const campaign = entry.campaign?.followsSend || campaignFromLegacyTurn ||
       (entry.campaign && priorTurn?.postReference === postReference(entry)) ? entry.campaign : null;
-    const replyEntry = { ...entry, campaign };
+    const replyEntry = { ...(await input.read(db, c, entry, transaction)), campaign };
     let turn = message.metadata.leadAssistantTurn;
     // Retries finish the selection that was persisted before sending.
     const trackPackage = !turn || Object.hasOwn(turn,'packageChoice');
@@ -196,6 +198,7 @@ async function attend({
     // still belongs to this enquiry until another referral or operator takes over.
     const dialogueStartId = newSource ? message.id : Math.max(humanBoundary,
       priorTurn?.dialogueStartId || priorTurn?.contextStartId || session.origin_message_id);
+    if (!newSource) replyEntry.calendarPreference = previous?.metadata?.assistantBooking?.calendarPreference;
     if (!turn) {
       turn = {
         templateId: scope.templateId,
@@ -233,11 +236,11 @@ async function attend({
 
   // Store the exact acknowledgement with the staff notification. A retry
   // reconciles the same channel attempt without reopening an assistant session.
-  async function handoffAndReply(prepare) {
+  async function handoffAndReply(prepare, target) {
     const destination = await recordHandoff(scope, (route) => {
       const reply = prepare(route);
       return reply && { ...reply, executionId: execution.id, attemptId: saved.attemptId, commentMessageId: commentId };
-    });
+    }, target);
     return destination.reply ? deliverReceipt(destination.reply) : {
       reason: destination.recorded ? 'assistant_handoff_recorded' : 'assistant_handoff_unassigned',
       attention: false,
@@ -272,7 +275,7 @@ async function attend({
   }
   const memory = require('./leadAssistantCommercialHistory.service');
   const dialogueStart = lockTurn.dialogueStartId;
-  async function readExchanges(before, limit, order='DESC') {
+  async function readExchanges(before, limit) {
     const field = (path,alias) => [db.sequelize.fn('JSON_UNQUOTE',db.sequelize.fn('JSON_EXTRACT',db.sequelize.col('metadata'),db.sequelize.literal("'$."+path+"'"))),alias];
     const rows = await db.Message.findAll({
       where: {
@@ -282,42 +285,37 @@ async function attend({
         'metadata.leadAssistantTurn.publicationVersion':scope.version,
       },
       attributes:['id',field('leadAssistantTurn.commercialQuestion','question'),field('leadAssistantTurn.answer.reply','reply'),
-        ...['area','volume','awaitingSubject','reduceVolume','stage'].map(key=>field('assistantBooking.'+key,key)),
+        ...['area','volume','awaitingSubject','reduceVolume','stage','historyQuestion'].map(key=>field('assistantBooking.'+key,key)),
         field('leadAssistantTurn.reminder.state','reminderState'),field('leadAssistantTurn.reminder.text','reminderText')],
-      order:[['id',order]],limit,raw:true,
+      order:[['id','DESC']],limit,raw:true,
     });
     return rows.map(row=>{
       const valid = value => typeof value==='string' && value.length && value!=='null';
-      const messages = valid(row.question) && valid(row.reply)
-        ? [{role:'user',text:row.question},{role:'assistant',text:row.reply}]
-        : require('./leadAssistantBooking.service').bookingHistory({
-          area:row.area,volume:row.volume==='true',awaitingSubject:row.awaitingSubject==='true',
-          reduceVolume:row.reduceVolume==='true',stage:row.stage,
-        });
+      const messages = memory.exchange(valid(row.question) ? row.question : null, valid(row.reply) ? row.reply : null, {
+        area:row.area,volume:row.volume==='true',awaitingSubject:row.awaitingSubject==='true',
+        reduceVolume:row.reduceVolume==='true',stage:row.stage,historyQuestion:valid(row.historyQuestion) ? row.historyQuestion : null,
+      });
       if (row.reminderState==='sent' && valid(row.reminderText)) messages.push({role:'assistant',text:row.reminderText});
       return {id:row.id,messages};
     });
   }
-  let tail, full;
-  const recent = () => tail ??= readExchanges(scope.messageId,memory.recentExchanges);
-  async function dialogueHistory() {
-    const latest = await recent();
-    const first = latest.at(-1)?.id;
-    let older=[];
-    if (latest.length===memory.recentExchanges && first>dialogueStart) {
-      const count=memory.maxExchanges-latest.length;
-      older=await readExchanges(first,count);
-      if (older.length===count && older.at(-1).id>dialogueStart) {
-        const initial=await readExchanges(older.at(-1).id,1,'ASC');
-        if(initial.length) older[older.length-1]=initial[0];
-      }
+  async function readDialogue() {
+    const rows = [];
+    let before = scope.messageId;
+    for (;;) {
+      const page = await readExchanges(before, memory.pageSize);
+      rows.push(...page);
+      if (page.length < memory.pageSize || page.at(-1).id <= dialogueStart) return rows.reverse();
+      before = page.at(-1).id;
     }
-    return memory.forModel([...latest,...older].reverse(),entry.text);
   }
+  let transcript, contextualHistory, fullHistory;
+  const dialogue = () => transcript ??= readDialogue();
+  const currentQuestion = lockTurn.replyEntry.text;
   const reminderScope = {...scope,executionId:execution.id,originMessageId:lockTurn.sessionStartId};
   if (turn.reminder) return idleReminder.resume({db,thread,scope:reminderScope,marker:turn.reminder,
     actorId:execution.created_by,social,blockReason:stillOwnsTurn});
-  const plan = await respondToLead({
+  const plan = respondToLead({
       readClinicFact:(kind,question,history,fields,offer) => require('./leadAssistantClinicFacts.service').read(db,scope.clinicId,kind,question,history,fields,offer),
     entry:lockTurn.replyEntry, fields:publication.fields, clinicName:clinic.nombre_clinica, timezone:turn.timezone,
     offer, subjectArea:lockTurn.subjectArea, correctedArea:lockTurn.correctedArea, firstTurn:turn.firstTurn, previousAnswer:lockTurn.previousAnswer, previousProposal:lockTurn.previousProposal, post:turn.postReference,
@@ -341,8 +339,9 @@ async function attend({
         ...bookingOptions,
       });
     },
-    readHistory:async ()=>(await recent()).filter(row=>row.id>=lockTurn.originMessageId).slice(0,6).reverse().flatMap(row=>row.messages).slice(-16),
-    readDialogueHistory:()=>full ??= dialogueHistory(),
+    readHistory: () => contextualHistory ??= dialogue().then(rows =>
+      memory.forModel(rows.filter(row => row.id >= lockTurn.originMessageId), currentQuestion)),
+    readDialogueHistory: () => fullHistory ??= dialogue().then(rows => memory.forModel(rows, currentQuestion)),
     saveAnswer:(answer, userText) => db.sequelize.transaction(async (transaction) => {
       const message = await db.Message.findByPk(scope.messageId, {
         transaction,
@@ -362,60 +361,64 @@ async function attend({
       );
       return answer;
     }),
-  }).finally(() => processing.finish(db, scope, turn.processingUntil));
-  if (plan.kind === 'silent') return stopped(plan.reason);
-  if (plan.kind === 'handoff') return handoffAndReply(plan.prepare);
-  const { text, image } = plan;
-  const selection = image
-    ? {
-        templateId: scope.templateId,
-        version: scope.version,
-        executionId: execution.id,
-        messageId: scope.messageId,
-        key: offer.key,
-        id: image.id,
-      }
-    : null;
-  async function followUp(result) {
-    if (result.outcome !== 'sent') return result;
-    const invitation = eligibleReminder({entry,plan,offer});
-    if (!invitation) return result;
-    return {...result,...await idleReminder.plan(db,thread,reminderScope,invitation)};
-  }
-  if (selection && entry.channel === 'whatsapp') {
-    const delivered = await social.replyWithPromotionImage(
+  });
+  return plan.then(deliverPlan).finally(() => processing.finish(db, scope, turn.processingUntil));
+
+  async function deliverPlan(plan) {
+    if (plan.kind === 'silent') return stopped(plan.reason);
+    if (plan.kind === 'handoff') return handoffAndReply(plan.prepare, plan.destination);
+    const { text, image } = plan;
+    const selection = image
+      ? {
+          templateId: scope.templateId,
+          version: scope.version,
+          executionId: execution.id,
+          messageId: scope.messageId,
+          key: offer.key,
+          id: image.id,
+        }
+      : null;
+    async function followUp(result) {
+      if (result.outcome !== 'sent') return result;
+      const invitation = eligibleReminder({entry,plan,offer});
+      if (!invitation) return result;
+      return {...result,...await idleReminder.plan(db,thread,reminderScope,invitation)};
+    }
+    if (selection && entry.channel === 'whatsapp') {
+      const delivered = await social.replyWithPromotionImage(
+        thread,
+        { actorId: execution.created_by, attemptId: turn.imageAttemptId, text, selection },
+        { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
+      );
+      return followUp({
+        outcome: delivered.outcome,
+        reason: delivered.reason || 'assistant_promotion_image',
+        attention: delivered.outcome !== 'sent',
+      });
+    }
+    const result = await social.reply(
       thread,
-      { actorId: execution.created_by, attemptId: turn.imageAttemptId, text, selection },
+      { actorId: execution.created_by, attemptId: saved.attemptId, text, commentMessageId: commentId },
+      { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
+    );
+    if (result.outcome !== 'sent' || !image || entry.type !== 'dm')
+      return followUp({
+        outcome: result.outcome,
+        reason: result.reason || plan.reason,
+        attention: result.outcome !== 'sent',
+      });
+    const attachment = await social.replyWithPromotionImage(
+      thread,
+      { actorId: execution.created_by, attemptId: turn.imageAttemptId, selection },
       { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
     );
     return followUp({
-      outcome: delivered.outcome,
-      reason: delivered.reason || 'assistant_promotion_image',
-      attention: delivered.outcome !== 'sent',
+      outcome: result.outcome,
+      image: attachment.outcome || 'blocked',
+      reason: attachment.reason || 'assistant_promotion_image',
+      attention: attachment.outcome !== 'sent',
     });
   }
-  const result = await social.reply(
-    thread,
-    { actorId: execution.created_by, attemptId: saved.attemptId, text, commentMessageId: commentId },
-    { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
-  );
-  if (result.outcome !== 'sent' || !image || entry.type !== 'dm')
-    return followUp({
-      outcome: result.outcome,
-      reason: result.reason || plan.reason,
-      attention: result.outcome !== 'sent',
-    });
-  const attachment = await social.replyWithPromotionImage(
-    thread,
-    { actorId: execution.created_by, attemptId: turn.imageAttemptId, selection },
-    { executionId: execution.id, assistant:true, blockReason: stillOwnsTurn }
-  );
-  return followUp({
-    outcome: result.outcome,
-    image: attachment.outcome || 'blocked',
-    reason: attachment.reason || 'assistant_promotion_image',
-    attention: attachment.outcome !== 'sent',
-  });
 }
 
 module.exports = { attend, commercialOffer };

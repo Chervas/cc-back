@@ -368,6 +368,11 @@ async function setActive(template, active, { mobilePolicyActor } = {}) {
         AND m.status IN ('queued','retrying','failed') AND m.provider_message_id IS NULL`, { replacements, transaction });
       summary.cancelled_emails = emails.affectedRows || 0;
     }
+    if (db.LeadAssistantSession && rows.some(row => row.trigger_config?.managed_feature === 'lead_auto_reply' ||
+      row.nodes?.some(node => node.type === 'action/attend_with_lead_assistant'))) {
+      summary.transferred_conversations = await require('../services/leadAssistantHandoff.service').pause(
+        db, rows.map(row => row.id), current.clinic_id, transaction);
+    }
     return summary;
   });
   for (const state of updatedStates) {

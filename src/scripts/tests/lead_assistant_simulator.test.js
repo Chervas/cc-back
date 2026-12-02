@@ -321,7 +321,7 @@ test('a new treatment within one enquiry keeps the dialogue and a separate enqui
 });
 
 test('long enquiries keep both speakers, the first request and the latest correction within a bounded commercial projection', async()=>{
-  const {forModel,maxCharacters,maxExchanges}=require('../../services/leadAssistantCommercialHistory.service');
+  const {forModel,maxCharacters}=require('../../services/leadAssistantCommercialHistory.service');
   const make=(id,question,reply)=>({id,messages:[{role:'user',text:question},{role:'assistant',text:reply}]});
   const short=Array.from({length:90},(_,i)=>make(i,'Pregunta comercial '+i,'Respuesta breve '+i));
   assert.equal(forModel(short,'¿Qué dije al empezar?').length,180);
@@ -335,19 +335,19 @@ test('long enquiries keep both speakers, the first request and the latest correc
   assert(text.includes(long[0].messages[0].text));
   assert(text.indexOf(long[32].messages[0].text)>=0 && text.indexOf(long[93].messages[0].text)>text.indexOf(long[32].messages[0].text));
   assert.equal(text.at(-1),long.at(-1).messages[1].text);
-  assert.equal(forModel([...short,...short],'hola').length,maxExchanges*2);
+  assert.equal(forModel([...short,...short],'hola').length,360);
 
   const {simulator,calls}=fixture();
   const session=await simulator.start(41,3);
-  for (let i=0;i<42;i++){
-    const message=i===0?'Prefiero venir en autobús. ¿Cómo es el programa?':i===41?'¿Recuerdas cómo dije que vendría?':'¿Qué incluye la primera visita del programa?';
+  for (let i=0;i<145;i++){
+    const message=i===0?'Prefiero venir en autobús. ¿Cómo es el programa?':i===144?'¿Qué recuerdas de mi última preferencia para la visita?':'¿Qué incluye la primera visita del programa?';
     const turn=await simulator.turn(41,3,session.id,{id:randomUUID(),channel:'instagram',calendar:'demo',message,promotion:'C01-01'});
     assert.equal(turn.event,'reply');
   }
   const payload=JSON.parse(calls.at(-1).inputText);
-  assert.equal(payload.userText,'¿Recuerdas cómo dije que vendría?');
+  assert.equal(payload.userText,'¿Qué recuerdas de mi última preferencia para la visita?');
   assert(payload.commercialHistory.some(m=>m.role==='user' && m.text.includes('autobús')));
-  assert(payload.commercialHistory.length>16);
+  assert.equal(payload.commercialHistory.length,288);
 });
 
 test('offer browsing keeps the referral for an explicit return and stays within the active clinic catalogue', async () => {
@@ -380,12 +380,11 @@ test('a mistyped mobile can be corrected without repeating the name, changing th
     const beforeChoice = await ask(early);
     assert.equal(beforeChoice.event,'reply');
     assert.ok(beforeChoice.slots.length > 0);
-    assert.match(beforeChoice.reply,/primero elijamos la hora/i);
+    assert.match(beforeChoice.reply,/elijamos la hora|después de elegir hora/i);
     assert.equal(beforeChoice.trace.calls.length,0);
   }
   const selected=slots.slots[0].label.match(/\d{2}:\d{2}/)[0];
-  assert.match((await ask('La primera')).reply,/nombre y un apellido/);
-  assert.match((await ask('Juan')).reply,/apellido/);
+  assert.match((await ask('La primera')).reply,/apellido/);
   assert.match((await ask('Cruz')).reply,/móvil/);
   for (const text of ['32343423','mi móvil es +34 612 345 67','123456789012345678']) {
     const answer=await ask(text);

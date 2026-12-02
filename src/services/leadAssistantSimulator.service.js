@@ -6,12 +6,13 @@ const { exchangeContext, respondToLead } = require('./leadAssistantConversation.
 const { display } = require('./leadAssistantCalendar.service');
 const { offerSections } = require('./leadAssistantPromotionImages.service');
 const { processTurn } = require('./leadAssistantBooking.service');
-const { backupEmailAnswer, backupEmailPrompt } = require('./leadAssistantBookingContact.service');
+const { compose } = require('./leadAssistantTurnInput.service');
 const { resolveClinicTimezone } = require('../lib/availability-calendar');
 
 const invitations = require('./leadAssistantBookingInvitation.service');
 const dialogue = require('./leadAssistantDialogue.service');
 const ttl = 30 * 60 * 1000;
+const maxSimulationTurns = 1000;
 const fail = (status, error) => Object.assign(new Error(error), { status, code:error });
 const uuid = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i;
 
@@ -48,11 +49,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     return { id, clinicName:clinic.nombre_clinica, model:dialogue.platformPolicy().model, version:draft.version, approved:published?.version === draft.version, promotions };
   }
 
-  async function respond(s, fields, message, promotion, index) {
-    if (s.booking?.awaitingBackupEmail && !backupEmailAnswer(message)) {
-      return {reply:'Tu cita ya está confirmada.'+backupEmailPrompt,event:'reply',canContinue:true,
-        trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'calendar',calls:[]}};
-    }
+  async function respond(s, fields, message, promotion, index, preceding) {
     if (message === '/simular 1h') {
       const reply = s.reminder;
       s.reminder = null;
@@ -60,7 +57,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
         s.reminded = true;
         s.lastReply = reply;
         s.lastProposal = null;
-        s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}].slice(-memory.maxExchanges);
+        s.history = [...s.history,{id:index,messages:[{role:'assistant',text:reply}]}];
       }
       return {event:'reply',reply:reply || 'Cleo no enviaría un seguimiento en este punto.',
         trace:{version:dialogue.policyVersion,draft:s.version,promotion:null,source:'rules',calls:[]}};
@@ -68,10 +65,12 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     s.reminder = null;
     const firstTurn = index === 1;
     const entry = {channel:s.channel,type:'dm',text:message,messageId:index,
+      ...(preceding.length ? compose([...preceding,message]) : {}),
       ...(firstTurn && promotion ? {ad:{title:promotion}} : {})};
     const { offer, changed, newSource, correctedArea, bookingChange, selectedTreatment, offerBrowser, browseReply, post, subjectArea, originPromotionKey, packageChoice, choiceReply } = exchangeContext(fields, entry, {...s.context,bookingStage:s.booking?.stage}, s.timezone, s.lastReply);
     if (newSource) s.history = [];
     if (changed) {
+      if (!newSource) entry.calendarPreference = s.booking?.calendarPreference;
       s.booking = null;
       s.contextStartId = index;
     }
@@ -91,11 +90,11 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       }, clinicId:s.clinicId, groupId:s.groupId,
       beforeDispatch:async () => { if (s.until <= now()) throw fail(410,'assistant_simulator_expired'); },
       checkWindow:async () => null,
-      readHistory:async () => s.history.filter(turn=>turn.id>=s.contextStartId).slice(-6).flatMap(turn=>turn.messages).slice(-16),
+      readHistory:async () => memory.forModel(s.history.filter(turn=>turn.id>=s.contextStartId),entry.text),
       readDialogueHistory:async () => memory.forModel(s.history,entry.text),
       saveAnswer:async (answer,userText) => {
         proposal = answer.assessmentProposal || null;
-        exchange = [{role:'user',text:userText}, {role:'assistant',text:answer.reply}];
+        exchange = memory.exchange(userText, answer.reply);
         return answer;
       },
       book:(bookingEntry,readHistory) => booking({
@@ -112,7 +111,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
     }
     s.lastProposal = plan.kind === 'reply' ? proposal : null;
     s.lastReply = plan.kind === 'booking' ? plan.text : exchange.at(-1)?.text;
-    s.history = [...s.history,{id:index,messages:exchange}].slice(-memory.maxExchanges);
+    s.history = [...s.history,{id:index,messages:exchange}];
     trace.source = ({booking:'calendar',handoff:'handoff',silent:'opt_out'})[plan.kind] || plan.source || 'rules';
     if (plan.kind === 'silent') {
       if (plan.reason === 'contact_will_reconnect')
@@ -123,8 +122,8 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
       throw fail(409,'assistant_simulator_unavailable');
     }
     if (plan.kind === 'handoff') {
-      const { destination } = await recipients(db, s.clinicId);
-      return {trace,reply:plan.prepare({destination,recorded:destination !== 'unassigned'}).text,event:'handoff'};
+      const { destination } = await recipients(db, s.clinicId, null, {destination:plan.destination});
+      return {trace:{...trace,destination},reply:plan.prepare({destination,recorded:destination !== 'unassigned'}).text,event:'handoff'};
     }
     s.reminder = s.reminded || ['contact','confirm','booked','backup_email_done','deferred'].includes(s.booking?.stage) ? null :
       invitations.eligibleReminder({entry,plan,offer});
@@ -142,20 +141,21 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
   }
 
   async function turn(clinicId, actorId, sessionId, input) {
-    const { id, message, promotion, calendar = 'clinic', channel = 'instagram' } = input || {};
+    const { id, message, promotion, calendar = 'clinic', channel = 'instagram', preceding = [] } = input || {};
     if (typeof id !== 'string' || !uuid.test(id) || typeof message !== 'string' || !message.trim() || message.length > 1000 ||
         typeof promotion !== 'string' || promotion.length > 96 || !['demo','clinic'].includes(calendar) ||
-        !['instagram','messenger','whatsapp'].includes(channel))
+        !['instagram','messenger','whatsapp'].includes(channel) || !Array.isArray(preceding) || preceding.length > 12 ||
+        preceding.some(text => typeof text !== 'string' || !text.trim() || text.length > 1000))
       throw fail(400,'assistant_simulator_invalid');
     const s = sessions.get(sessionId);
     if (!s || s.clinicId !== clinicId || s.actorId !== actorId || s.until <= now()) throw fail(410,'assistant_simulator_expired');
-    const fingerprint = createHash('sha256').update(JSON.stringify([message,promotion,calendar,channel])).digest('hex');
+    const fingerprint = createHash('sha256').update(JSON.stringify([message,promotion,calendar,channel,preceding])).digest('hex');
     const previous = s.receipts.get(id);
     if (previous) {
       if (previous.fingerprint !== fingerprint) throw fail(409,'assistant_simulator_invalid');
       return previous.result;
     }
-    if (s.closed || s.count >= memory.maxExchanges) throw fail(409,'assistant_simulator_limit');
+    if (s.closed || s.count >= maxSimulationTurns) throw fail(409,'assistant_simulator_limit');
     if (s.busy) throw fail(409,'assistant_simulator_busy');
     s.busy = true;
     try {
@@ -165,7 +165,7 @@ function create({ db, analyze, recipients, booking = processTurn, now = Date.now
         throw fail(400,'assistant_simulator_invalid');
       // Commit only completed turns, so a failed model/availability call leaves the conversation retryable.
       const next = {...s,calendar,channel};
-      const result = await respond(next, draft.fields, message.trim(), promotion, s.count+1);
+      const result = await respond(next, draft.fields, message.trim(), promotion, s.count+1, preceding);
       Object.assign(s, {history:next.history,lastReply:next.lastReply,lastProposal:next.lastProposal,booking:next.booking,context:next.context,contextStartId:next.contextStartId,origin:promotion,calendar,channel,
         count:s.count+1,reminder:next.reminder,reminded:next.reminded,closed:!(result.canContinue ?? result.event==='reply'),
         until:now()+ttl+(next.reminder ? invitations.delayMs : 0)});

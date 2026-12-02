@@ -6,7 +6,7 @@ const { saleMode } = require('../lib/treatment-commercial-policy');
 const { bookingVisibility } = require('../lib/treatment-booking-visibility');
 
 const week = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
-const opening = /\b(?:horario(?:s)? (?:de (?:la |vuestra )?(?:clinica|sede|apertura|recepcion|atencion)|de cierre)|horario de atencion al publico|(?:a que hora|cuando|que dias?) (?:abri[rs]|abre[ns]?|cerr[aá]is|cierr[ae]n?|estais abiertos)|(?:estais|esta|teneis) abiert[oa]s?|abr[ií]s (?:los|el|hoy|manana)|horari[oa] (?:de lunes|los sabados))\b/;
+const opening = /\b(?:horarios? (?:(?:teneis|tiene|tenemos) )?(?:de (?:la |vuestra )?(?:clinica|sede|apertura|recepcion|atencion)|de cierre)|horario de atencion al publico|(?:a que hora|cuando|que dias?) (?:abri[rs]|abre[ns]?|cerr[aá]is|cierr[ae]n?|estais abiertos)|(?:estais|esta|teneis) abiert[oa]s?|abr[ií]s (?:los|el|hoy|manana)|horari[oa] (?:de lunes|los sabados))\b/;
 const address = /\b(?:direccion|donde (?:esta(?:is|n)?|se encuentra|queda) (?:la |vuestra )?(?:clinica|sede)|donde estais|como (?:llego|llegar) (?:a|hasta) (?:la )?(?:sede|clinica)|ubicacion de (?:la )?(?:sede|clinica))\b|^(?:hola )?donde (?:estan|se encuentran)(?: ustedes)?$/;
 const services = /\b(?:que (?:tratamientos|servicios) (?:haceis|teneis|ofreceis|hay|prestais)|(?:lista|listado|catalogo) de (?:servicios|tratamientos))\b/;
 const price = /\b(?:precio|tarifa|cuanto (?:vale|cuesta|sale|es)|que (?:vale|cuesta)|coste|cuesta (?:algo|dinero))\b/;
@@ -31,10 +31,12 @@ function intent(text) {
 // or consultation continue through the ordinary offer and booking rules.
 function namedTariff(text) {
   const q = normalize(text);
-  const match = q.match(/\b(?:cuanto (?:cuesta|vale|sale)n?|que precio tiene[n]?|(?:precio|tarifa)(?: (?:habitual|normal))? (?:de|del|para)) (.+)$/);
+  const match = q.match(/\b(?:cuanto (?:cuesta|vale|sale)n?|que precio tiene[n]?|(?:precio|tarifa|presupuesto)(?: (?:habitual|normal))? (?:de|del|para)) (.+)$/);
   if (!match) return null;
   const name = match[1].replace(/^(?:para |de |del )?(?:la |el |las |los |un |una )?/, '')
-    .replace(/ (?:sin (?:la )?(?:promo\w*|oferta)|normalmente|por favor|en total).*$/, '').trim();
+    .replace(/ y (?:cuanto[s]?|cuanta[s]?) (?:ml|mililitros?|viales?|sesiones?|citas?)\b.*$/, '')
+    .replace(/ (?:sin (?:la )?(?:promo\w*|oferta)|normalmente|por favor|en total).*$/, '').replace(/ en si$/, '').trim();
+  if (/^(?:\d+ )?(?:sesiones|tratamientos|visitas|citas) (?:del|de (?:este|ese)) (?:bono|pack|programa|paquete)$/.test(name)) return null;
   if (!name || /^(?:(?:la )?(?:oferta|promo(?:cion)?) (?:publicada|que (?:hemos dicho|estamos viendo))|me refiero a la (?:primera|segunda|tercera))\b/.test(name) || /^(?:y|o|cuanto|como|cuando)\b/.test(name) || /^(?:esto|eso|esta|este|esa|ese|cada|ambos|todo|en |por |para |aproximadamente|normalmente|total|gratis|dinero)\b/.test(name) ||
       /^(?:(?:primera|otra|misma) )?(?:valoracion|consulta|visita|cita|sesion(?:es)?|promo(?:cion)?|tratamiento|oferta|zona|relleno)(?: (?:de |para )?(?:ojeras|ojos))?$/.test(name)) return null;
   return name;

@@ -6,6 +6,7 @@ const WHATSAPP_RESUMED_ORIGIN = 'whatsapp_operator_resume';
 // governs the separate phone workflow; the director can be assigned before that.
 async function recipients(db, clinicId, transaction, {
   featureKey = 'quickchat.read_leads',
+  destination,
   canAccess = require('../lib/access-policy').canUserAccessFeature,
 } = {}) {
   const permitted = actorId => canAccess({ actorId, clinicId, featureKey, transaction });
@@ -16,7 +17,7 @@ async function recipients(db, clinicId, transaction, {
     where: { clinic_id: clinicId }, attributes: ['director_user_id'],
     include: [activeAccount('director')], transaction, raw: true,
   });
-  if (assignment) {
+  if (assignment && destination !== 'clinic_team') {
     const director = await db.PatientDirectionProfile.findOne({
       where: { user_id: assignment.director_user_id, is_active: true },
       attributes: ['user_id'], transaction, raw: true,
@@ -31,8 +32,10 @@ async function recipients(db, clinicId, transaction, {
   });
   const reception = [];
   for (const member of members) {
+    if (destination === 'clinic_team' && member.id_usuario === assignment?.director_user_id) continue;
     if (await permitted(member.id_usuario)) reception.push(member.id_usuario);
   }
+  if (destination === 'clinic_team') return { destination, ids: reception };
   if (reception.length) return { destination: 'reception', ids: reception };
   const clinic = await db.Clinica.findByPk(clinicId, { attributes: ['configuracion'], transaction, raw: true });
   const fallbackId = clinic?.configuracion?.leadAssistantHandoffUserId;
@@ -43,6 +46,19 @@ async function recipients(db, clinicId, transaction, {
     if (account && await permitted(account.id_usuario)) return { destination: 'designated_staff', ids: [account.id_usuario] };
   }
   return { destination: 'unassigned', ids: [] };
+}
+
+async function notify(db, route, { clinicId, conversationId, messageId, emitCreated, transaction }) {
+  for (const userId of route.ids) {
+    const dedupeKey = 'lead-assistant-handoff:' + [clinicId, conversationId, messageId, userId].join(':');
+    const [notification, created] = await db.Notification.findOrCreate({ where: { dedupeKey }, transaction, defaults: {
+      dedupeKey, userId, clinicaId: clinicId, category: 'general', event: 'automation.system_notification',
+      title: 'Conversación pendiente de atención', message: 'Abre QuickChat para atender esta conversación.',
+      icon: 'heroicons_outline:chat-bubble-left-right', level: 'warning',
+      data: { source: 'lead_assistant', clinicId, quickChatConversationId: conversationId, quickChatResponseMessageId: messageId },
+    } });
+    if (created) transaction.afterCommit(() => emitCreated(notification));
+  }
 }
 
 // Open QuickChat threads reload their authorized state after a committed transition.
@@ -58,6 +74,7 @@ function refreshAfterCommit(transaction, clinicId, conversationId, messageId) {
 // Keep the owner change, the audit marker and all recipients in one transaction.
 async function handoff(db, { clinicId, conversationId, messageId, templateId, version }, {
   prepareReply,
+  destination,
   emitCreated = require('./notificationsRealtime.service').emitNotificationCreated,
   canAccess = require('../lib/access-policy').canUserAccessFeature,
 } = {}) {
@@ -84,18 +101,9 @@ async function handoff(db, { clinicId, conversationId, messageId, templateId, ve
     }
 
     const featureKey = thread.patient_id ? 'quickchat.read_patients' : 'quickchat.read_leads';
-    const route = await recipients(db, clinicId, transaction, { featureKey, canAccess });
-    for (const userId of route.ids) {
-      const dedupeKey = 'lead-assistant-handoff:' + [clinicId, conversationId, messageId, userId].join(':');
-      const [notification, created] = await db.Notification.findOrCreate({ where: { dedupeKey }, transaction, defaults: {
-        dedupeKey, userId, clinicaId: clinicId, category: 'general', event: 'automation.system_notification',
-        title: 'Conversación pendiente de atención', message: 'Abre QuickChat para atender esta conversación.',
-        icon: 'heroicons_outline:chat-bubble-left-right', level: 'warning',
-        data: { source: 'lead_assistant', clinicId, quickChatConversationId: conversationId, quickChatResponseMessageId: messageId },
-      } });
-      if (created) transaction.afterCommit(() => emitCreated(notification));
-    }
-    const result = { recorded: route.ids.length > 0, destination: route.destination };
+    const route = await recipients(db, clinicId, transaction, { featureKey, canAccess, destination });
+    await notify(db, route, { clinicId, conversationId, messageId, emitCreated, transaction });
+    const result = { recorded: route.destination !== 'unassigned', destination: route.destination };
     const state = result.recorded ? 'human' : 'unassigned';
     const prepared = prepareReply?.(result);
     const reply = prepared && { ...prepared, state };
@@ -115,6 +123,64 @@ async function handoff(db, { clinicId, conversationId, messageId, templateId, ve
     refreshAfterCommit(transaction, clinicId, conversationId, messageId);
     return reply ? { ...result, reply } : result;
   });
+}
+
+async function pause(db, templateIds, clinicId, transaction, {
+  emitCreated = require('./notificationsRealtime.service').emitNotificationCreated,
+  canAccess,
+} = {}) {
+  const { Op } = db.Sequelize;
+  const { clinicalManagement } = require('./leadAssistantRequest.service');
+  const { explicitOptOut } = require('./socialLeadInterestClassification.service');
+  const sessions = await db.LeadAssistantSession.findAll({
+    where: { template_id: { [Op.in]: templateIds }, state: 'active', ...(clinicId && { clinic_id: clinicId }) },
+    attributes: ['conversation_id', 'clinic_id'],
+    order: [['conversation_id','ASC']],
+    raw: true,
+    transaction,
+  });
+  const locked = { transaction, lock: transaction.LOCK.UPDATE };
+  let transferred = 0;
+  for (const candidate of sessions) {
+    const thread = await db.Conversation.findOne({
+      where: {id:candidate.conversation_id, clinic_id:candidate.clinic_id}, attributes:['id','clinic_id','patient_id'], ...locked,
+    });
+    const session = thread && await db.LeadAssistantSession.findOne({
+      where: { conversation_id:thread.id, clinic_id:thread.clinic_id, template_id:{[Op.in]:templateIds}, state:'active' }, ...locked,
+    });
+    if (!session) continue;
+    const origin = await db.Message.findOne({where:{id:session.origin_message_id, conversation_id:thread.id, direction:'inbound'},...locked});
+    if (!origin) continue;
+    const latest = await db.Message.findAll({
+      where: { conversation_id: thread.id, id: {[Op.gte]:origin.id}, message_type:'text',
+        status:{[Op.notIn]:['failed','pending','sending']} },
+      attributes: ['id','direction','content','metadata'],
+      order:[['id','DESC']], limit:24, raw:true,transaction,
+    });
+    const newest = latest.find(row => row.direction === 'inbound');
+    const lastReply = latest.find(row => row.direction === 'outbound');
+    const outstanding = latest.filter(row => row.direction === 'inbound' && (!lastReply || row.id > lastReply.id));
+    const booking = latest.find(row => row.direction === 'inbound' && row.metadata?.assistantBooking)?.metadata.assistantBooking;
+    const management = clinicalManagement((outstanding.length ? outstanding.map(row=>row.content) : [newest?.content]).join('\n'));
+    const featureKey = thread.patient_id ? 'quickchat.read_patients' : 'quickchat.read_leads';
+    const route = await recipients(db,thread.clinic_id,transaction,{ featureKey, canAccess, destination:management ? 'clinic_team' : undefined });
+    const needsReply = !explicitOptOut(newest?.content) && (outstanding.length > 0 ||
+      ['service','offered','contact','confirm'].includes(booking?.stage));
+    const state = needsReply ? route.destination === 'unassigned' ? 'unassigned' : 'human' : 'operator';
+    const now = new Date();
+    const assigned = !needsReply && ['patient_director','designated_staff'].includes(route.destination) && route.ids[0];
+    await origin.update({metadata:{...origin.metadata, assistantOperator:assigned ? {actorId:assigned,at:now.toISOString()} : null,
+      conversationAttention:{ revision:(origin.metadata?.conversationAttention?.revision || 0)+1,
+        destination:route.destination === 'unassigned' && !needsReply ? 'reception' : route.destination,
+        recipientIds:route.ids, reason:needsReply ? 'paused' : null },
+    }}, {transaction});
+    await session.update({state,updated_at:now},{transaction});
+    const messageId = newest?.id || origin.id;
+    if (needsReply) await notify(db,route,{clinicId:thread.clinic_id,conversationId:thread.id,messageId,emitCreated,transaction});
+    refreshAfterCommit(transaction,thread.clinic_id,thread.id,messageId);
+    transferred++;
+  }
+  return transferred;
 }
 
 async function takeConversation(db, conversation, actorId) {
@@ -180,4 +246,4 @@ async function humanReplyBoundary(db, session, transaction) {
   return Number.isSafeInteger(resumed) && resumed > session.origin_message_id ? resumed : session.origin_message_id;
 }
 
-module.exports = { recipients, handoff, takeConversation, refreshAfterCommit, resumeAfterManualReply, humanReplyBoundary };
+module.exports = { recipients, handoff, pause, takeConversation, refreshAfterCommit, resumeAfterManualReply, humanReplyBoundary };

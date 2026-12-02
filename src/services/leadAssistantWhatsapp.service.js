@@ -8,7 +8,7 @@ const {
   DEFAULT_WINDOW_MS,
 } = require('./whatsappServiceWindow.service');
 const { resolveForTurn } = require('./leadAssistantPromotionImages.service');
-const { campaignCopy, postTreatmentFollowUp, appointmentIntent } = require('../lib/inbound-commercial-language');
+const { campaignCopy, appointmentIntent } = require('../lib/inbound-commercial-language');
 const { assistantCommercialText, explicitOptOut, asksForCommercialInformation } = require('./socialLeadInterestClassification.service');
 const { acceptsOrigin, validOrigins } = require('./leadAssistantOrigin.service');
 const { enqueueInboundExecution, enqueueExistingExecution } = require('./leadAssistantExecution.service');
@@ -19,6 +19,8 @@ const dispatchWait = require('../lib/whatsapp-dispatch-wait');
 const campaigns = require('./marketingWhatsappReplyLead.service');
 const { offeredOptions } = require('./inboundLeadCaptureDecision.service');
 const answerHours = require('./leadAutoReplySendHours.service');
+const replyInput = require('./leadAssistantTurnInput.service');
+const { clinicalManagement, commercialText, isConfirmation } = require('./leadAssistantRequest.service');
 
 function inbound(claim, message, conversation, pending = false) {
   if (!claim || !message || !conversation) return null;
@@ -163,10 +165,10 @@ async function formChoice(db, thread, entry, transaction) {
 }
 
 async function plan(db, thread, entry, transaction, selected, pending) {
-  if (explicitOptOut(entry.text) || campaignCopy(entry.text).quoted || postTreatmentFollowUp(entry.text)) return null;
-  const existingAppointment = appointmentIntent(entry.text);
+  if (explicitOptOut(entry.text) || campaignCopy(entry.text).quoted) return null;
   const asksSessionStatus = require('./leadAssistantCalendar.service').asksSessionAppointment(entry.text);
-  if (existingAppointment && !asksSessionStatus) return null;
+  const ownConfirmation = isConfirmation(entry.text);
+  let patientManagement = !!clinicalManagement(entry.text) || (!asksSessionStatus && !ownConfirmation && !!appointmentIntent(entry.text));
   const resolved = selected === undefined
     ? await require('./automationInboundMessage.service').findEffectiveMessageReceivedTemplate({
         clinicId:thread.clinic_id, channel:'whatsapp', receivedAt:new Date(entry.at), transaction})
@@ -181,10 +183,22 @@ async function plan(db, thread, entry, transaction, selected, pending) {
   const available = flow?.is_active || pending?.preview;
   const commercial = available && flow?.trigger_config?.response_scope === 'commercial';
   if (pending && (!commercial || Number(flow.id) !== Number(pending.flowId))) return null;
-  if (commercial && !asksSessionStatus && (['appointment_management','mixed_appointment_interest'].includes(entry.captureReason) ||
-      await require('./inboundAppointmentContext.service').concernsExistingVisit(db, thread, entry, transaction))) return null;
+  if (commercial && !asksSessionStatus && !ownConfirmation && !patientManagement) {
+    patientManagement = ['appointment_management','mixed_appointment_interest'].includes(entry.captureReason) ||
+      await require('./inboundAppointmentContext.service').concernsExistingVisit(db, thread, entry, transaction);
+  }
   const managedAfterHours = commercial && flow.trigger_config.respond_outside_hours === true &&
     ['message','assistant'].includes(flow.trigger_config.social_entries?.whatsapp_dm?.action);
+  async function ownsSession() {
+    if (rule.action !== 'assistant') return false;
+    const where = { conversation_id:thread.id, clinic_id:thread.clinic_id, template_id:flow.id, publication_version:rule.version };
+    if (await db.LeadAssistantSession.count({ where:{...where,state:'active'}, transaction })) return true;
+    const message = await db.Message.findOne({where:{id:entry.messageId,conversation_id:thread.id},attributes:['metadata'],raw:true,transaction});
+    const receipt = message?.metadata?.assistantHandoffReply;
+    return !!receipt?.executionId && receipt.executionId === message.metadata.assistantInbound?.executionId &&
+      ['human','unassigned'].includes(receipt.state) &&
+      !!await db.LeadAssistantSession.count({where:{...where,state:receipt.state},transaction});
+  }
   if (outside && !managedAfterHours) {
     flow = outside.flow;
     const version = flow.trigger_config.after_hours_assistant_version;
@@ -217,14 +231,11 @@ async function plan(db, thread, entry, transaction, selected, pending) {
       } else if (!managedAfterHours && resolved?.clinicOpenState?.has_schedule && resolved.clinicOpenState.open_now === false) return null;
       const calendar = require('./leadAssistantCalendar.service');
       const { isAssessmentEnquiry } = require('./leadAssistantBookingInvitation.service');
-      const directInterest = assistantCommercialText(entry.text) &&
-        (directForm?.choice === 'accept' || directForm?.choice === 'later' || entry.interest || asksForCommercialInformation(entry.text)
+      const safeQuestion = commercialText(entry);
+      const directInterest = safeQuestion &&
+        (directForm?.choice === 'accept' || directForm?.choice === 'later' || entry.interest || entry.earlierInterest || asksForCommercialInformation(safeQuestion)
           || calendar.bookingRequest(entry.text) || isAssessmentEnquiry(entry.text) || (form && formResponses.asksAboutFormTreatment(entry.text)));
-      const hasSession = () => rule.action === 'assistant' && db.LeadAssistantSession.count({
-        where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},
-        transaction,
-      });
-      if (!directInterest && !await hasSession()) return null;
+      if (!directInterest && !await ownsSession()) return null;
     }
     // Campaign verification is independent of whether the campaign opted into creating leads.
     if (!campaignId && entry.wabaId) {
@@ -248,12 +259,10 @@ async function plan(db, thread, entry, transaction, selected, pending) {
   }
   // Only Cleo's active conversation can answer a question about its own booking.
   // Existing patient appointments stay on the clinic's usual route.
-  if (asksSessionStatus && (rule.action !== 'assistant' || !await db.LeadAssistantSession.count({
-    where:{conversation_id:thread.id,clinic_id:thread.clinic_id,template_id:flow.id,publication_version:rule.version,state:'active'},transaction,
-  }))) return null;
+  if ((asksSessionStatus || patientManagement) && !await ownsSession()) return null;
   if (!flow.published_at || (!pending && +new Date(flow.published_at) > entry.at) ||
-      await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction)) return null;
-  return {flow, rule, deferAt, form, origin:campaignId ? 'bulk_whatsapp' : entry.ad || form?.adId ? 'meta_ads' : 'whatsapp', campaignId, campaignMatch,
+      (!patientManagement && await require('./leadAssistantBooking.service').excludedPatient(db, {...rule,templateId:flow.id}, thread, entry.messageId, transaction))) return null;
+  return {flow, rule, deferAt, form, patientManagement, origin:campaignId ? 'bulk_whatsapp' : entry.ad || form?.adId ? 'meta_ads' : 'whatsapp', campaignId, campaignMatch,
     checkReplyHours: commercial || rule.action === 'assistant',
     allowFreshOutside: managedAfterHours || outside?.action === 'assistant'};
 }
@@ -370,7 +379,8 @@ async function authorizeDelivery(db, { message, conversation, intent, selectedBi
   });
   const claim = await db.AutomationInboundMessageClaim.findByPk(marker.claimId);
   const pending = marker.pendingBatchId ? await plannedPendingReply(db,marker.pendingBatchId,claim,conversation) : null;
-  const entry = inbound(claim, original, conversation, !!pending);
+  const raw = inbound(claim, original, conversation, !!pending);
+  const entry = raw && await replyInput.read(db, conversation, raw);
   if (
     !entry ||
     entry.accountId !== selectedBinding.phoneId ||
@@ -439,7 +449,8 @@ function create({
   async function start({ claim, message, conversation, selected, pendingBatchId, nextRunAt }) {
     const pending = pendingBatchId ? await plannedPendingReply(db,pendingBatchId,claim,conversation) : null;
     if (pendingBatchId && !pending) return null;
-    const entry = inbound(claim, message, conversation, !!pending);
+    const raw = inbound(claim, message, conversation, !!pending);
+    const entry = raw && await replyInput.read(db, conversation, raw);
     const configured = entry && (await plan(db, conversation, entry, undefined, selected, pending));
     if (!configured) return null;
     if (configured.teamPreference) return {teamPreference:true};
@@ -481,7 +492,8 @@ function create({
     const thread = await db.Conversation.findByPk(data.conversation_id);
     const initial = await db.Message.findByPk(data.message_id);
     const pending = data.pending_batch_id ? await plannedPendingReply(db,data.pending_batch_id,claim,thread) : null;
-    const entry = inbound(claim, initial, thread, !!pending);
+    const raw = inbound(claim, initial, thread, !!pending);
+    const entry = raw && await replyInput.read(db, thread, raw);
     if (
       !entry ||
       execution.idempotency_key !== 'lead_assistant_whatsapp:' + claim.id ||
@@ -534,7 +546,7 @@ function create({
       const marker = {
         executionId: execution.id,
         attemptId: randomUUID(),
-        decision: { kind: assistantCommercialText(entry.text) ? 'interest' : 'review' },
+        decision: { kind: commercialText(entry) ? 'interest' : 'review' },
       };
       await m.update({ metadata: { ...m.metadata, assistantInbound: marker } }, { transaction });
       return marker;
@@ -694,7 +706,7 @@ function create({
       db,
       social: transport,
       execution,
-      entry: { ...entry, campaign, ad, formAccepted: !!form && entry.buttonPayload === 'lead_form:accept',
+      entry: { ...entry, campaign, ad, patientManagement:configured.patientManagement, formAccepted: !!form && entry.buttonPayload === 'lead_form:accept',
         unansweredAddress:await followsLocationQuestion(db, thread, entry) },
       thread,
       saved,

@@ -33,14 +33,14 @@ const baseInstructions = [
   'Para condiciones de una oferta, utiliza primero la promoción activa identificada. Para cómo y dónde dar una cita, sigue primero las instrucciones de cita de esta clínica. El contexto general complementa esos datos. El precio habitual del catálogo es distinto del precio promocional. La aplicación comprueba horarios y disponibilidad real.',
 ];
 const systemPrompt = baseInstructions.join(' ');
-const policyVersion = '2026.11.30.14';
+const policyVersion = '2026.12.02.1';
 function platformPolicy() {
   return {version:policyVersion, model:require('./aiOrchestrator.service').routeFor({useCase:'lead_assistant_reply'}).primary,
     instructions:[...baseInstructions], changes:[
       'Si pides otra promoción, Cleo te muestra otras ofertas vigentes y recuerda cuál eliges. Explica las técnicas del bono con la información que ha publicado tu clínica.',
       'Cuando la clínica prepara el presupuesto tras una valoración, Cleo distingue el coste de la visita del precio del tratamiento. Si escribes un móvil incompleto al reservar, puedes corregirlo y conservar la hora elegida.',
-      'En conversaciones largas, Cleo conserva hasta 128 intercambios de la consulta. Al cambiar de tratamiento o de franja horaria, consulta los huecos de la nueva opción.',
-      'Cuando aceptas una valoración, Cleo busca los huecos del servicio que te acaba de proponer. Las consultas al modelo incluyen el historial comercial reciente de esa conversación.',
+      'Cleo lee juntos los mensajes recibidos antes de contestar. Lleva a cada respuesta el historial comercial de la consulta en curso. En conversaciones que superan el espacio disponible, conserva el inicio, los últimos mensajes y las preferencias pertinentes.',
+      'Cuando aceptas una valoración, Cleo busca los huecos del servicio que te acaba de proponer. Si consultas otro precio durante la reserva, conserva la hora elegida y el punto en que quedaste.',
       'Al comparar programas, Cleo conserva la opción elegida y las zonas que indicas. Puedes preguntar otra cosa y retomar la elección antes de ver horarios.',
       'Cuando se comparan tratamientos, Cleo explica hasta dos opciones de la clínica y comprueba que la respuesta esté completa antes de mostrarla.',
       'Si respondes «bueno» o «dale» a la propuesta de mirar horarios, Cleo muestra los huecos. Una duda o un aplazamiento se atienden antes de continuar con la cita.',
@@ -92,9 +92,10 @@ function list(value, limit, map) {
 }
 
 function projectedHistory(messages) {
-  return list(messages,require('./leadAssistantCommercialHistory.service').maxMessages,item=>{
+  if (!Array.isArray(messages)) throw new Error('assistant_commercial_context_invalid');
+  return messages.map(item=>{
     if (item.role !== 'user' && item.role !== 'assistant') throw new Error('assistant_commercial_context_invalid');
-    return {role:item.role,text:text(item.text,1000)};
+    return {role:item.role,text:text(item.text,4000)};
   });
 }
 
@@ -113,7 +114,7 @@ function buildDraftRequest(turn) {
       ...(matchedPromotion.guide ? { treatmentGuide:text(matchedPromotion.guide,120000) } : {}),
     } : null,
     commercialHistory: projectedHistory(commercialHistory),
-    userText: text(userText, 1000),
+    userText: text(userText, 4000),
     availableSlots: list(availableSlots, 8, slot => text(slot.label, 200)),
   };
   const images = matchedPromotion?.images?.length ? list(matchedPromotion.images, 24, image => {
@@ -252,17 +253,41 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   const history = await readHistory();
   let allMessages;
   const recentDialogue = () => allMessages ??= (readDialogueHistory ? readDialogueHistory() : history);
-  const normalize = require('./leadAssistantCalendar.service').normalize;
-  const spoken = normalize(userText).replace(/\bnoe res\b/g,'no eres');
-  if (/\b(?:eres|estoy hablando con) (?:tu )?(?:(?:una?|la|el) )?(?:humano|humana|persona(?: real)?|maquina|robot|bot|ia|inteligencia artificial)\b/.test(spoken)) {
+  const {normalize,statedPreference} = require('./leadAssistantCalendar.service');
+  const spoken = normalize(userText).replace(/\bnoe res\b/g,'no eres').replace(/\b(?:maqina|makina)\b/g,'maquina');
+  if (/\b(?:eres|estoy hablando con) (?:tu )?(?:(?:una?|la|el) )?(?:(?:asistente|agente) de )?(?:humano|humana|persona(?: real)?|maquina|robot|bot|ia|inteligencia artificial)\b/.test(spoken)) {
     const last = history.filter(m=>m.role==='assistant').at(-1)?.text || '';
     const reply = /me refiero a ti|hablo de ti/.test(spoken) ? 'Sí, entendí que preguntas por mí. Soy una asistente de inteligencia artificial.'
       : last.startsWith('Te responde la asistente') ? 'Así es, soy una IA. Podemos seguir hablando por aquí.'
       : 'Te responde la asistente de inteligencia artificial de '+clinicName+'. Puedes seguir hablando conmigo por aquí.';
     return {reply,imageId:null,source:'rules'};
   }
-  if (spoken === 'que valoracion' || spoken === 'a que valoracion te refieres')
+  if (/^(?:que valoracion|a que valoracion te refieres|que es (?:una|la) valoracion)$/.test(spoken))
     return {reply:'Me refiero a la primera visita para hablar de lo que buscas y de las opciones que puede valorar el equipo.',imageId:null,source:'rules'};
+  if (offer?.title && /^(?:en que consiste|que incluye|que entra en) (?:el |la |este |esta )?(?:pack|bono|paquete|programa|oferta|promocion)$/.test(spoken)) {
+    const { introduceOffer } = require('./leadAssistantOfferDiscovery.service');
+    return { reply:introduceOffer(fields,offer), imageId:null, source:'catalog' };
+  }
+  if (/\b(?:como|con que|en que|que medio|transporte)\b.{0,70}\b(?:vendria|llegaria|iria|desplazar\w*|desplaz\w*|dije que (?:ir|lleg|vend)\w*)\b/.test(spoken)) {
+    const transport = (await recentDialogue()).filter(turn=>turn.role==='user').map(turn=>
+      normalize(turn.text).match(/\b(?:venir|llegar|ir|vengo|vendria|vendre|iria|llegaria|viajar) en (autobus|tren|coche|taxi|metro|tranvia|bicicleta)\b/g)?.at(-1)).filter(Boolean).at(-1)?.split(' en ').at(-1);
+    if (transport) {
+      const mode = {autobus:'autobús',tranvia:'tranvía'}[transport] || transport;
+      return {reply:'Me comentaste que vendrías en '+mode+'.',imageId:null,source:'rules'};
+    }
+  }
+  const recallsHours = /\b(?:recuerdas|te acuerdas|te dije|te mencion[eé])\b/.test(spoken) &&
+    /\b(?:franja|horario|prefer\w*|organizarme|por trabajo|me (?:va|viene|venia) bien)\b/.test(spoken) &&
+    !/\b(?:en autobus|tren|transporte|viaje|motivo|por que|que me hizo)\b/.test(spoken);
+  if (recallsHours) {
+    const preferences = (await recentDialogue()).filter(turn=>turn.role==='user').map(turn=>statedPreference(turn.text)).filter(Boolean);
+    const preference = /\b(?:al principio|al comienzo|cuando empece)\b/.test(spoken) ? preferences[0] : preferences.at(-1);
+    if (preference) return {reply:'Me dijiste que te venía bien '+preference+'.',imageId:null,source:'rules'};
+  }
+  const preference = !/[?¿]/u.test(userText) && statedPreference(userText);
+  if (preference && /\b(?:solo (?:puedo|podria)|prefiero|preferiria)\b/.test(spoken) &&
+      !/\b(?:promo\w*|tratamiento|valoracion|precio|cita para|interesa|informacion|dime)\b/.test(spoken))
+    return {reply:'Tengo en cuenta que te viene bien '+preference+'. ¿Qué te gustaría valorar?',imageId:null,source:'rules'};
   if (offer?.title && /^(?:(?:si|pues|vale) )?(?:es[ae] me (?:gusta|interesa)|me (?:gusta|interesa) es[ae]|me quedo con es[ae])$/.test(spoken))
     return {reply:'¿Quieres que mire horarios para «'+offer.title.split(' · ')[0]+'»?',imageId:null,source:'rules'};
   const staffReply = appointmentStaffReply(fields, offer, spoken, history);
@@ -304,6 +329,30 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   if (ingredient) return {reply:ingredient,imageId:null,source:'rules'};
   const offerDetail = require('./leadAssistantOfferDiscovery.service').offerClarification(fields,offer,userText,history,timezone,!!offer && packageChoice?.key===offer.key);
   if (offerDetail) return {reply:offerDetail,imageId:null,source:'rules'};
+  if (offer && /\bprecio del tratamiento y cu[aá]ntos (?:ml|mililitros?|viales?|sesiones?|citas?)\b/iu.test(userText)) {
+    const amount = require('./leadAssistantOfferDiscovery.service').currentPrice(offer.terms);
+    if (amount) return {reply:'La promoción es de '+amount+'.',imageId:null,source:'catalog'};
+  }
+  if (subjectArea && /\b(?:seria (?:lo mismo|igual)|es lo mismo|se hace (?:igual|lo mismo))\b/.test(spoken)) {
+    const offers = require('./leadAssistantOfferDiscovery.service');
+    const { areaIn } = require('./leadAssistantConversationPolicy.service');
+    const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
+    const priorArea = (await recentDialogue()).map(turn => areaIn(turn.text)).findLast(Boolean);
+    if (priorArea && priorArea !== subjectArea) {
+      const current = [...offerSections(fields.promotions).values()].filter(section =>
+        isOfferActive(section,{timezone}) && offers.matchesArea(section,subjectArea));
+      const alternatives = current.length ? ' Para '+subjectArea.label+' tenemos '+offers.treatmentAlternatives(current.slice(0,3),false)+'.'
+        : ' Para '+subjectArea.label+' podemos revisar qué opciones ofrece la clínica.';
+      return {reply:'Lo anterior era para '+priorArea.label+'.'+alternatives,imageId:null,source:'catalog'};
+    }
+  }
+  const definition = require('./leadAssistantOfferDiscovery.service').definitionSubject(userText);
+  const comparison = require('./leadAssistantTreatmentExplanation.service').compareVariants(fields,userText,timezone);
+  if (comparison) return {reply:comparison,imageId:null,source:'catalog'};
+  if (definition) {
+    const explanation = require('./leadAssistantTreatmentExplanation.service').explanation({fields,offer,userText,history,timezone});
+    if (explanation) return {reply:explanation,imageId:null,source:'rules'};
+  }
   if (offer && /^(?:vale|ok|si|de acuerdo)[.! ]*$/i.test(require('./leadAssistantCalendar.service').normalize(userText)) &&
       /(?:personal sanitario|el equipo|en la valoración).*?(?:valoración|pueden confirmarte)[^.]*\.$/iu.test(history.at(-1)?.text || '')) {
     return {reply:require('./leadAssistantBookingInvitation.service').bookingQuestion,imageId:null,source:'rules'};
@@ -395,7 +444,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   if (repair && (!previousQuestion || genericInfoRequest(previousQuestion.text)))
     return {reply:'¿Qué querías saber en concreto sobre la promoción?',imageId:null};
   const question = repair ? previousQuestion.text : userText;
-  const generalPromo = !!offer && /^(?:(?:hola|buenas)[!, .]*)?(?:(?:me interesa|quer[ií]a|quiero|dame)\s+)?(?:m[aá]s\s+)?info(?:rmaci[oó]n)?[!. ]*$/i.test(userText.trim());
+  const generalPromo = !!offer && /^(?:(?:hola|buenas)[!, .]*)?(?:yo\s+)?(?:(?:me interesa|quer[ií]a|quiero|dame)\s+)?(?:m[aá]s\s+)?info(?:rmaci[oó]n)?(?: del (?:tratamiento|programa|bono|pack|anuncio))?[!. ]*$/i.test(userText.trim());
   const grounded = volumeClarification(offer,question,history.at(-1)?.text,repair);
   if (grounded) return {reply:grounded,imageId:null};
   const wantsImage = /\b(?:foto|fotos|imagen|im[aá]genes|cartel|folleto|picture|photo)s?\b/i.test(userText) &&
@@ -443,7 +492,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   const missingClinicalAnswer = () => ({reply:'No tengo ese detalle del tratamiento confirmado. '+technicalDetail.assessment,imageId:null,source:'rules'});
   const permitted = quote => typeof quote?.reply === 'string' && !!quote.reply.trim() && quote.reply.length <= 800 &&
     supportsQuotedAmounts(quote.reply,ordinaryPrice || !offer ? regularLines : (offer.terms || [offer.description])) && !/https?:\/\//i.test(quote.reply);
-  const invoke = prompt => analyze({...request,prompt,useCase:'lead_assistant_reply',clinicId,groupId,beforeDispatch});
+  const invoke = (prompt,maxTokens=request.maxTokens) => analyze({...request,prompt,maxTokens,useCase:'lead_assistant_reply',clinicId,groupId,beforeDispatch});
   let generatedFromModel = !askPromotion;
   let generated = askPromotion ? {reply:'¿Qué promoción has visto?'} : await invoke(request.prompt);
   if (generated?.missingClinicalDetail === true) return missingClinicalAnswer();
@@ -456,7 +505,6 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     return { reply:lastGoal ? 'Entiendo, te preocupa el volumen en la cara. ¿En qué parte del rostro lo notas?' :
       '¿Qué te gustaría mejorar en el rostro?', imageId:null, source:'rules' };
   }
-  if (!validDraft && !comparesOptions) return null;
   const previous = history.at(-1);
   const addressesReduction = reply => /\b(?:reduc\w*|disminu\w*|volumen|papada|afinar|adelgazar|grasa)\b/i.test(reply);
   const asksForContact = reply => /\b(?:ind[ií]came|facil[ií]tame|dame|me (?:das|indicas|dices)|necesito|necesitar[ií]a)\b[^.?!]{0,110}\b(?:tu nombre|correo electr[oó]nico|m[oó]vil|n[uú]mero de tel[eé]fono)\b/i.test(reply);
@@ -473,7 +521,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   if (!validDraft || offTopic(generated.reply)) {
     generated = await invoke(request.prompt + ' El borrador anterior no resolvió la pregunta. Contesta en una o dos frases.' +
       (comparesOptions ? ' Describe una diferencia concreta entre las opciones de la clínica, sin importes ni enlaces. Devuelve la respuesta completa.' :
-        reduction ? ' Di expresamente si la ficha presenta la reducción de volumen como objetivo. Si no figura, contrástalo con el beneficio que sí está descrito. No repitas los ml, el precio ni la foto.' : ' Si faltan datos, explica qué falta y ofrece una valoración.'));
+        reduction ? ' Di expresamente si la ficha presenta la reducción de volumen como objetivo. Si no figura, contrástalo con el beneficio que sí está descrito. No repitas los ml, el precio ni la foto.' : ' Si falta concreción en la pregunta, pide solo la aclaración necesaria. No inventes datos, precios, horarios o traspasos.'),Math.max(440,request.maxTokens));
     if (generated?.missingClinicalDetail === true) return missingClinicalAnswer();
     if (!permitted(generated)) return null;
     if (offTopic(generated.reply)) {
@@ -512,23 +560,24 @@ function requestedHumanHandoff(message, previous) {
       /¿quieres que (?:pida al equipo que te llame|solicite una llamada|te llame el equipo)\b/i.test(previous || '')) return {requestedCallback:true};
   const asksForPerson = /\b(?:hablar con|pas(?:a|ame|as|arme) con|atienda|atenderme|contactar con) (?:una? |alguien de |el |la )?(?:persona|directora?(?: de pacientes)?|recepcion(?:ista)?|equipo|alguien|humano)\b/;
   const byPhone = /\b(?:quiero|prefiero|me gustaria|puedo|podemos|podriamos|quisiera) (?:que (?:me |nos )?)?(?:hablar|comentar|consultar|contactar)\b.{0,65}\b(?:por telefono|telefonic\w*)\b/.test(body);
-  const responseByStaff = /\b(?:quiero|prefiero|necesito) que (?:me )?(?:conteste|responda|atienda) (?:una persona|alguien|el equipo|recepcion)\b/.test(body);
-  const asksForCall = byPhone || /\b(?:me (?:puede[n]?|podeis|podria[n]?|podriais) llamar|puede[n]? llamarme)\b/.test(body) || /\b(?:que me llamen?|llamadme|llamame|pueden llamarme|me llamais|me llaman|(?:que )?me (?:expliquen|informen|atiendan|asesoren|contacten)(?: [a-z]+){0,4} por telefono|(?:prefiero|quiero|necesito) (?:una llamada|que me llamen?)|(?:me )?(?:podriais|podeis|pueden) (?:llamarme|llamar))\b/.test(body);
+  const responseByStaff = /\b(?:(?:quiero|prefiero|necesito) que (?:me )?(?:conteste|responda|atienda)|(?:me |nos )?(?:puede|podria|pueden|podrian) (?:contestar(?:me)?|responder(?:me)?|atender(?:me)?)|(?:me|nos) (?:atiende|contesta|responde)) (?:una persona|alguien|el equipo|recepcion|una recepcionista|un humano)\b/.test(body);
+  const personPreferred = /\b(?:quiero|prefiero|mejor) (?:una persona|un humano|alguien (?:real|del equipo))\b/.test(body);
+  const asksForCall = byPhone || /\b(?:me (?:puede[n]?|podeis|podria[n]?|podriais) llamar|puede[n]? llamarme)\b/.test(body) || /\b(?:que (?:alguien |el equipo )?me (?:llamen?|pueda[n]? llamar|podais llamar)|llamadme|llamame|pueden llamarme|me llamais|me llaman|(?:que )?me (?:expliquen|informen|atiendan|asesoren|contacten)(?: [a-z]+){0,4} por telefono|(?:prefiero|quiero|necesito) (?:una llamada|que me llamen?)|(?:me )?(?:podriais|podeis|pueden) (?:llamarme|llamar))\b/.test(body);
   if (/\b(?:prefiero no|no por tel[eé]fono|por telefono no)\b/.test(body)) return null;
   if (/\b(?:no|sin)\s+(?:(?:quiero|necesito|hace falta|tengo que)\s+)?(?:hablar|pasar|llamar|que me llamen?|(?:que )?me (?:expliquen|informen|atiendan) por telefono|una llamada)/.test(body)) return null;
-  if (!asksForPerson.test(body) && !responseByStaff && !asksForCall) return null;
+  if (!asksForPerson.test(body) && !responseByStaff && !personPreferred && !asksForCall) return null;
   return { requestedCallback: asksForCall };
 }
 
 function formatHandoffReceipt({ firstTurn, clinicName, tone, recorded, requestedCallback, destination, bookingSubject }) {
   if (recorded !== true) throw new Error('assistant_handoff_not_recorded');
   const intro = firstTurn ? introduction(clinicName, tone) : '';
-  const team = { patient_director: 'la directora de pacientes', reception: 'recepción', designated_staff: 'la persona responsable del equipo' }[destination];
+  const team = { patient_director: 'a la directora de pacientes', reception: 'a recepción', designated_staff: 'a la persona responsable del equipo', clinic_team: 'al equipo de la clínica' }[destination];
   if (!team) throw new Error('assistant_handoff_destination_missing');
-  if (bookingSubject) return intro+'He pasado a '+team+' tu petición de cita para «'+bookingSubject+'». Puedes seguir hablando por aquí.';
+  if (bookingSubject) return intro+'He pasado '+team+' tu petición de cita para «'+bookingSubject+'». Puedes seguir hablando por aquí.';
   return intro + (requestedCallback
-    ? 'He pasado tu solicitud de llamada a ' + team + '. No tengo un plazo confirmado.'
-    : 'He pasado tu mensaje a ' + team + '. Podéis seguir hablando por aquí.');
+    ? 'He pasado tu solicitud de llamada ' + team + '. No tengo un plazo confirmado.'
+    : 'He pasado tu mensaje ' + team + '. Podéis seguir hablando por aquí.');
 }
 
 module.exports = { platformPolicy, policyVersion, systemPrompt, acceptsOfferedTimes, generateAnswer, supportsQuotedAmounts, buildDraftRequest, formatCommercialReply, requestedHumanHandoff, formatHandoffReceipt };

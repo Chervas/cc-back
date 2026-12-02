@@ -3,7 +3,7 @@
 const assert = require('node:assert/strict');
 const D = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
-const { handoff, recipients, resumeAfterManualReply, humanReplyBoundary } = require('../../services/leadAssistantHandoff.service');
+const { handoff, pause, recipients, resumeAfterManualReply, humanReplyBoundary } = require('../../services/leadAssistantHandoff.service');
 
 withIsolatedCampaignMysql(async ({ sql, report }) => {
   const db = { sequelize: sql, Sequelize: D };
@@ -250,6 +250,29 @@ withIsolatedCampaignMysql(async ({ sql, report }) => {
   assert.equal((await nobody.run()).outcome,'sent');
   assert.equal(nobody.monitor.published.size,1);
   assert.doesNotMatch(nobody.monitor.attempts[0].text,/he pasado|he avisado/i);
+  const pauseCases = [];
+  for (const [clinicId, content] of [[7,'¿Cuánto cuestan los labios?'],[7,'¿Podéis cambiar mi cita del jueves?'],[7,'Gracias'],[8,'Consulta de otra clínica']]) {
+    const scope = await turn(clinicId);
+    await db.Message.update({content,status:'delivered'}, {where:{id:scope.messageId}});
+    pauseCases.push(scope);
+  }
+  await db.PatientDirectionSetting.findOrCreate({where:{clinic_id:7},defaults:{director_user_id:1,is_enabled:false}});
+  await profile.update({is_active:true});
+  await db.Message.create({conversation_id:pauseCases[2].conversationId,direction:'outbound',status:'sent',content:'Tu cita queda reservada.'});
+  await db.LeadAssistantSession.update({template_id:101},{where:{conversation_id:pauseCases.map(item=>item.conversationId)}});
+  assert.equal(await sql.transaction(t=>pause(db,[101],7,t,options)),3);
+  assert.equal(await sql.transaction(t=>pause(db,[101],7,t,options)),0);
+  for (const [index,destination,state] of [[0,'patient_director','human'],[1,'clinic_team','human'],[2,'patient_director','operator']]) {
+    const scope = pauseCases[index];
+    assert.equal((await db.LeadAssistantSession.findByPk(scope.conversationId)).state,state);
+    const data = (await db.Message.findByPk(scope.messageId)).metadata.conversationAttention;
+    assert.equal(data.destination,destination);
+    assert.equal(data.reason,state === 'human' ? 'paused' : null);
+    const alerts = await db.Notification.count({where:{'data.quickChatResponseMessageId':scope.messageId}});
+    assert.equal(alerts,state === 'human' ? data.recipientIds.length : 0);
+  }
+  assert.equal((await db.LeadAssistantSession.findByPk(pauseCases[3].conversationId)).state,'active');
+  report.checks.push('Pausar deriva por tipo de consulta, avisa solo cuando queda una respuesta y conserva las otras clínicas.');
   report.checks.push('Un traspaso y su respuesta sobreviven al reinicio. El operador, la baja y el identificador de envío protegen el reintento.');
   report.checks.push('El destinatario se elige por el permiso del hilo. Si dirección o recepción carecen de acceso, se avisa al siguiente equipo autorizado.');
   report.checks.push('Responsable de respaldo de la clínica: cuenta activa, permiso del hilo, aviso único, prioridad de dirección y recepción.');

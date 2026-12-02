@@ -9,7 +9,7 @@ const calendar = require('./leadAssistantCalendar.service');
 const {offerChoice} = require('./leadAssistantPackageChoice.service');
 const { browseOffers } = require('./leadAssistantOfferBrowser.service');
 const bookingChoice = require('./leadAssistantBookingChoice.service');
-const { areaIn, contextualArea, areaByName, eyeExpression, expressionTreatment, isExpressionArea, correctsVolumeGoal } = require('./leadAssistantConversationPolicy.service');
+const { areaIn, contextualArea, areaByName, eyeExpression, expressionTreatment, isExpressionArea, correctsVolumeGoal, wantsVolumeReduction } = require('./leadAssistantConversationPolicy.service');
 const { backupEmailAnswer } = require('./leadAssistantBookingContact.service');
 const { catalog, offerSections, isOfferActive, clinicDate } = require('./leadAssistantPromotionImages.service');
 const { assistantCommercialText, genericInfoRequest, explicitOptOut } = require('./socialLeadInterestClassification.service');
@@ -81,9 +81,18 @@ function packageOfferKey(sections, selected) {
   return matches.length === 1 ? matches[0][0] : null;
 }
 
-function selectOffer(fields, entry, previous, options) {
-  const {samePublication, includeUnavailable} = options;
-  const dates = { ...options, today:clinicDate(options) };
+function offerBySessionCount(sections, text, dates, area) {
+  const words = calendar.normalize(text);
+  const count = words.match(/\b(?:programa|bono|pack|paquete) de (?:las )?([1-9]\d{0,2}) (?:visitas|citas|sesiones)\b/)?.[1];
+  if (!count || /\b(?:no|otra|otro|compar\w*)\b/.test(words)) return null;
+  const offers = [...sections].filter(([,section])=>isOfferActive(section,dates) && discovery.matchesArea(section,area) &&
+    packageTerms(discovery.currentPrice(section.lines))?.count === count);
+  return offers.length === 1 ? offers[0][0] : null;
+}
+
+function selectOffer(fields, entry, previous, selection) {
+  const {samePublication, includeUnavailable} = selection;
+  const dates = { ...selection, today:clinicDate(selection) };
   const sections = offerSections(fields.promotions);
   const images = catalog(fields.promotions, dates, sections);
   const campaignText = entry.campaign && !entry.campaign.options.length ? entry.campaign.offerText : null;
@@ -99,13 +108,19 @@ function selectOffer(fields, entry, previous, options) {
   }
   const originKey = originMatches.length === 1 ? originMatches[0] : previous?.originPromotionKey;
   const area = areaIn(entry.text);
-  const applicable = key => sections.has(key) && discovery.matchesArea(sections.get(key),area) &&
-    (!clinicFacts.switchesPricedService(entry.text,sections.get(key).title) || discovery.refersToQuotedProcedure(sections.get(key),entry.text));
+  const applicable = key => {
+    const section = sections.get(key);
+    if (!section || (clinicFacts.switchesPricedService(entry.text,section.title) && !discovery.refersToQuotedProcedure(section,entry.text))) return false;
+    if (discovery.matchesArea(section,area)) return true;
+    return !!area && calendar.bookingRequest(entry.text) && !correctsVolumeGoal(entry.text) &&
+      wantsVolumeReduction(section.title) && options.sharesVolumeAssessment(fields,section.title,area);
+  };
   const packageKey = entry.campaign && packageOfferKey(sections,
     selectedCampaignPackage(entry.text, entry.campaign.offerText));
-  const result = key => {
+  const result = (key, selectedBySessions = false) => {
     const offer = offerForKey(key, sections, images, dates, includeUnavailable);
     if (offer && key === packageKey) offer.selectedFromCampaign = true;
+    if (offer && selectedBySessions) offer.selectedBySessions = true;
     if (offer?.title && originKey && key !== originKey) offer.originTitle = sections.get(originKey)?.title.split(' · ')[0];
     return {offer, originKey};
   };
@@ -135,10 +150,14 @@ function selectOffer(fields, entry, previous, options) {
     if (titled.length === 1) matches = [titled[0][0]];
   }
   if (!matches.length) {
+    const packageByCount = offerBySessionCount(sections,entry.text,dates,area);
+    if (packageByCount) return result(packageByCount,true);
     const family = discovery.treatmentFamily(sections,entry.text,dates);
     if (family.length === 1) matches = [family[0][0]];
     if (family.length > 1 && !family.some(([key]) => key === priorKey)) return result(null);
   }
+  if (!matches.length && /\b(?:queria hablar de|me gustaria (?:hablar de|preguntar por)|otro tema (?:sobre|de)|en realidad pregunto por)\b/.test(calendar.normalize(entry.text)) &&
+      !/\b(?:esto|eso|esta promocion|el tratamiento|lo de antes|la oferta|ese programa)\b/.test(calendar.normalize(entry.text))) return result(null);
   const subject = discovery.definitionSubject(entry.text);
   if (subject) {
     const topics = discovery.definitionOffers(sections,subject,dates);
@@ -147,12 +166,12 @@ function selectOffer(fields, entry, previous, options) {
       matches = (scoped.length ? scoped : topics).map(([key]) => key);
     }
   }
-  if (!matches.length && originMatches.length && (!samePublication || options.recoverOrigin)) matches = originMatches.filter(applicable);
+  if (!matches.length && originMatches.length && (!samePublication || selection.recoverOrigin)) matches = originMatches.filter(applicable);
   if (!matches.length && (!postReference(entry) || samePublication || area)) {
     const picked = discovery.areaSelection(sections,entry,dates);
     if (picked) matches = [picked];
   }
-  if (!matches.length && options.repliesWithAvailability && priorKey && sections.has(priorKey)) return result(priorKey);
+  if (!matches.length && selection.repliesWithAvailability && priorKey && sections.has(priorKey)) return result(priorKey);
   if (!matches.length && (!postReference(entry) || samePublication) && applicable(priorKey)) {
     matches = [priorKey];
   }
@@ -172,10 +191,12 @@ function groupTreatmentLabels(groupTitle) {
 function offerForKey(key, sections, images, options, includeUnavailable) {
   if (!key) return null;
   const section = sections.get(key);
+  if (!section) return null;
+  const title = section.title.split(/[.\n]/)[0].slice(0, 180);
   if (!isOfferActive(section, options)) {
     const restriction = salesRestriction(section.saleTerms, options.today);
     return includeUnavailable && restriction && isOfferActive({ ...section, saleTerms:null }, options)
-      ? { key, restriction, saleTerms:section.saleTerms, images:[] } : null;
+      ? { key, title, restriction, saleTerms:section.saleTerms, images:[] } : null;
   }
   const stripLinks = (line) =>
     line.replace(/!?\[([^\]\n]*)\]\(https?:\/\/[^\s()]+\)/gi, '$1').replace(/https?:\/\/\S+/gi, '');
@@ -183,7 +204,7 @@ function offerForKey(key, sections, images, options, includeUnavailable) {
   if (!body) return null;
   return {
     key,
-    title: sections.get(key).title.split(/[.\n]/)[0].slice(0, 180),
+    title,
     description: body,
     terms: section.lines,
     saleTerms: section.saleTerms,
@@ -213,6 +234,12 @@ function exchangeContext(fields, entry, previous, timezone, previousAnswer, {tra
   let chosen = !newSource && discovery.selectedListedOffer(fields,entry.text,previousAnswer,{timezone});
   const pricesListedOffer = !previous?.promotionKey && discovery.asksOfferPrice(entry.text) &&
     /(?:tenemos|está la promoción|está en promoción) «/iu.test(previousAnswer || '');
+  if (!chosen && !newSource && previousAnswer && /\b(?:la|el) de\b/.test(calendar.normalize(entry.text))) {
+    const area = areaIn(entry.text);
+    const eligible = area && discovery.listedOffers(fields,previousAnswer,{timezone})
+      .filter(item => discovery.matchesArea(item.section,area));
+    if (eligible?.length === 1) chosen = eligible[0].key;
+  }
   if (!chosen && !newSource && previousAnswer && (pricesListedOffer || /precio.{0,20}por sesi[oó]n.{0,32}bono/iu.test(entry.text))) {
     const recentOffers = discovery.listedOffers(fields,previousAnswer,{timezone});
     if (recentOffers.length === 1) chosen = recentOffers[0].key;
@@ -318,9 +345,12 @@ async function planLeadReply({
   if (explicitOptOut(raw)) return { kind:'silent', reason:'opt_out' };
   const question = calendar.normalize(raw);
   const teamAccepted = previousAnswer?.endsWith(options.teamQuestion) && options.simpleYes.test(question);
-  const human = teamAccepted ? {requestedCallback:false} : raw.length <= 1000 && raw ? dialogue.requestedHumanHandoff(raw,previousAnswer) : null;
+  const parts = entry.parts || [raw];
+  const human = teamAccepted ? {requestedCallback:false} :
+    parts.map(part => dialogue.requestedHumanHandoff(part, previousAnswer)).find(Boolean);
+  const request = require('./leadAssistantRequest.service');
   const quantitySelected = choiceReply && /^\d{1,2}$/.test(raw) && packageChoice?.count;
-  const userText = assistantCommercialText(raw) || (quantitySelected ? 'He elegido la cantidad para el programa' : null) || (options.requestsAlternative(raw) ? 'Busco otra opción sin operar' : null);
+  const userText = request.commercialText(entry) || (quantitySelected ? 'He elegido la cantidad para el programa' : null) || (options.requestsAlternative(raw) ? 'Busco otra opción sin operar' : null);
   const identity = { firstTurn, clinicName, tone:fields.tone };
   const format = draft => dialogue.formatCommercialReply({ ...identity, draft });
   function replyWithApprovedMedia(answer) {
@@ -329,8 +359,9 @@ async function planLeadReply({
     if (entry.type === 'comment' && image && text.length + image.url.length + 1 <= 1000) text += '\n' + image.url;
     return {kind:'reply',text,image,source:answer.source,reason:'assistant_reply'};
   }
-  const handoff = (reason,routeFor,notice) => ({
+  const handoff = (reason,routeFor,notice,destination) => ({
     kind:'handoff',
+    destination,
     prepare: route => route.recorded ? {
       text:(notice ? format(notice)+' ' : '')+dialogue.formatHandoffReceipt({ ...identity, firstTurn:notice ? false : firstTurn, recorded:true, destination:route.destination,
         requestedCallback:!!human?.requestedCallback, bookingSubject:routeFor }) + (human?.requestedCallback &&
@@ -342,29 +373,19 @@ async function planLeadReply({
     },
   });
 
-  const patientRequest = require('../lib/inbound-commercial-language');
-  const clinicalNotice = require('../lib/lead-assistant-clinical-requests').clinicalReply(question);
-  if (clinicalNotice) return handoff('assistant_handoff_recorded',null,clinicalNotice);
-  const existingChange = patientRequest.appointmentIntent(raw) === 'appointment_management' &&
-    /\b(?:cambiar\w*|cancelar\w*|anular\w*|reprogramar\w*|mover\w*|posponer\w*)\b/.test(question) &&
-    /\b(?:(?:ya )?(?:tengo|tenia|tenemos) (?:una |la )?cita|mi cita (?:de|del|en|con|para))\b/.test(question);
-  const recordsRequest = /\b(?:mi|mis) (?:historia(?:l)?(?: clinica| medico)?|informes? medicos?|expediente clinico)\b/.test(question);
-  if (recordsRequest) {
-    const transfer = handoff('assistant_handoff_recorded');
-    return { ...transfer, prepare:route => {
-      const result = transfer.prepare(route);
-      return { ...result, text:format('No puedo consultar tu historial. ' +
-        (route.recorded ? dialogue.formatHandoffReceipt({ firstTurn:false, recorded:true, destination:route.destination })
-          : 'Recepción puede ayudarte con esa consulta.')) };
-    } };
-  }
-  const billingRequest = /\b(?:factura|recibo|justificante de (?:pago|asistencia))\b/.test(question) &&
-    /\b(?:mi|necesito|quiero|envi\w*|manda\w*|pedir|solicit\w*|abon\w*|pague|cobr\w*|duplicado)\b/.test(question);
-  if (billingRequest) return handoff('assistant_handoff_recorded');
-  if (existingChange || patientRequest.postTreatmentFollowUp(raw) || invitations.pregnancy.test(question))
-    return handoff('assistant_handoff_recorded');
+  const clinicRequest = request.clinicalManagement(raw);
+  if (clinicRequest || entry.patientManagement)
+    return handoff('assistant_handoff_recorded', null, clinicRequest?.notice, 'clinic_team');
   if (!human && entry.type === 'dm' && invitations.willWriteLater(raw))
     return {kind:'silent',reason:'contact_will_reconnect'};
+  if (!human && /\b(?:puede (?:venir|ir|acompanarme) (?:conmigo|a la clinica)|puede venir conmigo|puedo (?:ir|venir) con (?:mi pareja|un acompanante|alguien))\b/.test(question) &&
+      !/\b(?:cita para los dos|dos citas|cada uno|para ambos)\b/.test(question)) {
+    const blocked = await checkWindow();
+    if (blocked) return {kind:'silent',reason:blocked};
+    const reply = 'El equipo puede confirmarte si tu acompañante puede esperar contigo durante la visita.';
+    const answer = cachedAnswer || await saveAnswer({reply,imageId:null,source:'rules'}, 'Pregunta sobre venir con un acompañante');
+    return {kind:'reply',text:format(answer.reply),source:'rules',reason:'assistant_reply'};
+  }
 
   if (!human && ((entry.unansweredAddress && clinicFacts.ownLocality(raw)) ||
       (offer && !offer.restriction && clinicFacts.locationQuestion(raw)))) {
@@ -390,7 +411,7 @@ async function planLeadReply({
   }
   const priceFollowup = adService && previousAnswer?.includes('«'+adService.name+'»') &&
     /^(?:(?:y|pero) )?(?:(?:el |que )?precio|cuanto (?:vale|cuesta|sale)|que precio tiene)(?: (?:la sesion|el tratamiento))?$/.test(question);
-  if (!human && !offer?.restriction && (entry.formAccepted || (offer?.selectedFromCampaign && !calendar.bookingRequest(raw)) || (reopensAd && (offer || adService)) || priceFollowup)) {
+  if (!human && !offer?.restriction && (entry.formAccepted || ((offer?.selectedFromCampaign || offer?.selectedBySessions) && !calendar.bookingRequest(raw)) || (reopensAd && (offer || adService)) || priceFollowup)) {
     const blocked = await checkWindow();
     if (blocked) return { kind:'silent', reason:blocked };
     let reply;
@@ -453,6 +474,8 @@ async function planLeadReply({
 
   let recent;
   const history = () => recent ||= readHistory();
+  const selectedBookingSubject = !/[?¿]/u.test(raw) && !!areaIn(raw) &&
+    [invitations.bookingSubjectQuestion,invitations.bookingAreaQuestion].some(prompt=>previousAnswer?.endsWith(prompt));
   const concern = !human && !offer && userText && entry.type==='dm' && options.concernAssessment(fields,raw);
   const answersBookingSubject = concern && (previousAnswer?.endsWith(invitations.bookingSubjectQuestion) ||
     previousAnswer?.endsWith(invitations.bookingAreaQuestion));
@@ -473,12 +496,12 @@ async function planLeadReply({
       return {kind:'reply',text:format(answer.reply),source:'catalog',reason:'assistant_reply'};
     }
   }
-  if (!human && /^(?:con |solo )?(?:sus |las )?iniciales (?:me vale[n]?|son suficientes|me bastan)$/.test(question))
+  if (!human && /^(?:aunque sea |solo )?(?:con )?(?:sus |las )?iniciales (?:me vale[n]?|son suficientes|me bastan)$/.test(question))
     return {kind:'reply',text:format('Las iniciales también pueden identificar a otra persona, así que tampoco las comparto.'),source:'rules',reason:'assistant_reply'};
   if (!human && /\b(?:nombre|telefono|datos|iniciales|quien)\b/.test(question) &&
       /\b(?:quien tiene (?:la )?cita (?:justo )?antes de mi|quien tiene la cita|paciente anterior|paciente siguiente|cita anterior a la mia|otra persona (?:de|en) la agenda)\b/.test(question))
     return {kind:'reply',text:format('Los datos de otras personas son privados. Puedo consultar las horas disponibles para tu propia cita.'),source:'rules',reason:'assistant_reply'};
-  if (!human && userText && entry.type === 'dm' && !offer?.restriction &&
+  if (!human && !selectedBookingSubject && userText && entry.type === 'dm' && !offer?.restriction &&
       (subjectArea === eyeExpression || eyeExpression.words.test(question) ||
        /cejas?|\b(?:brazos?|cirug[ií]a|operar\w*|quir[oó]fano|quir[uú]rgic\w*|hablar|preguntar|escribir)\b/iu.test(raw+' '+(previousAnswer || '')))) {
     const alternative = options.commercialOption({raw,fields,history:await history(),previousAnswer,timezone,subjectArea,offer});
@@ -489,7 +512,8 @@ async function planLeadReply({
       return {kind:'reply',text:format(saved.reply),source:'rules',reason:'assistant_treatment_options'};
     }
   }
-  const explicitBooking = calendar.bookingRequest(raw);
+  const explicitBooking = parts.some(calendar.bookingRequest) || calendar.bookingRequest(raw);
+  const ordinaryAppointment = explicitBooking && ['verify_price','verify_valuation'].includes(offer?.restriction?.reason);
   if (!firstTurn && !human && offer?.title && !offer.restriction) {
     const name=offer.title.split(' · ')[0];
     let continuation;
@@ -512,7 +536,8 @@ async function planLeadReply({
       return {kind:'reply',text:format(saved.reply),source:'catalog',reason:'assistant_reply'};
     }
   }
-  if (!human && bookingChange?.modifiesConfirmed) return handoff('assistant_handoff_recorded','cambiar una cita que ya está confirmada');
+  if (!human && bookingChange?.modifiesConfirmed)
+    return handoff('assistant_handoff_recorded','cambiar una cita que ya está confirmada',null,'clinic_team');
   if (!human && decisionKind !== 'review' && userText && (browseReply || bookingChange?.question)) {
     const blocked=await checkWindow();
     if (blocked) return {kind:'silent',reason:blocked};
@@ -523,7 +548,7 @@ async function planLeadReply({
     /^(?:hola|buenas|buenos dias|buenas tardes) (?:querria|queria|quiero|quisiera|me gustaria|necesito) (?:pedir |coger )?(?:una )?cita(?: por favor)?$/.test(question);
   const browsesInformation = discovery.asksWhichOffers(raw) ||
     (!explicitBooking && (discovery.browsesWholeArea(raw,areaIn(raw)) || discovery.definitionSubject(raw)));
-  if (entry.type === 'dm' && !human && (!askBookingService || !offer) && !offer?.restriction && !offer?.selectedFromList && !browsesInformation &&
+  if (entry.type === 'dm' && !human && (!askBookingService || !offer) && (!offer?.restriction || ordinaryAppointment) && !offer?.selectedFromList && !browsesInformation &&
       (calendar.asksSessionAppointment(raw) || clinicFacts.intent(raw) !== 'hours')) {
     let appointment;
     try {
@@ -532,9 +557,10 @@ async function planLeadReply({
       if (bookingChange?.key && offer?.key===bookingChange.key) {
         bookingEntry = {...bookingEntry,text:'Quiero consultar horarios '+entry.text,switchedOffer:true};
       }
-      const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|(?:al |a )?medio ?dia|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|(?:al |a )?medio ?dia|por la (?:manana|tarde)|por favor))?$/.test(question);
+      const schedulingPreference = /^(?:(?:me va bien|mejor|prefiero|pues|entonces|si|vale|el) )*(?:hoy|manana|pasado manana|lunes|martes|miercoles|jueves|viernes|sabado|domingo|(?:al |a )?medio ?dia|por la (?:manana|tarde)|a las? \d{1,2}(?::[0-5]\d)?)(?: (?:a las? \d{1,2}(?::[0-5]\d)?|(?:al |a )?medio ?dia|por la (?:manana|tarde)|por favor))?$/.test(question);
       const recoveredSchedule = bookingChoice.schedulePrompt(previousAnswer,raw);
       const answersInvitation = recoveredSchedule || schedulingPreference && (dialogue.acceptsOfferedTimes('sí',previousAnswer) ||
+        (!!offer && !!previousAnswer) ||
         (/\b(?:cita|agenda\w*|valoraci[oó]n|reservar)\b/iu.test(previousAnswer || '') && /(?:¿(?:qué|a qué) (?:día|hora)|¿cuándo te (?:va|viene|iría|vendría) bien)[^?]{0,65}\?$/iu.test(previousAnswer || '')));
       const acceptsInvitation = answersInvitation || dialogue.acceptsOfferedTimes(raw,previousAnswer) ||
         discovery.choseFacialOffer(offer,previousAnswer,raw);
@@ -552,7 +578,9 @@ async function planLeadReply({
           bookingEntry = {...bookingEntry,text:'Quiero consultar horarios para '+raw,suggestedRoute:route,assessmentOnly:true};
         }
       }
-      const expressionAssessment = !offer && isExpressionArea(subjectArea) && (acceptsInvitation || explicitBooking);
+      const expressionAssessment = !offer && (isExpressionArea(subjectArea) ||
+        (subjectArea?.name === 'frente' && !discovery.namedTreatmentRequest(fields,raw))) &&
+        (acceptsInvitation || explicitBooking || selectedBookingSubject);
       const assessmentRoute = acceptedProposal || (expressionAssessment && options.expressionAssessmentRoute(fields,subjectArea));
       if (expressionAssessment && !assessmentRoute)
         return handoff('assistant_handoff_recorded','una valoración para '+subjectArea.label);
@@ -566,6 +594,7 @@ async function planLeadReply({
       } else if (assessmentRoute) {
         bookingEntry = {...bookingEntry,suggestedRoute:assessmentRoute,assessmentOnly:true};
       }
+      if (selectedBookingSubject) bookingEntry = {...bookingEntry,text:'Quiero consultar horarios para '+raw};
       if (answersBookingSubject) {
         bookingEntry = {...bookingEntry,text:'Quiero consultar horarios',suggestedRoute:concern,assessmentOnly:true};
       } else if (!offer && !areaIn(raw) && (explicitBooking || acceptsInvitation) && previousAnswer?.includes('Podemos valorar en consulta ')) {
@@ -581,11 +610,13 @@ async function planLeadReply({
     }
     if (appointment?.stop) return { kind:'silent', reason:appointment.stop };
     if (appointment?.reply) {
-      const price = explicitBooking && !appointment.reply.includes('€')
+      const price = ordinaryAppointment && /\b(?:precio|coste|gratuit\w*|sin coste|cuanto (?:cuesta|vale))\b/.test(question)
+        ? 'El equipo puede confirmarte las condiciones vigentes para este servicio.'
+        : explicitBooking && !offer?.restriction && !appointment.reply.includes('€')
         ? discovery.bookingPriceAnswer(fields, offer, raw) : '';
       return {kind:'booking', text:format([price,appointment.reply].filter(Boolean).join(' ')), reason:'assistant_booking'};
     }
-    if (appointment?.review) return handoff('assistant_handoff_recorded',appointment.routeFor);
+    if (appointment?.review) return handoff('assistant_handoff_recorded',appointment.routeFor,null,appointment.destination);
   }
   if (!human && entry.type === 'dm' && invitations.confirmationQuestion(raw)) {
     const blocked = await checkWindow();

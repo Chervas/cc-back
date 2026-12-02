@@ -9,6 +9,8 @@ const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
 const forms = require('./leadAutoReplyFormPolicy.service');
 
 const { acceptsOrigin } = require('./leadAssistantOrigin.service');
+const replyInput = require('./leadAssistantTurnInput.service');
+const { clinicalManagement } = require('./leadAssistantRequest.service');
 
 const source = 'quickchat_social';
 const allowed = new Set(['instagram_dm', 'instagram_comment', 'messenger_dm']);
@@ -216,17 +218,18 @@ function create({
     )
       throw Error('social_lead_execution_scope');
     const clinicId = execution.clinic_id;
-    const entry = await social.readEntry(key, clinicId);
-    if (!entry) return { reason: 'social_entry_unavailable' };
+    const verified = await social.readEntry(key, clinicId);
+    if (!verified) return { reason: 'social_entry_unavailable' };
     if (
-      entry.messageId !== data.message_id ||
-      entry.conversationId !== data.conversation_id ||
-      eventKey(entry) !== key
+      verified.messageId !== data.message_id ||
+      verified.conversationId !== data.conversation_id ||
+      eventKey(verified) !== key
     )
       throw Error('social_lead_entry_scope');
     const thread = await db.Conversation.findByPk(data.conversation_id);
-    if (!thread || thread.clinic_id !== clinicId || !owned(entry, thread))
+    if (!thread || thread.clinic_id !== clinicId || !owned(verified, thread))
       throw Error('social_lead_thread_scope');
+    let entry = assistantNode ? await replyInput.read(db, thread, verified) : verified;
     const current = async (transaction) => {
       const pending = data.pending_batch_id
         ? await selectedByBatch(data.pending_batch_id, thread, entry, transaction) : null;
@@ -257,15 +260,23 @@ function create({
     if (!selected) return { reason: 'social_entry_disabled' };
     if (selected.rule.action === 'assistant' && !assistantNode) return {invoke_assistant:true};
     if (assistantNode && selected.rule.action !== 'assistant') return {reason:'assistant_rule_unavailable'};
+    if (assistantNode && entry.type === 'dm' && clinicalManagement(entry.text)) {
+      const active = await db.LeadAssistantSession.count({ where:{
+        conversation_id:thread.id, state:'active', template_id:execution.template_version_id,
+        publication_version:selected.rule.version,
+      } });
+      if (!active) return { reason:'clinic_request' };
+      entry = { ...entry, patientManagement:true };
+    }
     const initial = await db.Message.findByPk(entry.messageId);
     if (!initial || initial.conversation_id !== thread.id || initial.direction !== 'inbound')
       throw Error('social_lead_message_scope');
     const recordedDecision = initial.metadata?.socialLead?.decision;
-    let decision = recordedDecision || initial.metadata?.inboundLeadCapture?.decision;
+    let decision = recordedDecision || (entry.patientManagement ? {kind:'interest',privateRequested:true} : initial.metadata?.inboundLeadCapture?.decision);
     // Capture can ignore a name or a phone number without ending an active appointment chat.
     if (!recordedDecision && (!decision || ['ignore','review'].includes(decision.kind)) && assistantNode && entry.type==='dm') {
       const calendar=require('./leadAssistantCalendar.service');
-      if ((assistantCommercialText(entry.text) && calendar.bookingRequest(entry.text)) ||
+      if ((!explicitOptOut(entry.text) && (entry.earlierInterest || (assistantCommercialText(entry.text) && calendar.bookingRequest(entry.text)))) ||
         (await db.LeadAssistantSession.count({where:{conversation_id:thread.id,state:'active',template_id:execution.template_version_id}}) &&
           !explicitOptOut(entry.text))) decision={kind:'interest',privateRequested:true};
     }
@@ -303,7 +314,7 @@ function create({
       }
       const record = { key, executionId: execution.id, decision, attemptId: randomUUID() };
       const capture = await require('./inboundLeadCaptureConfig.service').current(db, clinicId, 'social', transaction);
-      const separate = eligible.rule.inbound_capture_separate === true || capture?.trigger_config?.managed_feature === 'inbound_lead_capture';
+      const separate = assistantNode || eligible.rule.inbound_capture_separate === true || capture?.trigger_config?.managed_feature === 'inbound_lead_capture';
       if (separate) record.leadId = c.lead_id || null;
       if (!separate && decision.kind === 'interest') {
         let lead;
@@ -363,7 +374,8 @@ function create({
     });
     if (saved.reason === 'social_entry_disabled') return { reason: saved.reason };
     const output = { lead_id: saved.leadId || null, reason: saved.reason || saved.decision.kind };
-    if (assistantNode && (saved.reason || saved.decision.kind === 'opt_out' || (await require('./leadAssistantBooking.service').excludedPatient(db,{...selected.rule,templateId:selected.flow.id},thread,entry.messageId)))) return output;
+    if (assistantNode && (saved.reason || saved.decision.kind === 'opt_out' ||
+        (!entry.patientManagement && await require('./leadAssistantBooking.service').excludedPatient(db,{...selected.rule,templateId:selected.flow.id},thread,entry.messageId)))) return output;
     if (saved.decision.kind === 'ignore' ||
         (selected.flow.trigger_config.response_scope === 'commercial' && saved.decision.kind !== 'interest')) return output;
     if (!assistantNode && (saved.reason || saved.decision.kind !== 'interest')) return { ...output, attention: true };
@@ -377,7 +389,7 @@ function create({
       if (!(await current(transaction))) return 'automation_inactive';
       const c = await db.Conversation.findByPk(thread.id, { transaction });
       if (!c || c.clinic_id !== clinicId || !owned(entry, c) || ((!assistantNode || saved.leadId) && c.lead_id !== saved.leadId) ||
-          (assistantNode && await require('./leadAssistantBooking.service').excludedPatient(db,{...active.rule,templateId:active.flow.id},c,entry.messageId,transaction)))
+          (assistantNode && !entry.patientManagement && await require('./leadAssistantBooking.service').excludedPatient(db,{...active.rule,templateId:active.flow.id},c,entry.messageId,transaction)))
         return 'account_changed';
       if (
         c.patient_id &&

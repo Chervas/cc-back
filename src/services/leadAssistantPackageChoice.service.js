@@ -85,7 +85,8 @@ function offerChoice(fields, raw, prior, previousOfferKey, previousReply, timezo
   const combined = fragment.match(/^(.{1,38}?)(?:\s*,\s*|\s+(?:en|para)\s+)(.+)$/iu);
   const includedAreas = combined ? bareAreas(combined[2]) : [];
   const areas = bareAreas(fragment);
-  const quantity = normalize(includedAreas.length ? combined[1] : fragment).match(/^(?:(?:pues|solo|solamente|para|me interesa|prefiero|la de|el de) )*(\d{1,2}|una?|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|varias)(?: (zonas?|citas?|sesiones?|visitas?))?(?: (?:sola|solo|por favor))?$/u);
+  const packageReference = previousOfferKey && text.match(/\b(?:programa|pack|bono|opcion) de (una|dos|tres|cuatro) (?:solas? )?(zonas?)\b/);
+  const quantity = packageReference || normalize(includedAreas.length ? combined[1] : fragment).match(/^(?:(?:pues|solo|solamente|para|me interesa|prefiero|la de|el de) )*(\d{1,2}|una?|uno|dos|tres|cuatro|cinco|seis|siete|ocho|nueve|diez|varias)(?: (zonas?|citas?|sesiones?|visitas?))?(?: (?:sola|solo|por favor))?$/u);
   const asksArea = /\b(?:que|cual(?:es)?) (?:otra )?zonas?\b/.test(question) && !/\b(?:cita|horario|hora)\b/.test(question);
   const asksChoice = /\b(?:zonas?|ambas|alguna de las|cual|que opcion|que programa|que bono)\b/.test(question);
   const search = /\b(?:algo|alguna? opcion|teneis|tienes|ofreceis|que hay|que (?:opciones|programas?|bonos?|promos?|promociones)|busco|me interesa)\b/.test(text) &&
@@ -93,7 +94,7 @@ function offerChoice(fields, raw, prior, previousOfferKey, previousReply, timezo
     !/\b(?:no|precio|cuesta|resultado|garanti\w*|dolor|riesgo)\b/.test(text) && !bookingRequest(raw) && !areaIn(raw);
   const hasSpecificTerms = /[€$£]|\b(?:programa|bono|pack) [a-z]+ \d+\b/iu.test(raw);
   const browsing = search && !hasSpecificTerms;
-  const pickingQuantity = quantity && (asksChoice || (prior && !prior.key && !question));
+  const pickingQuantity = quantity && (packageReference || asksChoice || (prior && !prior.key && !question));
   const pendingArea = prior?.key && (correction || prior.areas.length < prior.count);
   if (!browsing && !pickingQuantity && !(areas.length && (asksArea || pendingArea))) return null;
 
@@ -124,6 +125,8 @@ function offerChoice(fields, raw, prior, previousOfferKey, previousReply, timezo
   }
 
   const choices = prior?.keys?.length ? prior.keys.map(byKey).filter(Boolean)
+    : packageReference && byKey(previousOfferKey)
+    ? packages.filter(item => item.key === previousOfferKey || volumeIndication.test(normalize(item.section.title)))
     : listedOffers(fields,previousReply || '',{timezone}).map(item => byKey(item.key)).filter(Boolean);
   if (pickingQuantity) {
     if (!choices.length || /\d{1,2}:\d{2}/u.test(previousReply || '')) return null;

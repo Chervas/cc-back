@@ -40,6 +40,24 @@ function overviewAndPrice(offer, userText) {
   return description + ' El precio de la promoción es ' + amount + '. ¿Quieres que mire horarios para una valoración?';
 }
 
+function compareVariants(fields, userText, timezone) {
+  const text = normalize(userText);
+  const family = text.match(/\b(?:se diferencia[n]?|diferencia (?:hay )?entre|compar(?:a|ame|ais)) (?:los |las |el |la )?([a-z]{6,})\b/)?.[1];
+  if (!family) return null;
+  const {areaIn} = require('./leadAssistantConversationPolicy.service');
+  const candidates = definitionOffers(offerSections(fields.promotions),family,{timezone}).map(([,section])=>({
+    section, area:areaIn(section.title), title:section.title.split(' · ')[0],
+  })).filter(item=>item.area?.words.test(text));
+  if (candidates.length !== 2 || candidates[0].area === candidates[1].area) return null;
+  const asksPrice = /\b(?:precio|tarifa|cuanto (?:cuesta|vale))\b/.test(text);
+  const options = candidates.map(({title,section}) => {
+    const benefit = guideSentences(section,benefitHeading)[0];
+    const price = asksPrice && currentPrice(section.lines);
+    return [title+'.',benefit,price && price+'.'].filter(Boolean).join(' ');
+  });
+  return options.join(' ');
+}
+
 // Resolve definitions against this clinic's own entries. A previous answer can
 // identify the topic, but it never supplies medical facts for the next answer.
 function explainNamedTreatment({fields,offer,userText,history,prior,timezone,continuing}) {
@@ -193,4 +211,4 @@ function explanation({fields,offer,userText,history,timezone}) {
   return named?.description || 'Para «'+name+'» el equipo tendría que confirmarte qué objetivo tiene en tu caso.';
 }
 
-module.exports = {explanation,overviewAndPrice,guideSentences,benefitHeading,procedureHeading};
+module.exports = {explanation,overviewAndPrice,compareVariants,guideSentences,benefitHeading,procedureHeading};

@@ -89,7 +89,7 @@ function salesRestriction(terms, today) {
   return null;
 }
 
-const reservationTiming = /\b(?:plazo|fecha limite|ultimo dia|cuando caduca|hasta|antes|despues|inclu\w+|hoy|manana|lunes|martes|miercoles|jueves|viernes|\d{1,2} de [a-z]+)\b/;
+const reservationTiming = /\b(?:plazo|fecha limite|ultimo dia|cuando caduca|hasta|antes|despues|inclu\w+|ahora|hoy|manana|lunes|martes|miercoles|jueves|viernes|\d{1,2} de [a-z]+)\b/;
 const hasReservationTiming = question => reservationTiming.test(question) || datePattern.test(question);
 
 function isReservationPromotionQuestion(text, linkedOffer = false) {
@@ -99,7 +99,7 @@ function isReservationPromotionQuestion(text, linkedOffer = false) {
       /\b(?:cambi\w*|cancel\w*|anul\w*|reprogram\w*|reagend\w*|modific\w*|mover|pospon\w*)\b/.test(question)) return false;
 
   const promo = /\b(?:promo(?:cion(?:es)?)?|oferta|descuento|black friday)\b/.test(question);
-  const deadline = /\b(?:hasta cuando|fecha limite|ultimo dia|cuando (?:caduca|termina)|sigue vigente|conserv\w*|manten\w*|respet\w*|perder\w*|pierdo)\b/.test(question);
+  const deadline = /\b(?:hasta cuando|fecha limite|ultimo dia|cuando (?:caduca|termina)|sigue (?:vigente|(?:ahora |todavia )?(?:el precio|la tarifa))|conserv\w*|manten\w*|respet\w*|perder\w*|pierdo)\b/.test(question);
   const conditional = /\bsi (?:confirm\w*|reserv\w*|la cita|la reserva|pido|vengo|voy|compr\w*)\b/.test(question);
   const laterVisit = /\b(?:venir|ir|voy|visita)\b.{0,45}\b(?:despues|diciembre|mas adelante)\b/.test(question);
   return (promo || linkedOffer) && (deadline || conditional || laterVisit);

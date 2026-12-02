@@ -2,10 +2,14 @@
 
 // The transcript sent to the model contains only the application's commercial
 // projection of this enquiry. Booking records and raw messages never enter it.
-const maxExchanges = 128;
-const maxCharacters = 24000;
+const pageSize = 128;
+const maxCharacters = 100000;
 const recentExchanges = 8;
-const maxMessages = 4 * maxExchanges;
+
+function exchange(question, answer, booking) {
+  if (question && answer) return [{ role: 'user', text: question }, { role: 'assistant', text: answer }];
+  return require('./leadAssistantBooking.service').bookingHistory(booking);
+}
 
 function words(value) {
   return String(value || '').normalize('NFD').replace(/\p{M}/gu,'').toLowerCase().match(/[a-z0-9]+/g) || [];
@@ -17,8 +21,7 @@ const preference = /\b(?:prefiero|preferiria|me interesa|me gustaria|solo puedo|
 // When lengthy answers take up the allowance, earlier verbatim preferences
 // and exchanges relevant to this question get priority over filler.
 function forModel(exchanges, question) {
-  const rows = exchanges.filter(row=>row.messages?.length);
-  const scoped = rows.length > maxExchanges ? [rows[0],...rows.slice(1-maxExchanges)] : rows;
+  const scoped = exchanges.filter(row=>row.messages?.length);
   const lengths = scoped.map(row=>row.messages.reduce((sum,m)=>sum+m.text.length,0));
   if (lengths.reduce((a,b)=>a+b,0) <= maxCharacters) return scoped.flatMap(row=>row.messages);
   const chosen = new Set();
@@ -41,4 +44,4 @@ function forModel(exchanges, question) {
   return scoped.flatMap((row,index)=>chosen.has(index) ? row.messages : []);
 }
 
-module.exports = {maxExchanges,maxMessages,maxCharacters,recentExchanges,forModel};
+module.exports = {pageSize,maxCharacters,recentExchanges,exchange,forModel};
