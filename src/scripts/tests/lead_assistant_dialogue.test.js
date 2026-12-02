@@ -25,6 +25,29 @@ test('difficulty describing a goal does not imply a question about price', () =>
   assert.equal(willWriteLater('Os escribiré mañana, pero ¿qué incluye la promoción?'),false);
 });
 
+test('a question about a shared component keeps the active offer and uses its published description', async () => {
+  const {exchangeContext,respondToLead} = require('../../services/leadAssistantConversation.service');
+  const fields = {
+    tone:'Breve',context:'',guardrails:'',booking:'',promotions:[
+      '| Promoción | Precio | Creatividad |',
+      '| --- | --- | --- |',
+      '| Firmeza + cuidado facial | 135 €. | Sin imagen |',
+      '| Hidratación + cuidado facial | 125 €. | Sin imagen |',
+      '### Firmeza + cuidado facial',
+      '- **En qué lo puedes notar.** El cuidado facial se orienta a la hidratación de la piel.',
+    ].join('\n'),
+  };
+  const entry = {type:'dm',channel:'instagram',text:'¿Para qué sirve el cuidado facial?'};
+  const previous = {promotionKey:'firmeza-cuidado-facial'};
+  const context = exchangeContext(fields,entry,previous,'Europe/Madrid');
+  assert.equal(context.offer?.key,previous.promotionKey);
+  const reply = await respondToLead({ entry, fields, ...context, clinicName:'Centro',
+    readHistory:async()=>[], checkWindow:async()=>null, book:async()=>null, saveAnswer:async value=>value,
+    analyze:()=>assert.fail('The answer uses the published description') });
+  assert.match(reply.text,/cuidado facial se orienta a la hidratación de la piel/);
+  assert.doesNotMatch(reply.text,/125|135/);
+});
+
 test('an ad form uses the active promotion before the ordinary tariff for the same treatment', async () => {
   const {exchangeContext, respondToLead} = require('../../services/leadAssistantConversation.service');
   const fields = {

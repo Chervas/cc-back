@@ -264,9 +264,15 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   }
   if (/^(?:que valoracion|a que valoracion te refieres|que es (?:una|la) valoracion)$/.test(spoken))
     return {reply:'Me refiero a la primera visita para hablar de lo que buscas y de las opciones que puede valorar el equipo.',imageId:null,source:'rules'};
-  if (offer?.title && /^(?:en que consiste|que incluye|que entra en) (?:el |la |este |esta )?(?:pack|bono|paquete|programa|oferta|promocion)$/.test(spoken)) {
-    const { introduceOffer } = require('./leadAssistantOfferDiscovery.service');
-    return { reply:introduceOffer(fields,offer), imageId:null, source:'catalog' };
+  const asksContents = spoken.match(/^(?:en que consiste|que incluye|que entra en) (?:(?:el|la|este|esta) )?(.+)$/)?.[1];
+  if (offer?.title && asksContents) {
+    const { introduceOffer, promotionNames } = require('./leadAssistantOfferDiscovery.service');
+    const generic = /^(?:pack|bono|paquete|programa|oferta|promo(?:cion)?)$/;
+    const mentioned = asksContents.replace(/^(?:pack|bono|paquete|programa|oferta|promo(?:cion)?) de /,'');
+    const isCurrentOffer = generic.test(asksContents) || promotionNames(offer.title).some(name =>
+      name === mentioned || (mentioned.length >= 4 && name.startsWith(mentioned+' ')));
+    if (isCurrentOffer)
+      return { reply:introduceOffer(fields,offer), imageId:null, source:'catalog' };
   }
   if (/\b(?:como|con que|en que|que medio|transporte)\b.{0,70}\b(?:vendria|llegaria|iria|desplazar\w*|desplaz\w*|dije que (?:ir|lleg|vend)\w*)\b/.test(spoken)) {
     const transport = (await recentDialogue()).filter(turn=>turn.role==='user').map(turn=>
@@ -347,10 +353,13 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
     }
   }
   const definition = require('./leadAssistantOfferDiscovery.service').definitionSubject(userText);
-  const comparison = require('./leadAssistantTreatmentExplanation.service').compareVariants(fields,userText,timezone);
+  const treatments = require('./leadAssistantTreatmentExplanation.service');
+  const comparison = treatments.compareVariants(fields,userText,timezone);
   if (comparison) return {reply:comparison,imageId:null,source:'catalog'};
+  const component = treatments.componentPurpose(offer,userText);
+  if (component) return {reply:component,imageId:null,source:'catalog'};
   if (definition) {
-    const explanation = require('./leadAssistantTreatmentExplanation.service').explanation({fields,offer,userText,history,timezone});
+    const explanation = treatments.explanation({fields,offer,userText,history,timezone});
     if (explanation) return {reply:explanation,imageId:null,source:'rules'};
   }
   if (offer && /^(?:vale|ok|si|de acuerdo)[.! ]*$/i.test(require('./leadAssistantCalendar.service').normalize(userText)) &&
@@ -365,7 +374,6 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
   })});
   if (technical) return {reply:technical,imageId:null,source:'rules'};
   const discovery = require('./leadAssistantOfferDiscovery.service');
-  const treatments = require('./leadAssistantTreatmentExplanation.service');
   const quote = !ordinaryPrice && discovery.assessmentQuote(offer,userText,history);
   if (quote) return {reply:quote,imageId:null,source:'catalog'};
   const explicitArea = require('./leadAssistantConversationPolicy.service').areaIn(userText);
@@ -413,7 +421,7 @@ async function generateAnswer({ fields, clinicName, timezone, offer, subjectArea
       return {reply:'Ese importe no está confirmado para '+target.name.toLocaleLowerCase('es')+'. El equipo puede darte un presupuesto en la valoración.',imageId:null,source:'rules'};
     }
   }
-  const consultationFee = discovery.consultationFee(fields, userText, history);
+  const consultationFee = discovery.consultationFee(fields, userText, history, false, offer);
   if (consultationFee) return {reply:consultationFee,imageId:null};
   const catalogued = !ordinaryPrice && discovery.catalogueReply({fields,offer,history,userText,timezone,subjectArea});
   const missingOfferPrice = catalogued && kind === 'price' && catalogued.includes('se tendría que confirmar con la clínica.');

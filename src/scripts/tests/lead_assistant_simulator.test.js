@@ -44,11 +44,12 @@ test('handoff, clinical follow-up and opt-out finish the test locally',async()=>
   assert.equal(calls.length,0);
 });
 
-function bookingSimulator({services = [{id_tratamiento:1,nombre:'Valoración',codigo:'VAL'}],allowed = true, options = {}, now}={}) {
+function bookingSimulator({services = [{id_tratamiento:1,nombre:'Valoración',codigo:'VAL'}],professionals = [],allowed = true, options = {}, now}={}) {
   const fields = {tone:'Breve',context:'Valoraciones',guardrails:'Solo información comercial',
     booking:'Servicio de agenda: VAL\nPide el correo electrónico para el recordatorio.',promotions:'',...options};
   const db = {
     Sequelize:require('sequelize').Sequelize, Tratamiento:{findAll:async()=>services},
+    DoctorClinica:{findAll:async()=>professionals},
     LeadAssistantDraft:{findByPk:async()=>({version:1,fields})}, LeadAssistantPublication:{findOne:async()=>null},
     Clinica:{findByPk:async()=>({id_clinica:1,nombre_clinica:'Prueba'})},
   };
@@ -101,6 +102,67 @@ test('the sample calendar completes a booking with the authorised catalogue and 
   assert.equal(correction.event,'reply');
   assert.match((await ask('Ana Prueba, +34600000001, ana@example.invalid')).reply,/17:30/);
   assert.equal((await ask('Confirmo')).event,'booked');
+});
+
+test('asking the promotion price does not interrupt contact collection for the selected time', async () => {
+  const sim = bookingSimulator({options:{
+    booking:'Servicio de agenda: VAL\nPide nombre y un apellido.',
+    promotions:'# Limpieza facial\nPrecio: 35 € por sesión.',
+  }});
+  const session = await sim.start(1,42);
+  const ask = message => sim.turn(1,42,session.id,{id:randomUUID(),message,
+    promotion:session.promotions[0].key,channel:'whatsapp',calendar:'demo'});
+  assert.match((await ask('Quiero reservar el 2030-01-07 por la tarde')).slots[1].label,/17:30/);
+  assert.match((await ask('La segunda')).reply,/nombre y un apellido/);
+  assert.match((await ask('¿Y el tratamiento cuánto cuesta?')).reply,/35 €/);
+  assert.match((await ask('Ana Prueba')).reply,/confirmas.*17:30.*Ana Prueba/iu);
+  assert.equal((await ask('Sí confirmo la cita')).event,'booked');
+});
+
+test('a configured weekday and time band restrict the appointment, with an earlier visit only by explicit choice', async () => {
+  const sim = bookingSimulator({
+    now:new Date('2030-01-02T09:00:00Z'),
+    professionals:[{doctor_id:9,doctor:{nombre:'Irene'}}],
+    options:{
+      promotions:'# Primera valoración de ejemplo\n35 € por la consulta.',
+      booking:[
+        '| Promoción | Servicio | Profesional |',
+        '| --- | --- | --- |',
+        '| Primera valoración de ejemplo | VAL | Irene |',
+        '',
+        '| Servicio de agenda | Día de la semana | Franja |',
+        '| --- | --- | --- |',
+        '| VAL | Lunes | Tarde |',
+        '',
+        '| Servicio de agenda | Fecha de visita previa | Aviso de la visita previa |',
+        '| --- | --- | --- |',
+        '| VAL | 2030-01-07 | El lunes 7 el doctor no estará. Puedes pedir una visita previa con Irene. |',
+        '',
+        'Pide nombre y un apellido.',
+      ].join('\n'),
+    },
+  });
+  async function start() {
+    const session = await sim.start(1,42);
+    return message => sim.turn(1,42,session.id,{id:randomUUID(),message,
+      promotion:session.promotions[0].key,channel:'whatsapp',calendar:'demo'});
+  }
+  const ask = await start();
+  const standard = await ask('Quiero cita para la primera valoración de ejemplo.');
+  assert(standard.slots.every(slot=>/lunes 14 de enero.*(?:16:00|17:30)/.test(slot.label)));
+  assert.match(standard.reply, /con Irene.*lunes 14.*lunes 7 el doctor no estará/);
+  const earlier = await ask('Puedo el día 7 aunque no esté el doctor.');
+  assert(earlier.slots.every(slot=>/lunes 7 de enero.*(?:16:00|17:30)/.test(slot.label)));
+  assert.match(earlier.reply,/visita previa con Irene/);
+  assert.match((await ask('La primera')).reply,/nombre y un apellido/);
+  assert.match((await ask('Ana Prueba')).reply,/lunes 7 de enero/);
+  assert.equal((await ask('Sí confirmo la cita')).event,'booked');
+
+  const other = await start();
+  const preferred = await other('Quiero cita para la primera valoración de ejemplo el martes 8 de enero por la mañana.');
+  assert(preferred.slots.every(slot=>/lunes 14 de enero.*(?:16:00|17:30)/.test(slot.label)));
+  const before = await other('Prefiero el lunes 14 de enero a las 10:00');
+  assert(before.slots.every(slot=>/lunes 14 de enero.*(?:16:00|17:30)/.test(slot.label)));
 });
 
 test('a contact can resume a chosen hour after a silent acknowledgement and complete the booking',async()=>{

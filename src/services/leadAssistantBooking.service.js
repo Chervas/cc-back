@@ -215,6 +215,20 @@ async function processTurn({
   // and free times, including on a thread started by an earlier release.
   const pending = entry.switchedOffer && previousBooking?.stage!=='booked' ? null : previousBooking;
   const replyWords = cal.normalize(raw);
+  const offeredPreVisit = pending?.stage !== 'booked' && pending?.calendar?.offeredPreVisit;
+  const acceptsAbsence = offeredPreVisit && /\b(?:quiero|prefiero|puedo|me (?:va|viene) bien)\b.{0,85}\b(?:aunque (?:el doctor )?no este|sin (?:el |la )?doctor[a]?)\b/.test(replyWords);
+  const declinesPreVisit = /\b(?:no (?:quiero|prefiero|puedo|me (?:va|viene) bien|me interesa|acepto)|sin visita previa|descarto)\b/.test(replyWords);
+  const wantsDoctor = !acceptsAbsence && /\b(?:con|ver) (?:el |al |la |a la )?(?:dr|dra|doctor[a]?)\b/.test(replyWords);
+  const wantsPreVisit = !/[¿?]/u.test(raw) && !declinesPreVisit && !wantsDoctor &&
+    (/^(?:(?:si|vale) )?(?:(?:quiero|prefiero|elijo|me interesa|me queda mejor|me gustaria|me quedo con) )?(?:(?:la|una|esa) )?(?:visita|consulta|cita) previa\b/.test(replyWords) ||
+      acceptsAbsence || (offeredPreVisit?.person && ['primero', 'solo'].some(choice =>
+        (' '+replyWords+' ').includes(' '+choice+' con '+cal.normalize(offeredPreVisit.person)+' '))));
+  const mentionedDay = replyWords.match(/\b(?:el(?: dia)?|dia) (\d{1,2})\b/)?.[1];
+  const mentionedDate = raw.match(/\b\d{4}-\d{2}-\d{2}\b/)?.[0];
+  const choosesPreVisit = offeredPreVisit && wantsPreVisit &&
+    (!mentionedDay || Number(mentionedDay) === Number(offeredPreVisit.date.slice(-2))) &&
+    (!mentionedDate || mentionedDate === offeredPreVisit.date);
+  const preVisitQuery = choosesPreVisit ? offeredPreVisit.date+' '+raw : '';
   const backupEmail = pending?.stage === 'booked' && pending.awaitingBackupEmail && backupEmailAnswer(raw);
   const companion = ['offered','contact','confirm'].includes(pending?.stage) && /\b(?:mi [a-z]+ y yo|yo y mi [a-z]+|somos dos|(?:ir|venir|cita|valoracion) (?:las|los) dos|dos (?:personas|valoraciones|citas))\b/.test(replyWords);
   const sameForCompanion = pending?.askedAboutCompanion && /^(?:si|la misma|lo mismo|el mismo|las dos|los dos)(?: zona| valoracion| tratamiento| para lo mismo)?$/.test(replyWords);
@@ -258,8 +272,12 @@ async function processTurn({
   const lastPhone = asksForPhone && bookingPhone(parts.at(-1));
   const phoneAnswer = asksForPhone && phoneFragments && !lastPhone?.phone ? bookingPhone(parts.join(' ')) : lastPhone;
   const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
+  const isPendingName = details?.name && ['name', 'surname'].includes(pending?.requestedContact) &&
+    (/^(?:me llamo|mi nombre es|a nombre de) /iu.test(raw) ||
+      /^\p{Lu}\p{Ll}+(?: (?:de|del|la|los|las|\p{Lu}\p{Ll}+)){1,4}$/u.test(raw));
   let contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
-    ((awaitingAnswer && unclear) || resumeContact || phoneAnswer || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
+    ((awaitingAnswer && unclear) || resumeContact || phoneAnswer ||
+      (details && (lastBooking || waitingOnContact || isPendingName || details.phone || details.email)));
   const explicitlyConfirms = isConfirmation(raw) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const select = part => pending?.slots?.length &&
     cal.selection(part,pending.slots,pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null,
@@ -300,7 +318,7 @@ async function processTurn({
   }
   const awaitingSubject = pending?.stage === 'service' && lastBooking && (pending.awaitingSubject || asksForSubject);
   const answersSubject = (awaitingSubject || legacySubject) && (reduceVolume || bareArea);
-  const requestBooking = !!commercial && (asksToBook || again || answersSubject);
+  const requestBooking = !!commercial && (asksToBook || again || answersSubject || choosesPreVisit);
   if (wantsHumanInput(raw)) return null;
   const statedTime = pending?.stage === 'offered' && lastBooking &&
     /^(?:a las? )?(?:[01]?\d|2[0-3])(?::[0-5]\d)?$/.test(replyWords);
@@ -342,7 +360,8 @@ async function processTurn({
     raw: true,
   });
   const timezone = cal.resolveClinicTimezone(clinic);
-  const statedPreference = (requestBooking || revisesDate || statedTime) && schedulePreference(parts, timezone, now);
+  const statedPreference = (requestBooking || revisesDate || statedTime) &&
+    schedulePreference(preVisitQuery ? [preVisitQuery] : parts, timezone, now);
   const calendarPreference = statedPreference?.invalid ? null : {
     ...(pending?.calendarPreference || entry.calendarPreference),
     ...Object.fromEntries(Object.entries(statedPreference || {}).filter(([, value]) => value !== undefined)),
@@ -469,7 +488,7 @@ async function processTurn({
   }
   if (clarifyDay) return materialize(async () => ({...pending,stage:'service',slots:[],reply:'¿Qué día te vendría mejor para la valoración?'}));
   if (feeQuestion) {
-    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || offer?.saleTerms?.valuationText || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
+    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true,offer) || 'El equipo tendría que confirmarte el coste de la valoración.';
     const clarifying = /\b(?:digo|decia|me refiero)\b/.test(replyWords);
     const reply = followupFee && fee.startsWith('La valoración es gratuita.')
       ? 'Sí, la cita de valoración es gratuita aunque después decidas no hacerte el tratamiento.'
@@ -508,6 +527,10 @@ async function processTurn({
   const mapped = offer ? mappings.filter(([title]) => cal.normalize(title) === cal.normalize(offer.title)) : [];
   if (mapped.length > 1) return { review:true };
   let mapping = mapped[0];
+  if (!offer && requestBooking) {
+    const explicit = mappings.filter(([title]) => (' '+replyWords+' ').includes(' '+cal.normalize(title)+' '));
+    if (explicit.length === 1) mapping = explicit[0];
+  }
   const volumeRoute = reducingForAssessment && subject.area &&
     require('./leadAssistantTreatmentOptions.service').volumeAssessmentRoute(fields,subject.area,mappings);
   if (reducingForAssessment && !volumeRoute) return materialize(async () => ({
@@ -557,9 +580,9 @@ async function processTurn({
   if (suggested) mapping = [suggested.name,suggested.service,suggested.person];
   const catalog = await cal.services(db, clinic, fields, suggested ? null : offer);
   const choices = mapping ? catalog.filter(item => [item.name, item.code].some(name => cal.normalize(name) === cal.normalize(mapping[1]))) : catalog;
-  if (mapping && choices.length !== 1) return { review: true };
+  if (mapping && choices.length !== 1) return { review: true, routeFor:mapping[0] };
   const assessmentOnly = !!(entry.assessmentOnly || volumeRoute || pending?.assessmentOnly);
-  if (assessmentOnly && choices.some(t => !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
+  if (assessmentOnly && choices.some(t => !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta|primera visita)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
   if (!choices.length) return { review: true };
   const treatment = cal.pickTreatment(choices, raw, offer, pending?.treatment?.id);
   if (!treatment && lastRequest) return {review:true, routeFor:lastRequest.name};
@@ -572,6 +595,8 @@ async function processTurn({
         ? 'Claro, una cita. ¿Qué te gustaría tratar?'
         : bookingAreaQuestion,
     }));
+  const schedule = cal.clinicBookingSchedule(fields.booking, treatment);
+  if (schedule?.invalid) return { review:true, routeFor:mapping?.[0] };
   const lead = preview ? { es_paciente:false } :
     thread.lead_id &&
     (await db.LeadIntake.findOne({
@@ -603,7 +628,7 @@ async function processTurn({
   if (professional.unclear) return { review: true };
   if (mapping && (!assigned?.id || (professional.id && professional.id !== assigned.id))) return { review: true };
   const professionalId = assigned?.id || professional.id || (currentOffer ? pending.professionalId : null);
-  const dateQuery = statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : parts.length > 1 && statedPreference ? '' : raw;
+  const dateQuery = preVisitQuery || (statedTime ? 'a las '+replyWords.replace(/^a las? /,'') : parts.length > 1 && statedPreference ? '' : raw);
   const calendar = cal.requestedCalendar(dateQuery, timezone, now,
     fields.prioritizeEarliestBooking === true);
   if (calendar && calendarPreference && (requestBooking || revisesDate || statedTime)) {
@@ -643,6 +668,13 @@ async function processTurn({
       reply: '¿Qué día futuro te vendría bien para la cita?',
     }));
   async function propose({ range = calendar, prefix = '', afterConflict = false, contact = pending?.contact } = {}) {
+    const today = cal.requestedCalendar('hoy', timezone, now).date;
+    const preVisit = assigned?.name && schedule?.exceptions.find(visit => visit.date >= today &&
+      ((choosesPreVisit && visit.date === offeredPreVisit.date) ||
+        (wantsPreVisit && range.days === 1 && visit.date === range.date) ||
+        (visit.date === range.date && visit.date === pending?.calendar?.preVisitDate)));
+    const earliestRequested = range.date;
+    if (schedule) range = cal.rangeForClinicSchedule(range,schedule,preVisit?.date);
     const search = requestedRange => searchSlots({
       db,
       clinic,
@@ -655,19 +687,21 @@ async function processTurn({
       capabilities,
     });
     let available = await search(range);
-    if (range.days === 1 && /\b(?:solo|solamente|unicamente|exclusivamente)\b/.test(replyWords) &&
+    if (!schedule && range.days === 1 && /\b(?:solo|solamente|unicamente|exclusivamente)\b/.test(replyWords) &&
         /\b(?:lunes|martes|miercoles|jueves|viernes|sabado|domingo)\b/.test(replyWords)) {
       range = {...range, onlyWeekday:true};
     }
     if (!available.length && range.onlyWeekday) {
       const firstDate = range.date;
       for (let weeks = 1; !available.length && weeks <= 4; weeks++) {
-        const later = { ...range, date:addDays(firstDate, weeks * 7) };
+        const from = addDays(firstDate,weeks*7);
+        if (schedule?.exceptions.some(visit=>visit.date === from)) continue;
+        const later = { ...range, date:from };
         available = await search(later);
         if (available.length) range = later;
       }
     }
-    if (!available.length && !range.onlyWeekday && (afterConflict || (range.days === 1 && !range.hourMinute))) {
+    if (!available.length && !schedule && !range.onlyWeekday && (afterConflict || (range.days === 1 && !range.hourMinute))) {
       const next = { ...range, date: addDays(range.date, range.days), days: 7 };
       available = await search(next);
       if (available.length) {
@@ -698,10 +732,19 @@ async function processTurn({
     const offerLabel = entry.switchedOffer ? offer?.title : pending?.offerLabel;
     const consultationLabel = offerLabel && assessment ? 'Para la valoración de «'+offerLabel.split(' · ')[0]+'»' :
       suggested?.subjectTitle && assessment ? 'Para la valoración de '+suggested.subjectTitle.toLocaleLowerCase('es') : null;
-    const introduction = consultationLabel ? consultationLabel+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte ' : assessment && requestedAreas.length && !repeated
+    const introduction = preVisit ? 'Para la visita previa con '+assigned.name+' puedo ofrecerte ' :
+      schedule && assigned?.name ? 'Para una primera valoración con '+assigned.name+' puedo ofrecerte ' :
+      consultationLabel ? consultationLabel+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte ' : assessment && requestedAreas.length && !repeated
       ? 'Para valorar '+new Intl.ListFormat('es').format(requestedAreas)+(assigned?.name ? ' con '+assigned.name : '')+' puedo ofrecerte '
       : assessmentOnly ? assessmentIntroduction : repeated ? 'Las horas que tengo disponibles son ' : assessment
         ? 'Para una primera valoración puedo darte cita ' : 'Para tu tratamiento puedo darte cita ';
+    const optionalVisit = !preVisit && assigned?.name && schedule?.exceptions.filter(visit =>
+      visit.date >= today && visit.date >= earliestRequested && visit.date < range.date
+    ).sort((a,b)=>a.date.localeCompare(b.date))[0];
+    const notice = optionalVisit ? ' '+optionalVisit.notice : '';
+    if (optionalVisit) range = {...range,offeredPreVisit:{date:optionalVisit.date,person:assigned.name}};
+    const noSlots = preVisit ? 'No quedan huecos que encajen para la visita previa. ' :
+      schedule ? 'Estas valoraciones son '+schedule.label+'. Ahora mismo no encuentro un hueco que encaje. ' : '';
     return materialize(async () =>
       slots.length
         ? {
@@ -717,7 +760,7 @@ async function processTurn({
             slots,
             requestKey: randomUUID(),
             reply: prefix + introduction + cal.displayOptions(slots, timezone) +
-              (slots.length === 1 ? '. ¿Te viene bien?' : '. ¿Cuál te viene mejor?'),
+              (slots.length === 1 ? '. ¿Te viene bien?' : '. ¿Cuál te viene mejor?') + notice,
           }
         : {
             stage: 'service',
@@ -727,8 +770,8 @@ async function processTurn({
             ...(suggested ? {suggestedRoute:suggested} : {}),
             treatment,
             reply:
-              prefix +
-              'No tengo hueco para '+(assessmentOnly ? 'esa valoración' : 'tu tratamiento')+' en esas fechas. ¿Qué otro día te iría bien?',
+              prefix + (noSlots ? (noSlots+notice).trim()+' '+require('./leadAssistantTreatmentOptions.service').teamQuestion :
+                'No tengo hueco para '+(assessmentOnly ? 'esa valoración' : 'tu tratamiento')+' en esas fechas. ¿Qué otro día te iría bien?'),
           }
     );
   }
@@ -764,6 +807,7 @@ async function processTurn({
   const index = choice ? choice.index : pending.selected;
   const selected = pending.slots[index];
   if (!selected || +new Date(selected.start) <= +now) return propose({ prefix: 'Ese hueco ya ha pasado. ' });
+  if (schedule && !cal.fitsClinicSchedule(selected.local,schedule,pending.calendar?.preVisitDate)) return propose();
   const common = {
     ...(assessmentOnly ? {assessmentOnly:true} : {}),
     ...(suggested ? {suggestedRoute:suggested} : {}),

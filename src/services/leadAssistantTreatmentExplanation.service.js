@@ -1,7 +1,7 @@
 'use strict';
 
 const {normalize} = require('./leadAssistantCalendar.service');
-const {offerSections} = require('./leadAssistantPromotionImages.service');
+const {offerSections,displayTitle} = require('./leadAssistantPromotionImages.service');
 const {namedDefinition,definitionSubject,definitionOffers,treatmentFamily,fillerComparison,namedClinicTreatment,listedOffers,currentPrice,packagedTreatment} = require('./leadAssistantOfferDiscovery.service');
 
 const purpose = /\b(?:para (?:que|q) (?:me )?(?:sir[vb]es?|sirven|sirbe|sirben|es (?:el|este|ese) tratamiento)|(?:esto|eso|ese tratamiento|el tratamiento) que hace|que (?:hace|beneficios tiene)(?: el| este| ese)? tratamiento|cual es (?:su|el) objetivo)\b/;
@@ -46,7 +46,7 @@ function compareVariants(fields, userText, timezone) {
   if (!family) return null;
   const {areaIn} = require('./leadAssistantConversationPolicy.service');
   const candidates = definitionOffers(offerSections(fields.promotions),family,{timezone}).map(([,section])=>({
-    section, area:areaIn(section.title), title:section.title.split(' · ')[0],
+    section, area:areaIn(section.title), title:displayTitle(section),
   })).filter(item=>item.area?.words.test(text));
   if (candidates.length !== 2 || candidates[0].area === candidates[1].area) return null;
   const asksPrice = /\b(?:precio|tarifa|cuanto (?:cuesta|vale))\b/.test(text);
@@ -211,4 +211,16 @@ function explanation({fields,offer,userText,history,timezone}) {
   return named?.description || 'Para «'+name+'» el equipo tendría que confirmarte qué objetivo tiene en tu caso.';
 }
 
-module.exports = {explanation,overviewAndPrice,compareVariants,guideSentences,benefitHeading,procedureHeading};
+function componentPurpose(offer, userText) {
+  const text = normalize(userText);
+  const component = text.match(/^(?:(?:y|pero|entonces) )?(?:para que sirve|que aporta) (?:el |la )?([a-z][a-z ]{3,42})$/)?.[1];
+  if (!component || !normalize(offer?.title).includes(component)) return null;
+  const details = [offer?.guide,...(offer?.terms || offer?.lines || [])].filter(Boolean).join('\n')
+    .split(/(?<=[.!?])\s+|\n/u)
+    .map(sentence=>sentence.replace(/^[-*]\s+\*\*[^*]+?\.?\*\*\s*|\*\*/g,'').trim());
+  return details.find(sentence=>sentence.length < 230 && !/[€$£¿?<>]|https?:/u.test(sentence) &&
+    normalize(sentence).includes(component) &&
+    /\b(?:orienta a|para (?:cuidar|hidratar|ayudar)|trabaja|contribuye a|busca|objetivo|hidratacion)\b/.test(normalize(sentence)));
+}
+
+module.exports = {explanation,overviewAndPrice,compareVariants,componentPurpose,guideSentences,benefitHeading,procedureHeading};

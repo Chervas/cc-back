@@ -34,6 +34,10 @@ function matchingKeys(sections, text, artwork, adOnly = false) {
   const normalized = ' ' + calendar.normalize(text) + ' ';
   const names = [...sections].filter(([, section]) => normalized.includes(' ' + title(section) + ' '));
   if (names.length) return names.map(([key]) => key);
+  const withoutJoiners = value => ' '+value.replace(/\b(?:con|y|mas)\b/g,' ').replace(/\s+/g,' ').trim()+' ';
+  const compoundNames = [...sections].filter(([,section])=>section.title.includes(' + ') &&
+    withoutJoiners(normalized).includes(withoutJoiners(title(section))));
+  if (compoundNames.length) return compoundNames.map(([key])=>key);
   const aliases = [...sections].filter(([, section]) => discovery.promotionNames(section.title).slice(1)
     .some(name => normalized.includes(' ' + name + ' ')));
   if (aliases.length) return aliases.map(([key]) => key);
@@ -132,6 +136,10 @@ function selectOffer(fields, entry, previous, selection) {
 
   // A request about a technique or an area takes priority over a referral.
   const priorKey = previous?.promotionKey;
+  if (matches.length > 1 && matches.includes(priorKey) && applicable(priorKey) &&
+      require('./leadAssistantTreatmentExplanation.service').componentPurpose(sections.get(priorKey),entry.text)) {
+    matches = [priorKey];
+  }
   if (discovery.asksFillerOffer(entry.text) && !matches.some(key=>discovery.isFillerOffer(sections.get(key)))) {
     const requestedArea = discovery.fillerArea(entry.text);
     const selected = requestedArea && [...sections].filter(([, section])=>discovery.isFillerOffer(section) && discovery.matchesArea(section,requestedArea));
@@ -192,7 +200,7 @@ function offerForKey(key, sections, images, options, includeUnavailable) {
   if (!key) return null;
   const section = sections.get(key);
   if (!section) return null;
-  const title = section.title.split(/[.\n]/)[0].slice(0, 180);
+  const title = section.title.split('\n')[0].slice(0, 180);
   if (!isOfferActive(section, options)) {
     const restriction = salesRestriction(section.saleTerms, options.today);
     return includeUnavailable && restriction && isOfferActive({ ...section, saleTerms:null }, options)
@@ -205,6 +213,7 @@ function offerForKey(key, sections, images, options, includeUnavailable) {
   return {
     key,
     title,
+    ...(section.displayTitle && {displayTitle:section.displayTitle}),
     description: body,
     terms: section.lines,
     saleTerms: section.saleTerms,
