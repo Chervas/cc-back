@@ -212,7 +212,7 @@ test('appending to a reusable list completes an existing contact without overwri
   assert.equal(items.length, 4);
 });
 
-test('patient preview and list creation cover all current patients and share contact filters', async t => {
+test('one live current-patients list refreshes in place and campaigns keep their own contact filter', async t => {
   reset();
   const patients = Array.from({ length: 1101 }, (_, index) => ({
     id_paciente: 1 + index, clinica_id: 9001, nombre: 'Paciente ficticio',
@@ -226,9 +226,22 @@ test('patient preview and list creation cover all current patients and share con
     return patients;
   });
   const batches = [];
-  t.mock.method(db.MarketingPatientListItem, 'bulkCreate', async rows => batches.push(rows));
+  const savedLists = new Map();
+  const savedItems = new Map();
+  t.mock.method(db.MarketingPatientList, 'findOne', async () => savedLists.get(5002) || null);
+  t.mock.method(db.MarketingPatientList, 'findByPk', async id => savedLists.get(id));
+  t.mock.method(db.MarketingPatientListItem, 'findAll', async ({where}) => savedItems.get(where.list_id) || []);
+  t.mock.method(db.MarketingPatientListItem, 'bulkCreate', async rows => {
+    batches.push(rows);
+    const id = rows[0].list_id;
+    const existing = savedItems.get(id) || [];
+    savedItems.set(id, [...existing, ...rows.map((row, i) => ({
+      ...model({ ...row, id: existing.length + i + 1 }), changed: () => false,
+    }))]);
+  });
   t.mock.method(db.MarketingPatientList, 'create', async data => {
-    list = model({ ...data, id: 5002 });
+    list = model({ ...data, id: 5002 + savedLists.size });
+    savedLists.set(list.id, list);
     return list;
   });
   assert.deepEqual(await service.previewCurrentPatientAudience(scope),
@@ -239,8 +252,17 @@ test('patient preview and list creation cover all current patients and share con
   assert.deepEqual(batches.map(batch => batch.length), [1000, 101]);
   assert.equal(list.counters.ready, 1101);
   batches.length = 0;
-  await service.createCampaign(scope, { ...payload, patient_contact_filter: 'email' });
+  patients.push({ id_paciente: 1200, clinica_id: 9001, nombre: 'Nuevo paciente', telefono_movil: '+34600000004' });
+  const refreshed = await service.createCampaign(scope, { ...payload, patient_contact_filter: 'email' });
+  assert.equal(refreshed.campaign.id, 5002);
+  assert.equal(refreshed.campaign.counters.ready, 1102);
+  assert.equal(savedLists.size, 1);
+  assert.equal(batches[0].length, 1);
+  batches.length = 0;
+  await service.createCampaign(scope, { record_kind: 'campaign', source_list_id: 5002,
+    channels: ['email'], patient_contact_filter: 'email' });
   assert.equal(list.counters.ready, 550);
+  assert.equal(savedLists.get(5002).counters.ready, 1102);
   assert(batches[0].every(item => item.email && !item.phone));
 });
 

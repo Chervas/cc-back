@@ -51,6 +51,7 @@ const channelSchedules = require('../lib/marketing-channel-schedules');
 
 const {
   Clinica,
+  GrupoClinica,
   ClinicaHorario,
   ClinicBusinessLocation,
   ClinicMetaAsset,
@@ -638,6 +639,37 @@ function listInScope(list, scope) {
   if (list.clinica_id && clinicIds.has(Number(list.clinica_id))) return true;
   const listClinicIds = Array.isArray(list.clinic_ids) ? list.clinic_ids : [];
   return listClinicIds.some((id) => clinicIds.has(Number(id)));
+}
+
+function isLivePatientList(list) {
+  return list?.source === 'existing_patients_condition'
+    && list.criteria?.record_kind === 'recipient_list'
+    && list.criteria?.current_patients_live === true;
+}
+
+async function findLivePatientList(scope, transaction) {
+  const { clinica_id, grupo_clinica_id } = serializeScope(scope);
+  const anchor = grupo_clinica_id ? GrupoClinica : Clinica;
+  const id = grupo_clinica_id || clinica_id;
+  if (!id || !await anchor.findByPk(id, { attributes: [anchor.primaryKeyAttribute], transaction, lock: transaction.LOCK.UPDATE })) {
+    throw Object.assign(new Error('Selecciona una clínica o un grupo para guardar sus pacientes actuales.'), { status: 400 });
+  }
+  return MarketingPatientList.findOne({
+    where: {
+      objective_id: OBJECTIVE_ID,
+      source: 'existing_patients_condition',
+      status: { [Op.ne]: 'archived' },
+      clinica_id,
+      grupo_clinica_id,
+      [Op.and]: [db.sequelize.where(
+        db.sequelize.fn('JSON_UNQUOTE', db.sequelize.fn('JSON_EXTRACT', db.sequelize.col('criteria'), '$.current_patients_live')),
+        'true',
+      )],
+    },
+    order: [['id', 'ASC']],
+    transaction,
+    lock: transaction.LOCK.UPDATE,
+  });
 }
 
 function ensureScopeAccess(list, scope) {
@@ -6917,7 +6949,9 @@ async function createCampaign(scope, body = {}, userId = null) {
     : (listSource === 'current_patients' ? 'existing_patients_condition' : (listSource === 'manual' ? 'manual_list' : 'imported_file'));
   const templateUsage = normalizeTemplateUsage(body.template_usage || body.template_uso || body.uso || 'promocion');
   const templateCommercial = body.template_commercial === true || isCommercialTemplateUsage(templateUsage);
-  const listName = normalizeText(body.name) || 'Lista de envíos masivos';
+  const livePatientList = !sourceListId && listSource === 'current_patients'
+    && recordKind === 'recipient_list' && !isReviewRequestBody(body);
+  const listName = livePatientList ? 'Pacientes actuales' : normalizeText(body.name) || 'Lista de envíos masivos';
   const campaignName = normalizeText(body.campaign_name || body.campaignName) || listName;
   const linkTracking = buildLinkTrackingCriteria(body, {});
   const isReviewRequest = isReviewRequestBody(body);
@@ -6940,6 +6974,7 @@ async function createCampaign(scope, body = {}, userId = null) {
   );
 
   return db.sequelize.transaction(async (transaction) => {
+    const previousLiveList = livePatientList ? await findLivePatientList(effectiveScope, transaction) : null;
     let itemPayloads = [];
     let columnMapping = body.column_mapping || {};
     let customFieldsSchema = Array.isArray(body.custom_fields_schema) ? body.custom_fields_schema : [];
@@ -6962,23 +6997,35 @@ async function createCampaign(scope, body = {}, userId = null) {
         throw err;
       }
       sourceCriteria = asPlainObject(sourceList.criteria);
-      let sourceItems = await MarketingPatientListItem.findAll({
-        where: { list_id: sourceList.id },
-        order: [['id', 'ASC']],
-        transaction,
-      });
-      const welcomeImportBatchId = normalizeText(body.import_batch_id || body.importBatchId || '');
-      if (welcomeImportBatchId) {
-        sourceItems = sourceItems.filter((item) => itemMatchesDispatchFilter(item, {
-          type: 'import_batch',
-          import_batch_id: welcomeImportBatchId,
-        }));
+      if (isLivePatientList(sourceList) && !isReviewRequest) {
+        const sameGroup = Number(sourceList.grupo_clinica_id) > 0 && Number(sourceList.grupo_clinica_id) === effectiveScope.groupId;
+        const sourceClinicIds = sourceList.clinica_id ? [sourceList.clinica_id] : sourceList.clinic_ids || [];
+        const patientScope = sameGroup ? effectiveScope : {
+          ...effectiveScope, clinicIds: effectiveScope.clinicIds.filter(id => sourceClinicIds.includes(id)),
+        };
+        itemPayloads = await buildItemsFromCurrentPatients(patientScope, {
+          record_kind: 'campaign', patient_contact_filter: body.patient_contact_filter,
+        }, channels, transaction);
+      } else {
+        let sourceItems = await MarketingPatientListItem.findAll({
+          where: { list_id: sourceList.id },
+          order: [['id', 'ASC']],
+          transaction,
+        });
+        const welcomeImportBatchId = normalizeText(body.import_batch_id || body.importBatchId || '');
+        if (welcomeImportBatchId) {
+          sourceItems = sourceItems.filter((item) => itemMatchesDispatchFilter(item, {
+            type: 'import_batch',
+            import_batch_id: welcomeImportBatchId,
+          }));
+        }
+        itemPayloads = sourceItems.map((item) => cloneRecipientItemForCampaign(item, channels));
       }
-      itemPayloads = sourceItems.map((item) => cloneRecipientItemForCampaign(item, channels));
       columnMapping = sourceCriteria.column_mapping || {};
       customFieldsSchema = Array.isArray(sourceList.custom_fields_schema) ? sourceList.custom_fields_schema : [];
     } else if (source === 'existing_patients_condition') {
-      itemPayloads = await buildItemsFromCurrentPatients(effectiveScope, body, channels, transaction);
+      itemPayloads = await buildItemsFromCurrentPatients(effectiveScope,
+        livePatientList ? { record_kind: 'recipient_list', patient_contact_filter: 'all' } : body, channels, transaction);
       if (recordKind === 'recipient_list' && !isReviewRequest && !itemPayloads.length) {
         throw Object.assign(new Error('Ya no hay pacientes con esta selección. Actualiza el recuento antes de guardar.'), { status: 409 });
       }
@@ -7015,7 +7062,7 @@ async function createCampaign(scope, body = {}, userId = null) {
       itemPayloads = sortReviewRequestItemsByRecentCare(itemPayloads);
     }
     const counters = computeCounters(itemPayloads);
-    const list = await MarketingPatientList.create({
+    const list = previousLiveList || await MarketingPatientList.create({
       name: listName,
       objective_id: OBJECTIVE_ID,
       source,
@@ -7034,6 +7081,7 @@ async function createCampaign(scope, body = {}, userId = null) {
         review_care_version: isReviewRequest && !!effectiveScope.reviewCareAuthority ? 1 : null,
         review_care_actor_id: isReviewRequest && !!effectiveScope.reviewCareAuthority ? userId : null,
         record_kind: recordKind,
+        ...(livePatientList ? { current_patients_live: true } : {}),
         source_list_id: sourceListId,
         campaign_name: campaignName,
         list_name: listName,
@@ -7058,8 +7106,8 @@ async function createCampaign(scope, body = {}, userId = null) {
         opt_out_text: templateCommercial ? normalizeText(body.opt_out_text) : null,
         consent_acknowledged: !!body.consent_acknowledged,
         list_source: source,
-        ...(source === 'existing_patients_condition' && !isReviewRequest
-          ? { patient_contact_filter: body.patient_contact_filter || 'all' } : {}),
+        ...((source === 'existing_patients_condition' || isLivePatientList(sourceList)) && !isReviewRequest
+          ? { patient_contact_filter: livePatientList ? 'all' : body.patient_contact_filter || 'all' } : {}),
         review_request: isReviewRequest,
         review_source: isReviewRequest ? reviewSource : null,
         review_import_list_id: isReviewRequest ? reviewImportListId : null,
@@ -7117,13 +7165,41 @@ async function createCampaign(scope, body = {}, userId = null) {
       created_by: userId || null,
     }, { transaction });
 
-    if (itemPayloads.length) {
-      itemPayloads = itemPayloads.map(item => careSnapshots.bindCareSnapshot(item, list.id));
-      for (let start = 0; start < itemPayloads.length; start += 1000) {
-        const batch = itemPayloads.slice(start, start + 1000);
+    itemPayloads = itemPayloads.map(item => careSnapshots.bindCareSnapshot(item, list.id));
+    let rowsToInsert = itemPayloads;
+    if (previousLiveList) {
+      const currentItems = new Map(rowsToInsert.map(item => [item.paciente_id, item]));
+      const existing = await MarketingPatientListItem.findAll({ where: { list_id: list.id }, transaction });
+      for (const row of existing) {
+        const next = currentItems.get(row.paciente_id);
+        currentItems.delete(row.paciente_id);
+        if (!next) {
+          if (row.status !== 'excluded_outside_selection') {
+            await row.update({
+              status: 'excluded_outside_selection', exclusion_reason: 'outside_selection',
+              reason: 'El paciente ya no pertenece a esta selección.', selected: false,
+            }, { transaction });
+          }
+          continue;
+        }
+        const details = { name: next.name, phone: next.phone, email: next.email, clinica_id: next.clinica_id };
+        const exclusion = row.opt_out_at ? {} : {
+          status: next.status, exclusion_reason: next.exclusion_reason, reason: next.reason, selected: next.selected,
+        };
+        row.set({ ...details, ...exclusion });
+        if (row.changed()) await row.save({ transaction });
+      }
+      rowsToInsert = [...currentItems.values()];
+      await list.update(serializeScope(effectiveScope), { transaction });
+    }
+
+    if (rowsToInsert.length) {
+      for (let start = 0; start < rowsToInsert.length; start += 1000) {
+        const batch = rowsToInsert.slice(start, start + 1000);
         await MarketingPatientListItem.bulkCreate(batch.map((item) => ({ ...item, list_id: list.id })), { transaction });
       }
     }
+    if (previousLiveList) list.counters = await refreshListCounters(list.id, transaction);
 
     if (sourceListId && normalizeText(body.active_segment_id || body.segment_id)) {
       const campaignItems = await MarketingPatientListItem.findAll({ where: { list_id: list.id }, transaction });
@@ -7134,7 +7210,8 @@ async function createCampaign(scope, body = {}, userId = null) {
 
     await MarketingPatientContactEvent.create({
       list_id: list.id,
-      event_type: recordKind === 'recipient_list' ? 'mass_recipient_list_created' : 'mass_campaign_created',
+      event_type: previousLiveList ? 'mass_recipient_list_refreshed'
+        : recordKind === 'recipient_list' ? 'mass_recipient_list_created' : 'mass_campaign_created',
       channel: list.channel,
       payload: {
         channels,
