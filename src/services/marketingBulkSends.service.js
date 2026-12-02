@@ -46,6 +46,7 @@ const {
 } = require('./googleLocalLinks.service');
 const publicMediaPersonalizationService = require('./publicMediaPersonalization.service');
 const marketingEmailService = require('./marketingEmail.service');
+const { hashEmail } = require('./emailDelivery.service');
 const marketingEmailDispatchService = require('./marketingEmailDispatch.service');
 const channelSchedules = require('../lib/marketing-channel-schedules');
 
@@ -1700,7 +1701,7 @@ async function applyMarketingOptOutExclusions(itemPayloads, scope, transaction =
   });
 }
 
-async function revalidateDispatchExclusions(list, items, scope, template, transaction = null) {
+async function revalidateDispatchExclusions(list, items, scope, template, transaction = null, { preview = false } = {}) {
   if (!Array.isArray(items) || !items.length) return [];
   const careProtected = Number(list?.criteria?.review_care_version) === 1 || items.some(careSnapshots.hasCareSnapshot);
   let careHeld = new Set();
@@ -1761,6 +1762,10 @@ async function revalidateDispatchExclusions(list, items, scope, template, transa
     // Email uses the same audience row but has independent consent and delivery.
     // A WhatsApp refusal must never deselect the person for email.
     const whatsappOnlyRestriction = hasEmail && !importHeld && !noContact;
+    if (preview) {
+      excluded.push({ item, whatsappOnly: whatsappOnlyRestriction });
+      continue;
+    }
     await item.update(whatsappOnlyRestriction ? {
       dispatch_status: 'skipped',
       last_error_code: reasonCode,
@@ -7246,6 +7251,96 @@ async function createCampaign(scope, body = {}, userId = null) {
   });
 }
 
+// Preview the configured audience without preparing, changing or starting it.
+async function estimateCampaign(scope, campaignId, options = {}) {
+  const list = await MarketingPatientList.findByPk(campaignId);
+  ensureScopeAccess(list, scope);
+  const allowedClinics = new Set(scope.clinicIds.map(Number));
+  const ownedClinics = (list.clinic_ids || []).map(Number);
+  if ((list.grupo_clinica_id && Number(list.grupo_clinica_id) !== Number(scope.groupId))
+    || ownedClinics.some(id => !allowedClinics.has(id))) {
+    throw Object.assign(new Error('Campaña de envíos masivos no encontrada en el ámbito actual.'), { status: 404 });
+  }
+  if (isReviewRequestList(list) || list.status === 'archived') {
+    throw Object.assign(new Error('La estimación solo está disponible para campañas de envíos masivos.'), { status: 409 });
+  }
+  await guardReviewCare(scope, list);
+  const channels = normalizeChannels(options.channels
+    ? String(options.channels).split(',')
+    : (list.criteria?.channels || [list.channel])).filter(channel => channel !== 'managed_calls');
+  const useEmail = channels.includes('email');
+  const useWhatsapp = channels.includes('whatsapp');
+  const body = list.get({ plain: true });
+  body.criteria = { ...body.criteria, channels };
+  if (options.whatsapp_category) body.criteria.template_commercial = options.whatsapp_category === 'marketing';
+  const segmentId = options.segment_id ?? list.criteria?.active_segment_id;
+  const segment = segmentId ? findListSegment(list.criteria || {}, segmentId) : null;
+  if (segmentId && !segment) throw Object.assign(new Error('El segmento ya no está disponible.'), { status: 409 });
+  const rows = isLivePatientList(list)
+    ? (await buildItemsFromCurrentPatients(scope, { record_kind: 'recipient_list' }, channels))
+      .map(item => ({ ...item, id: item.paciente_id }))
+    : await MarketingPatientListItem.findAll({
+      where: { list_id: list.id },
+      attributes: ['id', 'paciente_id', 'clinica_id', 'name', 'phone', 'email', 'status',
+        'selected', 'dispatch_status', 'sent_at', 'custom_fields', 'last_visit_at', 'treatment'],
+      raw: true,
+    });
+  await guardReviewCare(scope, list, rows);
+  const audience = segment ? rows.filter(item => itemMatchesSegment(item, segment)) : rows;
+  const eligible = audience.map(item => ({ ...item, ...buildItemChannelEligibilityPatch(item, channels) }))
+    .filter(item => item.status === 'ready' && !item.dispatch_status && !item.sent_at)
+    .map(item => ({ ...item, selected: true }));
+  const restrictions = await revalidateDispatchExclusions(body, eligible, scope, null, null, { preview: true });
+  const denied = new Map(restrictions.map(({ item, whatsappOnly }) => [item.id, whatsappOnly]));
+  const emailCandidates = [];
+  let whatsapp = 0;
+  let nonSpanishWhatsapp = 0;
+  for (const item of eligible) {
+    if (useWhatsapp && !denied.has(item.id)) {
+      whatsapp++;
+      const phone = normalizePhoneDigits(item.phone);
+      if (!isSpanishWhatsappNumber(phone)) nonSpanishWhatsapp++;
+    }
+    if (!useEmail || denied.get(item.id) === false
+      || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(item.email || '').trim())
+      || (list.scope_type === 'group' && !item.clinica_id)) continue;
+    const hash = hashEmail(item.email);
+    const clinicId = item.clinica_id || list.clinica_id;
+    emailCandidates.push({ hash, scope: clinicId ? `clinic:${clinicId}` : null });
+  }
+  const groupScope = list.grupo_clinica_id ? `group:${list.grupo_clinica_id}` : null;
+  const hashes = [...new Set(emailCandidates.map(entry => entry.hash))];
+  const scopes = ['global', ...(groupScope ? [groupScope] : []),
+    ...new Set(emailCandidates.map(entry => entry.scope).filter(Boolean))];
+  const suppressed = new Set();
+  for (let offset = 0; offset < hashes.length; offset += 500) {
+    const matches = await db.EmailSuppression.findAll({
+      where: { email_hash: { [Op.in]: hashes.slice(offset, offset + 500) }, status: 'active',
+        stream: { [Op.in]: ['all', 'marketing'] }, scope: { [Op.in]: scopes } },
+      attributes: ['email_hash', 'scope'], raw: true,
+    });
+    for (const match of matches) suppressed.add(`${match.scope}:${match.email_hash}`);
+  }
+  const email = emailCandidates.filter(({ hash, scope: clinicScope }) =>
+    ![clinicScope, groupScope, 'global'].some(key => key && suppressed.has(`${key}:${hash}`))).length;
+  const cadence = useWhatsapp ? normalizeBulkSendSettingsPayload((await getAdminBulkSendSettings().catch(() => null))?.settings) : null;
+  return {
+    success: true,
+    audience: audience.length,
+    ...(cadence ? { whatsapp_cadence: { batch_size: cadence.batch_size, delay_ms: cadence.delay_ms } } : {}),
+    ...(useWhatsapp ? { whatsapp: { recipients: whatsapp, excluded: audience.length - whatsapp,
+      unpriced: nonSpanishWhatsapp,
+      cost: marketingEmailService.whatsappProviderCostEstimate(whatsapp - nonSpanishWhatsapp, options.whatsapp_category) } } : {}),
+    ...(useEmail ? { email: { recipients: email, excluded: audience.length - email,
+      cost: marketingEmailService.providerCostEstimate(email) } } : {}),
+  };
+}
+
+// The Spanish rate applies only to national mobiles or explicit +34/0034 numbers.
+function isSpanishWhatsappNumber(phone) {
+  return /^(?:(?:00)?34)?[67]\d{8}$/.test(phone || '');
+}
+
 async function getCampaign(scope, campaignId) {
   const list = await MarketingPatientList.findByPk(campaignId);
   ensureScopeAccess(list, scope);
@@ -12224,6 +12319,7 @@ module.exports = {
   previewCurrentPatientAudience,
   createCampaign,
   getCampaign,
+  estimateCampaign,
   updateCampaign,
   getReviewRequestAutomationStatus,
   getReviewRequestSummary,

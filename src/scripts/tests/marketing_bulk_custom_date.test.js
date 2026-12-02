@@ -337,3 +337,37 @@ test('real Utility custom-template creation converts UI named body and persists 
   assert.deepEqual(providerPayloads.map(payload => payload.template.components[1]), [expectedButton, expectedButton]);
   assert(items.every(item => !item.last_visit_at));
 });
+
+test('a bulk estimate uses the selected channels and removes scoped bounces without changing the campaign', async (t) => {
+  reset();
+  list.criteria = { ...list.criteria, channels: ['whatsapp', 'email'], template_commercial: true };
+  items[0].email = 'bounced@example.test';
+  items[0].phone = '+34610000001';
+  items[1].email = 'allowed@example.test';
+  items[1].phone = '+33610000002';
+  items.push(model({ id: 10003, list_id: 5001, clinica_id: 9001, name: 'Contacto sin email',
+    phone: '+34610000003', status: 'ready', selected: true }));
+  list.update = async () => assert.fail('Read-only estimate updated a campaign');
+  for (const item of items) item.update = async () => assert.fail('Read-only estimate updated a recipient');
+  const optOut = require('../../services/marketingOptOut.service');
+  t.mock.method(optOut, 'getActiveOptOutSetsForScope', async () => ({ patientIds: new Set(), phones: new Set() }));
+  t.mock.method(optOut, 'getBlockedWhatsappNumbersForScope', async () => new Set());
+  const hash = require('../../services/emailDelivery.service').hashEmail;
+  t.mock.method(db.EmailSuppression, 'findAll', async ({ where }) => {
+    assert.equal(where.status, 'active');
+    return [
+      { email_hash: hash('bounced@example.test'), scope: 'clinic:9001' },
+      { email_hash: hash('allowed@example.test'), scope: 'clinic:9002' },
+    ];
+  });
+  const result = await service.estimateCampaign(scope, list.id);
+  assert.equal(result.audience, 3);
+  assert.equal(result.whatsapp.recipients, 2);
+  assert.equal(result.whatsapp.unpriced, 1);
+  assert.equal(result.whatsapp.cost.recipients, 1);
+  assert.equal(result.email.recipients, 1);
+  assert.equal(result.email.excluded, 2);
+  assert.equal(result.email.cost.recipients, 1);
+  await assert.rejects(service.estimateCampaign({ scope: 'clinic', clinicIds: [9999] }, list.id), { status: 404 });
+  assert.equal(sends.length, 0);
+});
