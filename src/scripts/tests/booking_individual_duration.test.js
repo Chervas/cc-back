@@ -284,19 +284,27 @@ function createHandlerFixture(value = template(), runtime = capabilities) {
   const source = fs.readFileSync(controllerPath, 'utf8');
   const start = source.indexOf('exports.createCita ='), end = source.indexOf('\n/**\n * Listar citas', start);
   const exported = {}, nothing = async () => {}, patient = { id_paciente: 1 };
-  vm.runInNewContext(source.slice(start, end), { exports: exported, Date, console, require: actualRequire, db: f.db,
+  const dependencies = {
+    '../services/patientIncidents.service': { bookingIncident: async () => null },
+    '../services/newPatientWhatsappConversation.service': { link: nothing },
+  };
+  const loadDependency = name => dependencies[name] || actualRequire(name);
+  vm.runInNewContext(source.slice(start, end), { exports: exported, Date, console, require: loadDependency, db: f.db,
     ...profileService, bookingCapabilities: () => runtime,
+    ...actualRequire('../lib/appointment-patient-identity'),
     requireOperationalProfile: (t, options) => profileService.requireOperationalProfile(t, { capabilities: runtime, ...options }),
     mutateAppointmentBooking: input => actualRequire('../services/appointmentBookingCommand.service').mutateAppointmentBooking({ ...input, capabilities: runtime }),
     asyncHandler: fn => fn, normalizePatientLanguage: () => {}, CITA_ESTADOS_VALIDOS: new Set(['pendiente', 'completada']),
     Clinica: { findOne: async () => f.clinic }, Tratamiento: f.db.Tratamiento, CitaPaciente: f.db.CitaPaciente,
     assertAppointmentManageAccess: nothing, resolveClinicTimezone: () => 'Europe/Madrid', parsePositiveInt: value => Number(value) || null,
     findPacienteByIdentifier: async () => patient, actorCanReadPatientSensitive: async () => true,
+    normalizePhoneDigits: actualRequire('../lib/phone').normalizePhoneDigits,
     parseBool: value => value === true, cleanOptionalString: value => value || null,
     normalizeAdditionalStaff: () => [], normalizeAppointmentNotificationSuppression: () => null, parsePlainObject: value => value || {},
     checkDisponibilidadCanonica: async () => { effects.push('legacy'); return { resourceConflicts: [], legacyConflicts: [], canForce: false }; },
-    findOrCreatePaciente: async () => { effects.push('patient'); return patient; },
+    findOrCreatePaciente: async () => { effects.push('patient'); return { patient, created: false }; },
     applyExplicitPatientLanguage: nothing, createAppointmentWithPatientLanguage: () => { throw Error('variable duration fell through to legacy'); },
+    assertAppointmentLeadPatientConsistency: actualRequire('../services/appointmentLeadLink.service').assertAppointmentLeadPatientConsistency,
     recordCreatedAppointmentLead: async () => null, enqueueCreatedAppointmentCrmSignals: nothing,
     appointmentAutomationV2Runtime: { enqueueExecutionForCita: nothing, syncScheduledTriggersForCita: nothing },
     ensureConsentPackageAndAutomation: nothing, processAppointmentLeadMilestones: nothing,
@@ -311,7 +319,7 @@ function createHandlerFixture(value = template(), runtime = capabilities) {
   const request = { userData: { userId: 9 }, body: { ...f.values, paciente: { id_paciente: 1 },
     duration_minutes: 45, tipo_cita: 'continuacion' } };
   delete request.body.fin;
-  return { f, effects, response, request, create: () => exported.createCita(request, response) };
+  return { f, effects, response, request, patient, create: () => exported.createCita(request, response) };
 }
 
 test('actual create HTTP handler derives end from explicit duration and freezes through real command', async () => {
@@ -325,6 +333,31 @@ test('actual create HTTP handler derives end from explicit duration and freezes 
   delete legacy.request.body.duration_minutes; legacy.request.body.duracion_min = 45;
   await legacy.create(); assert.equal(legacy.response.statusCode, 201);
   assert.equal(legacy.response.body.import_metadata.booking.profile.phases[0].duration_minutes, 45);
+});
+
+test('appointment creation asks before saving when the resolved patient lacks a valid mobile', async () => {
+  const missing = createHandlerFixture();
+  missing.request.body.patient_phone_acknowledged = false;
+  missing.request.body.paciente.telefono = '+34 600 000 001';
+  missing.patient.telefono_movil = '123';
+  await missing.create();
+  assert.equal(missing.response.statusCode, 409);
+  assert.equal(missing.response.body.code, 'patient_phone_confirmation_required');
+  assert.equal(missing.f.state.commits, 0);
+  assert.equal(missing.f.state.persists, 0);
+
+  missing.request.body.patient_phone_acknowledged = true;
+  await missing.create();
+  assert.equal(missing.response.statusCode, 201);
+  assert.equal(missing.f.state.commits, 1);
+  assert.equal(missing.f.state.persists, 1);
+
+  const withMobile = createHandlerFixture();
+  withMobile.request.body.patient_phone_acknowledged = false;
+  withMobile.patient.telefono_movil = '+34 600 000 001';
+  await withMobile.create();
+  assert.equal(withMobile.response.statusCode, 201);
+  assert.equal(withMobile.f.state.persists, 1);
 });
 
 test('create HTTP handler rejects null, missing, disabled and incompatible duration before any patient/write', async () => {
