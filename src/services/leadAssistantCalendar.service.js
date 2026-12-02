@@ -5,6 +5,7 @@ const { addDays } = require('../lib/personal-schedule-recurring');
 const { formatDateLocal, resolveClinicTimezone } = require('../lib/availability-calendar');
 const { loadScopedTreatment, requireOperationalProfile } = require('./treatmentBookingProfile.service');
 const { searchTreatmentSlots } = require('./appointmentBookingAvailability.service');
+const { tableRows } = require('../lib/lead-assistant-tables');
 
 const normalize = (value) =>
   String(value || '')
@@ -168,6 +169,46 @@ function inDayPeriod(period,minutes) {
   return true;
 }
 
+const weekdays = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'];
+const weekdayOf = date => new Date(date+'T12:00:00Z').getUTCDay();
+const periods = { manana:'por la mañana', tarde:'por la tarde', mediodia:'al mediodía' };
+
+function clinicBookingSchedule(booking, treatment) {
+  const isService = ([name]) => [treatment.name,treatment.code].filter(Boolean).some(value => normalize(value) === normalize(name));
+  const rows = tableRows(booking, [/^servicio de agenda$/, /^dia de la semana$/, /^franja$/]).filter(isService);
+  if (!rows.length) return null;
+  const [,day,periodName] = rows[0];
+  const weekday = weekdays.findIndex(name => normalize(name) === normalize(day));
+  const period = normalize(periodName);
+  if (rows.length !== 1 || weekday < 0 || !Object.hasOwn(periods, period)) return { invalid:true };
+  const exceptions = tableRows(booking, [/^servicio de agenda$/, /^fecha de visita previa$/, /^aviso de la visita previa$/])
+    .filter(isService).map(([,date,notice]) => ({ date, notice }));
+  for (const {date,notice} of exceptions) {
+    const localDate = new Date(date+'T12:00:00Z');
+    if (!notice || !/^\d{4}-\d{2}-\d{2}$/.test(date) || localDate.getUTCDay() !== weekday ||
+        localDate.toISOString().slice(0,10) !== date) return { invalid:true };
+  }
+  const label = weekdays[weekday];
+  return { weekday, period, label:`los ${label.endsWith('s') ? label : label+'s'} ${periods[period]}`, exceptions };
+}
+
+function rangeForClinicSchedule(range, schedule, preVisitDate) {
+  let date = preVisitDate || addDays(range.date, (schedule.weekday - weekdayOf(range.date) + 7) % 7);
+  while (date !== preVisitDate && schedule.exceptions.some(visit => visit.date === date)) date = addDays(date,7);
+  const incompatiblePeriod = range.period && range.period !== schedule.period;
+  const time = range.hourMinute;
+  const incompatibleHour = time?.kind === 'at' && !inDayPeriod(schedule.period,time.value);
+  return { date, days:1, period:schedule.period, hourMinute:incompatiblePeriod || incompatibleHour ? null : time,
+    ...(preVisitDate ? {preVisitDate} : {onlyWeekday:true}) };
+}
+
+function fitsClinicSchedule(local, schedule, preVisitDate) {
+  const date = local.slice(0,10);
+  const minutes = Number(local.slice(11,13))*60 + Number(local.slice(14,16));
+  return weekdayOf(date) === schedule.weekday && inDayPeriod(schedule.period,minutes) &&
+    (date === preVisitDate || !schedule.exceptions.some(visit => visit.date === date));
+}
+
 function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
   const raw = schedulingCorrection(text);
   const value = normalize(raw);
@@ -191,9 +232,7 @@ function requestedCalendar(text, timezone, now, prioritizeEarliest = false) {
   const named = value.match(
     new RegExp('\\b(\\d{1,2}) (?:de )?(' + monthNames.join('|') + ')(?: (?:de )?(\\d{4}))?\\b')
   );
-  const weekday = ['domingo', 'lunes', 'martes', 'miercoles', 'jueves', 'viernes', 'sabado'].findIndex(
-    (day) => contains(value, day)
-  );
+  const weekday = weekdays.findIndex(day => contains(value, normalize(day)));
   const nextWeek = /\b(?:proxima semana|semana que viene)\b/.test(value);
   const currentYear = Number(today.slice(0, 4));
   let date = today,
@@ -421,6 +460,9 @@ module.exports = {
   dayPeriod,
   statedPreference,
   inDayPeriod,
+  clinicBookingSchedule,
+  rangeForClinicSchedule,
+  fitsClinicSchedule,
   services,
   pickTreatment,
   display,

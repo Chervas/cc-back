@@ -414,7 +414,7 @@ function assessmentQuote(offer, message, history = []) {
   const named = require('./leadAssistantClinicFacts.service').namedTariff(message);
   const namesCurrentOffer = named && promotionNames(offer.title).some(title => (' '+title+' ').includes(' '+named+' '));
   const price = asksOfferPrice(message) || namesCurrentOffer ||
-    /^(?:(?:y|pero|entonces) )*(?:cuanto (?:vale|cuesta|sale)|(?:el )?precio de) (?:la (?:operacion|cirugia|intervencion)|el tratamiento|este tratamiento)(?: por favor)?$/.test(text);
+    /^(?:(?:y|pero|entonces) )*(?:cuanto (?:(?:me|nos) )?(?:vale|cuesta|sale|valdria|costaria|saldria)|(?:el )?precio de) (?:la (?:operacion|cirugia|intervencion)|el tratamiento|este tratamiento)(?: por favor)?$/.test(text);
   if (!visit && !price) return null;
   const estimate = 'El presupuesto de «'+displayTitle(offer)+'» se concreta después de la valoración.';
   const fee = offer.saleTerms?.valuationText;
