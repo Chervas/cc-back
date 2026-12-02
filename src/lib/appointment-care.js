@@ -53,11 +53,23 @@ function careActionPatch(cita, action, { now = new Date(), actorId, timeZone } =
 function hasCompletedAppointmentCare(cita) {
   if (!cita || cita.estado !== 'completada') return false;
   const care = careState(cita);
-  return !care.legacy_attendance && !!care.arrived_at && !!care.started_at && !!care.completed_at;
+  if (care.legacy_attendance || !care.completed_at) return false;
+  if (retrospectiveCare(cita)) return true;
+  return !!care.arrived_at && !!care.started_at;
+}
+
+function retrospectiveCare(cita) {
+  let metadata = cita.import_metadata;
+  if (typeof metadata === 'string') {
+    try { metadata = JSON.parse(metadata); } catch { return false; }
+  }
+  return Number(cita.care_completed_by) > 0 && Number(cita.care_completed_by) === Number(metadata?.retrospective_care?.actor_id)
+    && Boolean(metadata.retrospective_care.recorded_at)
+    && new Date(cita.care_schedule_start).getTime() === new Date(cita.inicio).getTime();
 }
 
 function allowsAppointmentAutomation(cita, triggerType) {
-  if (!cita) return false;
+  if (!cita || retrospectiveCare(cita)) return false;
   const care = careState(cita);
   if (['appointment_completed', 'appointment_after'].includes(triggerType)) return hasCompletedAppointmentCare(cita);
   if (['appointment_created', 'appointment_confirmed', 'appointment_rescheduled', 'appointment_reminder_window', 'consent_required'].includes(triggerType)) {

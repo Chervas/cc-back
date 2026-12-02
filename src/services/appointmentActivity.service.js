@@ -137,8 +137,10 @@ function serializeAppointmentStatusActivity(event, { patientId = null, leadId = 
   };
   if (event.event_type === APPOINTMENT_PROGRAM_EVENT_TYPE) return {
     id: `appointment-program-event-${event.id}`, citaId: String(metadata.appointment_id), fecha: event.occurred_at || event.created_at,
-    tipo: 'appointment_program_linked', titulo: 'Cita vinculada a un programa',
-    descripcion: `${metadata.program_name || 'Programa'} · Sesión ${metadata.session_number}. Se conservan el horario y el estado; no se registra ningún cobro ni consumo.`,
+    tipo: 'appointment_program_linked', titulo: ({ unlinked: 'Cita desvinculada del programa', performed: 'Sesión realizada registrada',
+      created: 'Cita pasada registrada' })[metadata.session_action] || 'Cita vinculada a un programa',
+    descripcion: metadata.session_action ? [metadata.program_name || 'Programa', metadata.session_number && `Sesión ${metadata.session_number}`].filter(Boolean).join(' · ')
+      : `${metadata.program_name || 'Programa'} · Sesión ${metadata.session_number}. Se conservan el horario y el estado; no se registra ningún cobro ni consumo.`,
     icono: 'heroicons_outline:link', color: 'info', usuarioNombre: actorName,
   };
   if (event.event_type === 'appointment_care_changed') return {

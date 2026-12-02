@@ -18,7 +18,7 @@ function normalize(plan, payload, now) {
   const eligible = resume ? resumeSessions(plan, resume.replan_from_key, now)
     : plan.sessions.filter(row => row.scheduling_status === 'pending');
   if (!value || typeof value !== 'object' || Array.isArray(value) || !actions.includes(value.action)
-    || Object.keys(value).some(key => !['action', 'pivot_key', 'start_local', 'sessions', 'preferences'].includes(key))
+    || Object.keys(value).some(key => !['action', 'pivot_key', 'start_local', 'sessions', 'preferences', 'session_keys'].includes(key))
     || ['fixed_sessions', 'manual_sessions', 'session_keys', 'direction', 'reschedule_scope', 'reschedule_start_local', 'booking_preferences'].some(key => payload[key] != null)
     || !/^\d{4}-\d{2}-\d{2}$/.test(payload.from_date || '') || !Number.isInteger(payload.days ?? 90) || (payload.days ?? 90) < 1 || (payload.days ?? 90) > 180) {
     fail('Actualiza el borrador y revisa las sesiones que quieres proponer.');
@@ -34,7 +34,12 @@ function normalize(plan, payload, now) {
       fail('Elige hoy o una fecha dentro del próximo año.');
     }
   }
-  const sessions = eligible.slice(0, 30);
+  const keys = value.session_keys;
+  if (keys != null && (resume || !Array.isArray(keys) || !keys.length || keys.length > 30
+    || new Set(keys).size !== keys.length || keys.some(key => !eligible.some(row => row.key === key)))) {
+    fail('Elige sesiones pendientes de esta planificación.');
+  }
+  const sessions = keys ? eligible.filter(row => keys.includes(row.key)) : eligible.slice(0, 30);
   const supplied = value.sessions || [];
   if (!Array.isArray(supplied) || supplied.length > 30 || new Set(supplied.map(row => row?.key)).size !== supplied.length
     || supplied.some(row => !row || !sessions.some(session => session.key === row.key)

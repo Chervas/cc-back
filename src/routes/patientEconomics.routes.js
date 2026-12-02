@@ -55,6 +55,9 @@ router.post('/vouchers/:voucherId/agenda-proposals', controller.proposeAgendaOri
 router.post('/vouchers/:voucherId/agenda-availability-grid', controller.getAgendaOriginAvailabilityGrid);
 router.post('/vouchers/:voucherId/agenda-appointments', controller.bookAgendaOriginPlan);
 router.get('/vouchers/:voucherId/program-plan', controller.getProgramPlan);
+router.get('/vouchers/:voucherId/program-session-changes', controller.getProgramSessionArrangement);
+router.post('/vouchers/:voucherId/program-session-changes/preview', controller.previewProgramSessionArrangement);
+router.post('/vouchers/:voucherId/program-session-changes', controller.applyProgramSessionArrangement);
 router.post('/vouchers/:voucherId/program-proposals', controller.proposeProgramPlan);
 router.post('/vouchers/:voucherId/program-availability-grid', controller.getProgramAvailabilityGrid);
 router.post('/vouchers/:voucherId/program-appointments', controller.reserveProgramPlan);

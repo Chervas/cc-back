@@ -43,7 +43,7 @@ function createService({ db = require('../../models') } = {}) {
   async function plan(publicId) {
     const ctx = await context(publicId);
     const appointments = await db.CitaPaciente.findAll({ where: { paciente_id: ctx.budget.patient_id, clinica_id: ctx.budget.clinic_id },
-      attributes: ['id_cita', 'inicio', 'fin', 'estado', 'tratamiento_id', 'es_provisional', 'voucher_id', 'arrived_at', 'care_started_at', 'care_completed_at', 'care_schedule_start', 'care_legacy_attendance', 'updated_at'],
+      attributes: ['id_cita', 'inicio', 'fin', 'estado', 'tratamiento_id', 'es_provisional', 'voucher_id', 'arrived_at', 'care_started_at', 'care_completed_at', 'care_completed_by', 'care_schedule_start', 'care_legacy_attendance', 'import_metadata', 'updated_at'],
       order: [['inicio', 'DESC'], ['id_cita', 'DESC']], limit: 150 });
     const linkedRows = ctx.links.length ? await db.CitaPaciente.findAll({ where:{ id_cita:{ [Op.in]:ctx.links.map(link => link.appointment_id) },
       clinica_id:ctx.budget.clinic_id, paciente_id:ctx.budget.patient_id }, attributes:['id_cita','estado','es_provisional'], raw:true }) : [];
@@ -55,7 +55,7 @@ function createService({ db = require('../../models') } = {}) {
     })), links: ctx.links, appointments: appointments.filter(usable).map(row => ({
       id: Number(row.id_cita), start: row.inicio, end: row.fin, status: row.estado,
       performed: hasCompletedAppointmentCare(row),
-      treatment_id: Number(row.tratamiento_id), already_linked: ctx.links.some(link => link.appointment_id === Number(row.id_cita)),
+      treatment_id: Number(row.tratamiento_id), already_linked: Boolean(object(row.import_metadata).program_session) || ctx.links.some(link => link.appointment_id === Number(row.id_cita)),
     })) };
   }
   async function link({ publicId, appointmentId, lineKey, expectedVersion, association = 'scheduled', actorId }) {
@@ -65,6 +65,7 @@ function createService({ db = require('../../models') } = {}) {
       if (Number(expectedVersion) !== Number(ctx.budget.current_version)) fail('budget_version_changed', 'El presupuesto ha cambiado. Actualiza antes de vincular la cita.');
       const appointment = await db.CitaPaciente.findByPk(Number(appointmentId), { transaction, lock: transaction.LOCK.UPDATE });
       if (!appointment || Number(appointment.clinica_id) !== Number(ctx.budget.clinic_id) || String(appointment.paciente_id) !== String(ctx.budget.patient_id)) fail('budget_appointment_scope', 'La cita no pertenece al paciente y clínica de este presupuesto.', 404);
+      if (object(appointment.import_metadata).program_session) fail('budget_appointment_already_linked', 'Esta cita ya está vinculada a una sesión de un programa.');
       const line = ctx.lines.find(item => item.key === lineKey);
       if (!allowedLine(line, appointment)) fail('budget_appointment_treatment', 'El tratamiento de la cita no coincide con este concepto del presupuesto.');
       if (association === 'performed') {

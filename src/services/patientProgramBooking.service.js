@@ -602,6 +602,33 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       return result;
     });
   }
+  async function validateLinkedReservation(plan, session, values, transaction, lock) {
+    const resolved = compatibleLinkedAppointment(session, values);
+    assertRelativeSessions([resolved]);
+    const treatment = await loadScopedTreatment({ db, treatmentId: session.treatment_ids[0], clinic: plan.clinic, transaction });
+    const config = json(treatment?.clinical_config || {});
+    if (!treatment?.activo || ['draft', 'obsolete'].includes(config.catalog_status)) fail('program_link_treatment_inactive', 'El tratamiento debe estar activo antes de vincular esta cita.');
+    const roomIds = [...new Set(resolved.linked_resources.map(phase => Number(phase.installation_id)))];
+    const doctorIds = [...new Set(resolved.linked_resources.flatMap(phase => phase.doctor_ids.map(Number)))];
+    const [rooms, doctors] = await Promise.all([
+      db.Instalacion.findAll({ where: { id: { [db.Sequelize.Op.in]: roomIds }, clinica_id: plan.voucher.clinic_id, activo: true }, transaction, ...(lock ? { lock: transaction.LOCK.SHARE } : {}) }),
+      db.DoctorClinica.findAll({ where: { doctor_id: { [db.Sequelize.Op.in]: doctorIds }, clinica_id: plan.voucher.clinic_id, activo: true, recibe_citas: true }, transaction, ...(lock ? { lock: transaction.LOCK.SHARE } : {}) }),
+    ]);
+    if (roomIds.some(id => !rooms.some(room => Number(room.id) === id)) || doctorIds.some(id => !doctors.some(doctor => Number(doctor.doctor_id) === id))) {
+      fail('program_link_resources_mismatch', 'La sala o el profesional no están disponibles en esta clínica.');
+    }
+    const assignedMachines = resolved.linked_resources.flatMap(phase => (phase.equipment || []).map(unit => ({ ...unit, start_at: phase.start_at, end_at: phase.end_at })));
+    if (assignedMachines.length) {
+      if (!db.AppointmentBookingOccupancy) fail('program_link_resources_mismatch', 'No se encuentra la reserva de maquinaria de esta cita.');
+      const occupancy = await db.AppointmentBookingOccupancy.findAll({ where: { appointment_id: values.id_cita, resource_kind: 'equipment' }, transaction, ...(lock ? { lock: transaction.LOCK.SHARE } : {}) });
+      if (assignedMachines.some(unit => !occupancy.some(row => row.resource_key === `equipment:${unit.id}`
+        && new Date(row.start_at) <= new Date(unit.start_at) && new Date(row.end_at) >= new Date(unit.end_at)))) {
+        fail('program_link_resources_mismatch', 'La maquinaria no tiene una reserva acreditada para las fases de esta cita.');
+      }
+    }
+    return resolved;
+  }
+
   async function linkAppointment(options) {
     assertEnabled();
     const { appointmentLinkRequest, compatibleLinkedAppointment } = require('../lib/program-appointment-link');
@@ -631,29 +658,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       }
       const review = require('../lib/appointment-import-review').appointmentImportReview(values);
       if (review?.pending_assignment?.length || review?.resources_need_review) fail('program_link_import_review_required', 'Completa primero la revisión del tratamiento, la cabina y el profesional importados.');
-      const resolved = compatibleLinkedAppointment(session, values);
-      assertRelativeSessions([resolved]);
-      const treatment = await loadScopedTreatment({ db, treatmentId: session.treatment_ids[0], clinic: plan.clinic, transaction });
-      const config = json(treatment?.clinical_config || {});
-      if (!treatment?.activo || ['draft', 'obsolete'].includes(config.catalog_status)) fail('program_link_treatment_inactive', 'El tratamiento debe estar activo antes de vincular esta cita.');
-      const roomIds = [...new Set(resolved.linked_resources.map(phase => Number(phase.installation_id)))];
-      const doctorIds = [...new Set(resolved.linked_resources.flatMap(phase => phase.doctor_ids.map(Number)))];
-      const [rooms, doctors] = await Promise.all([
-        db.Instalacion.findAll({ where: { id: { [db.Sequelize.Op.in]: roomIds }, clinica_id: plan.voucher.clinic_id, activo: true }, transaction, lock: transaction.LOCK.SHARE }),
-        db.DoctorClinica.findAll({ where: { doctor_id: { [db.Sequelize.Op.in]: doctorIds }, clinica_id: plan.voucher.clinic_id, activo: true, recibe_citas: true }, transaction, lock: transaction.LOCK.SHARE }),
-      ]);
-      if (roomIds.some(id => !rooms.some(room => Number(room.id) === id)) || doctorIds.some(id => !doctors.some(doctor => Number(doctor.doctor_id) === id))) {
-        fail('program_link_resources_mismatch', 'La sala o el profesional no están disponibles en esta clínica.');
-      }
-      const assignedMachines = resolved.linked_resources.flatMap(phase => (phase.equipment || []).map(unit => ({ ...unit, start_at: phase.start_at, end_at: phase.end_at })));
-      if (assignedMachines.length) {
-        if (!db.AppointmentBookingOccupancy) fail('program_link_resources_mismatch', 'No se encuentra la reserva de maquinaria de esta cita.');
-        const occupancy = await db.AppointmentBookingOccupancy.findAll({ where: { appointment_id: appointment.id_cita, resource_kind: 'equipment' }, transaction, lock: transaction.LOCK.SHARE });
-        if (assignedMachines.some(unit => !occupancy.some(row => row.resource_key === `equipment:${unit.id}`
-          && new Date(row.start_at) <= new Date(unit.start_at) && new Date(row.end_at) >= new Date(unit.end_at)))) {
-          fail('program_link_resources_mismatch', 'La maquinaria no tiene una reserva acreditada para las fases de esta cita.');
-        }
-      }
+      const resolved = await validateLinkedReservation(plan, session, values, transaction, true);
       const series = plan.sessions.map(row => row.key === session.key
         ? { ...row, start_at: new Date(values.inicio).toISOString(), end_at: new Date(values.fin).toISOString() } : row);
       const issues = seriesIssues(series, plan.snapshot.cadence, plan.timeZone);
@@ -690,7 +695,9 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       return result;
     });
   }
-  return { read, propose, availabilityGrid, book, linkAppointment };
+  const arrangement = require('./programSessionArrangement.service').createService({ db, load, assertSchedulable,
+    now, consume: consumeProgramSession, assertRelativeSessions, validateLinkedReservation });
+  return { read, propose, availabilityGrid, book, linkAppointment, arrangement };
 }
 
 // Existing voucher ledger remains the ONLY economic source of consumed units.
@@ -719,4 +726,7 @@ const service = () => instance || (instance = createPatientProgramBookingService
 module.exports = { createPatientProgramBookingService, consumeProgramSession, addVirtualBusy,
   read: options => service().read(options), propose: options => service().propose(options), book: options => service().book(options),
   availabilityGrid: options => service().availabilityGrid(options),
-  linkAppointment: options => service().linkAppointment(options) };
+  linkAppointment: options => service().linkAppointment(options),
+  sessionArrangement: options => service().arrangement.read(options),
+  previewSessionArrangement: options => service().arrangement.preview(options),
+  applySessionArrangement: options => service().arrangement.apply(options) };

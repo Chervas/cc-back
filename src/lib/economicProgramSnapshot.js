@@ -142,6 +142,7 @@ function programPlans({ budget, lines, events = [], vouchers = [], sessions = nu
       const status = !included ? 'not_accepted' : sessions === null ? 'not_loaded' : inconsistent ? 'review_required'
         : state === 'pending' ? 'pending_planning' : state;
       return { ...copy(a), scheduling_status: status,
+        consumption_recorded: !inconsistent && !!record?.consumption_movement_id,
         appointment_id: !inconsistent && appointment ? Number(appointment.id_cita) : null,
         start_at: !inconsistent && appointment && appointment.estado !== 'cancelada' ? new Date(appointment.inicio).toISOString() : null };
     });

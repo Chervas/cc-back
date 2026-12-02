@@ -182,6 +182,26 @@ exports.bookAgendaOriginPlan = asyncHandler(async (req, res) => {
   res.status(result.data.replayed ? 200 : 201).json(result);
 });
 exports.getProgramPlan = asyncHandler(async (req, res) => res.json(await programBooking.read(await programContext(req))));
+exports.getProgramSessionArrangement = asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.json(await programBooking.sessionArrangement(await programContext(req)));
+});
+exports.previewProgramSessionArrangement = asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  res.json(await programBooking.previewSessionArrangement(await programContext(req, true)));
+});
+exports.applyProgramSessionArrangement = asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  const context = await programContext(req, true);
+  const result = await programBooking.applySessionArrangement(context);
+  try {
+    const { publishProgramBookings } = require('../services/programBookingRealtime.service');
+    for (let offset = 0; !result.replayed && offset < result.sessions.length; offset += 30) {
+      await publishProgramBookings({ db, result: { sessions: result.sessions.slice(offset, offset + 30) }, clinicId: context.clinicId });
+    }
+  } catch (_) { console.warn('[program-session] committed agenda invalidation pending'); }
+  res.json(result);
+});
 exports.proposeProgramPlan = asyncHandler(async (req, res) => res.json(await programBooking.propose(await programContext(req))));
 exports.getProgramAvailabilityGrid = asyncHandler(async (req, res) => {
   res.set('Cache-Control', 'private, no-store');

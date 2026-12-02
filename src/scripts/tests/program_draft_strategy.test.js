@@ -40,6 +40,15 @@ test('initial external continuation anchors the first managed original session, 
   assert.equal(result.proposals[1].solution.start_local.slice(0,10), '2030-01-22');
   assert.equal(f.reads(), 1); assert.equal(f.context.doctors.get(5).busy.length, 0); assert.equal(f.context.patientBusy.length, 0);
 });
+test('initial search plans only the requested pending session keys', async () => {
+  const f = fixture(plan({ external: true }));
+  const payload = { from_date: '2030-01-07', days: 45, draft_strategy: { action: 'initial', session_keys: ['s2'] } };
+  const result = await f.run(payload);
+  assert.deepEqual(result.proposals.map(row => row.key), ['s2']);
+  for (const session_keys of [['s0'], ['s1', 's1'], []]) {
+    await assert.rejects(f.run({ ...payload, draft_strategy: { ...payload.draft_strategy, session_keys } }), { code: 'program_draft_invalid' });
+  }
+});
 test('initial date-only search starts today after now, including old hidden hours, without changing a future lower hour', async () => {
   const at = new Date('2030-01-07T10:07:34Z'); // 11:07 in the clinic, not the host timezone.
   for (const startLocal of [undefined, '2030-01-07T09:00', '2030-01-07T11:07']) {

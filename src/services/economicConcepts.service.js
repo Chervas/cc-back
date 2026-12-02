@@ -34,8 +34,14 @@ function createService({ db, canAccess = input => require('../lib/access-policy'
     const contracted = Number(line.entitlement_units || line.quantity || 1), cancelled = changes.reduce((sum, row) => sum + Number(row.units), 0), voucher = data.vouchers.find(row => String(row.budget_id) === String(data.budget.id) && row.budget_line_key === line.key);
     const links = data.links.filter(row => row.line_key === line.key), appointments = data.appointments.filter(row => links.some(link => link.appointment_id === Number(row.id_cita)) || voucher && String(row.voucher_id) === String(voucher.id));
     const consumed = voucher ? data.movements.filter(row => String(row.voucher_id) === String(voucher.id) && row.movement_type === 'consumption') : [];
-    const completedWithoutMovement = appointments.filter(row => hasCompletedAppointmentCare(row) && !consumed.some(movement => Number(movement.appointment_id) === Number(row.id_cita)));
-    const used = consumed.reduce((sum, row) => sum + Math.abs(Number(row.units)), 0) + completedWithoutMovement.length, reserved = appointments.filter(row => active(row) && !hasCompletedAppointmentCare(row) && !consumed.some(movement => Number(movement.appointment_id) === Number(row.id_cita))).length;
+    const consumedByAppointment = new Map();
+    const consumedUnits = consumed.reduce((sum, row) => {
+      const units = Math.abs(Number(row.units)), id = Number(row.appointment_id);
+      if (id > 0) consumedByAppointment.set(id, (consumedByAppointment.get(id) || 0) + units);
+      return sum + units;
+    }, 0);
+    const completedWithoutMovement = appointments.filter(row => hasCompletedAppointmentCare(row) && !consumedByAppointment.has(Number(row.id_cita)));
+    const used = consumedUnits + completedWithoutMovement.length, reserved = appointments.filter(row => active(row) && !hasCompletedAppointmentCare(row) && !consumedByAppointment.has(Number(row.id_cita))).length;
     const cancelledAmount = changes.reduce((sum, row) => sum + L.cents(row.cancelled_amount), 0), original = L.cents(line.contracted_amount), payable = Math.max(0, original - cancelledAmount);
     const parts = data.parts.filter(row => String(row.budget_id) === String(data.budget.id) && row.line_key === line.key), unassigned = data.parts.some(row => String(row.budget_id) === String(data.budget.id) && !row.line_key && L.cents(row.amount) > funding.released(data, row.funding_key));
     const partKeys = new Set(parts.map(row => row.funding_key)), paid = parts.reduce((sum, row) => sum + Math.max(0, L.cents(row.amount) - funding.released(data, row.funding_key)), 0);
@@ -50,7 +56,10 @@ function createService({ db, canAccess = input => require('../lib/access-policy'
     else if (legacyFiscal) reason = 'Hay facturas históricas sin cobertura verificable por concepto. Revisa su atribución antes de cancelar.';
     const pending = Math.max(0, contracted - used - reserved - cancelled), revision = changes.reduce((max, row) => Math.max(max, Number(row.concept_revision)), 0);
     return { contracted, used, reserved, pending, remaining: Math.max(0, contracted - used - cancelled), cancelled, concept_revision: revision,
-      appointments: [...appointments].sort((a, b) => Number(a.id_cita) - Number(b.id_cita)).map(row => ({ id: Number(row.id_cita), status: row.estado, start_at: row.inicio, end_at: row.fin, performed: hasCompletedAppointmentCare(row) })),
+      consumed: voucher ? consumedUnits : null,
+      appointments: [...appointments].sort((a, b) => Number(a.id_cita) - Number(b.id_cita)).map(row => ({ id: Number(row.id_cita), status: row.estado,
+        start_at: row.inicio, end_at: row.fin, performed: hasCompletedAppointmentCare(row),
+        consumed: consumedByAppointment.get(Number(row.id_cita)) || 0 })),
       financial: { contracted: L.money(original), payable: L.money(payable), cancelled: L.money(cancelledAmount), paid: unassigned ? null : L.money(paid),
         invoiced: unassigned || legacyFiscal ? null : L.money(invoiced), uninvoiced: unassigned || legacyFiscal ? null : L.money(Math.max(0, paid - invoiced)),
         refunded: changes.reduce((sum, row) => sum + Number(row.refund_amount), 0), credited: changes.reduce((sum, row) => sum + Number(row.credited_amount), 0), attribution: unassigned ? 'unassigned' : 'explicit' },
