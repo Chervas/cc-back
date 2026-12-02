@@ -40,6 +40,12 @@ function saleTerms(preamble, group, title, description) {
     const names = scopeWords(scoped[1]);
     if (!names.length) continue;
     const body = normalize(scoped[2]);
+    const declaredMonth = names.length === 1 && months.indexOf(names[0]);
+    if (Number.isInteger(declaredMonth) && declaredMonth >= 0 && reference &&
+        Number(reference.slice(5,7)) === declaredMonth+1 &&
+        new RegExp('\\b(?:importes|precios|tarifas) de (?:este documento|esta ficha) corresponden a (?:las )?promociones de '+names[0]+'\\b').test(body)) {
+      terms.priceMonth = reference.slice(0,7);
+    }
     const sameGroup = names.every(name => words.has(name));
     // A row can explicitly refer its initial consultation to the promotion's
     // validity. A diagnostic in the same mixed table does not inherit that rule.
@@ -78,14 +84,21 @@ function saleTerms(preamble, group, title, description) {
     if (assessment && !sentences.some(s=>/^(?:solo|solamente|excepto|salvo|siempre que|condicionad[ao])\b/.test(normalize(s))))
       terms.valuationText = assessment.replace(/[.\s]+$/u,'') + '.';
   }
+  // A line in the public table may carry its own first-visit deadline.
+  const rowValidity = row.match(/^(?:(?:la |primera )?valoracion|consulta) (?:sin coste|gratuita)\b.{0,140}?\bhasta (?:el )?(.+)$/);
+  const ownDeadline = rowValidity && dateIn(rowValidity[1], reference);
+  if (ownDeadline && !terms.valuationEnd) {
+    terms.valuationEnd = ownDeadline;
+    terms.valuationText = 'La valoración es sin coste hasta el '+displayDate(ownDeadline,true)+', incluido.';
+  }
   return terms;
 }
 
 function salesRestriction(terms, today) {
   if (!terms) return null;
   if (terms.saleEnd && today > terms.saleEnd) return {reason:'sale_ended', ...terms, today};
-  if (terms.priceMonth && today.slice(0,7) !== terms.priceMonth) return {reason:'verify_price'};
   if (terms.valuationEnd && today > terms.valuationEnd) return {reason:'verify_valuation'};
+  if (terms.priceMonth && today.slice(0,7) !== terms.priceMonth) return {reason:'verify_price'};
   return null;
 }
 

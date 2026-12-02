@@ -3,12 +3,12 @@
 const { normalize, withoutBookingAside } = require('./leadAssistantCalendar.service');
 const { areaIn, eyeExpression } = require('./leadAssistantConversationPolicy.service');
 const { tableRows } = require('../lib/lead-assistant-tables');
-const { offerSections, isOfferActive } = require('./leadAssistantPromotionImages.service');
+const { offerSections, isOfferActive, displayTitle } = require('./leadAssistantPromotionImages.service');
 
 const promotion = /\b(?:promos?|promocion\w*|ofertas?|descuentos?)\b/;
 const browsing = /\b(?:que (?:tienes|teneis|hay|ofreceis)|cuales (?:hay|teneis)|que opciones|ver (?:las |el )?(?:opciones|catalogo)|ensename (?:las|los)|que me podeis ofrecer)\b/;
 const reference = /^(?:(?:pues|pero|si) )?(?:de lo que (?:hemos dicho|hablabamos)|l[oa] de (?:antes|la que hablamos)|la que (?:hemos dicho|te dije)|te pregunto|esa misma|eso mismo)$/;
-const tariff = /\b(?:precios?|tarifas?|cuanto (?:vale|cuesta|es|sale)|(?:cuesta|vale) (?:algo|dinero)|tiene (?:un )?coste|es gratis|es gratuita)\b/;
+const tariff = /\b(?:precios?|tarifas?|cuanto (?:vale|cuesta|es|sale)|(?:cuesta|vale) (?:algo|dinero)|tiene (?:un )?coste|es gratis|es gratuita)\b|\bque sale(?: en total)?$/;
 const visitComparedToTreatment = /\b(?:cita|valoracion|consulta) (?:o|y) (?:por |para |del? |de )?(?:la |el )?(?:sesion|tratamiento)\b/;
 const filler = /\b(?:rellenos?|hialuronico)\b/;
 const facial = /\b(?:rostro|facial|cara|labios?|ojos?|ojeras?|periocular|cejas?|nariz|pomulos?)\b/;
@@ -45,7 +45,9 @@ function matchesArea(section, area) {
         .map(words).some(line => area.words.test(line) && !excludes.test(line) &&
           /\b(?:indicaciones?|zonas?|objetivos?|tratar|suavizar|reducir|atenuar)\b/.test(line));
   }
-  if (area.name === 'cutis') return /\b(?:cutis|facial|rostro|piel de la cara)\b/.test(title);
+  if (area.name === 'cutis') return /\b(?:cutis|facial|rostro|piel de la cara)\b/.test(title) ||
+    (/\b(?:piel del rostro|peeling facial|higiene facial|indiba facial)\b/.test(words((section.lines || []).join(' '))) &&
+      !areaIn(section.title));
   return area.name === 'rostro' ? facial.test(title) : area.words.test(title);
 }
 
@@ -375,7 +377,8 @@ function currentPrice(lines) {
     /\d\s*(?:€|euros?|\$|£)/i.test(line) && !line.includes('http') &&
     !/^(?:antes|ahorro|descuento|vigencia|validez)\b/i.test(line));
   if (!priced) return null;
-  const current = priced.replace(/\s*\b(?:antes|precio anterior)\s*[:\d].*$/iu, '')
+  const current = priced.replace(/\s*\((?:antes|precio anterior|precio habitual)\b[^()]*\)/giu, '')
+    .replace(/\s*\b(?:antes|precio anterior)\s*[:\d].*$/iu, '')
     .replace(/^precio\s*:\s*/iu, '').replace(/[.\s]+$/, '').replace(/ · /g, ', ');
   return current && current.length <= 320 ? current : null;
 }
@@ -384,7 +387,7 @@ function currentPrice(lines) {
 // identify a service, but cannot supply its price or clinical description.
 function pricedAfterAssessment(offer) {
   return !currentPrice(offer?.terms) && offer?.terms?.some(line =>
-    /\bpresupuesto (?:personalizado )?(?:(?:se (?:concreta|define|prepara) )?(?:tras|despues de|segun)) (?:la |una )?valoracion\b/.test(words(line)) &&
+    /\b(?:presupuesto (?:personalizado )?(?:(?:se (?:concreta|define|prepara) )?(?:tras|despues de|segun)) (?:la |una )?valoracion|valoracion\b.{0,60}\bpresupuesto individual)\b/.test(words(line)) &&
     !/\b(?:no|nunca)\b.{0,35}\bpresupuesto\b/.test(words(line)));
 }
 
@@ -413,7 +416,7 @@ function assessmentQuote(offer, message, history = []) {
   const price = asksOfferPrice(message) || namesCurrentOffer ||
     /^(?:(?:y|pero|entonces) )*(?:cuanto (?:vale|cuesta|sale)|(?:el )?precio de) (?:la (?:operacion|cirugia|intervencion)|el tratamiento|este tratamiento)(?: por favor)?$/.test(text);
   if (!visit && !price) return null;
-  const estimate = 'El presupuesto de «'+offer.title.split(' · ')[0]+'» se concreta después de la valoración.';
+  const estimate = 'El presupuesto de «'+displayTitle(offer)+'» se concreta después de la valoración.';
   const fee = offer.saleTerms?.valuationText;
   if (visit && !fee) return null;
   const recent = history.filter(m=>m.role==='assistant').slice(-3);
@@ -428,8 +431,13 @@ function assessmentQuote(offer, message, history = []) {
 }
 
 function introduceOffer(fields, offer, previous = '', fromAd = false) {
-  const title = offer.title.split(' · ')[0];
+  const title = displayTitle(offer);
   const { guideSentences, benefitHeading, procedureHeading } = require('./leadAssistantTreatmentExplanation.service');
+  const coordinatedByTeam = tableRows(fields.booking || '',[/promocion|oferta/,/persona|profesional/])
+    .some(([name,person]) => words(name) === words(offer.title) && /^equipo\b/.test(words(person)));
+  const invitation = coordinatedByTeam
+    ? ' '+require('./leadAssistantTreatmentOptions.service').teamQuestion
+    : appointmentInvitation;
   const price = currentPrice(offer.terms);
   const details = [
     guideSentences(offer, benefitHeading)[0],
@@ -438,15 +446,15 @@ function introduceOffer(fields, offer, previous = '', fromAd = false) {
   ];
   const detail = details.find(line => line && line.length <= 230 && !previous?.includes(line) &&
     !/[€$£]|https?:|\b(?:ficha|argumentario|lead|si (?:pregunta|la persona))\b/iu.test(line) && !price?.includes(line));
-  const headline = 'La promoción de «' + title + '»' + (price ? ' es de ' + price : '');
+  const headline = 'La promoción de «' + title + '»' + (price ? (/^\d|^desde \d/i.test(price) ? ' es de ' : '. ') + price : '');
   const quotedAfterAssessment = pricedAfterAssessment(offer);
   if (detail && price && previous?.includes(title) && previous.includes(price))
-    return detail.replace(/[.\s]+$/u,'') + '.' + appointmentInvitation;
+    return detail.replace(/[.\s]+$/u,'') + '.' + invitation;
   const assessment = offer.saleTerms?.valuationText;
   return [price ? headline + '.' : (fromAd ? 'Nos escribiste por el anuncio de «' : 'Te cuento sobre «') + title + '».',
     assessment && !previous?.includes(assessment) && assessment,
     detail && detail.replace(/[.\s]+$/u,'')+'.',quotedAfterAssessment && 'El presupuesto se prepara después de la valoración.']
-    .filter(Boolean).join(' ') + appointmentInvitation;
+    .filter(Boolean).join(' ') + invitation;
 }
 
 function advertisedTreatment(fields, reference) {
@@ -527,8 +535,12 @@ function asksConsultationFee(message, history = [], assessmentBooking = false) {
   return assessmentBooking && /^(?:y )?(?:tiene (?:algun )?(?:precio|coste)|cuanto (?:es|vale|cuesta|sale)|(?:vale|cuesta) (?:algo|dinero)|(?:es |sale )?(?:gratis|gratuita)|se (?:paga|cobra))$/.test(text);
 }
 
-function consultationFee(fields, userText, history = [], assessmentBooking = false) {
+function consultationFee(fields, userText, history = [], assessmentBooking = false, offer = null) {
   if (!asksConsultationFee(userText,history,assessmentBooking)) return null;
+  const publishedFee = offer?.saleTerms?.valuationText;
+  if (publishedFee) return publishedFee;
+  const pendingFee = /(?:\b(?:confirma|consulta|comprueba)\w* (?:el |la )?(?:precio|coste|tarifa) (?:de (?:esa |la )?)?(?:consulta|valoracion|cita)\b|\b(?:precio|coste|tarifa) de (?:la |esa )?(?:cita|consulta|valoracion) (?:pendiente|por confirmar|a confirmar)\b)/;
+  if (offer?.terms?.some(line=>pendingFee.test(words(line)))) return 'Recepción puede confirmarte el precio de esa valoración.';
   const fees = new Set();
   for (const line of (fields.booking || '').split('\n')) {
     const fee = words(line.replace(/^\s*si te preguntan[^,]*,\s*/iu, '').split(/,\s*los tratamientos/iu)[0]);
@@ -545,7 +557,7 @@ function consultationFee(fields, userText, history = [], assessmentBooking = fal
 
 function bookingPriceAnswer(fields, offer, message) {
   const text = words(message);
-  const fee = consultationFee(fields,message);
+  const fee = consultationFee(fields,message,[],false,offer);
   if (fee) return fee;
   const vial = pricePerVial(fields, offer, message);
   if (vial) return vial;
@@ -553,7 +565,7 @@ function bookingPriceAnswer(fields, offer, message) {
   if (!price || !tariff.test(text) || /\b(?:habitual|antes|sin descuento|plazos?|financia\w*|otras?)\b/.test(text)) return '';
   if (!/\b(?:tratamiento|sesion|programa|bono|oferta|promo(?:cion)?)\b/.test(text)) return '';
   const comparingVisit = visitComparedToTreatment.test(text);
-  const assessment = comparingVisit ? consultationFee(fields,'¿Cuánto cuesta la valoración?') : null;
+  const assessment = comparingVisit ? consultationFee(fields,'¿Cuánto cuesta la valoración?',[],false,offer) : null;
   return 'El precio de «'+offer.title+'» es '+price+'.'+(assessment ? ' '+assessment : '');
 }
 
@@ -828,7 +840,7 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
     if (named && !entries.some(s => promotionNames(s.title).includes(words(named.name))))
       return 'Ahora mismo no tenemos una promoción de '+named.name+'. Sí hacemos ese tratamiento. '+named.description+' ¿Quieres que mire horarios para una valoración?';
     if (!entries.length) return contextArea ? 'No encuentro una promoción vigente para ' + contextArea.label + '.' : 'No veo promociones vigentes en el catálogo de la clínica.';
-    const names = entries.slice(0, 5).map(s => s.title.split(' · ')[0]);
+    const names = entries.slice(0, 5).map(displayTitle);
     if (names.length === 1) {
       const terms = currentPrice(entries[0].lines);
       return 'Para ' + (contextArea?.label || 'esa consulta') + ' tenemos «' + names[0] + '».' +
@@ -872,7 +884,7 @@ function catalogueReply({ fields, offer, history, userText, timezone, subjectAre
   const selecting = area && (text.split(' ').length <= 4 || /\b(?:algo para|me interesa)\b/.test(text));
   if (!price || !(asksOffer || pricing || selecting || reference.test(text)) ||
       /\b(?:fotos?|imagen\w*|contraindic\w*|duele|embaraz\w*|caduc\w*|otra zona|cuanto dura|financi\w*)\b/.test(text)) return null;
-  if (pricing) return 'El precio de «' + offer.title + '» es ' + price + '.';
+  if (pricing) return /^\d|^desde \d/i.test(price) ? 'El precio de «' + displayTitle(offer) + '» es ' + price + '.' : price + '.';
   if (reference.test(text) && previous.includes(offer.title))
     return 'La de «' + offer.title + '», por ' + price + '.' + appointmentInvitation;
   if (reference.test(text) || (asksOffer && previous.includes(offer.title)))

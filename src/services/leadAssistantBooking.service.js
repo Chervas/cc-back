@@ -258,8 +258,12 @@ async function processTurn({
   const lastPhone = asksForPhone && bookingPhone(parts.at(-1));
   const phoneAnswer = asksForPhone && phoneFragments && !lastPhone?.phone ? bookingPhone(parts.join(' ')) : lastPhone;
   const details = pending?.stage === 'contact' && !/[?¿]/u.test(raw) ? readContact(raw) : null;
+  const isPendingName = details?.name && ['name', 'surname'].includes(pending?.requestedContact) &&
+    (/^(?:me llamo|mi nombre es|a nombre de) /iu.test(raw) ||
+      /^\p{Lu}\p{Ll}+(?: (?:de|del|la|los|las|\p{Lu}\p{Ll}+)){1,4}$/u.test(raw));
   let contactTurn = !postponed && pending?.stage === 'contact' && !wantsHumanInput(raw) &&
-    ((awaitingAnswer && unclear) || resumeContact || phoneAnswer || (details && (lastBooking || waitingOnContact || details.phone || details.email)));
+    ((awaitingAnswer && unclear) || resumeContact || phoneAnswer ||
+      (details && (lastBooking || waitingOnContact || isPendingName || details.phone || details.email)));
   const explicitlyConfirms = isConfirmation(raw) || (lastBooking && /^(?:si confirmo|confirmo|confirmado)$/.test(replyWords));
   const select = part => pending?.slots?.length &&
     cal.selection(part,pending.slots,pending.stage === 'confirm' && (awaitingAnswer || explicitlyConfirms) ? pending.selected : null,
@@ -469,7 +473,7 @@ async function processTurn({
   }
   if (clarifyDay) return materialize(async () => ({...pending,stage:'service',slots:[],reply:'¿Qué día te vendría mejor para la valoración?'}));
   if (feeQuestion) {
-    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || offer?.saleTerms?.valuationText || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true) || 'El equipo tendría que confirmarte el coste de la valoración.';
+    const fee = (comparesFees && discovery.bookingPriceAnswer(fields,offer,raw)) || discovery.consultationFee(fields,followupFee ? '¿La valoración es gratis?' : raw,[],true,offer) || 'El equipo tendría que confirmarte el coste de la valoración.';
     const clarifying = /\b(?:digo|decia|me refiero)\b/.test(replyWords);
     const reply = followupFee && fee.startsWith('La valoración es gratuita.')
       ? 'Sí, la cita de valoración es gratuita aunque después decidas no hacerte el tratamiento.'
@@ -557,7 +561,7 @@ async function processTurn({
   if (suggested) mapping = [suggested.name,suggested.service,suggested.person];
   const catalog = await cal.services(db, clinic, fields, suggested ? null : offer);
   const choices = mapping ? catalog.filter(item => [item.name, item.code].some(name => cal.normalize(name) === cal.normalize(mapping[1]))) : catalog;
-  if (mapping && choices.length !== 1) return { review: true };
+  if (mapping && choices.length !== 1) return { review: true, routeFor:mapping[0] };
   const assessmentOnly = !!(entry.assessmentOnly || volumeRoute || pending?.assessmentOnly);
   if (assessmentOnly && choices.some(t => !/\b(?:valoracion|evaluacion|consulta inicial|primera consulta)\b/.test(cal.normalize(t.name)))) return {review:true,routeFor:'una primera valoración'};
   if (!choices.length) return { review: true };

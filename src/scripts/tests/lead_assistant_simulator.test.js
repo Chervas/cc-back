@@ -103,6 +103,21 @@ test('the sample calendar completes a booking with the authorised catalogue and 
   assert.equal((await ask('Confirmo')).event,'booked');
 });
 
+test('asking the promotion price does not interrupt contact collection for the selected time', async () => {
+  const sim = bookingSimulator({options:{
+    booking:'Servicio de agenda: VAL\nPide nombre y un apellido.',
+    promotions:'# Limpieza facial\nPrecio: 35 € por sesión.',
+  }});
+  const session = await sim.start(1,42);
+  const ask = message => sim.turn(1,42,session.id,{id:randomUUID(),message,
+    promotion:session.promotions[0].key,channel:'whatsapp',calendar:'demo'});
+  assert.match((await ask('Quiero reservar el 2030-01-07 por la tarde')).slots[1].label,/17:30/);
+  assert.match((await ask('La segunda')).reply,/nombre y un apellido/);
+  assert.match((await ask('¿Y el tratamiento cuánto cuesta?')).reply,/35 €/);
+  assert.match((await ask('Ana Prueba')).reply,/confirmas.*17:30.*Ana Prueba/iu);
+  assert.equal((await ask('Sí confirmo la cita')).event,'booked');
+});
+
 test('a contact can resume a chosen hour after a silent acknowledgement and complete the booking',async()=>{
   const sim=bookingSimulator();
   const {id}=await sim.start(1,42);

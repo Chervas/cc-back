@@ -98,6 +98,33 @@ test('an article link, unmarked references and a promotion still under review ne
   assert.equal(catalog(inputs).size, 0);
 });
 
+test('a product table can use image references and keeps marked internal prices out of replies', () => {
+  const { commercialOffer } = require('../../services/leadAssistantConversation.service');
+  const promotions = [
+    '## Vigencia',
+    'Ficha actualizada el 02/12/2030.',
+    '- **Diciembre.** Los importes de este documento corresponden a las promociones de diciembre.',
+    '## Productos',
+    '| Producto | Precio e inclusiones | Ficha | Creatividad |',
+    '| --- | --- | --- | --- |',
+    '| Tarjeta del centro | 70 € por 90 € de saldo. Referencia interna 120 €. | [Ficha][landing] | [Creatividad][gift] |',
+    '| Valoración de piel | El presupuesto se prepara después de la valoración. | [Ficha][landing] | [Imagen][private] |',
+    '### Tarjeta del centro',
+    '- **Referencia interna.** Revisar con dirección 120 €.',
+    '[landing]: https://clinic.example.com/gift',
+    '[gift]: https://media.example.com/gift.png',
+    '[private]: https://127.0.0.1/private.png',
+  ].join('\n');
+  const dates = { now:new Date('2030-12-02T10:00:00Z'), timezone:'Europe/Madrid' };
+  const indexed = catalog(promotions,dates);
+  assert.equal(indexed.get('tarjeta-del-centro')[0].url,'https://media.example.com/gift.png');
+  assert.equal(indexed.has('valoracion-de-piel'),false);
+  assert.equal(catalog(promotions,{...dates,now:new Date('2031-01-03T10:00:00Z')}).size,0);
+  const match = commercialOffer({promotions,context:''},{text:'Tarjeta del centro'},null,dates);
+  assert.match(match.description,/70 € por 90 € de saldo/);
+  assert.doesNotMatch(match.description+(match.guide || ''),/120 €/);
+});
+
 test('passes the complete matched offer, including its last price, while isolating other offers', () => {
   const { commercialOffer } = require('../../services/leadAssistantTurn.service');
   const source = [
