@@ -1,3 +1,4 @@
+const clinicalAudit = require('../services/platformAudit.clinicalActions');
 const asyncHandler = require('express-async-handler');
 const { Op } = require('sequelize');
 const db = require('../../models');
@@ -2278,7 +2279,9 @@ exports.createCita = asyncHandler(async (req, res) => {
                     },
                     patient: paciente,
                     requestedLanguage: datosPaciente.idioma_preferido,
-                    afterPersist: async (appointment, transaction) => {
+                    afterPersist: async (appointment, transaction, created = true) => {
+                        if (created) await clinicalAudit.recordAppointment({ db, transaction, actor: clinicalAudit.requestActor(req),
+                            action: 'appointment.created', appointment, nextStatus: appointment.estado });
                         await assertAppointmentLeadPatientConsistency({ models: db, lead, appointment, transaction, groupBooking });
                         await require('../services/newPatientWhatsappConversation.service').link({
                             db, patient: paciente, clinicId: clinica_id, transaction, appointment,
@@ -2329,9 +2332,11 @@ exports.createCita = asyncHandler(async (req, res) => {
                             requirePhoneConfirmation();
                             const created = sealedBirth ? existing : await CitaPaciente.create(values, { transaction });
                             await applyExplicitPatientLanguage(paciente, datosPaciente.idioma_preferido, { transaction });
-                            await createOptions.afterPersist(created, transaction);
+                            await createOptions.afterPersist(created, transaction, false);
                             await require('../services/appointmentPatientLinks.service').linkAtBirth(db, created,
-                                req.body?.same_day_choice, Number(req.userData?.userId), transaction);
+                                req.body?.same_day_choice, Number(req.userData?.userId), transaction, clinicalAudit.requestActor(req));
+                            if (!sealedBirth) await clinicalAudit.recordAppointment({ db, transaction, actor: clinicalAudit.requestActor(req),
+                                action: 'appointment.created', appointment: created, nextStatus: created.estado });
                             return created;
                         },
                     }).catch(error => {
@@ -2580,7 +2585,8 @@ exports.unlinkPatientAppointments = asyncHandler(async (req, res) => {
     const row = await CitaPaciente.findByPk(Number(req.params.id));
     if (!row) return res.status(404).json({ message: 'Cita no encontrada.' });
     if (await denyAppointmentManageAccessIfNeeded(req, res, row.clinica_id)) return;
-    const rows = await require('../services/appointmentPatientLinks.service').unlink(db, row.id_cita, Number(req.userData?.userId));
+    const rows = await require('../services/appointmentPatientLinks.service').unlink(db, row.id_cita,
+        Number(req.userData?.userId), clinicalAudit.requestActor(req));
     for (const member of rows) {
         await appointmentAutomationV2Runtime.syncScheduledTriggersForCita(member, { future_only: true });
         emitAppointmentSocketEvent('appointment:updated', member.toJSON());
@@ -2905,7 +2911,7 @@ exports.restoreAppointment = asyncHandler(async (req, res) => {
     if (!appointment) return res.status(404).json({ message: 'cita_not_found' });
     if (await denyAppointmentManageAccessIfNeeded(req, res, appointment.clinica_id)) return;
     const result = await require('../services/appointmentRestoration.service').restoreAppointment({ db,
-        appointmentId: id, actorId: Number(req.userData.userId), acknowledgement: body.restoration_acknowledgement,
+        appointmentId: id, actorId: Number(req.userData.userId), auditActor: clinicalAudit.requestActor(req), acknowledgement: body.restoration_acknowledgement,
         restrictionAcknowledgement: body.booking_restriction_acknowledgement, expectedPlanSha256: body.booking_plan_sha256 });
     const restored = await CitaPaciente.findByPk(id, { include: [
         { model: Paciente, as: 'paciente' }, { model: LeadIntake, as: 'lead' },
@@ -2935,7 +2941,8 @@ exports.recordAppointmentCare = asyncHandler(async (req, res) => {
         return exports.updateCitaEstado(req, res);
     }
     try {
-        const result = await require('../services/appointmentCare.service').record({ appointmentId: id, clinicId: cita.clinica_id, actorId: Number(req.userData.userId), action });
+        const result = await require('../services/appointmentCare.service').record({ appointmentId: id, clinicId: cita.clinica_id,
+            actorId: Number(req.userData.userId), auditActor: clinicalAudit.requestActor(req), action });
         if (!result.replayed) {
             const effects = [
                 ['cancel_flows', () => appointmentAutomationV2Runtime.cancelActiveExecutionsForCita(result.appointment, {
@@ -2980,7 +2987,8 @@ exports.undoCitaConfirmation = asyncHandler(async (req, res) => {
     if (!current) return res.status(404).json({ message: 'Cita no encontrada.' });
     if (await denyAppointmentManageAccessIfNeeded(req, res, current.clinica_id)) return;
     const result = await require('../services/appointmentConfirmationUndo.service').createAppointmentConfirmationUndoService({ db }).undo({
-        appointmentId: id, changeId, clinicId: Number(current.clinica_id), actorId: Number(req.userData.userId) });
+        appointmentId: id, changeId, clinicId: Number(current.clinica_id), actorId: Number(req.userData.userId),
+        auditActor: clinicalAudit.requestActor(req) });
     const rows = [];
     for (const changed of result.rows) {
         const row = await CitaPaciente.findByPk(changed.id_cita, { include: [
@@ -3011,9 +3019,17 @@ exports.updateCitaNota = asyncHandler(async (req, res) => {
     }
     if (await denyAppointmentManageAccessIfNeeded(req, res, cita.clinica_id)) return;
 
-    cita.nota = req.body?.nota == null ? null : String(req.body.nota).trim() || null;
-    cita.updated_by = req.userData?.userId || null;
-    await cita.save();
+    const note = req.body?.nota == null ? null : String(req.body.nota).trim() || null;
+    await db.sequelize.transaction(async transaction => {
+        const locked = await CitaPaciente.findByPk(citaId, { transaction, lock: transaction.LOCK.UPDATE });
+        if (!locked || Number(locked.clinica_id) !== Number(cita.clinica_id)) {
+            throw Object.assign(Error('La cita ha cambiado. Vuelve a abrirla.'), { statusCode: 409 });
+        }
+        const changed = locked.nota !== note;
+        await locked.update({ nota: note, updated_by: req.userData?.userId || null }, { transaction });
+        if (changed) await clinicalAudit.recordAppointment({ db, transaction, actor: clinicalAudit.requestActor(req),
+            action: 'appointment.note_updated', appointment: locked });
+    });
 
     const citaActualizada = await CitaPaciente.findByPk(citaId, {
         include: [
@@ -3126,8 +3142,10 @@ exports.updateCitaEstado = asyncHandler(async (req, res) => {
                 return existing.update({ ...values, ...correction }, { transaction });
             },
           });
+          const actor = clinicalAudit.requestActor(req);
           linkedStateRows = await require('../services/appointmentPatientLinks.service').confirmTogether(db, saved,
-            estadoRaw, transaction, req.userData?.userId);
+            estadoRaw, transaction, req.userData?.userId, actor);
+          await clinicalAudit.recordAppointmentStatus({ db, transaction, actor, appointment: saved, previousStatus });
           return saved;
         });
     } else {
@@ -3151,6 +3169,8 @@ exports.updateCitaEstado = asyncHandler(async (req, res) => {
                 { estado: estadoRaw, updated_by: req.userData?.userId || null, ...correction, ...completionPatch }, transaction);
             if (completionPatch.care_completed_at) await require('../services/appointmentCare.service').recordCompletion({ models: db,
                 appointment: saved, actorId: req.userData.userId, transaction });
+            await clinicalAudit.recordAppointmentStatus({ db, transaction, actor: clinicalAudit.requestActor(req),
+                appointment: saved, previousStatus });
             return saved;
         });
     }
@@ -3332,8 +3352,10 @@ exports.resolveRequestedAppointmentChange = asyncHandler(async (req, res) => {
                 appointment: { ...locked.toJSON(), estado: nextStatus }, transaction });
             await updateLockedAppointmentWithVisit(locked, { estado: nextStatus, updated_by: actorUserId }, transaction);
         }
+        const actor = clinicalAudit.requestActor(req);
         resolvedLinkRows = await require('../services/appointmentPatientLinks.service').resolveRequestTogether(db,
-            locked, action, nextStatus, transaction, actorUserId);
+            locked, action, nextStatus, transaction, actorUserId, actor);
+        await clinicalAudit.recordAppointmentStatus({ db, transaction, actor, appointment: locked, previousStatus: oldStatus });
         await recordAppointmentStatusChange({
             appointment: locked,
             previousStatus: oldStatus,
@@ -3608,7 +3630,7 @@ exports.reagendarCita = asyncHandler(async (req, res) => {
             inicio, fin, estado: cita.estado, reschedule_reason: rescheduleReason, updated_by: cita.updated_by,
             ...(nextDoctorIdRaw !== undefined ? { doctor_id: nextDoctorId } : {}),
             ...(nextInstalacionIdRaw !== undefined ? { instalacion_id: nextInstalacionId } : {}),
-        }, { additionalStaffIds, selections: req.body?.booking_selection || {},
+        }, { additionalStaffIds, auditActor: clinicalAudit.requestActor(req), selections: req.body?.booking_selection || {},
             rescheduleNotice,
             expectedPlanSha256: req.body?.booking_plan_sha256,
             priorityAcknowledged: req.body?.booking_priority_acknowledged === true, force: wantsForce,
@@ -3634,7 +3656,10 @@ exports.reagendarCita = asyncHandler(async (req, res) => {
                 previousStatus = existing.estado;
                 previousSchedule = { inicio: existing.inicio, fin: existing.fin };
                 Object.assign(values, preserveUnchangedReservation(existing, { ...values, reschedule_reason: rescheduleReason }));
-                return existing.update(values, { transaction });
+                const updated = await existing.update(values, { transaction });
+                await clinicalAudit.recordAppointment({ db, transaction, actor: clinicalAudit.requestActor(req),
+                    action: 'appointment.rescheduled', appointment: updated, previousStatus, nextStatus: updated.estado });
+                return updated;
             },
         });
         if (linkedMove?.previousSchedule) {
@@ -3662,7 +3687,10 @@ exports.reagendarCita = asyncHandler(async (req, res) => {
             changes.import_metadata = metadata;
             await require('../services/appointmentConsentEligibility.service').assertClinicalCompletion({ db, previous: locked,
                 appointment: { ...locked.toJSON(), ...changes }, transaction });
-            return updateLockedAppointmentWithVisit(locked, changes, transaction);
+            const updated = await updateLockedAppointmentWithVisit(locked, changes, transaction);
+            await clinicalAudit.recordAppointment({ db, transaction, actor: clinicalAudit.requestActor(req),
+                action: 'appointment.rescheduled', appointment: updated, previousStatus, nextStatus: updated.estado });
+            return updated;
         });
     }
     try {
@@ -3754,7 +3782,7 @@ exports.resolveImportedTreatment = asyncHandler(async (req, res) => {
         return res.status(403).json({ message: 'No tienes acceso a los datos clínicos de esta cita.' });
     }
     const result = await require('../services/appointmentImportResolution.service').resolveImportedTreatment({ db,
-        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, input: req.body });
+        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, auditActor: clinicalAudit.requestActor(req), input: req.body });
     const updated = await CitaPaciente.findByPk(citaId, { include: [
         { model: Paciente, as: 'paciente' }, { model: Clinica, as: 'clinica' },
         { model: Instalacion, as: 'instalacion', required: false },
@@ -3772,7 +3800,7 @@ exports.updateCitaSupport = asyncHandler(async (req, res) => {
     if (!existing) return res.status(404).json({ message: 'Cita no encontrada' });
     if (await denyAppointmentManageAccessIfNeeded(req, res, existing.clinica_id)) return;
     await require('../services/appointmentSupport.service').changeAppointmentSupport({ db, appointmentId: citaId,
-        actorId: req.userData?.userId || null, ids: req.body?.additional_staff_ids,
+        actorId: req.userData?.userId || null, auditActor: clinicalAudit.requestActor(req), ids: req.body?.additional_staff_ids,
         restrictionConfirmation: { actorId: Number(req.userData?.userId), acknowledgement: req.body?.booking_restriction_acknowledgement },
         expectedPlanSha256: req.body?.booking_plan_sha256,
         expectedRange: { start: req.body?.expected_start, end: req.body?.expected_end } });
@@ -3797,7 +3825,7 @@ exports.resolveHistoricalAppointment = asyncHandler(async (req, res) => {
         return res.status(403).json({ message: 'No tienes acceso a los datos clínicos de esta cita.' });
     }
     const result = await require('../services/appointmentHistoricalImport.service').resolveHistoricalAppointment({ db,
-        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, input: req.body });
+        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, auditActor: clinicalAudit.requestActor(req), input: req.body });
     const updated = await CitaPaciente.findByPk(citaId, { include: [
         { model: Paciente, as: 'paciente' }, { model: Instalacion, as: 'instalacion', required: false },
         { model: Tratamiento, as: 'tratamiento', required: false },
@@ -3818,7 +3846,7 @@ exports.linkClinicalComponent = asyncHandler(async (req, res) => {
         return res.status(403).json({ message: 'No tienes acceso a los datos clínicos de esta cita.' });
     }
     const result = await require('../services/appointmentClinicalComponents.service').linkExistingComponent({ db,
-        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, input: req.body });
+        appointmentId: citaId, clinicId: Number(existing.clinica_id), actorId, auditActor: clinicalAudit.requestActor(req), input: req.body });
     if (!result.replayed) {
         emitAppointmentSocketEvent('appointment:updated', result.component.toJSON());
         emitAppointmentSocketEvent('appointment:updated', result.parent.toJSON());

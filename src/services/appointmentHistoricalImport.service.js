@@ -20,7 +20,7 @@ function normalizeHistoricalResolution(input) {
 // Existing reservations only. This is not the ordinary catalogue create path:
 // clients cannot supply names, clinical acts, prices, documents, profiles,
 // approval flags or evidence. Create + classify + audit are one transaction.
-async function resolveHistoricalAppointment({ db, appointmentId, clinicId, actorId, input, capabilities }) {
+async function resolveHistoricalAppointment({ db, appointmentId, clinicId, actorId, auditActor, input, capabilities }) {
   const decision = normalizeHistoricalResolution(input);
   if (![appointmentId, clinicId, actorId].every(value => Number.isSafeInteger(value) && value > 0)) {
     throw bookingError('booking_import_invalid', 'Falta el ámbito de la reserva histórica.', null, 400);
@@ -47,7 +47,7 @@ async function resolveHistoricalAppointment({ db, appointmentId, clinicId, actor
       discipline: clinicId === 66 && before.import_metadata?.source_account === 'cliniccloud-5880' ? 'capilar' : 'sin_clasificar',
       transaction, requiredClinicalDocumentReview: true });
     const treatment = await db.Tratamiento.create(values, { transaction });
-    const result = await resolveImportedTreatment({ db, appointmentId, clinicId, actorId, transaction, capabilities,
+    const result = await resolveImportedTreatment({ db, appointmentId, clinicId, actorId, auditActor, transaction, capabilities,
       input: { mode: 'treatment', treatment_id: Number(treatment.id_tratamiento), ...decision } });
     // The original CAS is retained solely for safe replay after a lost response.
     // No generic booking request can author this server-owned marker.

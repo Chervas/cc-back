@@ -42,7 +42,7 @@ function normalizeResolution(input) {
 
 // One explicit clinical classification or resource review, never a generic patch.
 // No notifications, signatures, charges, program consumption or automation hooks.
-async function resolveImportedTreatment({ db, appointmentId, clinicId, actorId, input,
+async function resolveImportedTreatment({ db, appointmentId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, input,
   capabilities = bookingCapabilities(), transaction = null }) {
   const decision = normalizeResolution(input);
   if (!Number.isSafeInteger(actorId) || actorId < 1) fail('actor_required', 'Falta el usuario que revisa la cita.', 403);
@@ -138,6 +138,8 @@ async function resolveImportedTreatment({ db, appointmentId, clinicId, actorId, 
         return saved;
       },
     });
+    await require('./platformAudit.clinicalActions').recordAppointment({ db, transaction: tx,
+      actor: auditActor, action: 'appointment.import_resolved', appointment });
     return { appointment, replayed: false };
   };
   return transaction ? execute(transaction) : db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, execute);

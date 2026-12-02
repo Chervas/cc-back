@@ -1,6 +1,7 @@
 'use strict';
 const db = require('../../models');
 const { assertUserCanAccessFeature } = require('../lib/access-policy');
+const { requestActor } = require('../services/platformAudit.clinicalActions');
 exports.status = async (req, res, next) => {
   try {
     const actorId = Number(req.userData?.userId), id = Number(req.params.id);
@@ -32,7 +33,8 @@ exports.prepare = async (req, res, next) => {
       if (!cita?.paciente_id) throw Object.assign(new Error('appointment_not_found'), { statusCode: 404 });
       await assertUserCanAccessFeature({ actorId, featureKey: 'consents.manage', clinicId: Number(cita.clinica_id) });
       return require('../services/consentimientos.service').createPatientIntakePackage(cita.paciente_id,
-        { clinicId: cita.clinica_id, createdBy: actorId, allowLinkedClinic: true, privacyOnly: true, transaction });
+        { clinicId: cita.clinica_id, createdBy: actorId, auditActor: requestActor(req),
+          allowLinkedClinic: true, privacyOnly: true, transaction });
     });
     return res.status(result.created_count ? 201 : 200).json(result);
   } catch (error) {
@@ -82,7 +84,7 @@ exports.paper = async (req, res, next) => {
       if (!cita?.paciente_id) throw Object.assign(new Error('appointment_not_found'), { statusCode: 404 });
       await assertUserCanAccessFeature({ actorId, featureKey: 'consents.manage', clinicId: Number(cita.clinica_id) });
       return require('../lib/registration-privacy-paper').recordRegistrationPrivacyPaper({ db, appointment: cita,
-        actorId, acknowledged: true, transaction });
+        actorId, auditActor: requestActor(req), acknowledged: true, transaction });
     });
     return res.status(result.created ? 201 : 200).json(result);
   } catch (error) {

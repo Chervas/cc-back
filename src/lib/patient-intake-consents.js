@@ -28,7 +28,7 @@ function reusableChoiceDocument(document, template, version, form, now) {
 
 // Called only after the controller checks consents.manage for the patient's
 // primary clinic. A patient row lock serialises double clicks across processes.
-async function preparePatientIntake({ db, patientId, clinicId, actorId, snapshot, structuredQuestionnaire = false, privacyOnly = false, additionalTemplateId = null, allowLinkedClinic = false, now = new Date(), transaction = null }) {
+async function preparePatientIntake({ db, patientId, clinicId, actorId, auditActor, snapshot, structuredQuestionnaire = false, privacyOnly = false, additionalTemplateId = null, allowLinkedClinic = false, now = new Date(), transaction = null }) {
   const { Op } = db.Sequelize;
   const execute = async transaction => {
     const clinic = await db.Clinica.findByPk(clinicId, { transaction, lock: transaction.LOCK.SHARE || transaction.LOCK.UPDATE });
@@ -178,6 +178,8 @@ async function preparePatientIntake({ db, patientId, clinicId, actorId, snapshot
     }
     await pkg.update({ required_count: prepared.filter(x => x.template.blocking_policy === 'hard').length,
       signed_count: 0 }, { transaction });
+    if (auditActor) await require('../services/platformAudit.clinicalActions').recordConsentPackage({ db, transaction,
+      actor: auditActor, action: 'consent.package_prepared', consentPackage: pkg });
     return { package_id: pkg.id, created_count: prepared.length, existing_count: reused.length, current_package_ids: [...new Set([pkg.id, ...currentPackageIds])],
       privacy_signed: false, privacy_satisfied: false, privacy_on_paper: paperCount > 0, paper_count: paperCount };
   };

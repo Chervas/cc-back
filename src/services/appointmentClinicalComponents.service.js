@@ -83,7 +83,7 @@ async function lockExistingReservationResources({ db, resourceKeys, transaction 
 // HTTP adapter; an internal caller cannot skip clinical scope authorization.
 // No solver, new appointment, treatment assignment, consent/signature, payment,
 // program consumption, PatientFollowUp, notification or status event is used.
-async function linkExistingComponent({ db, appointmentId, clinicId, actorId, input,
+async function linkExistingComponent({ db, appointmentId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, input,
   transaction = null, canAccessFeature = permission,
   resolveKeys = args => require('./appointmentBookingAvailability.service').resolveInstallationKeys(args),
   lockResources = lockExistingReservationResources }) {
@@ -162,6 +162,9 @@ async function linkExistingComponent({ db, appointmentId, clinicId, actorId, inp
     assert(unchangedAppointment(before, plain(component)) && unchangedAppointment(parentBefore, plain(parent)), 'clinical_component_reservation_changed');
     const context = componentContext({ component, parent, treatment, auditEvent: event });
     if (context?.status !== 'linked') fail('verification_failed', 'No se ha podido comprobar la relación recíproca.');
+    for (const appointment of [component, parent]) await require('./platformAudit.clinicalActions').recordAppointment({
+      db, transaction: tx, actor: auditActor, action: 'appointment.clinical_component_linked', appointment,
+    });
     return { component, parent, relation: context, replayed: false };
   };
   return transaction ? execute(transaction) : db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, execute);

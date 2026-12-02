@@ -1,6 +1,7 @@
 'use strict';
 // A separate generation: existing authentication/session contracts remain exact.
 const { UUID, fail, APPOINTMENT_DELETE_ACTION } = require('./event');
+const { CLINICAL_ACTIONS } = require('./clinical-action-contract');
 const ACTIONS = Object.freeze(['delegation.requested', 'delegation.started', 'delegation.revoked',
   'delegation.expired', 'delegation.http', 'delegation.socket', 'delegation.job', 'delegation.canonical']);
 const KEYS = ['version', 'eventId', 'correlationId', 'requestCorrelationId', 'occurredAt', 'action', 'stage', 'outcome',
@@ -58,7 +59,8 @@ function delegationEvent(v) {
     exact(v.sourceEvent, ['eventId', 'correlationId', 'version', 'action']);
     const version = v.sourceEvent.version;
     const supported = Number.isInteger(version) && version >= 1 && (version <= 26
-      || version === 33 && v.sourceEvent.action === APPOINTMENT_DELETE_ACTION);
+      || version === 33 && v.sourceEvent.action === APPOINTMENT_DELETE_ACTION
+      || version === 34 && CLINICAL_ACTIONS.includes(v.sourceEvent.action));
     if (v.http !== null || v.socket !== null || v.job !== null || !uuid(v.sourceEvent.eventId) || !uuid(v.sourceEvent.correlationId)
       || !supported
       || !safeName(v.sourceEvent.action) || v.stage !== 'completed' || v.outcome !== 'observed'

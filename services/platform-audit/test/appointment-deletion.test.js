@@ -23,7 +23,7 @@ test('clinic and appointment filters extend the audit contract without changing 
   assert.deepEqual(criteriaFor(original), original);
   const criteria = { ...original, action: 'appointment.deleted', clinicId: '72', appointmentId: '90' };
   assert.deepEqual(criteriaFor(criteria), criteria);
-  for (const patch of [{ clinicId: '0' }, { appointmentId: '90x' }, { appointmentId: 90 }, { patientId: '4' }]) {
+  for (const patch of [{ clinicId: '0' }, { appointmentId: '90x' }, { appointmentId: 90 }, { patientId: 'unknown' }]) {
     assert.throws(() => criteriaFor({ ...criteria, ...patch }));
   }
   const actorId = '1', sessionRef = randomUUID(), started = Date.parse('2026-12-02T18:44:12.123Z');
@@ -45,7 +45,7 @@ test('appointment deletion has a signed writer receipt and a version-verified re
   }
   const ref = { key: keyFor(row), digest: row.digest, versionId: 'owned-version-v33' };
   assert.match(ref.key, /^app\/platform\/v33\//);
-  assert.throws(() => refFor({ ...ref, key: ref.key.replace('/v33/', '/v34/') }, 'confirmed'));
+  assert.throws(() => refFor({ ...ref, key: ref.key.replace('/v33/', '/v35/') }, 'confirmed'));
   const privateKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
   const options = { keyId: 'fixture', privateKey };
   const { input: write } = signWrite({ version: 1, sourceRoleArn: `arn:aws:iam::${ACCOUNT}:role/fixture-runtime`,

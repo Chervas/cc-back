@@ -22,7 +22,8 @@ async function previewRestoration(input) {
     return { can_restore: false, code: error.code, message: error.message, communications_suppressed: true };
   }
 }
-async function restoreAppointment({ db, appointmentId, actorId, acknowledgement, restrictionAcknowledgement, expectedPlanSha256 }) {
+async function restoreAppointment({ db, appointmentId, actorId, auditActor = { type: 'user', id: actorId },
+  acknowledgement, restrictionAcknowledgement, expectedPlanSha256 }) {
   return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
     const current = await loadPlan({ db, appointmentId, actorId, transaction, lock: true });
     contract.assertRestorationAcknowledgement(current.plan, acknowledgement);
@@ -35,11 +36,15 @@ async function restoreAppointment({ db, appointmentId, actorId, acknowledgement,
         allowObsolete: true, administrativeRestore: true, restrictionConfirmation: options.restrictionConfirmation, expectedPlanSha256,
         persist: ({ values, existing }) => existing.update(values, { transaction }) }) };
     const restored = result.rows || [result.selected];
-    for (const row of restored) await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: row,
-      previousStatus: 'cancelada', newStatus: options.states.get(Number(row.id_cita)), actorUserId: actorId, transaction, administrativeRestore: true,
-      source: 'agenda', metadata: { action: 'appointment_restored', restoration_acknowledgement: current.plan.acknowledgement,
-        cancellation_event_id: current.plan.members.find(member => member.appointment_id === Number(row.id_cita)).cancellation_event_id,
-        communications_suppressed: true, ...(current.group ? { appointment_link_id: current.group.link.id } : {}) } });
+    for (const row of restored) {
+      await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: row,
+        previousStatus: 'cancelada', newStatus: options.states.get(Number(row.id_cita)), actorUserId: actorId, transaction, administrativeRestore: true,
+        source: 'agenda', metadata: { action: 'appointment_restored', restoration_acknowledgement: current.plan.acknowledgement,
+          cancellation_event_id: current.plan.members.find(member => member.appointment_id === Number(row.id_cita)).cancellation_event_id,
+          communications_suppressed: true, ...(current.group ? { appointment_link_id: current.group.link.id } : {}) } });
+      await require('./platformAudit.clinicalActions').recordAppointment({ db, transaction, actor: auditActor,
+        action: 'appointment.restored', appointment: row, previousStatus: 'cancelada', nextStatus: row.estado });
+    }
     return { selected: result.selected, rows: restored, restoration: { ...contract.preview(current.plan), restored: true } };
   });
 }

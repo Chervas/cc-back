@@ -2,6 +2,7 @@
 const db = require('../../models');
 const { assertUserCanAccessFeature } = require('../lib/access-policy');
 const service = require('../services/patientPrivacyStatus.service');
+const clinicalAudit = require('../services/platformAudit.clinicalActions');
 const positive = value => ['number', 'string'].includes(typeof value) && /^\d+$/.test(String(value ?? ''))
   && Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 const failure = (message, statusCode) => Object.assign(new Error(message), { code: message, statusCode });
@@ -72,7 +73,7 @@ exports.applyProfile = async (req, res, next) => {
       for (const clinicId of [...new Set([target.clinicId, Number(patient.clinica_id)])]) {
         await assertUserCanAccessFeature({ actorId: target.actorId, featureKey: 'patients.edit', clinicId });
       }
-      return require('../services/patientPrivacyProfile.service').apply({ db, ...target,
+      const applied = await require('../services/patientPrivacyProfile.service').apply({ db, ...target,
         authorizedPrimaryClinicId: Number(patient.clinica_id), payload: req.body, transaction,
         authorizeCurrent: async primaryClinicId => {
           await assertUserCanAccessFeature({ actorId: target.actorId, featureKey: 'consents.view', clinicId: target.clinicId });
@@ -80,6 +81,9 @@ exports.applyProfile = async (req, res, next) => {
             await assertUserCanAccessFeature({ actorId: target.actorId, featureKey: 'patients.edit', clinicId });
           }
         } });
+      if (applied.applied) await clinicalAudit.record({ db, transaction, actor: clinicalAudit.requestActor(req), action: 'patient.updated',
+        clinicId: target.clinicId, resourceId: target.patientId, patientId: target.patientId });
+      return applied;
     });
     return res.json(result);
   } catch (error) {
@@ -101,7 +105,8 @@ exports.prepare = async (req, res, next) => {
       const policy = await require('../services/appointmentPrivacyEligibility.service').registrationPolicy({ db, clinicId: target.clinicId, transaction });
       if (!policy.enabled) throw failure('patient_privacy_registration_scope', 409);
       return require('../services/consentimientos.service').createPatientIntakePackage(target.patientId,
-        { clinicId: target.clinicId, createdBy: target.actorId, allowLinkedClinic: true, privacyOnly: true, transaction });
+        { clinicId: target.clinicId, createdBy: target.actorId, auditActor: clinicalAudit.requestActor(req),
+          allowLinkedClinic: true, privacyOnly: true, transaction });
     });
     return res.status(result.created_count ? 201 : 200).json(result);
   } catch (error) { return replyError(error, res, next); }
@@ -116,7 +121,7 @@ exports.paper = async (req, res, next) => {
     const result = await db.sequelize.transaction(async transaction => {
       const target = await scope(req, 'consents.manage', transaction, true);
       return require('../lib/registration-privacy-paper').recordPatientRegistrationPrivacyPaper({ db, ...target,
-        acknowledged: true, transaction });
+        auditActor: clinicalAudit.requestActor(req), acknowledged: true, transaction });
     });
     return res.status(result.created ? 201 : 200).json(result);
   } catch (error) { return replyError(error, res, next); }

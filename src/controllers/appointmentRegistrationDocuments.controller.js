@@ -2,6 +2,7 @@
 const db = require('../../models');
 const { assertUserCanAccessFeature } = require('../lib/access-policy');
 const service = require('../services/appointmentRegistrationDocuments.service');
+const { requestActor } = require('../services/platformAudit.clinicalActions');
 const failure = (code, statusCode) => Object.assign(new Error(code), { code, statusCode });
 const positive = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 function context(req) {
@@ -42,7 +43,8 @@ exports.prepare = async (req, res, next) => { try {
     const state = await service.registrationDocuments({ db, appointment: cita, transaction, lock: true });
     if (!state.items.some(row => row.template_id === templateId)) throw failure('intake_additional_document_not_configured', 409);
     return require('../services/consentimientos.service').createPatientIntakePackage(cita.paciente_id,
-      { clinicId: cita.clinica_id, createdBy: scope.actorId, allowLinkedClinic: true, additionalTemplateId: templateId, transaction });
+      { clinicId: cita.clinica_id, createdBy: scope.actorId, auditActor: requestActor(req),
+        allowLinkedClinic: true, additionalTemplateId: templateId, transaction });
   });
   return res.status(result.created_count ? 201 : 200).json(result);
 } catch (error) { return reply(error, res, next); } };

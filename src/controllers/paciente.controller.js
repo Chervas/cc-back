@@ -22,6 +22,8 @@ const {
 const { Op, literal, QueryTypes } = require('sequelize');
 const crypto = require('crypto');
 const patientReadAudit = require('../services/platformAudit.patientReads');
+const clinicalAudit = require('../services/platformAudit.clinicalActions');
+const { auditPatientDeletion } = require('../services/patientDeletionAudit.service');
 const { normalizePhoneDigits } = require('../lib/phone');
 const {
   GROUP_LINK_FEATURE,
@@ -2258,6 +2260,8 @@ exports.createPaciente = async (req, res) => {
       transaction,
     });
 
+    await clinicalAudit.record({ db, transaction, actor: clinicalAudit.requestActor(req), action: 'patient.created',
+      clinicId: newPaciente.clinica_id, resourceId: newPaciente.id_paciente, patientId: newPaciente.id_paciente });
     await transaction.commit();
     transaction = null;
 
@@ -2344,6 +2348,8 @@ exports.vincularPacienteAClinica = async (req, res) => {
           actorUserId: actorId, eventType: PATIENT_EVENT_TYPES.clinicLinked,
           source: normalizeOperationalSource(req.body?.creation_source),
           metadata: { source_clinic_id: Number(paciente.clinica_id), target_clinic_id: targetClinicaId }, transaction });
+        await clinicalAudit.record({ db, transaction, actor: clinicalAudit.requestActor(req), action: 'patient.clinic_linked',
+          clinicId: targetClinicaId, resourceId: paciente.id_paciente, patientId: paciente.id_paciente });
       }
       return { message: existente ? 'Paciente ya vinculado a la clínica' : 'Paciente vinculado correctamente',
         vinculado: true, paciente: basicLinkedPatient(paciente, targetClinicaId, contacto) };
@@ -2429,7 +2435,20 @@ exports.updatePaciente = async (req, res) => {
         await assertPatientEditAccess(req, currentPatient.clinica_id);
         if (Number(nextClinicaId) !== Number(currentPatient.clinica_id)) await assertPatientEditAccess(req, nextClinicaId);
       },
-    }, transaction => paciente.save(transaction ? { transaction } : undefined));
+    }, transaction => {
+      if (!clinicalAudit.enabled() || !paciente.changed()) return paciente.save(transaction ? { transaction } : undefined);
+      const save = async tx => {
+        const locked = await Paciente.findByPk(paciente.id_paciente, { transaction: tx, lock: tx.LOCK.UPDATE });
+        if (!locked || Number(locked.clinica_id) !== Number(previousClinicaId)) {
+          throw Object.assign(Error('mobile_verification_changed'), { code: 'mobile_verification_changed' });
+        }
+        await assertPatientEditAccess(req, locked.clinica_id, { transaction: tx });
+        await paciente.save({ transaction: tx });
+        await clinicalAudit.record({ db, transaction: tx, actor: clinicalAudit.requestActor(req), action: 'patient.updated',
+          clinicId: paciente.clinica_id, resourceId: paciente.id_paciente, patientId: paciente.id_paciente });
+      };
+      return transaction ? save(transaction) : sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, save);
+    });
     if (req.body.telefono_movil !== undefined) {
       await resolveWhatsappNumberRestrictionAfterChange({
         patientId: paciente.id_paciente,
@@ -2507,13 +2526,25 @@ exports.transferirContacto = async (req, res) => {
       previousPhone: paciente.telefono_movil, nextPhone: contactPatch.telefono_movil,
       actorId: req.userData?.userId || null,
       authorizeCurrent: currentPatient => assertPatientEditAccess(req, currentPatient.clinica_id),
-    }, transaction => paciente.update(contactPatch, transaction ? { transaction } : undefined));
-
-    // Cerrar relaciones de tutoría como contacto principal
-    await PacienteRelacion.update(
-      { es_contacto_principal: false, fecha_fin: new Date() },
-      { where: { id_paciente: paciente.id_paciente, es_contacto_principal: true, fecha_fin: null } }
-    );
+    }, transaction => {
+      const transfer = async tx => {
+        const locked = await Paciente.findByPk(paciente.id_paciente, { transaction: tx, lock: tx.LOCK.UPDATE });
+        if (!locked || Number(locked.clinica_id) !== Number(paciente.clinica_id)
+          || normalizePhone(locked.telefono_movil) !== normalizePhone(paciente.telefono_movil)
+          || normalizeEmail(locked.email) !== normalizeEmail(paciente.email)) {
+          throw Object.assign(Error('mobile_verification_changed'), { code: 'mobile_verification_changed' });
+        }
+        await assertPatientEditAccess(req, locked.clinica_id, { transaction: tx });
+        await paciente.update(contactPatch, { transaction: tx });
+        const [relations] = await PacienteRelacion.update({ es_contacto_principal: false, fecha_fin: new Date() },
+          { where: { id_paciente: paciente.id_paciente, es_contacto_principal: true, fecha_fin: null }, transaction: tx });
+        if (relations || locked.telefono_movil !== paciente.telefono_movil || locked.email !== paciente.email) {
+          await clinicalAudit.record({ db, transaction: tx, actor: clinicalAudit.requestActor(req), action: 'patient.contact_transferred',
+            clinicId: paciente.clinica_id, resourceId: paciente.id_paciente, patientId: paciente.id_paciente });
+        }
+      };
+      return transaction ? transfer(transaction) : sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, transfer);
+    });
 
     const updated = await Paciente.findByPk(paciente.id_paciente, {
       include: [{ model: Clinica, as: 'clinica' }, { model: PacienteRelacion, as: 'relaciones', include: [{ model: Paciente, as: 'relacionado' }] }]
@@ -2532,16 +2563,21 @@ exports.transferirContacto = async (req, res) => {
 
 exports.deletePaciente = async (req, res) => {
   try {
-    const paciente = await findPacienteByIdentifier(req.params.id);
-    if (!paciente) {
-      return res.status(404).json({ message: 'Paciente not found' });
-    }
-    await assertPatientEditAccess(req, paciente.clinica_id);
-    await paciente.destroy();
+    const deleted = await sequelize.transaction(async transaction => {
+      const paciente = await findPacienteByIdentifier(req.params.id, { transaction, lock: transaction.LOCK.UPDATE });
+      if (!paciente) return false;
+      await assertPatientEditAccess(req, paciente.clinica_id, { transaction });
+      await auditPatientDeletion({ db, transaction, patient: paciente, actor: clinicalAudit.requestActor(req),
+        authorizeClinic: clinicId => assertPatientEditAccess(req, clinicId, { transaction }) });
+      await paciente.destroy({ transaction });
+      return true;
+    });
+    if (!deleted) return res.status(404).json({ message: 'Paciente not found' });
     res.json({ message: 'Paciente eliminado' });
   } catch (error) {
     const handled = sendAccessPolicyError(error, res);
     if (handled) return handled;
+    if (error.code === 'patient_consent_history_preserved') return res.status(409).json({ code: error.code, message: error.message });
     res.status(500).json({ message: 'Error deleting paciente', error: error.message });
   }
 };

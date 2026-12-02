@@ -9,6 +9,7 @@ const { promisify } = require('util');
 const bcrypt = require('bcryptjs');
 const jwt = require('jsonwebtoken');
 const db = require('../../models');
+const clinicalAudit = require('./platformAudit.clinicalActions');
 const { consentClinicIds, setConsentGroupScope } = require('../lib/tablet-kiosk-scope');
 const consentDocumentChoices = require('../lib/consent-document-choices');
 const consentDocumentPersonalData = require('../lib/consent-document-personal-data');
@@ -1961,7 +1962,7 @@ async function listPatientExternalAttestations(identifier, filters = {}) {
     return rows.map(withConsentClinicTime);
 }
 
-async function createPatientExternalAttestation(identifier, payload = {}, actorId = null) {
+async function createPatientExternalAttestation(identifier, payload = {}, actorId = null, auditActor = { type: 'user', id: actorId }) {
     // Registration-paper evidence is created only by the appointment-scoped,
     // audited staff action. A generic external-note API cannot manufacture it.
     if (String(payload.source ?? payload.origen ?? '').trim().startsWith('registration_privacy_paper/')) {
@@ -1993,7 +1994,7 @@ async function createPatientExternalAttestation(identifier, payload = {}, actorI
         || (purpose === 'data_protection'
             ? 'Consentimiento externo de protección de datos'
             : 'Consentimiento escrito externo');
-    return db.PatientConsentExternalAttestation.create({
+    const values = {
         public_id: await generateUniquePublicId(db.PatientConsentExternalAttestation, 'cext'),
         paciente_id: paciente.id_paciente,
         clinica_id: clinicId,
@@ -2005,10 +2006,16 @@ async function createPatientExternalAttestation(identifier, payload = {}, actorI
         status: 'active',
         attested_by: toIntOrNull(actorId),
         attested_at: new Date(),
+    };
+    return db.sequelize.transaction(async transaction => {
+        const row = await db.PatientConsentExternalAttestation.create(values, { transaction });
+        await clinicalAudit.record({ db, transaction, actor: auditActor, action: 'consent.external_attested',
+            clinicId, patientId: row.paciente_id, resourceId: row.id });
+        return row;
     });
 }
 
-async function revokePatientExternalAttestation(identifier, payload = {}, actorId = null) {
+async function revokePatientExternalAttestation(identifier, payload = {}, actorId = null, auditActor = { type: 'user', id: actorId }) {
     if (!db.PatientConsentExternalAttestation) {
         const err = new Error('external_consent_attestation_unavailable');
         err.statusCode = 500;
@@ -2017,24 +2024,21 @@ async function revokePatientExternalAttestation(identifier, payload = {}, actorI
 
     const value = toCleanString(identifier);
     const where = /^\d+$/.test(value || '') ? { id: Number(value) } : { public_id: value };
-    const attestation = await db.PatientConsentExternalAttestation.findOne({ where });
-    if (!attestation) {
-        const err = new Error('external_consent_attestation_not_found');
-        err.statusCode = 404;
-        throw err;
-    }
-
-    if (attestation.status === 'revoked') return attestation;
-    const reason = toCleanString(payload.reason ?? payload.motivo);
-    await attestation.update({
-        status: 'revoked',
-        revoked_by: toIntOrNull(actorId),
-        revoked_at: new Date(),
-        note: reason
-            ? `${attestation.note || ''}\n\nRetirada: ${reason}`.trim()
-            : attestation.note,
+    return db.sequelize.transaction(async transaction => {
+        const attestation = await db.PatientConsentExternalAttestation.findOne({ where, transaction, lock: transaction.LOCK.UPDATE });
+        if (!attestation) throw Object.assign(Error('external_consent_attestation_not_found'), { statusCode: 404 });
+        if (attestation.status === 'revoked') return attestation;
+        const reason = toCleanString(payload.reason ?? payload.motivo);
+        await attestation.update({
+            status: 'revoked',
+            revoked_by: toIntOrNull(actorId),
+            revoked_at: new Date(),
+            note: reason ? `${attestation.note || ''}\n\nRetirada: ${reason}`.trim() : attestation.note,
+        }, { transaction });
+        await clinicalAudit.record({ db, transaction, actor: auditActor, action: 'consent.external_revoked',
+            clinicId: attestation.clinica_id, patientId: attestation.paciente_id, resourceId: attestation.id });
+        return attestation;
     });
-    return attestation;
 }
 
 function serializeAppointmentLite(citaLike) {
@@ -2323,7 +2327,7 @@ async function createPatientIntakePackage(identifier, options = {}) {
     const patient = await findPacienteByIdentifier(identifier);
     if (!patient) throw Object.assign(new Error('patient_not_found'), { statusCode: 404 });
     return require('../lib/patient-intake-consents').preparePatientIntake({
-        db, patientId: patient.id_paciente, clinicId: options.clinicId, actorId: options.createdBy,
+        db, patientId: patient.id_paciente, clinicId: options.clinicId, actorId: options.createdBy, auditActor: options.auditActor,
         structuredQuestionnaire: options.structuredQuestionnaire === true,
         privacyOnly: options.privacyOnly === true,
         additionalTemplateId: options.additionalTemplateId ?? null,
@@ -2435,6 +2439,7 @@ async function createPackageForLockedAppointment(cita, options, transaction) {
         }, { transaction });
     }
 
+    let preparedDocuments = 0;
     const context = buildTemplateContext({
         paciente: plainCita.paciente,
         clinica: plainCita.clinica,
@@ -2573,8 +2578,11 @@ async function createPackageForLockedAppointment(cita, options, transaction) {
             snapshot_hash: hashRenderedSnapshot(snapshot, renderedHtml),
             expires_at: packageRow.expires_at || null,
         }, { transaction });
+        preparedDocuments++;
     }
 
+    if (preparedDocuments && options.auditActor) await clinicalAudit.recordConsentPackage({ db, transaction,
+        actor: options.auditActor, action: 'consent.package_prepared', consentPackage: packageRow });
     await refreshPackageCounts(packageRow.id, transaction);
     return db.ConsentSignaturePackage.findByPk(packageRow.id, {
         transaction,
@@ -2649,7 +2657,7 @@ async function requireCurrentActiveConsentPackage(packageId, transaction) {
     return current;
 }
 
-async function sendPackageMock(packageIdRaw, payload = {}) {
+async function sendPackageMock(packageIdRaw, payload = {}, auditActor) {
     const packageId = toIntOrNull(packageIdRaw);
     const channel = normalizeEnum(payload.channel, CHANNEL_VALUES, 'email');
     const packageRow = packageId ? await db.ConsentSignaturePackage.findByPk(packageId, {
@@ -2713,6 +2721,8 @@ async function sendPackageMock(packageIdRaw, payload = {}) {
             }, { transaction });
         }
         if (!changed && !intake) throw Object.assign(new Error('consent_package_has_no_pending_documents'), { statusCode: 409 });
+        if (auditActor) await clinicalAudit.recordConsentPackage({ db, transaction, actor: auditActor,
+            action: 'consent.package_simulated_dispatch', consentPackage: packageRow });
         await db.ConsentSignaturePackage.update({ status: channel === 'tablet' ? 'viewed' : 'sent' }, {
             where: { id: packageRow.id, status: { [Op.in]: ['draft', 'pending', 'sent', 'viewed'] } }, transaction,
         });
@@ -2795,7 +2805,7 @@ async function prepareAutomationPackageContext(scope = {}) {
     };
 }
 
-async function createTabletSession(packageIdRaw, payload = {}) {
+async function createTabletSession(packageIdRaw, payload = {}, auditActor) {
     const packageRow = await getPackageWithDocumentsById(packageIdRaw);
     if (!packageRow) {
         const err = new Error('consent_package_not_found');
@@ -2822,35 +2832,35 @@ async function createTabletSession(packageIdRaw, payload = {}) {
         err.statusCode = 409;
         throw err;
     }
-    await Promise.all(pendingDocuments.map(async (doc) => {
-        const plainDoc = getPlain(doc);
-        const existingQueuedEvent = await db.ConsentDeliveryEvent.findOne({
-            where: {
-                package_id: packageRow.id,
-                patient_consent_document_id: plainDoc.id,
-                channel: 'tablet',
-                status: 'queued',
-            },
-            attributes: ['id'],
-        });
-        if (!existingQueuedEvent) {
-            await db.ConsentDeliveryEvent.create({
-                package_id: packageRow.id,
-                patient_consent_document_id: plainDoc.id,
-                channel: 'tablet',
-                status: 'queued',
-                recipient: 'tablet_clinica',
-                event_payload: {
-                    public_url: publicUrl,
-                    token_expires_in_hours: getLinkTtlHours(payload.ttl_hours ?? payload.validez_horas ?? 12),
-                    created_at: new Date().toISOString(),
-                },
+    await db.sequelize.transaction(async transaction => {
+        await lockConsentPackages([packageRow.id], transaction);
+        await requireCurrentActiveConsentPackage(packageRow.id, transaction);
+        let open = 0;
+        for (const shown of pendingDocuments) {
+            const doc = await db.PatientConsentDocument.findByPk(shown.id, { transaction, lock: transaction.LOCK.UPDATE });
+            if (!doc || String(doc.package_id) !== String(packageRow.id) || !DOCUMENT_PENDING_STATUSES.has(doc.status)
+                || doc.signed_at || doc.revoked_at) continue;
+            open++;
+            const existingQueuedEvent = await db.ConsentDeliveryEvent.findOne({
+                where: { package_id: packageRow.id, patient_consent_document_id: doc.id, channel: 'tablet', status: 'queued' },
+                attributes: ['id'], transaction,
             });
+            if (!existingQueuedEvent) await db.ConsentDeliveryEvent.create({
+                package_id: packageRow.id, patient_consent_document_id: doc.id, channel: 'tablet', status: 'queued',
+                recipient: 'tablet_clinica', event_payload: { public_url: publicUrl,
+                    token_expires_in_hours: getLinkTtlHours(payload.ttl_hours ?? payload.validez_horas ?? 12),
+                    created_at: new Date().toISOString() },
+            }, { transaction });
+            if (doc.status === 'pending') await doc.update({ channel: 'tablet', delivery_status: 'queued' }, { transaction });
         }
-        if (plainDoc.status === 'pending') {
-            await doc.update({ channel: 'tablet', delivery_status: 'queued' });
-        }
-    }));
+        const intake = !open && pendingIntake && await db.PatientIntakeRequest.findOne({ where: {
+            id: pendingIntake.id, package_id: packageRow.id, patient_id: packageRow.paciente_id,
+            clinic_id: packageRow.clinica_id, status: 'pending',
+        }, attributes: ['id'], transaction });
+        if (!open && !intake) throw Object.assign(Error('consent_package_has_no_pending_documents'), { statusCode: 409 });
+        if (auditActor) await clinicalAudit.recordConsentPackage({ db, transaction, actor: auditActor,
+            action: 'consent.tablet_session_created', consentPackage: packageRow });
+    });
     return {
         package_id: packageRow.id,
         package_public_id: packageRow.public_id,
@@ -3276,7 +3286,7 @@ async function createTabletSessionForKiosk(packageIdRaw, tokenRaw, payload = {})
         err.statusCode = 403;
         throw err;
     }
-    return createTabletSession(packageRow.id, payload);
+    return createTabletSession(packageRow.id, payload, clinicalAudit.consentChannelActor('tablet'));
 }
 
 async function createTabletBudgetSignatureSessionForKiosk(requestIdRaw, tokenRaw, payload = {}) {
@@ -3436,6 +3446,8 @@ async function updatePublicDocumentPersonalData(tokenRaw, identifier, payload = 
             event_payload: { event: 'document_personal_data_confirmed', schema_version: consentDocumentPersonalData.SCHEMA_VERSION,
                 previous_snapshot_hash: doc.snapshot_hash, snapshot_hash: corrected.snapshot_hash, profile_updated: false },
         }, { transaction });
+        await clinicalAudit.recordConsent({ db, transaction, actor: clinicalAudit.consentChannelActor(token.channel || 'tablet'),
+            action: 'consent.details_updated', document: doc, previousStatus: doc.status, nextStatus: doc.status });
     });
     const refreshed = await getPackageWithDocumentsById(packageRow.id);
     return { ...(await serializePublicPackage(refreshed)), intake: await require('./patientIntake.service').publicView(refreshed) };
@@ -3569,6 +3581,8 @@ async function signConsentDocument(identifier, payload = {}, requestMeta = {}, o
                 snapshot_hash: nextHash,
             },
         }, { transaction });
+        await clinicalAudit.recordConsent({ db, transaction, actor: options.auditActor || requestMeta.auditActor,
+            action: 'consent.signed', document: locked, previousStatus: locked.status, nextStatus: 'signed' });
         if (reusableOptions) await supersedePendingReusableConsents({ ...reusableOptions, candidates, transaction });
         if (plainDoc.package_id) await refreshPackageCounts(plainDoc.package_id, transaction);
         if (plainDoc.purpose === 'data_protection' && consentDocumentPersonalData.isIdentityDocument(plainDoc)) {
@@ -3667,6 +3681,8 @@ async function signProfessionalConsentDocument(identifier, payload = {}, userId 
             patient_consent_document_id: current.id, channel: 'internal', status: 'viewed', recipient: actor.name,
             event_payload: { event: 'professional_signed_document', evidence, snapshot_hash: nextHash },
         }, { transaction });
+        await clinicalAudit.recordConsent({ db, transaction, actor: requestMeta.auditActor || { type: 'user', id: actor.id },
+            action: 'consent.professional_signed', document: current, previousStatus: current.status, nextStatus: current.status });
         if (current.package_id) await refreshPackageCounts(current.package_id, transaction);
     });
     return withConsentClinicTime(await findDocumentByIdentifier(shown.id));
@@ -3799,7 +3815,8 @@ async function signPublicPackage(tokenRaw, payload = {}, requestMeta = {}) {
             signed.push(await signConsentDocument(doc.public_id,
                 { ...documentBlocks.payloadForDocument(doc, consentDocumentPersonalData.payloadForDocument(doc, consentDocumentChoices.payloadForDocument(doc, payload))),
                     method: payload.method || `${token.channel || 'tablet'}_signature` }, requestMeta,
-                { transaction, ...(transaction ? { reusableCandidates: candidatesByDocument.get(doc.id), profileAnchorsLocked: true } : {}) }));
+                { transaction, auditActor: clinicalAudit.consentChannelActor(token.channel || 'tablet'),
+                    ...(transaction ? { reusableCandidates: candidatesByDocument.get(doc.id), profileAnchorsLocked: true } : {}) }));
         }
     };
     if (pending.some(doc => consentDocumentPersonalData.isIdentityDocument(doc) || documentBlocks.documentBlocks(doc))) {
@@ -3871,6 +3888,8 @@ async function completePublicPackage(tokenRaw, payload = {}, requestMeta = {}) {
                 channel: token.channel || 'tablet', status: 'viewed', recipient: null,
                 event_payload: { event: 'document_completed_without_signature', completion_evidence: values.snapshot_json.completion_evidence,
                     snapshot_hash: values.snapshot_hash } }, { transaction });
+            await clinicalAudit.recordConsent({ db, transaction, actor: clinicalAudit.consentChannelActor(token.channel || 'tablet'),
+                action: 'consent.completed', document: doc, previousStatus: doc.status, nextStatus: 'completed' });
             completedCount++;
         }
         if (updates.length) await refreshPackageCounts(packageRow.id, transaction);
@@ -3913,6 +3932,8 @@ async function revokeConsentDocument(identifier, payload = {}, requestMeta = {})
             recipient: evidence.revoked_by,
             event_payload: { event: 'document_revoked', evidence, snapshot_hash: nextHash },
         }, { transaction });
+        await clinicalAudit.recordConsent({ db, transaction, actor: requestMeta.auditActor,
+            action: 'consent.revoked', document: plainDoc, previousStatus: plainDoc.status, nextStatus: 'revoked' });
         if (plainDoc.package_id) await refreshPackageCounts(plainDoc.package_id, transaction);
     });
     return findDocumentByIdentifier(displayed.id);

@@ -4,7 +4,7 @@ const { careState, assertCareAction, careActionPatch } = require('../lib/appoint
 const { assessAppointmentClinicalConsent } = require('./appointmentConsentEligibility.service');
 const { createTreatmentDocumentationService } = require('./treatmentDocumentation.service');
 
-async function record({ appointmentId, clinicId, actorId, action }) {
+async function record({ appointmentId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, action }) {
   if (!['arrive', 'start'].includes(action)) throw Object.assign(new Error('Finaliza la atención mediante el cambio de estado canónico.'), {
     statusCode: 400, code: 'care_action_invalid',
   });
@@ -42,6 +42,9 @@ async function record({ appointmentId, clinicId, actorId, action }) {
     const visitProof = managed ? await managed.prepareMutation({ appointmentId, clinicId, actorId, transaction }) : null;
     // Arrival/start never claim completion, consume vouchers or dispatch messages.
     await cita.update({ ...patch, updated_by: actorId }, { transaction });
+    await require('./platformAudit.clinicalActions').recordAppointmentStatus({
+      db, transaction, actor: auditActor, appointment: cita, previousStatus,
+    });
     if (visitProof) await managed.persistMutation(visitProof, { appointment: cita, transaction, suppressCommunications: true });
     await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: cita,
       previousStatus, newStatus: patch.estado, actorUserId: actorId, source: 'agenda',

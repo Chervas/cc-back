@@ -157,7 +157,7 @@ async function retirePendingPrivacyRequests({ db, patientId, clinicId, template,
 }
 
 async function recordPaper({ db, appointment, patientId: patientIdRaw, clinicId: clinicIdRaw,
-  actorId, acknowledged, transaction, now = null, patientOnly = false }) {
+  actorId, auditActor = { type: 'user', id: actorId }, acknowledged, transaction, now = null, patientOnly = false }) {
   const cita = plain(appointment), patientId = Number(patientOnly ? patientIdRaw : cita?.paciente_id),
     clinicId = Number(patientOnly ? clinicIdRaw : cita?.clinica_id);
   let source = patientOnly ? PATIENT_PAPER_SOURCE : PAPER_SOURCE;
@@ -193,6 +193,8 @@ async function recordPaper({ db, appointment, patientId: patientIdRaw, clinicId:
     paciente_id: patientId, clinica_id: clinicId, tratamiento_id: null, purpose: 'data_protection', title: PAPER_TITLE,
     note: PAPER_NOTE, source, status: 'active', attested_by: Number(actorId), attested_at: now,
     revoked_by: null, revoked_at: null }, { transaction }));
+  await require('../services/platformAudit.clinicalActions').record({ db, transaction, actor: auditActor,
+    action: 'consent.external_attested', clinicId, patientId, resourceId: attestation.id, appointmentId: cita?.id_cita });
   await db.PatientOperationalEvent.create({ patient_id: patientId, clinic_id: clinicId, actor_user_id: Number(actorId),
     event_type: PAPER_EVENT, source, channel: 'internal', occurred_at: now,
     metadata: receiptMetadata({ attestationId: attestation.id, appointmentId: cita?.id_cita,

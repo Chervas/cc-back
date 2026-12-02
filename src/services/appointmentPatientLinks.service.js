@@ -66,7 +66,7 @@ async function choiceRequired(db, values, clinic, choice, transaction, {summaryO
       updated_at: row.updated_at })),
   });
 }
-async function linkAtBirth(db, appointment, choice, actorId, transaction) {
+async function linkAtBirth(db, appointment, choice, actorId, transaction, auditActor = { type: 'user', id: actorId }) {
   if (choice?.mode !== 'link') return;
   const id = Number(choice.appointment_id);
   if (!Number.isSafeInteger(id) || id < 1 || id === Number(appointment.id_cita)) fail('appointment_link_invalid', 'Elige la cita que inicia la unión.');
@@ -89,6 +89,9 @@ async function linkAtBirth(db, appointment, choice, actorId, transaction) {
   if (group) await link.update({ revision: link.revision + 1 }, { transaction });
   const owner = group ? group.rows.find(row => Number(row.id_cita) === Number(link.owner_appointment_id)) : previous;
   if (['info_confirmada', 'recordatorio_confirmado'].includes(owner.estado)) await appointment.update({ estado: owner.estado }, { transaction });
+  for (const member of [previous, appointment]) await require('./platformAudit.clinicalActions').recordAppointment({
+    db, transaction, actor: auditActor, action: 'appointment.linked', appointment: member,
+  });
 }
 async function decorate(db, rows) {
   const list = Array.isArray(rows) ? rows : [rows];
@@ -125,7 +128,7 @@ async function decorate(db, rows) {
   }
   return rows;
 }
-async function confirmTogether(db, appointment, status, transaction, actorId) {
+async function confirmTogether(db, appointment, status, transaction, actorId, auditActor) {
   if (!['info_confirmada', 'recordatorio_confirmado', 'cancelada', 'cambio_solicitado'].includes(status)) return [];
   const group = await load(db, appointment.id_cita, transaction, true);
   if (!group || (!['cancelada', 'cambio_solicitado'].includes(status)
@@ -143,11 +146,14 @@ async function confirmTogether(db, appointment, status, transaction, actorId) {
     await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: updated, previousStatus: previous,
       newStatus: status, actorUserId: actorId || null, source: 'agenda', metadata: { appointment_link_id: group.link.id,
         confirmation_owner_id: appointment.id_cita }, transaction });
+    if (auditActor) await require('./platformAudit.clinicalActions').recordAppointmentStatus({
+      db, transaction, actor: auditActor, appointment: updated, previousStatus: previous,
+    });
     changed.push(updated);
   }
   return changed;
 }
-async function unlink(db, id, actorId) {
+async function unlink(db, id, actorId, auditActor = { type: 'user', id: actorId }) {
   return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
     const group = await load(db, id, transaction, true);
     if (!group) fail('appointment_link_missing', 'Esta cita no está vinculada a otra cita individual.');
@@ -156,14 +162,18 @@ async function unlink(db, id, actorId) {
     // or replayed; future scheduling is re-evaluated after commit by the caller.
     await db.AppointmentPatientLinkMember.destroy({ where: { link_id: group.link.id }, transaction });
     await db.AppointmentPatientLink.destroy({ where: { id: group.link.id }, transaction });
-    for (const row of group.rows) await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: row,
-      previousStatus: row.estado, newStatus: row.estado, actorUserId: actorId, source: 'agenda', recordUnchanged: true,
-      metadata: { action: 'appointments_unlinked', appointment_link_id: group.link.id }, transaction });
+    for (const row of group.rows) {
+      await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: row,
+        previousStatus: row.estado, newStatus: row.estado, actorUserId: actorId, source: 'agenda', recordUnchanged: true,
+        metadata: { action: 'appointments_unlinked', appointment_link_id: group.link.id }, transaction });
+      await require('./platformAudit.clinicalActions').recordAppointment({ db, transaction,
+        actor: auditActor, action: 'appointment.unlinked', appointment: row });
+    }
     return group.rows;
   });
 }
-async function resolveRequestTogether(db, appointment, action, nextStatus, transaction, actorId) {
-  if (action === 'cancel') return confirmTogether(db, appointment, 'cancelada', transaction, actorId);
+async function resolveRequestTogether(db, appointment, action, nextStatus, transaction, actorId, auditActor) {
+  if (action === 'cancel') return confirmTogether(db, appointment, 'cancelada', transaction, actorId, auditActor);
   const group = await load(db, appointment.id_cita, transaction, true);
   if (!group) return [];
   const events = db.PatientOperationalEvent ? await db.PatientOperationalEvent.findAll({ where: {
@@ -181,6 +191,9 @@ async function resolveRequestTogether(db, appointment, action, nextStatus, trans
     await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: saved,
       previousStatus: 'cambio_solicitado', newStatus: status, actorUserId: actorId, source: 'agenda',
       metadata: { appointment_link_id: group.link.id, resolution: action }, transaction });
+    if (auditActor) await require('./platformAudit.clinicalActions').recordAppointmentStatus({
+      db, transaction, actor: auditActor, appointment: saved, previousStatus: 'cambio_solicitado',
+    });
     changed.push(saved);
   }
   return changed;
@@ -313,6 +326,7 @@ async function mutateTogether(db, selectedId, changes, options, restoring = fals
     const result = [], moved = new Set();
     for (let index = 0; index < group.rows.length; index++) {
       const row = group.rows[index], start = new Date(+new Date(row.inicio) + delta), end = new Date(+new Date(row.fin) + delta);
+      const previousStatus = row.estado;
       const currentChanges = restoring ? { estado: options.states.get(Number(row.id_cita)), updated_by: changes.updated_by }
         : { inicio: start, fin: end, estado: changes.estado, reschedule_reason: changes.reschedule_reason,
           updated_by: changes.updated_by, ...(Number(row.id_cita) === Number(selectedId) ? changes : {}) };
@@ -333,6 +347,10 @@ async function mutateTogether(db, selectedId, changes, options, restoring = fals
         ...(Number(row.id_cita) === Number(selectedId) ? { rescheduleNotice: options.rescheduleNotice } : {}),
         persist: ({ values, existing }) => existing.update(values, { transaction }) });
       result.push(updated); moved.add(Number(row.id_cita));
+      if (!restoring && options.auditActor) await require('./platformAudit.clinicalActions').recordAppointment({
+        db, transaction, actor: options.auditActor, action: 'appointment.rescheduled', appointment: updated,
+        previousStatus, nextStatus: updated.estado,
+      });
       if (!restoring) await require('./appointmentActivity.service').recordAppointmentStatusChange({ appointment: updated, previousStatus: row.estado,
         newStatus: updated.estado, actorUserId: changes.updated_by, source: 'agenda', recordUnchanged: true,
         metadata: { action: delta === 0 ? 'linked_appointment_resources_updated' : 'linked_appointments_rescheduled',

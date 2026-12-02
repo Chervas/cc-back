@@ -90,7 +90,7 @@ function createAppointmentConfirmationUndoService({ db, now = () => new Date(),
     if (proof) await managed.persistMutation(proof, { appointment: updated, transaction, suppressCommunications: true });
     return updated;
   }
-  async function undo({ appointmentId, changeId, clinicId, actorId }) {
+  async function undo({ appointmentId, changeId, clinicId, actorId, auditActor = { type: 'user', id: actorId } }) {
     if (![appointmentId, changeId, clinicId, actorId].every(id)) fail('invalid', 'El cambio que quieres deshacer no es válido.', 400);
     return db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
       const discovered = await db.PatientOperationalEvent.findByPk(changeId, { transaction });
@@ -140,6 +140,8 @@ function createAppointmentConfirmationUndoService({ db, now = () => new Date(),
         const saved = data.rows.find(value => Number(value.appointment_id) === Number(row.id_cita));
         if (!saved) continue;
         const restored = await restore(row, saved, Number(actorId), transaction);
+        await require('./platformAudit.clinicalActions').recordAppointment({ db, transaction, actor: auditActor,
+          action: 'appointment.confirmation_undone', appointment: restored, previousStatus: saved.new_status, nextStatus: saved.previous_status });
         if (saved.new_status === 'ha_acudido') {
           await db.AppointmentCareEvent.create({ appointment_id: row.id_cita, clinic_id: Number(clinicId), actor_id: Number(actorId),
             action: 'arrival_corrected', schedule_start: row.inicio, created_at: at }, { transaction });

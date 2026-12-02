@@ -1,4 +1,5 @@
 'use strict';
+const { requestActor } = require('../services/platformAudit.clinicalActions');
 
 const asyncHandler = require('express-async-handler');
 const db = require('../../models');
@@ -305,7 +306,7 @@ exports.createPatientExternalAttestation = asyncHandler(async (req, res) => {
         const item = await consentimientosService.createPatientExternalAttestation(req.params.id, {
             ...(req.body || {}),
             clinica_id: clinicId,
-        }, getUserId(req));
+        }, getUserId(req), requestActor(req));
         return res.status(201).json(item);
     } catch (error) {
         return sendError(res, error);
@@ -315,7 +316,7 @@ exports.createPatientExternalAttestation = asyncHandler(async (req, res) => {
 exports.revokePatientExternalAttestation = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', await resolveExternalAttestationClinicId(req.params.id));
-        const item = await consentimientosService.revokePatientExternalAttestation(req.params.id, req.body || {}, getUserId(req));
+        const item = await consentimientosService.revokePatientExternalAttestation(req.params.id, req.body || {}, getUserId(req), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -365,7 +366,9 @@ exports.createPatientIntakePackage = asyncHandler(async (req, res) => {
         // Deliberately ignore caller-supplied clinic IDs: this package belongs
         // to the patient's primary clinic and uses only that clinic's versions.
         const clinicId = await requireConsentFeature(req, 'consents.manage', await resolvePatientClinicId(req.params.id));
-        const result = await consentimientosService.createPatientIntakePackage(req.params.id, { clinicId, createdBy: getUserId(req) });
+        const result = await consentimientosService.createPatientIntakePackage(req.params.id, {
+            clinicId, createdBy: getUserId(req), auditActor: requestActor(req),
+        });
         return res.status(result.created_count ? 201 : 200).json(result);
     } catch (error) { return sendError(res, error); }
 });
@@ -375,6 +378,7 @@ exports.createAppointmentPackage = asyncHandler(async (req, res) => {
         await requireConsentFeature(req, 'consents.manage', await resolveAppointmentClinicId(req.params.id));
         const item = await consentimientosService.createPackageForAppointment(req.params.id, {
             createdBy: getUserId(req),
+            auditActor: requestActor(req),
             triggerSource: req.body?.trigger_source || req.body?.origen || 'manual',
         });
         return res.status(201).json(item);
@@ -389,7 +393,7 @@ exports.sendPackageMock = asyncHandler(async (req, res) => {
         const item = await consentimientosService.sendPackageMock(req.params.id, {
             ...(req.body || {}),
             base_url: req.body?.base_url || req.body?.baseUrl || undefined,
-        });
+        }, requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -402,7 +406,7 @@ exports.createTabletSession = asyncHandler(async (req, res) => {
         const item = await consentimientosService.createTabletSession(req.params.id, {
             ...(req.body || {}),
             base_url: req.body?.base_url || req.body?.baseUrl || undefined,
-        });
+        }, requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -595,6 +599,7 @@ exports.signDocument = asyncHandler(async (req, res) => {
         const item = await consentimientosService.signConsentDocument(req.params.id, req.body || {}, {
             ip: req.ip,
             userAgent: req.get('user-agent'),
+            auditActor: requestActor(req),
         });
         return res.json(item);
     } catch (error) {
@@ -619,6 +624,7 @@ exports.signProfessionalDocument = asyncHandler(async (req, res) => {
         const item = await consentimientosService.signProfessionalConsentDocument(req.params.id, req.body || {}, getUserId(req), {
             ip: req.ip,
             userAgent: req.get('user-agent'),
+            auditActor: requestActor(req),
         });
         return res.json(item);
     } catch (error) {
@@ -658,6 +664,7 @@ exports.revokeDocument = asyncHandler(async (req, res) => {
         }, {
             ip: req.ip,
             userAgent: req.get('user-agent'),
+            auditActor: requestActor(req),
         });
         return res.json(item);
     } catch (error) {

@@ -12,6 +12,7 @@ function exact(value, keys) {
     || Object.keys(value).length !== keys.length || keys.some(key => !Object.hasOwn(value, key))) fail();
 }
 function event(value) {
+  if (value?.version === 34) return require('./clinical-action-event').clinicalActionEvent(value);
   if (value?.version === 33) return require('./appointment-deletion-event').appointmentDeletionEvent(value);
   if (value?.version === 32) return require('./meta-active-inventory-event').metaActiveInventoryEvent(value);
   if (value?.version === 31) return require('./business-profile-association-event').associationEvent(value);

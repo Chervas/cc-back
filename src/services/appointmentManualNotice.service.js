@@ -63,7 +63,7 @@ function createService(deps = {}) {
       last_sent:delivered[0]?{at:delivered[0].sent_at,at_label:C.localLabel(delivered[0].sent_at,state.clinic),recipient:C.phone(delivered[0].contact_id)}:null,
       last_request:previous ? {at:previous.occurred_at,at_label:C.localLabel(previous.occurred_at,state.clinic),actor_user_id:previous.actor_user_id} : null };
   }
-  async function send({ appointmentId,clinicId,userId,revision,requestId }) {
+  async function send({ appointmentId,clinicId,userId,revision,requestId,auditActor={type:'user',id:userId} }) {
     if (!/^[a-f0-9-]{36}$/i.test(requestId || '') || !/^[a-f0-9]{64}$/.test(revision || '')) C.fail('manual_appointment_request_invalid','Revisa la vista previa del envío.',400);
     const m = db(), key = `manual-appointment:${Number(clinicId)}:${Number(appointmentId)}:${Number(userId)}:${requestId}`;
     return m.sequelize.transaction(async transaction => {
@@ -99,6 +99,8 @@ function createService(deps = {}) {
       await m.JobRequest.create({type:'appointment_manual_notice',status:'waiting',priority:'high',origin:'appointment_manual_notice',
         requested_by:Number(userId),max_attempts:5,next_run_at:state.window.scheduledAt || now(),
         payload:{message_id:message.id,__runtime_namespace:deps.namespace || require('./jobRequests.service').getCurrentRuntimeNamespace()}},{transaction});
+      await require('./platformAudit.clinicalActions').recordAppointment({ db:m, transaction, actor:auditActor,
+        action:'appointment.notice_queued', appointment:state.a });
       transaction.afterCommit(()=>{
         if(deps.emitCreated)return deps.emitCreated(conversation,message);
         const io=require('./socket.service').getIO();io?.to(`clinic:${clinicId}`).emit('message:created',message.toJSON());

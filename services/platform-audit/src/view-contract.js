@@ -1,16 +1,18 @@
 'use strict';
 const { createHmac, timingSafeEqual } = require('node:crypto');
 const { exact, fail } = require('./reader-protocol'); const { UUID, APPOINTMENT_DELETE_ACTION } = require('./event');
+const { CLINICAL_ACTIONS } = require('./clinical-action-contract');
 const ACTIONS = ['auth.sign_in', 'auth.token_sign_in', 'auth.unlock', 'auth.email_code', 'auth.password_reset', 'integration.meta.scope_block', 'session.issued', 'session.renewed', 'session.revoked', 'session.expired', 'audit.records.read',
   ...require('./access-policy-contract').PERMISSION_ACTIONS, ...require('./realtime-contract').REALTIME_ACTIONS,
   ...require('./patient-read-contract').PATIENT_READ_ACTIONS, 'integration.asset.disconnect', 'integration.asset.map',
   'integration.oauth.authorize', 'integration.oauth.activate', 'integration.whatsapp.authorization_state', 'integration.asset.enrollment', 'integration.google_ads.action_plan', 'integration.google_ads.destinations', 'integration.google_ads.destination_list',
   'integration.meta.access_check', 'integration.meta.asset_list', 'integration.meta.active_asset_list', 'integration.meta.enrollment', 'integration.meta.credential_renewal', 'integration.meta.business_handover', 'integration.meta.credential_maintenance', 'integration.google_ads.receipt_list', 'integration.google_ads.receipt_check',
   'integration.google_business_profile.mutation','integration.whatsapp.activate','integration.whatsapp.routing',
-  ...require('./delegation-event').ACTIONS, APPOINTMENT_DELETE_ACTION];
+  ...require('./delegation-event').ACTIONS, APPOINTMENT_DELETE_ACTION, ...CLINICAL_ACTIONS];
 const APPOINTMENT_FILTER_KEYS = ['clinicId', 'appointmentId'];
+const CLINICAL_FILTER_KEYS = ['patientId', 'consentId'];
 function criteriaFor(v) {
-  const selected = APPOINTMENT_FILTER_KEYS.filter(key => v && Object.hasOwn(v, key));
+  const selected = [...APPOINTMENT_FILTER_KEYS, ...CLINICAL_FILTER_KEYS].filter(key => v && Object.hasOwn(v, key));
   exact(v, ['from', 'to', 'action', 'userId', ...selected]);
   if (selected.some(key => typeof v[key] !== 'string' || !/^[1-9]\d{0,18}$/.test(v[key]))) fail();
   const date = value => typeof value === 'string' && /^20\d\d-\d\d-\d\d$/.test(value) && Number.isFinite(Date.parse(value + 'T00:00:00Z'))
@@ -37,4 +39,4 @@ function cursorCodec(key) {
     },
   };
 }
-module.exports = { criteriaFor, cursorCodec, ACTIONS, APPOINTMENT_FILTER_KEYS, stamp };
+module.exports = { criteriaFor, cursorCodec, ACTIONS, APPOINTMENT_FILTER_KEYS, CLINICAL_FILTER_KEYS, stamp };
