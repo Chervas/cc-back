@@ -117,3 +117,13 @@ test('two-column fixture reflows at real 360px and authored CSS cannot hide comp
     }
   } finally { await context.close(); browser.disconnect(); }
 });
+
+test('fluid newsletter images use their natural aspect ratio without a media query', () => {
+  const clean = html.compileHtmlSource(
+    '<img src="https://cdn.example.test/photo.png" width="304" height="174" '
+    + 'style="display:block;width:100%;height:174px;object-fit:cover;border-radius:9px" alt="Foto">'
+  );
+  assert.match(clean, /<img[^>]+width="304"[^>]+width:100%;height:auto;[^>]+alt="Foto"/);
+  assert.doesNotMatch(clean, /height="174"|height:174px/);
+  assert.equal(html.compileHtmlSource(clean), clean);
+});

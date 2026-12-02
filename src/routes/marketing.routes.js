@@ -211,6 +211,7 @@ router.get('/bulk-sends/campaigns', marketingBulkSendsController.listCampaigns);
 router.get('/bulk-sends/patient-audience', marketingBulkSendsController.previewCurrentPatientAudience);
 router.post('/bulk-sends/campaigns', marketingBulkSendsController.createCampaign);
 router.get('/bulk-sends/campaigns/:id', marketingBulkSendsController.getCampaign);
+router.get('/bulk-sends/campaigns/:id/estimate', marketingBulkSendsController.estimateCampaign);
 router.get('/bulk-sends/campaigns/:id/recipients', marketingBulkSendsController.listRecipients);
 router.patch('/bulk-sends/campaigns/:id/recipients/:itemId', marketingBulkSendsController.updateRecipient);
 router.get('/bulk-sends/campaigns/:id/dispatch', marketingBulkSendsController.getDispatchStatus);

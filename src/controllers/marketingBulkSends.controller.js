@@ -327,6 +327,18 @@ exports.createCampaign = async (req, res) => {
   }
 };
 
+exports.estimateCampaign = async (req, res) => {
+  try {
+    const scope = await resolveScope(req, { allowAll: false });
+    if (!await hasMarketingClinicScopeAccess({ userId: req.userData?.userId, clinicIds: scope.clinicIds, access: 'read' })) {
+      throw Object.assign(new Error('No tienes acceso a esta campaña.'), { status: 403 });
+    }
+    return res.json(await marketingBulkSendsService.estimateCampaign(scope, req.params.id, req.query));
+  } catch (error) {
+    return sendError(res, error, 'No se pudo calcular la estimación de la campaña.');
+  }
+};
+
 exports.getCampaign = async (req, res) => {
   try {
     const scope = await resolveScope(req, { allowAll: false });

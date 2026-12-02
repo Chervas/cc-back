@@ -76,6 +76,15 @@ function authoredDocument(value) {
       if (!values.some(x => x.prop === 'max-width')) values.push({ prop: 'max-width', value: `${fixed}px`, important: false });
       node.attribs.class = `${node.attribs.class || ''} cc-e-fluid`.trim();
     }
+    const fluidImage = node.name === 'img' && values.some(x => x.prop === 'width' && /^\d+(?:\.\d+)?%$/.test(x.value));
+    if (fluidImage) {
+      // Email clients can honor a fixed height while ignoring object-fit and
+      // media queries. Pair a fluid width with natural height in the inline HTML.
+      delete node.attribs.height;
+      const height = values.findLast(x => x.prop === 'height');
+      if (height) height.value = 'auto';
+      else values.push({ prop: 'height', value: 'auto', important: false });
+    }
     if (node.attribs.style !== undefined || values.length) node.attribs.style = css.declarationText(values);
   });
   // Unwrap only our attribute-free compiled wrapper. Every call creates a new
