@@ -11598,10 +11598,11 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   let batchLimit = Math.min(Math.max(1, Number(deliveryGate.effective_batch_size || batchSize)),
     qualityDecision.initial_remaining || Infinity);
   if (commercial && qualityDecision.initial_remaining && !filter) {
-    const queued = await MarketingPatientListItem.count({ where: {
-      list_id: list.id, dispatch_status: 'queued', app_message_id: { [Op.ne]: null }, provider_message_id: null,
+    const inFlight = await MarketingPatientListItem.count({ where: {
+      list_id: list.id, dispatch_status: { [Op.in]: ['queued', 'accepted', 'held_quality'] },
+      app_message_id: { [Op.ne]: null }, sent_at: null,
     } });
-    batchLimit = Math.min(batchLimit, qualityDecision.initial_remaining - queued);
+    batchLimit = Math.min(batchLimit, qualityDecision.initial_remaining - inFlight);
     if (batchLimit <= 0) {
       const next = getNextBusinessAllowedAt(new Date(Date.now() + batchDelayMs), dispatch.business_hours);
       return { status: 'waiting', nextRunAt: next, nextAllowedAt: next,
