@@ -33,6 +33,7 @@ const {
   inspectExplicitReviewAutomation,
 } = require('../lib/review-automation-config');
 const marketingOptOutService = require('./marketingOptOut.service');
+const patientIncidents = require('./patientIncidents.service');
 const reviewResponseClassification = require('./reviewResponseClassification.service');
 const reviewRecipientRegistrationService = require('./reviewRecipientRegistration.service');
 const jobRequestsService = require('./jobRequests.service');
@@ -1704,6 +1705,28 @@ async function applyMarketingOptOutExclusions(itemPayloads, scope, transaction =
       selected: false,
     };
   });
+}
+
+const unwantedCampaignExclusion = {
+  status: 'excluded_incident',
+  reason: 'No deseado. Excluido del envío comercial.',
+  exclusion_reason: 'incident',
+  selected: false,
+};
+
+function isCommercialAudience(channels, templateCommercial, reviewRequest) {
+  return channels.includes('email') || channels.includes('whatsapp') && (templateCommercial || reviewRequest);
+}
+
+function unwantedAudienceRows(items, channels, scope, transaction = null) {
+  const recipients = items.filter(item => item.status === 'ready' && (!item.dispatch_status || item.dispatch_status === 'pending')
+    && !item.sent_at && !item.app_message_id && !item.email_message_id);
+  return patientIncidents.findUnwantedRecipients({ db, clinicIds: scope.clinicIds, recipients, channels, transaction });
+}
+
+async function applyUnwantedAudienceExclusions(items, channels, scope, transaction) {
+  const excluded = await unwantedAudienceRows(items, channels, scope, transaction);
+  return items.map(item => excluded.has(item) ? { ...item, ...unwantedCampaignExclusion } : item);
 }
 
 async function revalidateDispatchExclusions(list, items, scope, template, transaction = null, { preview = false } = {}) {
@@ -7014,8 +7037,7 @@ async function createCampaign(scope, body = {}, userId = null) {
   const source = sourceListId
     ? 'saved_recipient_list'
     : (listSource === 'current_patients' ? 'existing_patients_condition' : (listSource === 'manual' ? 'manual_list' : 'imported_file'));
-  const templateUsage = normalizeTemplateUsage(body.template_usage || body.template_uso || body.uso || 'promocion');
-  const templateCommercial = body.template_commercial === true || isCommercialTemplateUsage(templateUsage);
+  const requestedTemplateUsage = normalizeTemplateUsage(body.template_usage || body.template_uso || body.uso || 'promocion');
   const livePatientList = !sourceListId && listSource === 'current_patients'
     && recordKind === 'recipient_list' && !isReviewRequestBody(body);
   const listName = livePatientList ? 'Pacientes actuales' : normalizeText(body.name) || 'Lista de envíos masivos';
@@ -7030,8 +7052,13 @@ async function createCampaign(scope, body = {}, userId = null) {
   const reviewThreshold = 5;
   const effectiveScope = isReviewRequest ? applyReviewClinicFilter(scope, body) : scope;
   const campaignTemplateId = Number(body.whatsapp_template_id || body.template_id || 0) || null;
+  const template = recordKind === 'campaign' && !isReviewRequest && channels.includes('whatsapp') && campaignTemplateId
+    ? await resolveWhatsappTemplate(campaignTemplateId, effectiveScope) : null;
+  const templateUsage = resolveTemplateUsageFromMetaCategory(template, requestedTemplateUsage);
+  const templateCommercial = resolveTemplateCommercialFromMetaCategory(template,
+    body.template_commercial === true || isCommercialTemplateUsage(requestedTemplateUsage));
   const campaignImage = recordKind === 'campaign' && !isReviewRequest && channels.includes('whatsapp') && campaignTemplateId
-    ? await campaignImageForSelection(serializeScope(effectiveScope), campaignTemplateId, body.whatsapp_header_image_asset_id)
+    ? await campaignImageForSelection(serializeScope(effectiveScope), campaignTemplateId, body.whatsapp_header_image_asset_id, template)
     : null;
   const reviewSenderName = isReviewRequest
     ? requireReviewSenderName(body.review_sender_name || body.reviewSenderName)
@@ -7114,6 +7141,9 @@ async function createCampaign(scope, body = {}, userId = null) {
       && channels.includes('whatsapp') && !channels.includes('email'))) {
       itemPayloads = await applyMarketingOptOutExclusions(itemPayloads, effectiveScope, transaction, { reviewRequest: isReviewRequest });
     }
+    if (recordKind === 'campaign' && isCommercialAudience(channels, templateCommercial, isReviewRequest)) {
+      itemPayloads = await applyUnwantedAudienceExclusions(itemPayloads, channels, effectiveScope, transaction);
+    }
     if (isReviewRequest && effectiveScope?.scope === 'group') {
       const clinicStatuses = await buildReviewClinicStatuses(effectiveScope, {
         review_source: reviewSource,
@@ -7143,7 +7173,7 @@ async function createCampaign(scope, body = {}, userId = null) {
         : (source === 'saved_recipient_list'
           ? `Copia estable de la lista de destinatarios «${sourceList?.name || listName}».`
           : 'Lista externa importada para campaña puntual.'),
-      exclusion_summary: counters.excluded ? `${counters.excluded} contactos no tienen los campos necesarios o están duplicados.` : 'Sin exclusiones detectadas.',
+      exclusion_summary: counters.excluded ? `${counters.excluded} contactos excluidos de la selección.` : 'Sin exclusiones detectadas.',
       criteria: {
         review_care_version: isReviewRequest && !!effectiveScope.reviewCareAuthority ? 1 : null,
         review_care_actor_id: isReviewRequest && !!effectiveScope.reviewCareAuthority ? userId : null,
@@ -7919,6 +7949,10 @@ async function updateCampaign(scope, campaignId, body = {}, userId = null) {
       if (isReviewRequestList(list) || (nextCriteria.record_kind === 'campaign' && nextCriteria.template_commercial === true
         && effectiveChannels.includes('whatsapp') && !effectiveChannels.includes('email'))) {
         itemPayloads = await applyMarketingOptOutExclusions(itemPayloads, scope, transaction, { reviewRequest: isReviewRequestList(list) });
+      }
+      if (!enrichRecipientList && isCommercialAudience(effectiveChannels,
+        nextCriteria.template_commercial === true || isCommercialTemplateUsage(nextCriteria.template_usage), isReviewRequestList(list))) {
+        itemPayloads = await applyUnwantedAudienceExclusions(itemPayloads, effectiveChannels, scope, transaction);
       }
 
       const existingRows = await MarketingPatientListItem.findAll({
@@ -9162,6 +9196,19 @@ async function prepareCampaign(scope, campaignId, body = {}, userId = null) {
   }
   await revalidateItemsForChannels(items, channels);
   items = await MarketingPatientListItem.findAll({ where: { list_id: list.id } });
+  if (isCommercialAudience(channels, templateCommercial, isReviewRequest)) {
+    const excluded = await unwantedAudienceRows(items, channels, effectiveScope);
+    if (excluded.size) {
+      await MarketingPatientListItem.update(unwantedCampaignExclusion, {
+        where: {
+          list_id: list.id, id: { [Op.in]: [...excluded].map(item => item.id) }, status: 'ready',
+          sent_at: null, app_message_id: null, email_message_id: null,
+          [Op.or]: [{ dispatch_status: null }, { dispatch_status: 'pending' }],
+        },
+      });
+      items = await MarketingPatientListItem.findAll({ where: { list_id: list.id } });
+    }
+  }
   const listCounters = computeCounters(items.map((item) => (item?.get ? item.get({ plain: true }) : item)));
   const dispatchItems = dispatchFilter
     ? items.filter((item) => itemMatchesDispatchFilter(item, dispatchFilter))
@@ -10001,6 +10048,14 @@ async function updateRecipient(scope, campaignId, itemId, body = {}, userId = nu
     err.status = 409;
     err.details = { reason: 'opt_out' };
     throw err;
+  }
+  if (item.exclusion_reason === 'incident' && await patientIncidents.unwantedRecipient({
+    db, clinicId: item.clinica_id || getClinicIdForList(list, scope), patientId: item.paciente_id,
+    phone: item.phone, email: item.email,
+  })) {
+    throw Object.assign(new Error('Retira la marca «No deseado» en la ficha antes de incluir a esta persona.'), {
+      status: 409, code: 'PATIENT_INCIDENT_COMMERCIAL_BLOCK',
+    });
   }
   if (!String(item.status || '').startsWith('excluded')) {
     return {

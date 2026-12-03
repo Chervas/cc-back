@@ -9,6 +9,60 @@ const positive = value => Number.isSafeInteger(Number(value)) && Number(value) >
 const clinicScope = ids => [...new Set(ids.filter(positive).map(Number))];
 const liveEvent = event => event?.metadata?.active === true;
 
+function activeUnwantedPatientsSql(onlyPatientIds = false) {
+  return `SELECT e.patient_id FROM PatientOperationalEvents e
+    INNER JOIN (
+      SELECT MAX(id) AS id FROM PatientOperationalEvents
+      WHERE event_type = :eventType ${onlyPatientIds ? 'AND patient_id IN (:patientIds)' : ''}
+      GROUP BY patient_id
+    ) latest ON latest.id = e.id
+    WHERE JSON_UNQUOTE(JSON_EXTRACT(e.metadata, '$.active')) = 'true'`;
+}
+
+async function activeUnwantedPatientIds({ db, patientIds, transaction }) {
+  const ids = [...new Set(patientIds.filter(positive).map(Number))];
+  if (!ids.length || !db.PatientOperationalEvent) return new Set();
+  const rows = await db.sequelize.query(activeUnwantedPatientsSql(true), {
+    replacements: { eventType: EVENT, patientIds: ids }, type: QueryTypes.SELECT, transaction,
+  });
+  return new Set(rows.map(row => Number(row.patient_id)));
+}
+
+async function findUnwantedRecipients({ db, clinicIds, recipients, channels, transaction }) {
+  const clinics = clinicScope(clinicIds);
+  if (!recipients.length || !clinics.length || !db.PatientOperationalEvent) return new Set();
+
+  // Start from the incidents. A campaign may have thousands of contacts and
+  // imported rows may have an exact destination even without a patient id.
+  const rows = await db.sequelize.query(`SELECT c.id_clinica AS clinic_id,
+    p.id_paciente, p.telefono_movil, p.telefono_secundario, p.email
+    FROM (${activeUnwantedPatientsSql()}) unwanted
+    INNER JOIN Pacientes p ON p.id_paciente = unwanted.patient_id
+    INNER JOIN Clinicas c ON c.id_clinica IN (:clinicIds) AND (
+      c.id_clinica = p.clinica_id OR EXISTS (SELECT 1 FROM PacienteClinicas pc
+        WHERE pc.paciente_id = p.id_paciente AND pc.clinica_id = c.id_clinica)
+    )`, { replacements: { eventType: EVENT, clinicIds: clinics }, type: QueryTypes.SELECT, transaction });
+
+  const patientIds = new Set();
+  const phones = new Set();
+  const emails = new Set();
+  const emailKey = value => String(value || '').trim().toLowerCase();
+  for (const row of rows) {
+    patientIds.add(Number(row.id_paciente));
+    if (channels.includes('whatsapp')) for (const value of [row.telefono_movil, row.telefono_secundario]) {
+      const phone = normalizePhoneDigits(value);
+      if (phone) phones.add(`${row.clinic_id}:${phone}`);
+    }
+    if (channels.includes('email') && emailKey(row.email)) emails.add(`${row.clinic_id}:${emailKey(row.email)}`);
+  }
+  return new Set(recipients.filter(item => {
+    const clinic = Number(item.clinica_id) || clinics[0];
+    return patientIds.has(Number(item.paciente_id))
+      || phones.has(`${clinic}:${normalizePhoneDigits(item.phone)}`)
+      || emails.has(`${clinic}:${emailKey(item.email)}`);
+  }));
+}
+
 function manualExpression(patientSql) {
   return `COALESCE((SELECT JSON_UNQUOTE(JSON_EXTRACT(e.metadata, '$.active'))
     FROM PatientOperationalEvents e WHERE e.patient_id = ${patientSql} AND e.event_type = '${EVENT}'
@@ -159,4 +213,7 @@ async function assertCommercialAllowed(options) {
   });
 }
 
-module.exports = { patientFilter, attendanceIncident, attendance, bookingIncident, summary, setUnwanted, unwantedRecipient, assertCommercialAllowed };
+module.exports = {
+  patientFilter, attendanceIncident, attendance, bookingIncident, summary, setUnwanted,
+  activeUnwantedPatientIds, findUnwantedRecipients, unwantedRecipient, assertCommercialAllowed,
+};

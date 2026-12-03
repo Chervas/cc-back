@@ -278,6 +278,61 @@ test('an outside clinic scope cannot save, prepare or test the fictitious campai
   assert.equal(sends.length, 0); assert.equal(providerPayloads.length, 0); assert.equal(messages.length, 0); assert.equal(events.length, 0);
 });
 
+test('commercial draft creation persists the unwanted exclusion before either channel can queue', async t => {
+  reset();
+  const blocked = { id_paciente: 17, clinica_id: 9001, nombre: 'Contacto ficticio', telefono_movil: '+34600111222', email: 'blocked@example.test' };
+  const allowed = { id_paciente: 18, clinica_id: 9001, nombre: 'Otro contacto', telefono_movil: '+34600111223', email: 'allowed@example.test' };
+  const sourceList = model({ ...list, id: 5110, criteria: { record_kind: 'recipient_list' } });
+  const sourceItems = [blocked, allowed].map(patient => ({
+    paciente_id: patient.id_paciente, clinica_id: patient.clinica_id, name: patient.nombre,
+    phone: patient.telefono_movil, email: patient.email, status: 'ready', selected: true,
+  }));
+  t.mock.method(db.sequelize, 'query', async (query, { replacements, transaction }) => {
+    assert.match(query, /PatientOperationalEvents/);
+    assert.deepEqual(replacements.clinicIds, [9001]);
+    assert.ok(transaction);
+    return [{ ...blocked, clinic_id: 9001 }];
+  });
+  t.mock.method(db.Paciente, 'findAll', async options => options.attributes.includes('telefono_secundario') ? [] : [blocked, allowed]);
+  t.mock.method(db.Clinica, 'findAll', async () => [clinic]);
+  t.mock.method(db.MarketingPatientList, 'create', async data => {
+    items = [];
+    list = model({ id: 5111, ...data });
+    return list;
+  });
+  t.mock.method(db.MarketingPatientList, 'findByPk', async id => Number(id) === 5110 ? sourceList : list);
+  t.mock.method(db.MarketingPatientListItem, 'findAll', async ({ where }) => Number(where.list_id) === 5110 ? sourceItems : items);
+  t.mock.method(db.MarketingPatientListItem, 'bulkCreate', async rows => {
+    items.push(...rows.map((row, index) => model({ ...row, id: 5101 + index })));
+  });
+
+  const imported = {
+    clinic_id: 9001,
+    import_rows: [blocked, allowed].map(patient => ({ Nombre: patient.nombre, Email: patient.email, Movil: patient.telefono_movil })),
+    column_mapping: {name: 'Nombre', email: 'Email', phone: 'Movil'},
+  };
+  for (const audience of [
+    { list_source: 'current_patients', channels: ['whatsapp', 'email'] },
+    { source_list_id: 5110, channels: ['email'] },
+    { ...imported, channels: ['whatsapp', 'email'] },
+  ]) {
+    const result = await service.createCampaign(scope, audience, 3);
+    assert.equal(result.campaign.counters.ready, 1);
+    assert.equal(result.campaign.counters.exclusion_reasons.incident, 1);
+    assert.equal(items[0].status, 'excluded_incident');
+    assert.equal(items[0].selected, false);
+    assert.equal(items[1].status, 'ready');
+    assert.equal(items[1].selected, true);
+    if (audience.import_rows) assert.equal(result.import_result.discarded_items[0].exclusion_reason, 'incident');
+  }
+  const utility = await service.createCampaign(scope, {
+    list_source: 'current_patients', channels: ['whatsapp'], whatsapp_template_id: template.id,
+  }, 3);
+  assert.equal(utility.campaign.counters.ready, 2);
+  assert.equal(sourceItems[0].status, 'ready');
+  assert.equal(sends.length, 0);
+});
+
 test('real Utility custom-template creation converts UI named body and persists the contract used by bulk send', async t => {
   reset();
   let released = 0;

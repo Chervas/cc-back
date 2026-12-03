@@ -77,6 +77,8 @@ test('the filters and messages read the actual MySQL history with and without vi
     await withIsolatedCampaignMysql(async ({ sql, models, report }) => {
       await sql.query('CREATE TABLE Pacientes (id_paciente INT PRIMARY KEY, clinica_id INT, telefono_movil VARCHAR(32), telefono_secundario VARCHAR(32), email VARCHAR(80))');
       await sql.query('CREATE TABLE PacienteClinicas (paciente_id INT, clinica_id INT)');
+      await sql.query('CREATE TABLE Clinicas (id_clinica INT PRIMARY KEY)');
+      await sql.query('INSERT INTO Clinicas VALUES (66), (72), (73)');
       await sql.query('CREATE TABLE CitasPacientes (id_cita INT PRIMARY KEY,paciente_id INT,lead_intake_id INT,clinica_id INT,estado VARCHAR(24),inicio DATETIME,updated_at DATETIME,es_provisional BOOLEAN,reschedule_reason VARCHAR(32))');
       const { DataTypes } = require('sequelize');
       models.PatientOperationalEvent = sql.define('PatientOperationalEvent', {
@@ -115,9 +117,25 @@ test('the filters and messages read the actual MySQL history with and without vi
       await assert.rejects(incidents.assertCommercialAllowed({ db: models, clinicId: 72, phone: '+34600111222' }), { code: 'PATIENT_INCIDENT_COMMERCIAL_BLOCK' });
       assert.equal(await incidents.unwantedRecipient({ db: models, clinicId: 66, phone: '+34600111222' }), false);
       assert.equal(await incidents.unwantedRecipient({ db: models, clinicId: 72, phone: '+34600111233' }), true);
+      await sql.query('INSERT INTO PacienteClinicas VALUES (17,73)');
+      const recipients = [
+        { paciente_id: 17, clinica_id: 72 },
+        { phone: '600 111 233', clinica_id: 73 },
+        { email: ' QA@example.test ', clinica_id: 72 },
+        { phone: '+34 600 111 222', clinica_id: 66 },
+        { paciente_id: 18, email: 'other@example.test', clinica_id: 66 },
+      ];
+      const audience = channels => incidents.findUnwantedRecipients({
+        db: models, clinicIds: [72, 66, 73], channels, recipients,
+      });
+      assert.deepEqual(await incidents.activeUnwantedPatientIds({ db: models, patientIds: [17, '17', 18, null] }), new Set([17]));
+      assert.deepEqual(await audience(['email', 'whatsapp']), new Set(recipients.slice(0, 3)));
+      assert.deepEqual(await audience(['email']), new Set([recipients[0], recipients[2]]));
       await incidents.setUnwanted({ db: models, patientId: 17, clinicId: 72, actorId: 4, active: false });
       await checkFilter('attendance', [17]);
       assert.equal(await incidents.unwantedRecipient({ db: models, clinicId: 72, patientId: 17 }), false);
+      assert.deepEqual(await incidents.activeUnwantedPatientIds({ db: models, patientIds: [17, 18] }), new Set());
+      assert.deepEqual(await audience(['email', 'whatsapp']), new Set());
       report.checks.push('SQL filters, histories and exact commercial destinations matched synthetic authenticated clinic scope');
     });
   });

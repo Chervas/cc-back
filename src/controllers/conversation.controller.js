@@ -6,6 +6,7 @@ const leadAssistantProcessing = require('../services/leadAssistantProcessing.ser
 const conversationAttention = require('../services/conversationAttention.service');
 const { clinicPatientDirectors } = require('../lib/clinic-patient-directors');
 const groupBookingPolicy = require('../services/leadGroupBooking.service');
+const { activeUnwantedPatientIds } = require('../services/patientIncidents.service');
 const groupBookingFields = ['campana_id','channel','source','external_source','utm_campaign','google_ads_campaign_id','gclid','gbraid','wbraid','ttclid','archived_at'];
 const contactIdentity=require('../services/whatsappContactIdentity.service');
 const { queues } = require('../services/queue.service');
@@ -163,9 +164,13 @@ async function attachContactRestrictions(conversations = []) {
   const rows = (conversations || []).map((conversation) => (
     typeof conversation?.toJSON === 'function' ? conversation.toJSON() : conversation
   ));
-  const restrictions = await getActiveContactRestrictionsForConversations(rows);
+  const [restrictions, unwantedPatientIds] = await Promise.all([
+    getActiveContactRestrictionsForConversations(rows),
+    activeUnwantedPatientIds({ db, patientIds: rows.map(conversation => conversation?.patient_id) }),
+  ]);
   return rows.map((conversation) => ({
     ...conversation,
+    patient_unwanted: unwantedPatientIds.has(Number(conversation?.patient_id)),
     contact_restrictions: restrictions.get(Number(conversation?.id)) || {
       active: false,
       marketing_opt_out: false,
