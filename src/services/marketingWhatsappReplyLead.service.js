@@ -15,8 +15,16 @@ function isInfoReply(content) {
   return /^[¡¿\s]*info[.!?\s]*$/iu.test(String(content || '').trim());
 }
 
+function isQuotedQuickReply(message) {
+  const { provider_type, context, button } = message.metadata || {};
+  const label = typeof button?.text === 'string' ? button.text.trim() : '';
+  return provider_type === 'button' && message.message_type === 'text'
+    && typeof context?.id === 'string' && /^wamid\.[A-Za-z0-9+/=_:.-]{1,500}$/.test(context.id)
+    && !!label && typeof message.content === 'string' && message.content.trim() === label;
+}
+
 async function resolveCampaignReply({ db, message, conversation, binding, transaction }) {
-  if (message.direction !== 'inbound' || message.metadata?.provider_type !== 'text'
+  if (message.direction !== 'inbound' || (message.metadata?.provider_type !== 'text' && !isQuotedQuickReply(message))
     || conversation.channel !== 'whatsapp' || Number(message.conversation_id) !== Number(conversation.id)
     || Number(conversation.clinic_id) !== Number(binding.clinicId)) return null;
   const clinicId = Number(conversation.clinic_id);
@@ -127,6 +135,8 @@ async function hasSelectionContext({ db, message, campaign, transaction, allowSh
 }
 
 async function attributeCampaignInfoReply({ db, message, conversation, binding, transaction, captureFrom = null, match = null, verifiedInterest = false, freshDispatch = false }) {
+  // Quick replies are classified by the clinic's inbound capture flow.
+  if (message.metadata?.provider_type === 'button' && !verifiedInterest) return null;
   if (!verifiedInterest && !asksForCommercialInformation(message.content)) return null;
   const origin = match || await resolveCampaignReply({db,message,conversation,binding,transaction});
   if (!origin || origin.excluded || !(origin.legacyEnabled || origin.policy === 'enabled' ||
@@ -164,4 +174,4 @@ async function attributeCampaignInfoReply({ db, message, conversation, binding, 
   return { lead, duplicate: !created, attribution: { lead_id: lead.id, campaign_id: campaignId, capture_origin: captureOrigin, outcome: created ? 'created' : 'linked' } };
 }
 
-module.exports = { SOURCE, attributeCampaignInfoReply, resolveCampaignReply, hasSelectionContext, isInfoReply };
+module.exports = { SOURCE, attributeCampaignInfoReply, resolveCampaignReply, hasSelectionContext, isInfoReply, isQuotedQuickReply };

@@ -21,6 +21,7 @@ function whatsappEntry(claim, message, thread) {
   const accountId = require('./whatsappServiceWindow.service').extractWhatsappPhoneNumberId(meta);
   const wabaId = meta.waba_id || meta.wabaId;
   const at = new Date(meta.passive_recovery ? message.sent_at : meta.provider_sent_at).getTime();
+  const quickReply = campaigns.isQuotedQuickReply(message);
   if (
     claim.channel !== 'whatsapp' ||
     thread.channel !== 'whatsapp' ||
@@ -39,7 +40,7 @@ function whatsappEntry(claim, message, thread) {
     !Number.isFinite(at) ||
     at > Date.now() ||
     message.message_type !== 'text' ||
-    (meta.provider_type && meta.provider_type !== 'text') ||
+    (meta.provider_type && meta.provider_type !== 'text' && !quickReply) ||
     !message.content ||
     !(phone(thread.contact_id) || parseContact(thread.contact_id))
   )
@@ -61,6 +62,7 @@ function whatsappEntry(claim, message, thread) {
     eventId: meta.wamid,
     messageId: message.id,
     text: message.content,
+    quickReply,
   };
 }
 function family(channel) {
@@ -94,7 +96,13 @@ function create({
       claim.channel !== thread.channel
     )
       return null;
-    if (thread.channel === 'whatsapp') return whatsappEntry(claim, message, thread);
+    if (thread.channel === 'whatsapp') {
+      const entry = whatsappEntry(claim, message, thread);
+      if (!entry || !entry.quickReply) return entry ? { entry } : null;
+      const binding = { clinicId: thread.clinic_id, phoneId: entry.accountId, wabaId: entry.wabaId };
+      const campaign = await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction });
+      return campaign?.commercial && !campaign.excluded ? { entry, campaign } : null;
+    }
     if (
       !['instagram', 'messenger'].includes(thread.channel) ||
       !/^[a-f0-9]{64}$/.test(claim.provider_message_id || '')
@@ -121,15 +129,15 @@ function create({
       transaction,
     });
     const route = await resolveRoute(db, entry, transaction);
-    return route?.clinicId === thread.clinic_id && routes.sameRoute(receipt?.route, route) ? entry : null;
+    return route?.clinicId === thread.clinic_id && routes.sameRoute(receipt?.route, route) ? { entry } : null;
   }
   async function enqueue({ claim, message, conversation }) {
     const clinicId = conversation.clinic_id,
       channel = family(conversation.channel);
     const flow = await config.current(db, clinicId, channel);
     if (!flow?.is_active) return { pending: false };
-    const entry = await verified(claim, message, conversation);
-    if (!entry || !config.effective(flow, new Date(entry.at).getTime())) return { pending: false };
+    const verifiedInput = await verified(claim, message, conversation);
+    if (!verifiedInput || !config.effective(flow, new Date(verifiedInput.entry.at).getTime())) return { pending: false };
     const key = claimKey(clinicId, message.id);
     const marker = message.metadata?.inboundLeadCapture;
     if (marker?.key === key)
@@ -199,9 +207,9 @@ function create({
     const message = await db.Message.findByPk(data.message_id, options);
     const claim = await db.AutomationInboundMessageClaim.findByPk(data.claim_id, { transaction });
     if (!thread || thread.clinic_id !== clinicId || family(thread.channel) !== data.channel) return null;
-    const entry = await verified(claim, message, thread, transaction);
-    if (!entry || !config.effective(flow, new Date(entry.at).getTime())) return null;
-    return { entry, thread, message, flow };
+    const verifiedInput = await verified(claim, message, thread, transaction);
+    if (!verifiedInput || !config.effective(flow, new Date(verifiedInput.entry.at).getTime())) return null;
+    return { ...verifiedInput, thread, message, flow };
   }
   async function optedOut({ entry, thread }, transaction) {
     const whatsapp = entry.channel === 'whatsapp',
@@ -319,9 +327,9 @@ function create({
       if (prior?.key === key) return prior;
       const whatsapp = entry.channel === 'whatsapp';
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
-      const campaign = whatsapp
+      const campaign = checked.campaign || (whatsapp
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
-        : null;
+        : null);
       if (campaign?.commercial && !campaign.excluded && decisions.eligibleChoice(decision, entry.text, campaign.offerText)
           && await campaigns.hasSelectionContext({ db, message, campaign, transaction }))
         decision = decisions.selectedDecision();

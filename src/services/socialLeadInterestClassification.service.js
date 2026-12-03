@@ -34,7 +34,7 @@ const EXPLICIT_PRIVATE = /\b(?:por (?:privado|mensaje (?:directo|privado))|al pr
 const ASKS_PRIVATELY = /\b(?:me (?:escrib\w*|envi\w*|mand\w*|contact\w*)|(?:escribe|envia|manda|contacta)(?:me|nos)|(?:quiero|prefiero|quisiera)\b.{0,35}(?:mensaje|privado|dm)|please|por favor|dm me|send me)\b/;
 const AFFIRMS_INTEREST = /\b(?:me interesa\w*|nos interesa\w*|(?:estoy|estamos) interesad\w*)\b/;
 const COMMENT_CTA = /\b(?:comenta\w*|coment\w* con|deja\w*|escrib\w*|responde\w*|comment|reply)\b.{0,45}\b(?:info(?:rmacion)?|comentario|detalles)\b/;
-const INFO = /^(?:(?:mas|more) )?(?:info(?:rmacion)?|information)(?: por favor| porfav(?:o|or)| porf[ai]| please)?$/;
+const INFO = /^(?:(?:mas|more) )?(?:info(?:rmacion)?|information)(?: por aqui| por whatsapp)?(?: por favor| porfav(?:o|or)| porf[ai]| please)?$/;
 const PRAISE = /^(?:gracias|muchas gracias|me encanta|genial|excelente|precioso|felicidades|enhorabuena|thanks|love it)[\s!.❤♥😍👏🙌]*$/u;
 
 function scrub(value, preserveZones = false) {

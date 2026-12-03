@@ -3,11 +3,11 @@
 const assert = require('node:assert/strict');
 const D = require('sequelize');
 const {withIsolatedCampaignMysql} = require('./fixtures/isolated_campaign_mysql.fixture');
-const config = require('../../services/inboundLeadCaptureConfig.service');
-const {create} = require('../../services/inboundLeadCapture.service');
-const {attributeCampaignInfoReply} = require('../../services/marketingWhatsappReplyLead.service');
 
 withIsolatedCampaignMysql(async ({sql, models: db, report}) => {
+  const config = require('../../services/inboundLeadCaptureConfig.service');
+  const {create} = require('../../services/inboundLeadCapture.service');
+  const {attributeCampaignInfoReply} = require('../../services/marketingWhatsappReplyLead.service');
   db.Sequelize = D;
   db.Clinica = sql.define('Clinica', {id_clinica:{type:D.INTEGER, primaryKey:true}, grupoClinicaId:D.INTEGER,nombre_clinica:D.STRING},
     {tableName:'Clinicas', timestamps:false});
@@ -34,7 +34,9 @@ withIsolatedCampaignMysql(async ({sql, models: db, report}) => {
   await template.update({trigger_config:{...template.trigger_config,effective_from:new Date(Date.now()-3600000).toISOString()}});
   let disposition = 'review', classifierCalls = 0;
   const refreshed = [];
-  const service = create({db, notifyConversation:(clinicId,{id}) => {assert.equal(clinicId,41);refreshed.push(id);}, restrictions:async () => ({}), classify:async () => {
+  const jobs = [];
+  const service = create({db, createExecution: values => db.FlowExecutionV2.create(values), enqueueJob: job => jobs.push(job),
+    notifyConversation:(clinicId,{id}) => {assert.equal(clinicId,41);refreshed.push(id);}, restrictions:async () => ({}), classify:async () => {
     classifierCalls++;
     if (disposition === 'unavailable') throw Error('private simulated provider details');
     if (disposition === 'invalid') return {irrelevant:true};
@@ -53,7 +55,7 @@ withIsolatedCampaignMysql(async ({sql, models: db, report}) => {
     const execution = {id:sequence,clinic_id:41,template_version_id:template_id,trigger_type:'mensaje_recibido',
       trigger_entity_id:message.id,idempotency_key:'inbound_capture:41:'+message.id,
       context:{trigger:{data:{message_id:message.id,claim_id:claim.id,conversation_id:conversation.id,channel:'whatsapp'}}}};
-    return {message,conversation,run:()=>service.run(execution),execution};
+    return {message,conversation,claim,run:()=>service.run(execution),execution};
   }
   async function campaign(conversation, name, policy) {
     const list = await db.MarketingPatientList.create({clinica_id:41,objective_id:'mass_sends',name,
@@ -142,6 +144,43 @@ withIsolatedCampaignMysql(async ({sql, models: db, report}) => {
     assert.equal(!!(await db.MarketingContactOptOut.findOne({where:{inbound_message_id:message.id}})),expected);
   }
   assert.equal(await db.LeadIntake.count(),before);
+
+  const clickRecipient = await thread();
+  const clickCampaign = await campaign(clickRecipient, 'Promoción del botón', 'inherit');
+  const label = 'Mas info por aquí';
+  const button = {provider_type:'button', button:{text:label, payload:label}, context:clickCampaign.context};
+  const request = await inbound(clickRecipient, label, {...button, provider_sent_at:null, passive_recovery:true,
+    fresh_inbound_authorization_id:12, automatic_actions_allowed:true});
+  const callsBeforeButton = classifierCalls;
+  const pending = await service.enqueue(request);
+  assert.equal(pending.pending, true);
+  assert.equal(jobs.at(-1).payload.execution_id, pending.execution_id);
+  const execution = await db.FlowExecutionV2.findByPk(pending.execution_id);
+  const savedButton = await service.run(execution);
+  assert.deepEqual([savedButton.outcome,savedButton.reason,savedButton.campaignId],['created','interest',clickCampaign.id]);
+  assert.equal((await db.LeadIntake.findByPk(savedButton.leadId)).es_paciente,false);
+  assert.equal((await clickRecipient.reload()).lead_id,savedButton.leadId);
+  assert.deepEqual(await service.run(execution),savedButton);
+  const secondButton = await (await inbound(clickRecipient,label,button)).run();
+  assert.deepEqual([secondButton.outcome,secondButton.leadId],['linked',savedButton.leadId]);
+  assert.equal(classifierCalls,callsBeforeButton);
+
+  const disabledButtonCampaign = await campaign(clickRecipient,'Promoción con captación desactivada','disabled');
+  for (const [value, metadata] of [
+    [label,{...button,context:null}],
+    ['Texto distinto al botón',button],
+    [label,{...button,waba_id:'999'}],
+    [label,{...button,context:disabledButtonCampaign.context}],
+    [label,{...button,context:{id:'wamid.clinicnotice'}}],
+  ]) {
+    const invalid = await inbound(clickRecipient,value,metadata);
+    assert.deepEqual(await service.enqueue(invalid),{pending:false});
+    assert.equal((await invalid.run()).reason,'capture_not_eligible');
+  }
+  const declined = await (await inbound(clickRecipient,'BAJA',{...button,button:{text:'BAJA'}})).run();
+  assert.equal(declined.reason,'opt_out');
+  assert.equal(declined.leadId,null);
+
   const legacy = await thread();
   const old = await campaign(legacy,'Antigua','inherit');
   await config.save(db,41,'whatsapp',11,false);
@@ -156,4 +195,5 @@ withIsolatedCampaignMysql(async ({sql, models: db, report}) => {
     assert.equal(audit.attribution_steps.whatsapp_bulk_send.capture_origin,'campaign_send_configuration');
   }
   report.checks.push('capture outcomes, clinic appointment, copied opt-out, provider failures, campaign attribution and legacy source');
+  report.checks.push('a trusted campaign-button reply creates one lead without a patient record, preserving origin and rejecting unsupported contexts');
 }).catch(error => { console.error(error); process.exitCode=1; });
