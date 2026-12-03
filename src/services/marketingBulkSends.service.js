@@ -6770,7 +6770,7 @@ function getBlockedGates(gates) {
   return REQUIRED_SEND_GATES.filter((key) => gates?.[key] !== true);
 }
 
-function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false } = {}) {
+function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false, emailQueue = null } = {}) {
   const plain = list?.get ? list.get({ plain: true }) : list;
   return {
     id: plain.id,
@@ -6795,7 +6795,7 @@ function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false } 
     safety_gates: plain.safety_gates || {},
     blocked_gates: getBlockedGates(plain.safety_gates || {}),
     dispatch: getDispatchProgress(plain, plain.counters || null),
-    email_dispatch: plain.email_dispatch || null,
+    email_dispatch: emailQueue ? { ...plain.email_dispatch, ...emailQueue } : plain.email_dispatch || null,
     custom_fields_schema: plain.custom_fields_schema || [],
     prepared_at: plain.prepared_at,
     last_sent_at: plain.last_sent_at,
@@ -6869,11 +6869,15 @@ async function listCampaigns(scope, options = {}) {
     const protectedList = lists.find(list => Number(list.criteria?.review_care_version) === 1);
     if (protectedList) await guardReviewCare(scope, protectedList);
     await hydrateListTemplateSnapshots(lists);
+    const [projectedLists, emailQueues] = await Promise.all([
+      projectDispatchJobs(lists),
+      pagination.record_kind === 'campaign' ? marketingEmailDispatchService.getEmailQueueProgress(lists) : new Map(),
+    ]);
     // Pages reuse stored counters. Contact DISTINCT aggregates and recipient
     // previews belong to the unchanged legacy statistics response below.
     return {
       success: true,
-      items: (await projectDispatchJobs(lists)).map(list => serializeCampaign(list)),
+      items: projectedLists.map(list => serializeCampaign(list, { emailQueue: emailQueues.get(Number(list.id)) })),
       pagination: { page: pagination.page, page_size: pagination.page_size, total: Number(count) },
     };
   }
@@ -7302,7 +7306,7 @@ async function estimateCampaign(scope, campaignId, options = {}) {
       if (!isSpanishWhatsappNumber(phone)) nonSpanishWhatsapp++;
     }
     if (!useEmail || denied.get(item.id) === false
-      || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(item.email || '').trim())
+      || !marketingEmailDispatchService.isMarketingEmailAddress(item.email)
       || (list.scope_type === 'group' && !item.clinica_id)) continue;
     const hash = hashEmail(item.email);
     const clinicId = item.clinica_id || list.clinica_id;

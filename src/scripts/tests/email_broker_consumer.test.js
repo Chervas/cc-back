@@ -99,6 +99,30 @@ test('unknown cohort and commercial or generic messages on transactional v1 fail
     { code: 'email_broker_configuration_invalid', retryable: false });
 });
 
+test('broker preserves permanent commercial refusals, while unavailable guards remain retryable', async t => {
+  const env = { EMAIL_PROVIDER: 'ses', EMAIL_ENABLED: 'true', EMAIL_MARKETING_ENABLED: 'true', ...brokerEnv() };
+  t.mock.method(emailBroker, 'createEmailBroker', () => ({ async send(_message, options) {
+    await options.beforeDispatch();
+    assert.fail('denied email reached SES');
+  } }));
+  const message = { to: 'qa@example.test', from: 'QA <no-reply@example.test>', outboxId: `em_${randomUUID()}`,
+    deliveryAttempt: 1, stream: 'marketing', templateKey: 'marketing.campaign', subject: 'Fictitious', text: 'Fictitious' };
+  for (const [properties, expectation] of [
+    [{ code: 'AUTOMATION_COMMUNICATIONS_RESTRICTED', details: { reason_code: 'lopd_commercial_refused' } }, 'lopd_commercial_refused'],
+    [{ code: 'PATIENT_INCIDENT_COMMERCIAL_BLOCK' }, 'PATIENT_INCIDENT_COMMERCIAL_BLOCK'],
+    [{ code: 'privacy_commercial_review_required' }, null],
+  ]) {
+    await assert.rejects(provider.sendEmail(message, { env, beforeDispatch: async () => {
+      throw Object.assign(new Error(properties.code), properties);
+    } }), error => {
+      assert.equal(provider.commercialExclusionReason(error), expectation);
+      assert.equal(provider.classifyProviderError(error).retryable, expectation === null);
+      if (!expectation) assert.equal(error.code, 'email_delivery_guard_unavailable');
+      return true;
+    });
+  }
+});
+
 test('stable attempt IDs survive process recreation and only a typed SES rejection permits retry', async () => {
   const p = payload(), commands = [];
   const factory = result => emailBroker.createEmailBroker({ env: brokerEnv(), readFile: () => Buffer.from('fictitious'),
@@ -191,4 +215,25 @@ for (const scenario of ['suppressed', 'delivered']) test('outbox rechecks ' + sc
   const result = await delivery.runEmailSendJob({ email_message_id: 124 }, { attempts: 1 });
   assert.equal(message.status, scenario); assert.equal(result.status, 'completed');
   assert.equal(result.result.email_status, scenario);
+});
+
+test('the last transient attempt closes the outbox instead of leaving an orphan queued', async t => {
+  const prior = process.env.EMAIL_DATA_ENCRYPTION_KEY;
+  process.env.EMAIL_DATA_ENCRYPTION_KEY = 'FICTITIOUS_EMAIL_DATA_ENCRYPTION_KEY';
+  t.after(() => { if (prior === undefined) delete process.env.EMAIL_DATA_ENCRYPTION_KEY; else process.env.EMAIL_DATA_ENCRYPTION_KEY = prior; });
+  const publicId = `em_${randomUUID()}`, hash = delivery.hashEmail('qa@example.test');
+  const message = { id: 125, public_id: publicId, stream: 'transactional', status: 'queued', template_key: 'ops.email_test',
+    template_context: {}, recipient_hash: hash, recipient_domain: 'example.test',
+    recipient_email_envelope: encryptEmailValue('qa@example.test', `message:${publicId}:${hash}`),
+    async update(patch) { Object.assign(this, patch); return this; } };
+  t.mock.method(db.EmailMessage, 'findByPk', async () => message);
+  t.mock.method(db.EmailMessage, 'update', async patch => { Object.assign(message, patch); return [1]; });
+  t.mock.method(db.EmailSuppression, 'findOne', async () => null);
+  t.mock.method(provider, 'sendEmail', async () => {
+    throw Object.assign(new Error('email_delivery_guard_unavailable'), { code: 'email_delivery_guard_unavailable', retryable: true });
+  });
+  assert.equal((await delivery.runEmailSendJob({ email_message_id: 125 }, { attempts: 2, max_attempts: 3 })).retryable, true);
+  assert.equal(message.status, 'queued');
+  assert.equal((await delivery.runEmailSendJob({ email_message_id: 125 }, { attempts: 3, max_attempts: 3 })).retryable, false);
+  assert.equal(message.status, 'failed');
 });

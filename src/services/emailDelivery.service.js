@@ -310,19 +310,33 @@ async function markMessageFailure(message, providerError, { retryable } = {}) {
   return settlement;
 }
 
-async function settleMessageIfActive(message, patch) {
+async function settleMessageIfActive(message, patch, transaction = null) {
   const [affectedRows] = await db.EmailMessage.update(patch, {
     where: {
       id: message.id,
       status: { [Op.in]: ['queued', 'sending'] },
     },
+    transaction,
   });
   if (Number(affectedRows || 0) > 0) {
     Object.assign(message, patch);
     return { updated: true, message };
   }
-  const current = await db.EmailMessage.findByPk(message.id);
+  const current = await db.EmailMessage.findByPk(message.id, { transaction });
   return { updated: false, message: current || message };
+}
+
+const commercialExclusionMessages = {
+  lopd_commercial_refused: 'El paciente no autoriza comunicaciones comerciales en la LOPD firmada.',
+  PATIENT_INCIDENT_COMMERCIAL_BLOCK: 'El paciente tiene bloqueadas las comunicaciones comerciales.',
+};
+
+async function settleCommercialExclusion(message, reason, transaction = null) {
+  if (!Object.hasOwn(commercialExclusionMessages, reason)) throw new Error('email_commercial_exclusion_unverified');
+  return settleMessageIfActive(message, {
+    status: 'suppressed', suppressed_at: new Date(), completed_at: new Date(),
+    last_error_code: reason, last_error_message: commercialExclusionMessages[reason],
+  }, transaction);
 }
 
 async function marketingDispatchDeliveryState(message) {
@@ -362,6 +376,9 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
   }
 
   if (TERMINAL_EMAIL_STATUSES.has(message.status)) {
+    if (message.related_type === 'marketing_bulk_send' && ['suppressed', 'failed'].includes(message.status)) {
+      await require('./marketingEmailDispatch.service').materializeEmailMessage(message);
+    }
     return {
       status: 'completed',
       result: {
@@ -393,7 +410,7 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
     groupId: message.metadata?.grupo_clinica_id,
   });
   if (suppression) {
-    await message.update({
+    const settlement = await settleMessageIfActive(message, {
       status: 'suppressed',
       suppressed_at: new Date(),
       completed_at: new Date(),
@@ -401,6 +418,7 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
       last_error_message: 'El destinatario está en lista de supresión.',
     });
     await revokePendingPasswordResetToken(message);
+    await require('./marketingEmailDispatch.service').materializeEmailMessage(settlement.message).catch(() => null);
     return {
       status: 'completed',
       result: {
@@ -532,10 +550,16 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
       },
     };
   } catch (error) {
-    if (error?.details?.reason_code === 'lopd_commercial_refused' && !providerResult?.providerMessageId) {
-      await settleMessageIfActive(message, { status: 'suppressed', suppressed_at: new Date(), completed_at: new Date(),
-        last_error_code: 'lopd_commercial_refused', last_error_message: 'El paciente no autoriza comunicaciones comerciales en la LOPD firmada.' });
-      return { status: 'completed', result: { email_message_id: message.id, skipped: true, reason: 'lopd_commercial_refused' } };
+    const commercialExclusion = emailProvider.commercialExclusionReason(error);
+    if (commercialExclusion && !providerResult?.providerMessageId) {
+      const { message: settled } = await settleCommercialExclusion(message, commercialExclusion);
+      await require('./marketingEmailDispatch.service').materializeEmailMessage(settled);
+      return { status: 'completed', result: { email_message_id: message.id, skipped: true, reason: commercialExclusion } };
+    }
+    if (error?.code === 'email_recipient_suppressed' && !providerResult?.providerMessageId) {
+      const current = await db.EmailMessage.findByPk(message.id);
+      await require('./marketingEmailDispatch.service').materializeEmailMessage(current || message).catch(() => null);
+      return { status: 'completed', result: { email_message_id: message.id, email_status: current?.status || 'suppressed', skipped: true, reason: 'recipient_suppressed' } };
     }
     if (error?.code === 'whatsapp_appointment_nonoperational_clinic_held' && !providerResult?.providerMessageId) {
       await settleMessageIfActive(message, { status: 'suppressed', completed_at: new Date(),
@@ -585,22 +609,27 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
       };
     }
     const providerError = emailProvider.classifyProviderError(error);
+    const maxAttempts = Number(jobRequest?.max_attempts || 0);
+    const retryable = providerError.retryable && !(maxAttempts > 0 && Number(jobRequest?.attempts) >= maxAttempts);
     if (['auth.email_verification','dpd.signature_code'].includes(message.template_key)) providerError.message = 'Email verification delivery failed.';
     const safeProviderMessage = sanitizeErrorMessage(providerError.message || providerError.code)
       || providerError.code
       || 'email_provider_error';
     let settlement;
     try {
-      settlement = await markMessageFailure(message, providerError, { retryable: providerError.retryable });
+      settlement = await markMessageFailure(message, providerError, { retryable });
+      if (settlement.updated && !retryable) {
+        await require('./marketingEmailDispatch.service').materializeEmailMessage(settlement.message);
+      }
     } catch (_) {
       return {
         status: 'failed',
-        retryable: providerError.retryable,
+        retryable,
         error: new Error('email_failure_settlement_failed'),
         result: {
           email_message_id: message.id,
           code: providerError.code,
-          retryable: providerError.retryable,
+          retryable,
           settlement_failed: true,
         },
       };
@@ -618,12 +647,12 @@ async function runEmailSendJob(payload = {}, jobRequest = null) {
     }
     return {
       status: 'failed',
-      retryable: providerError.retryable,
+      retryable,
       error: new Error(safeProviderMessage),
       result: {
         email_message_id: message.id,
         code: providerError.code,
-        retryable: providerError.retryable,
+        retryable,
       },
     };
   }
@@ -633,6 +662,7 @@ module.exports = {
   EMAIL_SEND_JOB_TYPE,
   queueEmail,
   runEmailSendJob,
+  settleCommercialExclusion,
   normalizeEmail,
   hashEmail,
   sha256,

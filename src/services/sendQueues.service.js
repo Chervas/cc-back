@@ -326,10 +326,11 @@ async function marketingQueues({ clinicIds, clinicNameById, clinicsByGroupId, re
             SUM(CASE WHEN dispatch_status IN ('sent','delivered','read','replied','failed') THEN 1 ELSE 0 END) AS processed,
             SUM(CASE WHEN selected = 1 AND status = 'ready' AND (dispatch_status IS NULL OR dispatch_status IN ('pending','queued','sending','accepted','held_quality')) THEN 1 ELSE 0 END) AS pending,
             SUM(CASE WHEN dispatch_status = 'failed' OR failed_at IS NOT NULL THEN 1 ELSE 0 END) AS failed,
+            SUM(CASE WHEN dispatch_status IN ('read','replied') OR read_at IS NOT NULL THEN 1 ELSE 0 END) AS whatsapp_read,
           ${needsEmailStats ? `
             SUM(CASE WHEN selected = 1 AND status = 'ready' AND email IS NOT NULL THEN 1 ELSE 0 END) AS email_eligible,
             SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.status')) IN ('sent','delivered','bounced','complained','suppressed','failed','rejected','cancelled') THEN 1 ELSE 0 END) AS email_processed,
-            SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.status')) IN ('bounced','complained','suppressed','failed','rejected') THEN 1 ELSE 0 END) AS email_failed,
+            SUM(CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.status')) IN ('bounced','complained','failed','rejected') THEN 1 ELSE 0 END) AS email_failed,
             SUM(CASE WHEN selected = 1 AND status = 'ready' AND email IS NOT NULL AND (channel_status IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.status')) IS NULL OR JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.status')) IN ('pending','ready','queued','sending','accepted')) THEN 1 ELSE 0 END) AS email_pending,
             MAX(JSON_UNQUOTE(JSON_EXTRACT(channel_status, '$.email.sent_at'))) AS email_last_sent_at,
           ` : '0 email_eligible,0 email_processed,0 email_failed,0 email_pending,NULL email_last_sent_at,'}
@@ -422,6 +423,8 @@ async function marketingQueues({ clinicIds, clinicNameById, clinicsByGroupId, re
       processed: group === 'history' ? total : Math.min(total, processed),
       pending: group === 'history' ? 0 : pending,
       failed,
+      read_rate: whatsappProcessed > whatsappFailed
+        ? Math.min(100, Math.round(100 * numberValue(stats.whatsapp_read, counters.read) / (whatsappProcessed - whatsappFailed))) : null,
       channel_stats: {
         whatsapp: { total: whatsappTotal, processed: whatsappProcessed, pending: whatsappPending, failed: whatsappFailed, status: whatsappStatus || null },
         email: { total: emailTotal, processed: emailProcessed, pending: emailPending, failed: emailFailed, status: emailStatus || null },

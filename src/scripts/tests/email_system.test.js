@@ -182,6 +182,7 @@ test('runEmailSendJob revoca el token si una supresión impide enviar el reset',
     let revokedTokens = 0;
     const restores = [
       patchProperty(db.EmailMessage, 'findByPk', async () => message),
+      patchProperty(db.EmailMessage, 'update', async patch => { Object.assign(message, patch); return [1]; }),
       patchProperty(db.EmailSuppression, 'findOne', async () => ({ id: 1 })),
       patchProperty(db.PasswordResetToken, 'update', async ({ status }, { where }) => {
         assert.equal(status, 'revoked');

@@ -7,7 +7,7 @@ const enabled = ownedMysqlTestEntry(process.env, { allowSkip: true });
 
 test('email progress counts only the scoped audience, with separate confirmed delivery and incident counts', { skip: !enabled }, async () => {
   await withIsolatedCampaignMysql(async ({ sql, models, report }) => {
-    const { getEmailDispatchProgress, getEmailCampaignReport, getEmailRecipientStates } = require('../../services/marketingEmailDispatch.service');
+    const { getEmailDispatchProgress, getEmailCampaignReport, getEmailRecipientStates, getEmailQueueProgress } = require('../../services/marketingEmailDispatch.service');
     await sql.query(`CREATE TABLE MarketingPatientListItems (
       id BIGINT AUTO_INCREMENT PRIMARY KEY, list_id BIGINT NOT NULL,
       selected BOOLEAN NOT NULL, status VARCHAR(40) NOT NULL,
@@ -41,10 +41,10 @@ test('email progress counts only the scoped audience, with separate confirmed de
 
     const email_dispatch = { status: 'waiting_next_batch', next_allowed_at: date };
     assert.deepEqual(await getEmailDispatchProgress({ id: 5, email_dispatch }), {
-      ...email_dispatch, channel: 'email', total_to_send: 9, sent: 4, delivered: 2, failed: 4, progress_percent: 44,
+      ...email_dispatch, channel: 'email', total_to_send: 9, sent: 4, delivered: 2, failed: 3, excluded: 1, pending_send: 3, progress_percent: 44,
     });
     assert.deepEqual(await getEmailDispatchProgress({ id: 7, email_dispatch }), {
-      ...email_dispatch, channel: 'email', total_to_send: 0, sent: 0, delivered: 0, failed: 0, progress_percent: 0,
+      ...email_dispatch, channel: 'email', total_to_send: 0, sent: 0, delivered: 0, failed: 0, excluded: 0, pending_send: 0, progress_percent: 0,
     });
     report.checks.push('The native aggregate excludes foreign lists and non-recipients, and separates provider sends, deliveries and incidents.');
 
@@ -79,6 +79,10 @@ test('email progress counts only the scoped audience, with separate confirmed de
     assert.equal(current.totals.delivered, 3, 'a receipt on the durable email counts before projection to the list item');
     assert.equal(current.totals.unsubscribed, 1);
     assert.deepEqual(current.tracking, { available: true, tracked_sent: 2, tracked_delivered: 2, opened_unique: 1, clicked_unique: 2 });
+    const queueProgress = await getEmailQueueProgress([{ id: 5, email_dispatch }, { id: 6, email_dispatch }]);
+    assert.deepEqual(queueProgress.get(5), { total_to_send: 9, sent: 4, delivered: 3, failed: 3,
+      excluded: 1, pending_send: 3, tracked_delivered: 2, opened_unique: 1 });
+    assert.equal(queueProgress.get(6).total_to_send, 1);
     assert.deepEqual(current.links, [{ url: 'https://example.test/menu', clicks: 3, unique_clicks: 2 }]);
     report.checks.push('Historical coverage, distinct opens and clicks, scope and counts by URL come from native MySQL.');
 

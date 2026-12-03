@@ -3,6 +3,14 @@
 const { SESv2Client, SendEmailCommand } = require('@aws-sdk/client-sesv2');
 const crypto = require('crypto');
 
+function commercialExclusionReason(error) {
+  if (error?.code === 'PATIENT_INCIDENT_COMMERCIAL_BLOCK') return error.code;
+  if (error?.code === 'AUTOMATION_COMMUNICATIONS_RESTRICTED' && error.details?.reason_code === 'lopd_commercial_refused') {
+    return error.details.reason_code;
+  }
+  return null;
+}
+
 function cleanString(value) {
   const normalized = String(value || '').trim();
   return normalized || null;
@@ -207,11 +215,12 @@ async function sendEmail(message, { env = process.env, beforeDispatch } = {}) {
       if (beforeDispatch) {
         try { await beforeDispatch(); }
         catch (error) {
-          if (['whatsapp_appointment_nonoperational_clinic_held', 'review_communication_scope_unverified'].includes(error.code)) {
+          if (commercialExclusionReason(error) || ['whatsapp_appointment_nonoperational_clinic_held', 'review_communication_scope_unverified'].includes(error?.code)) {
             error.retryable = false;
             throw error;
           }
-          if (['email_outbox_no_longer_sending', 'email_recipient_suppressed', 'email_verification_no_longer_valid'].includes(error.code)) throw error;
+          if (['email_outbox_no_longer_sending', 'email_recipient_suppressed', 'email_verification_no_longer_valid',
+            'email_marketing_dispatch_paused', 'email_marketing_dispatch_cancelled'].includes(error?.code)) throw error;
           throw Object.assign(Error('email_delivery_guard_unavailable'), { code: 'email_delivery_guard_unavailable', retryable: true });
         }
       }
@@ -345,6 +354,7 @@ module.exports = {
   publicConfig,
   sendEmail,
   classifyProviderError,
+  commercialExclusionReason,
   mapStreamToConfigurationSet,
   identityNameFromAddress,
 };

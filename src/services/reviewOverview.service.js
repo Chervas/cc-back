@@ -33,7 +33,7 @@ function isQueueIssue(row, now = new Date()) {
 }
 function queueCompact(row) {
   const fields = ['id','source_id','title','clinic_name','clinic_ids','status','status_group','status_label','status_explanation',
-    'attention','delivery_plan','total','processed','pending','failed','next_at','cadence','can_pause','can_resume','error','action_scope','started','updated_at'];
+    'attention','delivery_plan','total','processed','pending','failed','read_rate','next_at','cadence','can_pause','can_resume','error','action_scope','started','updated_at'];
   return { ...Object.fromEntries(fields.map(key => [key,row[key]])), progress_percent: queueSummary([row]).percent,
     sent_count: Math.max(0, Number(row.processed || 0) - Number(row.failed || 0)) };
 }

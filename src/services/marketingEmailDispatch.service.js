@@ -1,7 +1,7 @@
 'use strict';
 
 const crypto = require('crypto');
-const { Op, QueryTypes } = require('sequelize');
+const { Op, QueryTypes, Validator } = require('sequelize');
 const db = require('../../models');
 const emailDelivery = require('./emailDelivery.service');
 const emailTemplates = require('./emailTemplates.service');
@@ -26,6 +26,10 @@ function fail(code, status, message) {
   throw error;
 }
 
+function isMarketingEmailAddress(address) {
+  return Validator.isEmail(String(address || '').trim(), { allow_utf8_local_part: false });
+}
+
 // Shared purpose gate derives the recipient's clinic from persisted campaign
 // records, not the caller's group sender. Lazy require avoids the existing
 // bulk-sends/email service dependency cycle.
@@ -43,9 +47,10 @@ function denyUnverifiedReviewScope(message) {
 
 /** Called again at the actual email transport boundary, including old queued
  * messages which predate explicit purpose metadata. This is read-only. */
-async function assertEmailReviewCanDispatch(message, { recipientEmail = null } = {}) {
+async function assertEmailReviewCanDispatch(message, { recipientEmail = null, transaction = null } = {}) {
   const current = message?.id ? await db.EmailMessage.findByPk(message.id, {
     attributes: ['id', 'clinica_id', 'paciente_id', 'stream', 'template_key', 'related_type', 'related_id', 'metadata'],
+    transaction,
   }) : null;
   if (!current) fail('email_outbox_no_longer_available', 409, 'El mensaje de email ya no está disponible.');
   const metadata = current.metadata && typeof current.metadata === 'object' ? current.metadata : {};
@@ -56,13 +61,13 @@ async function assertEmailReviewCanDispatch(message, { recipientEmail = null } =
   const relatedCampaign = ['marketing_bulk_send', 'marketing_bulk_send_test'].includes(current.related_type);
   if (current.stream === 'marketing' || relatedCampaign || explicitReview) {
     await require('./patientIncidents.service').assertCommercialAllowed({
-      db, clinicId: current.clinica_id, patientId: current.paciente_id, email: recipientEmail,
+      db, clinicId: current.clinica_id, patientId: current.paciente_id, email: recipientEmail, transaction,
     });
   }
   const checkPrivacyRefusal = async (clinicId, patientId) => {
     if (!Number(clinicId)) return;
     await require('../lib/bs-privacy-commercial-preferences').assertCommercialAllowed({ db, clinicIds: [Number(clinicId)],
-      patientIds: Number(patientId) > 0 ? [Number(patientId)] : null, email: recipientEmail, channel: 'email' });
+      patientIds: Number(patientId) > 0 ? [Number(patientId)] : null, email: recipientEmail, channel: 'email', transaction });
   };
   if (current.stream === 'marketing' || relatedCampaign) await checkPrivacyRefusal(current.clinica_id, current.paciente_id);
   // Other domains may legitimately use a list_id; it is not campaign authority
@@ -76,8 +81,8 @@ async function assertEmailReviewCanDispatch(message, { recipientEmail = null } =
     return true;
   }
   const itemId = Number((current.related_type === 'marketing_bulk_send' ? relatedIds?.[2] : 0) || metadata.item_id || 0);
-  const list = await db.MarketingPatientList.findByPk(listId);
-  const item = itemId ? await db.MarketingPatientListItem.findOne({ where: { id: itemId, list_id: listId } }) : null;
+  const list = await db.MarketingPatientList.findByPk(listId, { transaction });
+  const item = itemId ? await db.MarketingPatientListItem.findOne({ where: { id: itemId, list_id: listId }, transaction }) : null;
   // A deleted campaign/recipient cannot turn an unclassifiable old outbox into
   // ordinary marketing permission, including old campaign test messages.
   if (!list || itemId && !item) denyUnverifiedReviewScope('El email de campaña no conserva su lista o destinatario verificados.');
@@ -186,7 +191,8 @@ async function readEmailAudienceCounts(list) {
     SELECT COUNT(*) AS total_to_send,
       SUM(status IN ('accepted', 'sent', 'delivered', 'bounced', 'complained') OR sent_at IS NOT NULL OR delivered_at IS NOT NULL) AS sent,
       SUM(status = 'delivered' OR delivered_at IS NOT NULL) AS delivered,
-      SUM(status IN ('bounced', 'complained', 'suppressed', 'failed', 'rejected', 'cancelled')) AS failed,
+      SUM(status IN ('bounced', 'complained', 'failed', 'rejected', 'cancelled')) AS failed,
+      SUM(status = 'suppressed') AS excluded,
       SUM(status IN ('', 'null', 'pending', 'ready', 'queued', 'sending') AND sent_at IS NULL AND delivered_at IS NULL) AS pending_send,
       SUM(status IN ('accepted', 'sent') AND delivered_at IS NULL) AS awaiting_delivery,
       SUM(status = 'bounced') AS bounced,
@@ -206,7 +212,7 @@ async function readEmailAudienceCounts(list) {
 }
 
 async function getEmailDispatchProgress(list) {
-  const { total_to_send: total = 0, sent = 0, delivered = 0, failed = 0 } = await readEmailAudienceCounts(list);
+  const { total_to_send: total = 0, sent = 0, delivered = 0, failed = 0, excluded = 0, pending_send = 0 } = await readEmailAudienceCounts(list);
   return {
     ...list.email_dispatch,
     channel: 'email',
@@ -214,8 +220,40 @@ async function getEmailDispatchProgress(list) {
     sent,
     delivered,
     failed,
+    excluded,
+    pending_send,
     progress_percent: total ? Math.round(sent / total * 100) : 0,
   };
+}
+
+async function getEmailQueueProgress(lists) {
+  const ids = lists.filter(list => list.email_dispatch?.status).map(list => Number(list.id));
+  if (!ids.length) return new Map();
+  const rows = await db.sequelize.query(`
+    SELECT list_id, COUNT(*) AS total_to_send,
+      SUM(status IN ('accepted','sent','delivered','bounced','complained') OR was_sent OR was_delivered) AS sent,
+      SUM(status = 'delivered' OR was_delivered) AS delivered,
+      SUM(status IN ('bounced','complained','failed','rejected','cancelled')) AS failed,
+      SUM(status = 'suppressed') AS excluded,
+      SUM(status IN ('','null','pending','ready','queued','sending') AND NOT was_sent AND NOT was_delivered) AS pending_send,
+      SUM(tracked_delivery) AS tracked_delivered,
+      SUM(tracked_delivery AND EXISTS (
+        SELECT 1 FROM EmailProviderEvents e WHERE e.email_message_id = recipients.message_id AND e.event_type = 'open'
+      )) AS opened_unique
+    FROM (
+      SELECT i.list_id, m.id AS message_id,
+        COALESCE(m.status, LOWER(JSON_UNQUOTE(JSON_EXTRACT(i.channel_status, '$.email.status'))), '') AS status,
+        (m.sent_at IS NOT NULL OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(i.channel_status, '$.email.sent_at')), '') NOT IN ('','null')) AS was_sent,
+        (m.delivered_at IS NOT NULL OR COALESCE(JSON_UNQUOTE(JSON_EXTRACT(i.channel_status, '$.email.delivered_at')), '') NOT IN ('','null')) AS was_delivered,
+        (m.delivered_at IS NOT NULL AND JSON_UNQUOTE(JSON_EXTRACT(m.metadata, '$.email_engagement')) = :version) AS tracked_delivery
+      FROM MarketingPatientListItems i
+      LEFT JOIN EmailMessages m ON m.id = i.email_message_id AND m.related_type = 'marketing_bulk_send'
+        AND m.related_id = CONCAT(i.list_id, ':', i.id) AND m.stream = 'marketing'
+      WHERE i.list_id IN (:ids) AND i.selected = 1 AND i.status = 'ready' AND i.email IS NOT NULL
+    ) recipients GROUP BY list_id
+  `, { replacements: { ids, version: engagement.VERSION }, type: QueryTypes.SELECT });
+  return new Map(rows.map(({ list_id, ...counts }) => [Number(list_id),
+    Object.fromEntries(Object.entries(counts).map(([field, value]) => [field, Number(value || 0)]))]));
 }
 
 async function getEmailCampaignReport(list) {
@@ -514,6 +552,10 @@ async function queueItem({ list, item, sender, template, scopeKey }) {
   if (list.scope_type === 'group' && !item.clinica_id) {
     fail('marketing_email_recipient_clinic_missing', 409, 'El contacto no está asignado a una clínica del grupo.');
   }
+  if (!isMarketingEmailAddress(item.email)) {
+    await item.update({ channel_status: mergeEmailStatus(item, { status: 'suppressed', error_code: 'email_recipient_invalid' }) });
+    return { skipped: true };
+  }
   const recipientEmail = emailDelivery.normalizeEmail(item.email);
   const suppression = await emailDelivery.findActiveSuppression({
     emailHash: emailDelivery.hashEmail(recipientEmail),
@@ -780,7 +822,7 @@ async function materializeEmailMessage(message, options = {}) {
       occurred_at: new Date(),
     }, { transaction });
   }
-  await reconcileEmailDispatchCompletion(item.list_id, { transaction });
+  if (!options.deferCompletion) await reconcileEmailDispatchCompletion(item.list_id, { transaction });
   return { applied: changed, list_id: item.list_id, item_id: item.id, status };
 }
 
@@ -817,6 +859,8 @@ module.exports = {
   pauseDispatch,
   resumeDispatch,
   getEmailDispatchProgress,
+  getEmailQueueProgress,
+  isMarketingEmailAddress,
   getEmailCampaignReport,
   getEmailRecipientStates,
   runDispatchJob,
