@@ -173,7 +173,7 @@ test('one lead per verified campaign and contact, with quote matching and ambigu
     const strings = fields => Object.fromEntries(fields.split(' ').map(field => [field, DataTypes.STRING]));
     const ints = fields => Object.fromEntries(fields.split(' ').map(field => [field, DataTypes.INTEGER]));
     db.Message = sql.define('Message', {
-      ...ints('conversation_id'), ...strings('direction status'), metadata: DataTypes.JSON,
+      ...ints('conversation_id'), ...strings('direction status'), content: DataTypes.TEXT, metadata: DataTypes.JSON,
     });
     db.Conversation = sql.define('Conversation', {
       ...ints('clinic_id patient_id lead_id'), ...strings('contact_id channel'),
@@ -198,6 +198,7 @@ test('one lead per verified campaign and contact, with quote matching and ambigu
     });
     const send = (overrides = {}) => db.Message.create({
       conversation_id: conversation.id, direction: 'outbound', status: 'sent',
+      content: 'Promoción ficticia',
       metadata: { source: 'marketing_bulk_sends', kind: 'mass_campaign_send', dispatch_context: 'campaign',
         list_id: campaign.id, item_id: recipient.id, recipient: conversation.contact_id,
         phoneNumberId: '333', wabaId: '444', wamid: 'wamid.SYNTHETIC',
@@ -238,7 +239,9 @@ test('one lead per verified campaign and contact, with quote matching and ambigu
     assert.equal(await db.LeadIntake.count({ where: buildMarketingOriginWhere('whatsapp', Op) }), 0);
     assert.equal(Number((await conversation.reload()).lead_id), Number(first.lead.id));
     const audit = await db.LeadAttributionAudit.findOne();
-    assert.deepEqual(audit.attribution_steps.whatsapp_bulk_send, { campaign_id: campaign.id, outbound_message_id: outbound.id });
+    assert.deepEqual(audit.attribution_steps.whatsapp_bulk_send, {
+      campaign_id: campaign.id, outbound_message_id: outbound.id, capture_origin: 'campaign_send_configuration',
+    });
     assert.equal(await db.LeadAttributionAudit.count(), 1);
 
     await campaign.update({ clinica_id: null, grupo_clinica_id: 4, clinic_ids: [21, 22],
