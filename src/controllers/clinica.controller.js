@@ -515,7 +515,9 @@ exports.putHorarios = async (req, res) => {
         if (normalized.rows.length) {
             await ClinicaHorario.bulkCreate(normalized.rows, { transaction: t });
         }
-
+        const audit = require('../services/platformAudit.clinicalActions');
+        await audit.record({ db: require('../../models'), transaction: t, actor: audit.requestActor(req),
+            action: 'schedule.clinic_hours_changed', clinicId, resourceId: clinicId });
         } });
 
         const horarios = await ClinicaHorario.findAll({

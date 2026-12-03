@@ -23,12 +23,14 @@ function clinicalActionEvent(value) {
   const definition = Object.hasOwn(definitions, value.action) && definitions[value.action];
   const configuration = CLINICAL_CONFIGURATION_TYPES.includes(value.resource.type);
   const global = value.resource.type === 'consent_catalog';
+  const platformScope = value.scope.type === 'platform' && value.scope.id === null;
+  const clinicScope = value.scope.type === 'clinic' && id(value.scope.id);
   if (value.version !== versionForAction(value.action) || !uuid(value.eventId) || !uuid(value.correlationId) || !timestamp(value.occurredAt)
     || !Number.isSafeInteger(value.sequence) || value.sequence < 0 || value.sequence > 4294967295
     || value.stage !== 'completed' || value.outcome !== 'success' || value.capturePolicy !== 'clinical-mutation-v1'
     || !definition || !definition[1].includes(value.actor.type) || value.resource.type !== definition[0]
     || !id(value.resource.id)
-    || (global ? value.scope.type !== 'platform' || value.scope.id !== null : value.scope.type !== 'clinic' || !id(value.scope.id))
+    || !(global ? platformScope : clinicScope || value.resource.type === 'staff_availability' && platformScope)
     || (configuration ? value.patientId !== null || value.appointmentId !== null : !id(value.patientId))) fail();
   if (value.actor.type === 'user') {
     if (!id(value.actor.id) || !(value.sessionRef === null || uuid(value.sessionRef))) fail();

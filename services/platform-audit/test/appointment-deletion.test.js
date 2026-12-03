@@ -45,7 +45,7 @@ test('appointment deletion has a signed writer receipt and a version-verified re
   }
   const ref = { key: keyFor(row), digest: row.digest, versionId: 'owned-version-v33' };
   assert.match(ref.key, /^app\/platform\/v33\//);
-  assert.throws(() => refFor({ ...ref, key: ref.key.replace('/v33/', '/v36/') }, 'confirmed'));
+  assert.throws(() => refFor({ ...ref, key: ref.key.replace('/v33/', '/v37/') }, 'confirmed'));
   const privateKey = generateKeyPairSync('ed25519').privateKey.export({ format: 'pem', type: 'pkcs8' });
   const options = { keyId: 'fixture', privateKey };
   const { input: write } = signWrite({ version: 1, sourceRoleArn: `arn:aws:iam::${ACCOUNT}:role/fixture-runtime`,

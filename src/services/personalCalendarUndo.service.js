@@ -202,7 +202,8 @@ async function restoreChanges({ db, changes, transaction }) {
   const removedLinks = changes.DoctorClinica.filter(change => !change.before).map(change => change.id);
   if (removedLinks.length) await db.DoctorClinica.destroy({ where: { id: { [db.Sequelize.Op.in]: removedLinks } }, transaction });
 }
-async function undoAvailability({ db, actorId, token, assertPermissions, validateRestored, now = () => new Date(), calendarOptions = {} }) {
+async function undoAvailability({ db, actorId, auditActor = { type: 'user', id: actorId },
+  token, assertPermissions, validateRestored, now = () => new Date(), calendarOptions = {} }) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) throw undoError('availability_undo_forbidden', 'No tienes permiso para deshacer este cambio.', 403);
   if (typeof token !== 'string' || !/^[A-Za-z0-9_-]{43}$/.test(token)) throw undoError('availability_undo_not_found', 'No se encontró el cambio que quieres deshacer.', 404);
   const where = { token_hash: tokenHash(token), actor_user_id: actorId };
@@ -241,6 +242,7 @@ async function undoAvailability({ db, actorId, token, assertPermissions, validat
     onValidated: async transaction => {
       if (new Date(locked.expires_at) <= now()) throw undoError('availability_undo_expired', 'El tiempo para deshacer ha terminado.', 410);
       await locked.update({ consumed_at: now() }, { transaction });
+      await require('./platformAudit.clinicalActions').recordAvailabilityScopes({ db, transaction, actor: auditActor, scopes, undo: true });
     },
   });
   return result;

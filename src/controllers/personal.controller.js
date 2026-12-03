@@ -173,6 +173,7 @@ async function ownedDoctorClinicaWhere(doctorId, clinicId, transaction = null) {
 async function withPersonalAvailabilityMutation(req, doctorIds, mutate) {
     const result = await withCalendarMutation({ protectLegacyAppointments: true, db: require('../../models'),
         doctorIds: Array.isArray(doctorIds) ? doctorIds.map(Number) : [Number(doctorIds)],
+        auditActor: require('../services/platformAudit.clinicalActions').requestActor(req),
         undoContext: { actorId: Number(req.userData?.userId) }, mutate: async transaction => {
             await validateSharedSchedulePins(req, transaction);
             await validatePersonalBlockScopePins(req, transaction);
@@ -4857,6 +4858,9 @@ exports.updateDisponibilidadConfigClinica = async (req, res) => {
             const link = await getOrCreateDoctorClinica(targetUserId, clinicaId, { transaction, resolveShared: false });
             await link.update({ ...(hasRecibeCitasInput ? { recibe_citas: recibeCitas } : {}),
                 ...(hasOverlapInput ? { allow_overlap_confirmation: req.body.allow_overlap_confirmation } : {}) }, { transaction });
+            const audit = require('../services/platformAudit.clinicalActions');
+            await audit.record({ db: scheduleDb(), transaction, actor: audit.requestActor(req),
+                action: 'schedule.staff_booking_settings_changed', clinicId: clinicaId, resourceId: targetUserId });
             return link;
         });
 
@@ -5441,7 +5445,8 @@ exports.__personalSecurityContract = {
 exports.undoPersonalAvailability = async (req, res) => {
     try {
         const result = await personalCalendarUndo.undoAvailability({ db: require('../../models'),
-            actorId: Number(req.userData?.userId), token: req.body?.token,
+            actorId: Number(req.userData?.userId), auditActor: require('../services/platformAudit.clinicalActions').requestActor(req),
+            token: req.body?.token,
             assertPermissions: async scopes => {
                 for (const scope of scopes) {
                     const canEdit = scope.kind === 'bloqueo'

@@ -15,6 +15,11 @@ function accessEnabled(value = process.env.PLATFORM_AUDIT_CLINICAL_ACCESS_ENABLE
   return value === 'true';
 }
 
+function scheduleEnabled(value = process.env.PLATFORM_AUDIT_SCHEDULE_ENABLED) {
+  if (![undefined, '', 'false', 'true'].includes(value)) throw Error('schedule_audit_invalid_configuration');
+  return value === 'true';
+}
+
 function requestActor(req) {
   return { type: 'user', id: req.userData?.userId, sessionRef: req.authSession?.id };
 }
@@ -27,7 +32,7 @@ async function record({ db, transaction, actor, action, clinicId, resourceId, pa
   previousStatus = null, nextStatus = null, correlationId = randomUUID(), sequence = 0 }) {
   const version = versionForAction(action);
   if (!version) throw Error('clinical_action_audit_action_invalid');
-  if (version === 35 ? !accessEnabled() : !enabled()) return;
+  if (!(version === 36 ? scheduleEnabled() : version === 35 ? accessEnabled() : enabled())) return;
   if (!transaction) throw Error('clinical_action_audit_requires_transaction');
   const sessionRef = typeof actor?.sessionRef === 'string' && UUID.test(actor.sessionRef) ? actor.sessionRef : null;
   return createRepository(db.PlatformAuditEvent).append({
@@ -63,5 +68,20 @@ function recordConsentPackage({ db, transaction, actor, action, consentPackage }
     patientId: consentPackage.paciente_id, appointmentId: consentPackage.cita_id ?? null });
 }
 
-module.exports = { enabled, accessEnabled, requestActor, consentChannelActor, record, recordAppointment, recordAppointmentStatus,
+async function recordAvailabilityScopes({ db, transaction, actor, scopes, undo = false }) {
+  if (!scheduleEnabled()) return;
+  const correlationId = randomUUID();
+  const seen = new Set();
+  for (const { kind, doctorId, clinicId } of scopes) {
+    const action = undo ? 'schedule.staff_change_undone'
+      : kind === 'bloqueo' ? 'schedule.staff_blocks_changed' : 'schedule.staff_hours_changed';
+    const key = JSON.stringify([doctorId, clinicId, action]);
+    if (seen.has(key)) continue;
+    await record({ db, transaction, actor, action, clinicId, resourceId: doctorId, correlationId, sequence: seen.size });
+    seen.add(key);
+  }
+}
+
+module.exports = { enabled, accessEnabled, scheduleEnabled, requestActor, consentChannelActor, record, recordAppointment, recordAppointmentStatus,
+  recordAvailabilityScopes,
   recordConsent, recordConsentPackage };

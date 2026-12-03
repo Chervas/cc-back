@@ -57,9 +57,21 @@ const accessAndConfiguration = {
   'appointment.attendance_corrected': ['appointment', ['user']],
   'appointment.automation_status_changed': ['appointment', ['job']],
 };
-const definitions = Object.freeze({ ...mutations, ...accessAndConfiguration });
-const CLINICAL_CONFIGURATION_TYPES = Object.freeze(['tablet_configuration', 'consent_catalog', 'consent_template', 'treatment_requirements']);
-const versionForAction = action => Object.hasOwn(mutations, action) ? 34 : Object.hasOwn(accessAndConfiguration, action) ? 35 : null;
+const availability = {
+  'schedule.staff_hours_changed': ['staff_availability', ['user']],
+  'schedule.staff_blocks_changed': ['staff_availability', ['user']],
+  'schedule.staff_change_undone': ['staff_availability', ['user']],
+  'schedule.staff_booking_settings_changed': ['staff_availability', ['user']],
+  'schedule.clinic_hours_changed': ['clinic_availability', ['user']],
+  'schedule.room_hours_changed': ['room_availability', ['user']],
+  'schedule.room_block_added': ['room_block', ['user']],
+  'schedule.room_block_removed': ['room_block', ['user']],
+};
+const definitions = Object.freeze({ ...mutations, ...accessAndConfiguration, ...availability });
+const CLINICAL_CONFIGURATION_TYPES = Object.freeze(['tablet_configuration', 'consent_catalog', 'consent_template',
+  'treatment_requirements', 'staff_availability', 'clinic_availability', 'room_availability', 'room_block']);
+const versionForAction = action => Object.hasOwn(mutations, action) ? 34
+  : Object.hasOwn(accessAndConfiguration, action) ? 35 : Object.hasOwn(availability, action) ? 36 : null;
 const CLINICAL_ACTIONS = Object.freeze(Object.keys(definitions));
 
 module.exports = { definitions, CLINICAL_ACTIONS, CLINICAL_CONFIGURATION_TYPES, versionForAction };

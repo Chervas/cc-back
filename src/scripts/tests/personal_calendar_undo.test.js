@@ -8,6 +8,36 @@ const undo = (f, token, extra = {}) => undoService.undoAvailability({ db: f.db, 
   assertPermissions: async () => true, calendarOptions: f.options(), ...extra });
 const createShift = f => withCalendarMutation({ ...f.options(), undoContext: { actorId: 1, now: f.now }, mutate: transaction =>
   f.db.DoctorHorario.create({ doctor_clinica_id: 201, dia_semana: 1, activo: true, hora_inicio: '12:00', hora_fin: '16:00', rrule: null }, { transaction }) });
+test('calendar authorization scopes feed the audit outbox in the same transaction, including undo', async () => {
+  const flag = 'PLATFORM_AUDIT_SCHEDULE_ENABLED';
+  const previous = process.env[flag];
+  process.env[flag] = 'true';
+  try {
+    const f = fixture();
+    const rows = [];
+    f.db.PlatformAuditEvent = { sequelize: f.db.sequelize, async create(value, options) {
+      assert.equal(options.transaction, f.tx);
+      rows.push(JSON.parse(value.body));
+    } };
+    const result = await withCalendarMutation({ ...f.options(), undoContext: { actorId: 1, now: f.now },
+      auditActor: { type: 'user', id: 1 }, mutate: transaction => f.db.DoctorHorario.create({
+        doctor_clinica_id: 201, dia_semana: 1, activo: true, hora_inicio: '12:00', hora_fin: '16:00', rrule: null,
+      }, { transaction }) });
+    await undo(f, result.undo.token);
+    assert.deepEqual(rows.map(row => [row.version, row.action, row.scope.id, row.resource.id, row.actor.id]), [
+      [36, 'schedule.staff_hours_changed', '10', '2', '1'], [36, 'schedule.staff_change_undone', '10', '2', '1'],
+    ]);
+    const before = clone(f.state());
+    f.db.PlatformAuditEvent.create = async () => { throw Error('OWNED_AUDIT_APPEND_FAILURE'); };
+    await assert.rejects(withCalendarMutation({ ...f.options(), undoContext: { actorId: 1, now: f.now },
+      auditActor: { type: 'user', id: 1 }, mutate: transaction => f.db.DoctorHorario.create({
+        doctor_clinica_id: 201, dia_semana: 1, activo: true, hora_inicio: '17:00', hora_fin: '18:00', rrule: null,
+      }, { transaction }) }), /OWNED_AUDIT_APPEND_FAILURE/);
+    assert.deepEqual(f.state(), before);
+  } finally {
+    if (previous === undefined) delete process.env[flag]; else process.env[flag] = previous;
+  }
+});
 test('a durable receipt hashes its token, has 20-second TTL and undoes creation without changing appointments', async () => {
   const f = fixture(), before = clone(f.state().DoctorHorario);
   const result = await createShift(f); assert.ok(result.undo?.token); assert.equal(result.undo.token.length, 43);

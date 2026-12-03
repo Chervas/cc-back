@@ -476,7 +476,8 @@ exports.getHorarios = asyncHandler(async (req, res) => {
 exports.putHorarios = asyncHandler(async (req, res) => {
   const id = toInt(req.params.id);
   if (!id) return res.status(400).json({ message: 'id inválido' });
-  if (!await installationOr404(req, res, id, 'clinic.settings.edit')) return;
+  const room = await installationOr404(req, res, id, 'clinic.settings.edit');
+  if (!room) return;
   const horarios = Array.isArray(req.body) ? req.body : [];
   try {
     await withInstallationCalendarMutation(id, async t => {
@@ -491,6 +492,9 @@ exports.putHorarios = asyncHandler(async (req, res) => {
         hora_fin: h.hora_fin || '20:00',
       }));
     if (rows.length) await db.InstalacionHorario.bulkCreate(rows, { transaction: t });
+    const audit = require('../services/platformAudit.clinicalActions');
+    await audit.record({ db, transaction: t, actor: audit.requestActor(req),
+      action: 'schedule.room_hours_changed', clinicId: room.clinica_id, resourceId: id });
     });
     const out = await db.InstalacionHorario.findAll({ where: { instalacion_id: id }, order: [['dia_semana','ASC']] });
     res.json(out);
@@ -516,21 +520,24 @@ exports.createBloqueo = asyncHandler(async (req, res) => {
   const body = req.body || {};
   const instalacionId = toInt(body.instalacion_id);
   if (!instalacionId) return res.status(400).json({ message: 'instalacion_id requerido' });
-  if (!await installationOr404(req, res, instalacionId, 'clinic.settings.edit')) return;
+  const room = await installationOr404(req, res, instalacionId, 'clinic.settings.edit');
+  if (!room) return;
   if (!body.fecha_inicio || !body.fecha_fin) return res.status(400).json({ message: 'fecha_inicio y fecha_fin requeridos' });
 
   const start = new Date(body.fecha_inicio), end = new Date(body.fecha_fin);
   if (!Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime()) || end <= start) {
     return res.status(400).json({ message: 'El fin del bloqueo debe ser posterior al inicio.' });
   }
-  const created = await withInstallationCalendarMutation(instalacionId, transaction => db.InstalacionBloqueo.create({
-    instalacion_id: instalacionId,
-    fecha_inicio: new Date(body.fecha_inicio),
-    fecha_fin: new Date(body.fecha_fin),
-    motivo: body.motivo || null,
-    recurrente: body.recurrente || 'none',
-    creado_por: req.userData?.userId ? Number(req.userData.userId) : null,
-  }, { transaction }));
+  const created = await withInstallationCalendarMutation(instalacionId, async transaction => {
+    const block = await db.InstalacionBloqueo.create({
+      instalacion_id: instalacionId, fecha_inicio: start, fecha_fin: end, motivo: body.motivo || null,
+      recurrente: body.recurrente || 'none', creado_por: req.userData?.userId ? Number(req.userData.userId) : null,
+    }, { transaction });
+    const audit = require('../services/platformAudit.clinicalActions');
+    await audit.record({ db, transaction, actor: audit.requestActor(req),
+      action: 'schedule.room_block_added', clinicId: room.clinica_id, resourceId: block.id });
+    return block;
+  });
   res.status(201).json(created);
 });
 
@@ -539,8 +546,18 @@ exports.deleteBloqueo = asyncHandler(async (req, res) => {
   if (!id) return res.status(400).json({ message: 'id inválido' });
   const item = await db.InstalacionBloqueo.findByPk(id);
   if (!item) return res.status(404).json({ message: 'Bloqueo no encontrado' });
-  if (!await installationOr404(req, res, item.instalacion_id, 'clinic.settings.edit')) return;
-  await withInstallationCalendarMutation(item.instalacion_id, transaction => item.destroy({ transaction }));
+  const room = await installationOr404(req, res, item.instalacion_id, 'clinic.settings.edit');
+  if (!room) return;
+  const deleted = await withInstallationCalendarMutation(item.instalacion_id, async transaction => {
+    const count = await db.InstalacionBloqueo.destroy({ where: { id, instalacion_id: item.instalacion_id }, transaction });
+    if (count) {
+      const audit = require('../services/platformAudit.clinicalActions');
+      await audit.record({ db, transaction, actor: audit.requestActor(req),
+        action: 'schedule.room_block_removed', clinicId: room.clinica_id, resourceId: id });
+    }
+    return count;
+  });
+  if (!deleted) return res.status(404).json({ message: 'Bloqueo no encontrado' });
   res.status(204).send();
 });
 

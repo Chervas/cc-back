@@ -29,7 +29,7 @@ test('all supported clinical actions have canonical round trips and valid extern
     assert.deepEqual(unpack(row).event, value);
     const ref = { key: keyFor(row), digest: row.digest, versionId: 'owned-version' };
     assert.deepEqual(refFor(ref, 'confirmed'), ref);
-    assert.throws(() => refFor({ ...ref, key: ref.key.replace(`/v${value.version}/`, '/v36/') }, 'confirmed'));
+    assert.throws(() => refFor({ ...ref, key: ref.key.replace(`/v${value.version}/`, '/v37/') }, 'confirmed'));
     assert.equal(criteriaFor({ from: '2026-12-02', to: '2026-12-02', userId: null, action }).action, action);
   }
 });

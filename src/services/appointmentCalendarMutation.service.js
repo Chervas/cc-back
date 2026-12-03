@@ -101,7 +101,7 @@ async function legacyDoctorReservations({ db, doctors, enabled, now, transaction
 
 async function withCalendarMutation({ db, doctorId = null, doctorIds = [], installationId = null, clinicId = null, clinic = null, mutate,
   enabled = bookingCapabilities().simple, protectLegacyAppointments = false, now = new Date(), transaction: suppliedTransaction = null,
-  undoContext = null, onValidated = null,
+  undoContext = null, auditActor = null, onValidated = null,
   realtimeEnabled = process.env.AVAILABILITY_REALTIME_ENABLED === 'true',
   notify = require('../lib/calendar-availability-invalidation').notifyCalendarAvailability }) {
   if (!Array.isArray(doctorIds)) throw Error('CALENDAR_MUTATION_SCOPE_INVALID');
@@ -161,6 +161,14 @@ async function withCalendarMutation({ db, doctorId = null, doctorIds = [], insta
     const revisions = await undoService.bumpRevisions({ db, doctorIds: doctors, transaction });
     if (canCaptureUndo) {
       const undoAfter = await undoService.loadSnapshot({ db, doctorIds: doctors, transaction });
+      if (auditActor) {
+        const audit = require('./platformAudit.clinicalActions');
+        if (audit.scheduleEnabled()) {
+          const changes = undoService.changesBetween(undoBefore, undoAfter);
+          await audit.recordAvailabilityScopes({ db, transaction, actor: auditActor,
+            scopes: undoService.changedScopes(undoBefore, undoAfter, changes) });
+        }
+      }
       const undo = await undoService.createReceipt({ db, doctorIds: doctors, actorId: undoContext.actorId,
         before: undoBefore, after: undoAfter, revisions, transaction, enabled, now: undoContext.now ? undoContext.now() : new Date() });
       return { value, undo };
