@@ -29,7 +29,9 @@ function catalogItem(program) {
     description: program.notes || '', area_code: 'general', specialty: null,
     category: program.kind === 'voucher' ? 'Bonos' : 'Programas',
     product_type: program.kind === 'voucher' ? 'voucher' : 'pack',
-    base_price: program.total_price, default_units: 1, unit_label: program.kind === 'voucher' ? 'bono' : 'programa',
+    base_price: program.effective_total_price ?? program.total_price,
+    ...(program.price_promotion ? { regular_price: program.total_price } : {}),
+    default_units: 1, unit_label: program.kind === 'voucher' ? 'bono' : 'programa',
     entitlement_units: program.summary.appointment_count, duration_minutes: program.summary.duration_minutes,
     price_semantics: 'gross_tax_included', requires_tooth: false, requires_zone: false,
     active: true, origin: 'clinica', activation_rule: 'on_acceptance',
@@ -43,7 +45,7 @@ function snapshot(program) {
   const value = {
     schema_version: 2, program_id: program.id, program_version: program.version, cadence: normalizeCadence(program.cadence),
     kind: program.kind, name: program.name, currency: 'EUR',
-    catalog_total_price: program.total_price, price_semantics: 'gross_tax_included',
+    catalog_total_price: program.effective_total_price ?? program.total_price, price_semantics: 'gross_tax_included',
     price_profile: program.price_profile ? require('./economicPriceProfile').normalizeProfile(program.price_profile)
       : require('./economicPriceProfile').commonProfile(program.appointments.flatMap(a => a.treatments.map(t => t.price_profile))),
     ...(program.price_profile ? { price_profile_source: 'program' } : {}),
@@ -85,6 +87,7 @@ async function resolveLines(rawLines, { previousLines = [], resolve, integration
     line.key = String(raw.key || raw.id || '').replace(/\s+/g, ' ').trim().slice(0, 80);
     delete line.program_snapshot;
     delete line.entitlement_units;
+    delete line.expected_catalog_price;
     if (line.key && keys.has(line.key)) throw domainError(400, 'budget_duplicate_line_key', 'Cada concepto del presupuesto necesita una clave única.');
     if (line.key) keys.add(line.key);
     if (!line.program_id) {
@@ -102,6 +105,9 @@ async function resolveLines(rawLines, { previousLines = [], resolve, integration
       const program = await resolve(line.program_id, Number(line.program_version));
       if (Number(program.version) !== Number(line.program_version)) throw domainError(409, 'budget_program_version_conflict', 'El catálogo ha cambiado. Vuelve a seleccionar el programa.');
       frozen = snapshot(program);
+      if (raw.expected_catalog_price != null && raw.expected_catalog_price !== frozen.catalog_total_price) {
+        throw domainError(409, 'budget_catalog_price_changed', 'El precio del bono ha cambiado. Retíralo del presupuesto y vuelve a añadirlo para revisar el importe.');
+      }
     }
     result.push({ ...line, name: frozen.name, treatment_id: frozen.kind === 'voucher' ? frozen.appointments[0].treatment_ids[0] : null,
       program_id: frozen.program_id, program_version: frozen.program_version, program_snapshot: frozen,

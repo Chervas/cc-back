@@ -5448,7 +5448,10 @@
     "TreatmentPrograms": {
       "ENGINE": "InnoDB",
       "TABLE_COLLATION": "utf8mb4_0900_ai_ci",
-      "columns": [{"COLUMN_NAME":"price_profile","COLUMN_TYPE":"json","IS_NULLABLE":"YES","COLUMN_DEFAULT":null,"EXTRA":"","CHARACTER_SET_NAME":null,"COLLATION_NAME":null,"GENERATION_EXPRESSION":""}],
+      "columns": [
+        {"COLUMN_NAME":"price_profile","COLUMN_TYPE":"json","IS_NULLABLE":"YES","COLUMN_DEFAULT":null,"EXTRA":"","CHARACTER_SET_NAME":null,"COLLATION_NAME":null,"GENERATION_EXPRESSION":""},
+        {"COLUMN_NAME":"price_promotion","COLUMN_TYPE":"json","IS_NULLABLE":"YES","COLUMN_DEFAULT":null,"EXTRA":"","CHARACTER_SET_NAME":null,"COLLATION_NAME":null,"GENERATION_EXPRESSION":""}
+      ],
       "indexes": []
     },
     "InfrastructureNotificationReceipts": {
@@ -7384,6 +7387,10 @@
     {
       "name": "20261004180000-program-commercial-price-profile.js",
       "sha256": "c25968779c302bcf22504d39668718f4f55e836f42e0485af7d987a0a65e37e5"
+    },
+    {
+      "name": "20261203162000-add-voucher-price-promotion.js",
+      "sha256": "8dfa1d1fffff99e1bc9bb81f661340beecec18bbb8baf3ff674e52890bb55b56"
     },
     {
       "name": "20261024160000-create-infrastructure-notification-receipts.js",

@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { Op, literal } = require('sequelize');
 const contract = require('../lib/treatmentPrograms.contract');
+const { formatDateLocal, resolveClinicTimezone } = require('../lib/availability-calendar');
 const { domainError, positiveInteger, boundedText, normalizeValues, filters, treatmentDto, summarize, payloadHash } = contract;
 const plain = (row) => row?.toJSON ? row.toJSON() : row;
 const decode = (value, fallback) => { if (value == null) return fallback; if (typeof value !== 'string') return value; try { return JSON.parse(value); } catch { return fallback; } };
@@ -10,7 +11,7 @@ const decode = (value, fallback) => { if (value == null) return fallback; if (ty
 function createTreatmentProgramsService({ db, now = () => new Date(), newId = () => crypto.randomUUID() }) {
   const { TreatmentProgram, TreatmentProgramRevision, Tratamiento, Clinica, Instalacion, DoctorClinica } = db;
   async function clinicContext(clinicId, transaction, lock = false) {
-    const clinic = await Clinica.findOne({ where: { id_clinica: positiveInteger(clinicId, 'clinic_id') }, attributes: ['id_clinica', 'grupoClinicaId'], transaction, ...(lock ? { lock: transaction.LOCK.UPDATE } : {}) });
+    const clinic = await Clinica.findOne({ where: { id_clinica: positiveInteger(clinicId, 'clinic_id') }, attributes: ['id_clinica', 'grupoClinicaId', 'configuracion'], transaction, ...(lock ? { lock: transaction.LOCK.UPDATE } : {}) });
     if (!clinic) throw domainError(404, 'program_clinic_not_found', 'Clínica no encontrada.');
     return clinic;
   }
@@ -67,14 +68,21 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     const treatments = await Tratamiento.findAll({ where: { ...treatmentScope(clinic), id_tratamiento: { [Op.in]: ids } }, transaction });
     return new Map((await enrichTreatments(treatments, Number(clinic.id_clinica), transaction)).map((r) => [r.id, r]));
   }
-  function serialize(row, map) {
+  function serialize(row, map, clinic, at = now()) {
     const value = plain(row);
     const normalized = { name: value.name, kind: value.kind, status: value.status, total_price: value.total_price == null ? null : Number(value.total_price),
       price_profile: require('../lib/economicPriceProfile').normalizeProfile(decode(value.price_profile, null)),
       notes: value.notes || null, cadence: decode(value.cadence, null), appointments: decode(value.appointments, []) };
     const resolved = summarize(normalized, map);
     const commercial = contract.commercialReadiness({ ...normalized, appointments: resolved.appointments });
+    const promotion = decode(value.price_promotion, null);
+    const promotionActive = promotion && formatDateLocal(at, resolveClinicTimezone(clinic)) <= promotion.ends_on;
     return { id: value.public_id, clinic_id: Number(value.clinic_id), ...normalized, appointments: resolved.appointments, version: Number(value.version_number), price_semantics: 'gross_tax_included', currency: 'EUR', summary: resolved.summary, can_schedule: false,
+      ...(promotion ? {
+        price_promotion: promotion,
+        price_promotion_active: promotionActive,
+        effective_total_price: promotionActive ? promotion.price : normalized.total_price,
+      } : {}),
       ...commercial, purchase_enabled: require('../lib/program-booking').programBookingEnabled() && value.status === 'active' && resolved.summary.issues.length === 0 && commercial.commercial_ready,
       created_at: value.created_at, updated_at: value.updated_at };
   }
@@ -104,7 +112,8 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
       bookingCatalogue ? 0 : TreatmentProgram.count({ where }),
     ]);
     const map = await treatmentMap(rows, clinic);
-    const items = rows.map((r) => serialize(r, map));
+    const at = now();
+    const items = rows.map((r) => serialize(r, map, clinic, at));
     if (bookingCatalogue) return require('../lib/appointment-program-catalog').appointmentProgramPage(items, paging);
     return { items, total: Number(total), page: paging.page, page_size: paging.pageSize };
   }
@@ -112,7 +121,7 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     clinicId = positiveInteger(clinicId, 'clinic_id');
     const clinic = await clinicContext(clinicId);
     const row = await scopedRow(id, clinicId);
-    return { item: serialize(row, await treatmentMap([row], clinic)) };
+    return { item: serialize(row, await treatmentMap([row], clinic), clinic) };
   }
   async function resolveForBudget({ id, clinicId, version, transaction }) {
     require('../lib/economicProgramSnapshot').assertIntegrationEnabled([{ program_id: id }]);
@@ -120,7 +129,7 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     const clinic = await clinicContext(clinicId, transaction);
     const row = await scopedRow(id, clinicId, transaction, !!transaction);
     if (Number(row.version_number) !== Number(version)) throw domainError(409, 'budget_program_version_conflict', 'El catálogo ha cambiado. Vuelve a seleccionar el programa.');
-    return serialize(row, await treatmentMap([row], clinic, transaction));
+    return serialize(row, await treatmentMap([row], clinic, transaction), clinic);
   }
   async function options({ clinicId, query = {} }) {
     clinicId = positiveInteger(clinicId, 'clinic_id');
@@ -140,7 +149,8 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     const values = normalizeValues(payload);
     const idempotency = boundedText(payload.idempotency_key, 'idempotency_key', 120);
     const requestKey = idempotency ? payloadHash([clinicId, idempotency]) : null;
-    const requestHash = payloadHash(values);
+    const { price_promotion: promotion, ...regularValues } = values;
+    const requestHash = payloadHash(promotion ? values : regularValues);
     return db.sequelize.transaction(async (transaction) => {
       // A stable clinic row serializes same-clinic definition creates, including
       // retries when the idempotency row does not yet exist. No calendar locks.
@@ -148,17 +158,17 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
       if (requestKey) {
         const existing = await TreatmentProgram.findOne({ where: { request_key: requestKey, clinic_id: clinicId }, transaction });
         if (existing) {
-          const legacyValues = { ...values }; delete legacyValues.price_profile;
-          const legacyRetry = values.price_profile === null && decode(existing.price_profile, null) === null
+          const legacyValues = { ...regularValues }; delete legacyValues.price_profile;
+          const legacyRetry = !promotion && values.price_profile === null && decode(existing.price_profile, null) === null
             && existing.request_payload_hash === payloadHash(legacyValues);
           if (existing.request_payload_hash !== requestHash && !legacyRetry) throw domainError(409, 'program_idempotency_conflict', 'Esta solicitud ya creó un catálogo con otros datos.');
-          return { created: false, item: serialize(existing, await treatmentMap([existing], clinic, transaction)) };
+          return { created: false, item: serialize(existing, await treatmentMap([existing], clinic, transaction), clinic) };
         }
       }
       const map = await validateActive(values, clinic, transaction);
       const row = await TreatmentProgram.create({ public_id: newId(), clinic_id: clinicId, ...values, version_number: 1, request_key: requestKey, request_payload_hash: requestKey ? requestHash : null, created_by: actorId, updated_by: actorId }, { transaction });
       await revision(row, actorId, transaction);
-      return { created: true, item: serialize(row, map) };
+      return { created: true, item: serialize(row, map, clinic) };
     });
   }
   async function preview({ clinicId, payload }) {
@@ -166,7 +176,7 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
     const clinic = await clinicContext(clinicId);
     const values = normalizeValues(payload);
     const map = await treatmentMap([values], clinic);
-    return { item: serialize({ public_id: null, clinic_id: clinicId, ...values, version_number: 0, created_at: null, updated_at: null }, map) };
+    return { item: serialize({ public_id: null, clinic_id: clinicId, ...values, version_number: 0, created_at: null, updated_at: null }, map, clinic) };
   }
   async function update({ id, clinicId, actorId, payload }) {
     clinicId = positiveInteger(clinicId, 'clinic_id'); actorId = positiveInteger(actorId, 'actor_id');
@@ -177,11 +187,12 @@ function createTreatmentProgramsService({ db, now = () => new Date(), newId = ()
       const clinic = await clinicContext(clinicId, transaction);
       const row = await scopedRow(id, clinicId, transaction, true);
       if (Number(row.version_number) !== expected) throw domainError(409, 'program_version_conflict', 'Otra persona ha modificado este catálogo. Actualiza antes de guardar.', { current_version: Number(row.version_number) });
-      const values = normalizeValues(payload, { current: { ...plain(row), appointments: decode(row.appointments, []) } });
+      const current = { ...plain(row), appointments: decode(row.appointments, []), price_promotion: decode(row.price_promotion, null) };
+      const values = normalizeValues(payload, { current });
       const map = await validateActive(values, clinic, transaction);
       await row.update({ ...values, version_number: expected + 1, updated_by: actorId }, { transaction });
       await revision(row, actorId, transaction);
-      return { item: serialize(row, map) };
+      return { item: serialize(row, map, clinic) };
     });
   }
   return { list, get, options, create, preview, update, serialize, resolveForBudget };

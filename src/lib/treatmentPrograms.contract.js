@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { requiresMultiResourceBooking, bookingProfileDurationMinutes, pendingAttentionRequirements } = require('./booking-profile');
+const { normalizeDateOnly } = require('./personal-schedule-recurring');
 function domainError(statusCode, code, message, details = null) { return Object.assign(new Error(message), { statusCode, code, details }); }
 function positiveInteger(value, field = 'id') {
   const number = Number(value);
@@ -18,6 +19,19 @@ function money(value) {
   if (value == null || value === '') return null;
   if (!['number', 'string'].includes(typeof value) || !/^\d{1,10}(?:\.\d{1,2})?$/.test(String(value))) throw domainError(400, 'program_invalid_price', 'El precio debe ser positivo y tener como máximo dos decimales.');
   return Number(Number(value).toFixed(2));
+}
+function normalizePricePromotion(value, kind, regularPrice) {
+  if (value == null) return null;
+  if (kind !== 'voucher' || typeof value !== 'object' || Array.isArray(value)) {
+    throw domainError(400, 'voucher_promotion_invalid', 'El precio promocional se configura en la ficha de un bono.');
+  }
+  const price = money(value.price);
+  if (regularPrice == null || price == null || price >= regularPrice) {
+    throw domainError(400, 'voucher_promotion_price_invalid', 'Indica un precio promocional inferior al precio habitual del bono.');
+  }
+  const endsOn = typeof value.ends_on === 'string' && normalizeDateOnly(value.ends_on);
+  if (!endsOn) throw domainError(400, 'voucher_promotion_date_invalid', 'Indica el último día de la promoción.');
+  return { price, ends_on: endsOn };
 }
 function normalizeValues(input, { current = null } = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw domainError(400, 'program_invalid_input', 'Datos de programa no válidos.');
@@ -41,9 +55,12 @@ function normalizeValues(input, { current = null } = {}) {
   });
   const cadence = require('./program-booking').normalizeCadence(value('cadence', null));
   if (kind === 'voucher' && cadence) throw domainError(400, 'voucher_cadence_invalid', 'Un bono no tiene pauta semanal; utiliza Programa.');
-  return { name: boundedText(value('name', ''), 'name', 255, true), kind, status, total_price: money(value('total_price', null)),
+  const totalPrice = money(value('total_price', null));
+  const promotion = normalizePricePromotion(value('price_promotion', null), kind, totalPrice);
+  return { name: boundedText(value('name', ''), 'name', 255, true), kind, status, total_price: totalPrice,
     price_profile: require('./economicPriceProfile').normalizeProfile(value('price_profile', null)),
-    notes: boundedText(value('notes', null), 'notes', 10000), cadence, appointments: normalized };
+    notes: boundedText(value('notes', null), 'notes', 10000), cadence, appointments: normalized,
+    ...(promotion || Object.hasOwn(input, 'price_promotion') ? { price_promotion: promotion } : {}) };
 }
 function filters(query = {}) {
   const page = query.page == null ? 1 : positiveInteger(query.page, 'page');

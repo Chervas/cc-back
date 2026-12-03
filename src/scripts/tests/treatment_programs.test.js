@@ -12,7 +12,8 @@ const treatment = (extra = {}) => ({ id_tratamiento: 10, nombre: 'Tratamiento si
 const body = (extra = {}) => ({ name: 'Programa sintético', kind: 'program', status: 'draft', total_price: 620, appointments: [{ key: 'first', label: 'Cita 1', treatment_ids: [10], offset_days: 0 }, { key: 'second', label: 'Cita 2', treatment_ids: [10], offset_days: 7 }], ...extra });
 const clone = (value) => JSON.parse(JSON.stringify(value));
 
-function harness({ treatments = [treatment()], installations = [{ id: 8 }], professionals = [{ doctor_id: 7 }] } = {}) {
+function harness({ treatments = [treatment()], installations = [{ id: 8 }], professionals = [{ doctor_id: 7 }],
+  now = () => new Date('2026-09-07T00:00:00Z') } = {}) {
   const state = { programs: [], revisions: [], queries: [], transactions: 0, failRevision: false };
   function model(data) {
     return Object.assign(clone(data), { toJSON() { return Object.fromEntries(Object.entries(this).filter(([, value]) => typeof value !== 'function')); }, async update(values) { Object.assign(this, clone(values)); return this; } });
@@ -52,7 +53,7 @@ function harness({ treatments = [treatment()], installations = [{ id: 8 }], prof
     TreatmentProgramRevision: { async create(data) { if (state.failRevision) throw new Error('synthetic revision failure'); state.revisions.push(clone(data)); } },
   };
   let counter = 0;
-  return { state, service: createTreatmentProgramsService({ db, now: () => new Date('2026-09-07T00:00:00Z'), newId: () => `00000000-0000-4000-8000-${String(++counter).padStart(12, '0')}` }) };
+  return { state, service: createTreatmentProgramsService({ db, now, newId: () => `00000000-0000-4000-8000-${String(++counter).padStart(12, '0')}` }) };
 }
 
 test('draft definitions normalize simple fields without inventing appointments or cadence', () => {
@@ -132,6 +133,38 @@ test('voucher may omit cadence but must repeat exactly one treatment', async () 
   assert.equal((await service.create({ clinicId: 72, actorId: 1, payload })).item.summary.issues.length, 0);
   payload.appointments[1].treatment_ids = [11];
   await assert.rejects(() => service.create({ clinicId: 72, actorId: 1, payload }), (e) => e.details.issues.some((i) => i.code === 'voucher_homogeneous_treatment_required'));
+});
+test('voucher promotion uses the clinic day and reverts without changing its revision', async () => {
+  let at = new Date('2026-12-31T22:59:59Z');
+  const { service, state } = harness({ now: () => at });
+  const promotion = { price: 295, ends_on: '2026-12-31' };
+  const payload = body({ kind: 'voucher', status: 'active', total_price: 380, price_promotion: promotion,
+    appointments: [{ key: 'a', treatment_ids: [10], offset_days: null }] });
+  const { item } = await service.create({ clinicId: 72, actorId: 1, payload });
+  assert.equal(item.total_price, 380);
+  assert.equal(item.effective_total_price, 295);
+  assert.equal(item.price_promotion_active, true);
+  assert.deepEqual(state.revisions[0].snapshot.price_promotion, promotion);
+
+  at = new Date('2026-12-31T23:00:00Z');
+  const { item: expired } = await service.get({ clinicId: 72, id: item.id });
+  assert.equal(expired.effective_total_price, 380);
+  assert.equal(expired.price_promotion_active, false);
+  assert.equal(expired.version, item.version);
+  const { item: renamed } = await service.update({ clinicId: 72, actorId: 1, id: item.id,
+    payload: { expected_version: expired.version, name: 'Bono renombrado' } });
+  assert.deepEqual(renamed.price_promotion, promotion);
+  const { item: cleared } = await service.update({ clinicId: 72, actorId: 1, id: item.id,
+    payload: { expected_version: renamed.version, price_promotion: null } });
+  assert.equal(cleared.price_promotion, undefined);
+  assert.equal(state.revisions.at(-1).snapshot.price_promotion, null);
+});
+test('voucher promotion needs a lower amount and a valid final date', () => {
+  const voucher = body({ kind: 'voucher', total_price: 380 });
+  assert.throws(() => contract.normalizeValues({ ...voucher, price_promotion: { price: 380, ends_on: '2026-12-31' } }),
+    { code: 'voucher_promotion_price_invalid' });
+  assert.throws(() => contract.normalizeValues({ ...voucher, price_promotion: { price: 295, ends_on: '2026-02-31' } }),
+    { code: 'voucher_promotion_date_invalid' });
 });
 test('combined appointment and required team stay draft until joint calendar writer exists', async () => {
   const team = { ...profile, phases: [{ ...profile.phases[0], professionals: { mode: 'all', ids: [7, 9], preferred_id: null } }] };

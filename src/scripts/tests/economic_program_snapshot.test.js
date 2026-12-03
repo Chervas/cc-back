@@ -81,6 +81,24 @@ test('four-appointment program is one financial concept, not four times its glob
   assert.equal(line.treatment_id, null); assert.equal(line.product_type, 'pack');
   assert.equal(line.activation_rule, 'on_acceptance');
 });
+test('catalogue and new quotes use the promotion without repricing a saved quote', async () => {
+  const offer = { ...definition(), kind: 'voucher', total_price: 380, effective_total_price: 295,
+    price_promotion: { price: 295, ends_on: '2026-12-31' } };
+  const line = { ...rawLine(), unit_price: 295, expected_catalog_price: 295 };
+  const item = contract.catalogItem(offer);
+  assert.equal(item.base_price, 295);
+  assert.equal(item.regular_price, 380);
+  const [quoted] = await contract.resolveLines([line], { resolve: async () => offer });
+  assert.equal(quoted.program_snapshot.catalog_total_price, 295);
+  assert.equal(quoted.expected_catalog_price, undefined);
+
+  const resolve = async () => ({ ...offer, effective_total_price: 380 });
+  await assert.rejects(() => contract.resolveLines([line], { resolve }), { code: 'budget_catalog_price_changed' });
+  const [regular] = await contract.resolveLines([{ ...line, unit_price: 380, expected_catalog_price: 380 }], { resolve });
+  assert.equal(regular.program_snapshot.catalog_total_price, 380);
+  const [saved] = await contract.resolveLines([line], { resolve, previousLines: [quoted] });
+  assert.equal(saved.program_snapshot.catalog_total_price, 295);
+});
 test('client snapshot cannot forge names, clinics, resources or appointment counts', async () => {
   const [line] = await contract.resolveLines([{ ...rawLine(), entitlement_units: 999, program_snapshot: { name: 'forged', appointments: [] } }], { resolve: async () => definition() });
   assert.equal(line.program_snapshot.name, 'Programa prueba'); assert.equal(line.entitlement_units, 4);
