@@ -540,6 +540,7 @@ async function listCatalog({ clinicId, patientIdentifier, query = {} }) {
     .filter((treatment) => {
       if (['draft', 'obsolete'].includes(parseJson(treatment.clinical_config, {}).catalog_status)) return false;
       if (require('../lib/treatment-commercial-policy').saleMode(treatment) === 'program_component_only') return false;
+      if (String(query.include_programs) === '1' && require('../lib/treatment-commercial-policy').excludesStandaloneBudget(treatment)) return false;
       const hiddenFor = parseJson(treatment.eliminado_por_clinica, []);
       return !Array.isArray(hiddenFor) || !hiddenFor.map(Number).includes(clinicIdNumber);
     })

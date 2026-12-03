@@ -55,6 +55,27 @@ test('all individual economic aliases and client price overrides remain blocked,
   await assert.rejects(financial.assertCommercialLines([{ treatment_id: 42 }], { resolveTreatments: async () => new Map() }), { code: 'budget_treatment_unavailable' });
   let reads = 0; await financial.assertCommercialLines([{ treatment_id: 42 }], { historicalPurchase: true, resolveTreatments: () => { reads++; } }); assert.equal(reads, 0);
 });
+test('budget-only exclusion preserves an existing price and allows the same treatment in a voucher', async () => {
+  const value = treatment({ precio_base: 90, clinical_config: {
+    commercial: { sale_mode: 'standalone', exclude_from_standalone_budgets: true },
+    source_price: { mode: 'fixed', gross_amount: 90 },
+  } });
+  const resolveTreatments = async () => new Map([[42, value]]);
+  const single = [{ treatment_id: 42, product_type: 'treatment' }];
+  assert.equal(policy.saleMode(value), 'standalone');
+  assert.doesNotThrow(() => policy.assertStandalone(value));
+  await financial.assertCommercialLines(single, { resolveTreatments, selling: false });
+  await assert.rejects(financial.assertCommercialLines(single, { resolveTreatments }), { code: 'treatment_excluded_from_standalone_budget' });
+  await financial.assertCommercialLines([{ program_id: 'voucher', program_snapshot: {
+    kind: 'voucher', appointments: [{ treatment_ids: [42] }],
+  } }], { resolveTreatments });
+  const preserved = mergeClinicalConfig(value.clinical_config, { commercial: { sale_mode: 'standalone' } });
+  assert.equal(preserved.commercial.exclude_from_standalone_budgets, true);
+  const explicit = mergeClinicalConfig(preserved, { commercial: { exclude_from_standalone_budgets: false } });
+  assert.equal(explicit.commercial.exclude_from_standalone_budgets, false);
+  assert.throws(() => mergeClinicalConfig(preserved, { commercial: { exclude_from_standalone_budgets: 'false' } }),
+    { code: 'treatment_budget_visibility_invalid' });
+});
 test('NULL is undefined, explicit zero is free; no unit price alias silently becomes zero', () => {
   const bindings = { economicPrices: prices, roundMoney: n => Math.round(Number(n) * 100) / 100,
     domainError: (statusCode, code, message) => Object.assign(new Error(message), { statusCode, code }), cleanString: v => String(v || '').trim(),

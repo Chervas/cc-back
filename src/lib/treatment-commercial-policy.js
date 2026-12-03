@@ -13,6 +13,9 @@ function saleMode(treatment) {
   if (!['program_component_only', 'historical_reference'].includes(mode)) throw catalogError('Modalidad comercial no válida.', 'treatment_sale_mode_invalid');
   return mode;
 }
+function excludesStandaloneBudget(treatment) {
+  return object(config(treatment).commercial).exclude_from_standalone_budgets === true;
+}
 function componentEvidence(treatment) {
   const value = treatment?.toJSON ? treatment.toJSON() : treatment;
   const cfg = config(value);
@@ -41,6 +44,12 @@ function mergeCommercialConfig(previous, next) {
   if (!previous?.historical_reference && (object(next.commercial).sale_mode === historical.MODE || next.catalog_status === historical.MODE)) throw catalogError('La referencia histórica sólo la puede registrar el servicio de importación.', 'historical_reference_server_owned', 422);
   if (previous?.historical_reference) return { ...previous, commercial: { ...object(previous.commercial), sale_mode: historical.MODE } };
   const result = { ...next }, commercial = { ...object(next.commercial) };
+  if (!Object.hasOwn(commercial, 'exclude_from_standalone_budgets') && excludesStandaloneBudget({ clinical_config: previous })) {
+    commercial.exclude_from_standalone_budgets = true;
+  }
+  if (Object.hasOwn(commercial, 'exclude_from_standalone_budgets') && typeof commercial.exclude_from_standalone_budgets !== 'boolean') {
+    throw catalogError('Indica si el tratamiento se puede presupuestar por separado.', 'treatment_budget_visibility_invalid');
+  }
   const previousReview = object(previous?.commercial).component_review;
   if (previousReview) commercial.component_review = previousReview;
   else delete commercial.component_review;
@@ -83,4 +92,4 @@ function assertStandalone(treatment) {
   if (require('./historical-treatment-reference').isHistoricalTreatment(treatment)) throw catalogError('Esta referencia histórica no admite tarifas, presupuestos, bonos ni nuevas ventas.', 'treatment_historical_reference', 422);
   if (saleMode(treatment) === 'program_component_only') throw catalogError('Este tratamiento está incluido en programas y no se vende por separado.', 'treatment_program_component_only', 422);
 }
-module.exports = { saleMode, componentApproved, mergeCommercialConfig, approveComponent, policy, assertStandalone, assertNoClientImportEvidence };
+module.exports = { saleMode, excludesStandaloneBudget, componentApproved, mergeCommercialConfig, approveComponent, policy, assertStandalone, assertNoClientImportEvidence };

@@ -1,6 +1,6 @@
 'use strict';
 const { catalogError } = require('./treatment-catalog-contract');
-const { saleMode, assertStandalone } = require('./treatment-commercial-policy');
+const { saleMode, excludesStandaloneBudget, assertStandalone } = require('./treatment-commercial-policy');
 const { normalizeProfile } = require('./economicPriceProfile');
 const object = value => {
   try { return typeof value === 'string' ? JSON.parse(value) : value; }
@@ -23,7 +23,11 @@ async function assertCommercialLines(lines, { resolveTreatments, selling = true,
   for (const line of lines) {
     if (!line.program_id) {
       const treatment = treatments.get(Number(line.treatment_id ?? line.catalogoId));
-      if (treatment) assertStandalone(treatment);
+      if (treatment) {
+        assertStandalone(treatment);
+        if (selling && excludesStandaloneBudget(treatment)) throw catalogError(
+          'Este tratamiento se presupuesta como parte de su bono o programa.', 'treatment_excluded_from_standalone_budget', 422);
+      }
       continue;
     }
     const snapshot = object(line.program_snapshot);
