@@ -41,6 +41,13 @@ async function main() {
   assert.equal(list.criteria.dispatch.last_error, 'review_team_photo_https_url_required');
   assert.equal(list.criteria.dispatch_config.job_id, 31682);
 
+  const paused = {
+    status: 'paused', criteria: { dispatch: { status: 'paused', job_id: 31683, stop_action: 'pause' } },
+    async update() { assert.fail('A cancelled worker must not override a manual pause'); },
+  };
+  await service.reconcileDispatchJobState(paused, { JobRequest: { findByPk: async () => ({ status: 'cancelled' }) } });
+  assert.equal(paused.criteria.dispatch.status, 'paused');
+
   console.log('marketing_dispatch_job_reconciliation.test.js: OK');
 }
 

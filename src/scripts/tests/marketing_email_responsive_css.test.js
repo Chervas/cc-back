@@ -27,7 +27,7 @@ test('compiled email keeps safe media rules/classes and constrains every selecto
   assert.match(clean, /class="cc-e-column" width="300"/);
   assert.match(clean, /<table width="180" class="cc-e-button">/);
   assert.match(clean, /width="35" height="35"/);
-  assert.match(clean, /width="150" style="display:block;width:100%;max-width:150px;height:auto"/);
+  assert.match(clean, /width="150" style="display:block;width:100%;max-width:150px;height:auto !important"/);
   assert.doesNotMatch(clean, /\.cc-email-imported img\{max-width:100% !important/);
   assert.doesNotMatch(clean, /@media[^}]*\{\.cc-email-imported table\{width:100%/);
   const source = html.validateHtmlSourceCode(TWO_COLUMNS);
@@ -123,7 +123,7 @@ test('fluid newsletter images use their natural aspect ratio without a media que
     '<img src="https://cdn.example.test/photo.png" width="304" height="174" '
     + 'style="display:block;width:100%;height:174px;object-fit:cover;border-radius:9px" alt="Foto">'
   );
-  assert.match(clean, /<img[^>]+width="304"[^>]+width:100%;height:auto;[^>]+alt="Foto"/);
+  assert.match(clean, /<img[^>]+width="304"[^>]+width:100%;height:auto !important;[^>]+alt="Foto"/);
   assert.doesNotMatch(clean, /height="174"|height:174px/);
   assert.equal(html.compileHtmlSource(clean), clean);
 });

@@ -82,8 +82,10 @@ function authoredDocument(value) {
       // media queries. Pair a fluid width with natural height in the inline HTML.
       delete node.attribs.height;
       const height = values.findLast(x => x.prop === 'height');
-      if (height) height.value = 'auto';
-      else values.push({ prop: 'height', value: 'auto', important: false });
+      // A template's mobile CSS can set its own height with !important.
+      // Keep the natural height even when the stylesheet targets a class.
+      if (height) Object.assign(height, { value: 'auto', important: true });
+      else values.push({ prop: 'height', value: 'auto', important: true });
     }
     if (node.attribs.style !== undefined || values.length) node.attribs.style = css.declarationText(values);
   });

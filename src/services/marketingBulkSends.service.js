@@ -794,6 +794,10 @@ function liveDispatchJobId(list) {
 
 function terminalDispatchProjection(list, job) {
   if (!job || !['failed', 'cancelled'].includes(job.status)) return null;
+  const dispatch = getDispatchConfig(list);
+  if (job.status === 'cancelled' && ['paused', 'pause_requested'].includes(dispatch.status) && dispatch.stop_action !== 'cancel') {
+    return null;
+  }
   const nextStatus = job.status;
   const completedAt = job.completed_at || job.updated_at || new Date();
   const terminalPatch = {
