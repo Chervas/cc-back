@@ -13,7 +13,7 @@ const SIZE = /^(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt)|auto)$/;
 const SIZES = /^(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt)|auto)(?:\s+(?:0|\d+(?:\.\d+)?(?:px|em|rem|%|pt)|auto)){0,3}$/;
 const STYLES = {
   color: [COLOR], 'background-color': [COLOR], background: [COLOR],
-  width: [SIZE], height: [SIZE], 'max-width': [SIZE], 'min-width': [SIZE], 'max-height': [SIZE], 'min-height': [SIZE],
+  width: [SIZE], height: [SIZE], 'max-width': [SIZE], 'min-width': [SIZE], 'max-height': [SIZE, /^none$/], 'min-height': [SIZE],
   margin: [SIZES], padding: [SIZES],
   'font-family': [/^[a-zA-Z0-9 ,"'-]+$/], 'font-size': [SIZE],
   'font-weight': [/^(?:normal|bold|[1-9]00)$/], 'font-style': [/^(?:normal|italic)$/],
