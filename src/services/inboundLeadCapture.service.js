@@ -15,6 +15,7 @@ const {
 } = require('./socialLeadInterestClassification.service');
 const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
 const formResponses = require('./leadFormWhatsappChoice.service');
+const reactivation = require('./inboundLeadReactivation.service');
 
 function whatsappEntry(claim, message, thread) {
   const meta = message.metadata || {};
@@ -78,6 +79,7 @@ function create({
   createExecution,
   enqueueJob,
   publishLead,
+  notifyReactivatedLead,
   restrictions,
   notifyConversation,
   resolveDirectOwner,
@@ -282,6 +284,11 @@ function create({
       const stopped = explicitOptOut(entry.text) || await optedOut(input);
       const existingVisit = !stopped && await require('./inboundAppointmentContext.service').concernsExistingVisit(db, input.thread, entry);
       decision = decisions.simpleDecision(entry, stopped, existingVisit);
+      if (!decision && entry.channel === 'whatsapp' && !entry.ad && !input.message.metadata?.context?.id
+          && reactivation.asksToBookAgain(entry.text)) {
+        const discarded = await reactivation.findDiscardedThreadLead(db, input.thread);
+        if (discarded) decision = { kind: 'interest', privateRequested: false, reactivationLeadId: Number(discarded.id) };
+      }
       if (!decision) {
         try {
           decision = await decisions.classifyDecision(entry, {
@@ -327,7 +334,7 @@ function create({
       if (prior?.key === key) return prior;
       const whatsapp = entry.channel === 'whatsapp';
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
-      const campaign = checked.campaign || (whatsapp
+      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
         : null);
       if (campaign?.commercial && !campaign.excluded && decisions.eligibleChoice(decision, entry.text, campaign.offerText)
@@ -355,6 +362,7 @@ function create({
       )
         reason = campaign.reason || 'campaign_excluded';
       if (reason === 'interest' && (await optedOut(checked, transaction))) reason = 'marketing_opt_out';
+      if (decision.reactivationLeadId && decision.reactivationLeadId !== Number(thread.lead_id)) reason = 'lead_link_requires_review';
       if (reason === 'interest') {
         let lead,
           created = false;
@@ -420,6 +428,11 @@ function create({
             );
           }
         }
+        if (whatsapp && lead?.status_lead === 'descartado') {
+          lead = await reactivation.reopenDiscardedThreadLead({ db, thread, message, leadId: lead.id,
+            executionId: execution.id, at: checked.entry.at, transaction });
+          if (lead && notifyReactivatedLead) transaction.afterCommit(() => notifyReactivatedLead(lead));
+        }
         record.leadId = lead?.id || null;
         if (!lead) reason = 'lead_link_requires_review';
         else record.outcome = created ? 'created' : 'linked';
@@ -450,6 +463,9 @@ function current() {
     enqueueJob: require('./jobRequests.service').enqueueUniqueJobRequest,
     notifyConversation: (clinicId, packet) =>
       require('./socket.service').emit('message:refresh', packet, [`clinic:${clinicId}`]),
+    notifyReactivatedLead: lead => require('./socket.service').emit('lead:updated', {
+      id: lead.id, clinic_id: lead.clinica_id,
+    }, [`clinic:${lead.clinica_id}`]),
     resolveDirectOwner: async (clinicId, transaction) => {
       const { destination, ids } = await require('./leadAssistantHandoff.service').recipients(require('../../models'), clinicId, transaction);
       if (!['patient_director', 'designated_staff'].includes(destination) || ids.length !== 1) return null;

@@ -154,4 +154,4 @@ async function recordCreatedAppointmentLead({ models, lead, appointment, transac
   return fresh;
 }
 
-module.exports = { findUniqueAppointmentLead, recordCreatedAppointmentLead, assertAppointmentLeadPatientConsistency, persistedLeadPatientId };
+module.exports = { ACTIVE_APPOINTMENTS, findUniqueAppointmentLead, recordCreatedAppointmentLead, assertAppointmentLeadPatientConsistency, persistedLeadPatientId };

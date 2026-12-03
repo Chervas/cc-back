@@ -148,6 +148,9 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   const whatsapp = await massCampaign('whatsapp', { scope_type: 'group', grupo_clinica_id: 48, clinic_ids: [66, 72] });
   const otherClinic = await massCampaign('email', { scope_type: 'clinic', clinica_id: 66 });
   const review = await massCampaign('whatsapp', { scope_type: 'clinic', clinica_id: 72 }, { review_request: true });
+  const inherited = await massCampaign('whatsapp', { scope_type: 'clinic', clinica_id: 72 }, {
+    capture_whatsapp_info_leads: false, whatsapp_lead_capture_policy: 'inherit',
+  });
   const massLead = async (label, campaign, medium, expected, { wrongHash = false, missingProof = false } = {}) => {
     const phone = '346000000' + String(cases.length).padStart(2, '0');
     const row = await lead(label, {
@@ -166,6 +169,35 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   await massLead('mailing origin without verified audit', mailing, 'email', false, { missingProof: true });
   await massLead('mailing receipt that does not match the lead contact fingerprint', mailing, 'email', false, { wrongHash: true });
   await massLead('review campaign cannot claim direction', review, 'whatsapp', false);
+  const captureV2 = async (label, expected, { receipt = true, otherThread = false, foreignClinic = false } = {}) => {
+    const row = await massLead(label, inherited, 'whatsapp', expected, { missingProof: true });
+    const thread = await db.Conversation.create({
+      clinic_id: foreignClinic ? 66 : 72, channel: 'whatsapp', contact_id: row.telefono,
+    });
+    const outboundThread = otherThread ? await db.Conversation.create({
+      clinic_id: 72, channel: 'whatsapp', contact_id: '34600000777',
+    }) : thread;
+    const outbound = await db.Message.create({
+      conversation_id: outboundThread.id, direction: 'outbound', message_type: 'template', content: 'Promoción ficticia',
+      metadata: { source: 'marketing_bulk_sends', kind: 'mass_campaign_send', dispatch_context: 'campaign', list_id: inherited.id },
+    });
+    const response = await db.Message.create({
+      conversation_id: thread.id, direction: 'inbound', message_type: 'text', content: 'Más info por aquí',
+    });
+    if (receipt) await response.update({ metadata: { inboundLeadCapture: {
+      key: `inbound_capture:72:${response.id}`, outcome: 'created', reason: 'interest',
+      leadId: row.id, campaignId: inherited.id, origin: 'whatsapp_campaign',
+    } } });
+    await audit(row, { whatsapp_bulk_send: {
+      campaign_id: inherited.id, outbound_message_id: outbound.id, capture_origin: 'inbound_lead_capture',
+    } }, { message_id: response.id });
+    return row;
+  };
+  const inheritedLead = await captureV2('V2 response inheriting clinic capture reaches patient direction', true);
+  await captureV2('unverified V2-labelled audit alone cannot claim direction', false, { receipt: false });
+  await captureV2('an outbound message in another thread is not campaign proof', false, { otherThread: true });
+  await captureV2('a captured response from another clinic is not campaign proof', false, { foreignClinic: true });
+  const fixtureMessageCount = await db.Message.count();
   const service = createLeadCampaignResponsibilityService(db);
   let selects = 0;
   const logging = sql.options.logging; sql.options.logging = message => { if (/SELECT/.test(message)) selects++; };
@@ -190,6 +222,10 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   assert.equal(mailingAttention.patient_attention.responsibility, 'director');
   assert.equal(mailingAttention.patient_attention.can_decide, true);
   assert.equal(mailingAttention.channel, 'unknown', 'direction does not turn an owned mailing into paid acquisition');
+  const [inheritedAttention] = await attention.enrich([{ ...inheritedLead.toJSON(),
+    patient_context: context('existing_patient') }], { actorId: 44 });
+  assert.equal(inheritedAttention.patient_attention.state, 'pending_review');
+  assert.equal(inheritedAttention.patient_attention.responsibility, 'director');
   const existing = { ...paid.row.toJSON(), patient_context: context('existing_patient') };
   let projected = (await attention.enrich([existing], { actorId: 44 }))[0];
   assert.equal(projected.patient_attention.state, 'pending_review');
@@ -244,7 +280,7 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   const visible = await db.Conversation.findAll({where:{id:conversations.map(row=>row.id),
     [db.Sequelize.Op.and]:[buildQuickChatCategoryWhere({patients:[72]})]},attributes:['id'],order:[['id','ASC']],raw:true});
   assert.deepEqual(visible.map(row=>row.id),conversations.map(row=>row.id));
-  assert.equal(await db.Message.count(), 0, 'all projections leave messages/events absent');
+  assert.equal(await db.Message.count(), fixtureMessageCount, 'the read projections create no messages or events');
   assert.equal(await db.PatientDirectionAssignment.count(), 0, 'all projections leave assignment storage absent');
   report.checks.push('Paid and organic chats remain visible after a transfer; projections create no message, assignment, provider operation or data repair.');
 
@@ -259,5 +295,5 @@ test('independent campaign responsibility: persisted native proofs, exact clinic
   const [laterRequest] = await attention.enrich([previousMailingLead], { actorId: 44 });
   assert.equal(laterRequest.patient_attention.state, 'pending_review');
   assert.equal(laterRequest.patient_attention.responsibility, 'director');
-  assert.equal(await db.Message.count(), 1, 'the old handoff is retained without consuming the later campaign reply');
+  assert.equal(await db.Message.count(), fixtureMessageCount + 1, 'the old handoff is retained without consuming the later campaign reply');
 }));

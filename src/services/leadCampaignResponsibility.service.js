@@ -26,10 +26,35 @@ function campaignResponsibilitySql(alias = 'LeadIntake') {
   const present = object => `(${object} IS NOT NULL AND JSON_TYPE(${object}) <> 'NULL')`;
   const sameLead = audit => `${audit}.lead_intake_id = ${field('id')}`;
   const raw = (audit, name) => scalar(audit, 'raw_payload', name);
+  // Inherited capture is decided at receipt time by V2. The campaign's legacy
+  // toggle does not describe that decision. Verify the stored reply and send.
+  const capturedWhatsapp = object => {
+    const receipt = json('cri', 'metadata', 'inboundLeadCapture');
+    return `(${sf(object, 'capture_origin')} = 'inbound_lead_capture'
+      AND ${positiveInteger(object, 'outbound_message_id')}
+      AND EXISTS (SELECT 1 FROM Messages cri
+        JOIN Conversations crc ON crc.id = cri.conversation_id
+        JOIN Messages cro ON cro.id = CAST(${sf(object, 'outbound_message_id')} AS UNSIGNED)
+          AND cro.conversation_id = cri.conversation_id
+        WHERE cri.id = CAST(${raw('crb', 'message_id')} AS UNSIGNED)
+          AND crc.clinic_id = ${field('clinica_id')} AND crc.channel = 'whatsapp'
+          AND cri.direction = 'inbound' AND cro.direction = 'outbound'
+          AND ${scalar('cro', 'metadata', 'source')} = 'marketing_bulk_sends'
+          AND ${scalar('cro', 'metadata', 'kind')} = 'mass_campaign_send'
+          AND ${scalar('cro', 'metadata', 'dispatch_context')} = 'campaign'
+          AND ${scalar('cro', 'metadata', 'list_id')} = CAST(crl.id AS CHAR)
+          AND ${sf(receipt, 'key')} = CONCAT('inbound_capture:', ${field('clinica_id')}, ':', cri.id)
+          AND ${sf(receipt, 'origin')} = 'whatsapp_campaign'
+          AND ${sf(receipt, 'outcome')} = 'created' AND ${sf(receipt, 'reason')} = 'interest'
+          AND ${sf(receipt, 'leadId')} = CAST(${field('id')} AS CHAR)
+          AND ${sf(receipt, 'campaignId')} = CAST(crl.id AS CHAR)))`;
+  };
   const bulkCampaign = (receiptName, medium) => {
     const object = json('crb', 'attribution_steps', receiptName);
     const config = name => `JSON_EXTRACT(crl.criteria, '$.${name}')`;
     const requiredFlag = config(medium === 'email' ? 'template_commercial' : 'capture_whatsapp_info_leads');
+    const legacy = `(JSON_TYPE(${requiredFlag}) = 'BOOLEAN' AND JSON_UNQUOTE(${requiredFlag}) = 'true')`;
+    const campaignProof = medium === 'whatsapp' ? `(${legacy} OR ${capturedWhatsapp(object)})` : legacy;
     return `(${field('source')} = 'whatsapp' AND ${field('utm_medium')} = '${medium}'
       AND ${field('telefono')} REGEXP '^[1-9][0-9]{8,14}$'
       AND EXISTS (SELECT 1 FROM LeadAttributionAudits crb JOIN MarketingPatientLists crl
@@ -40,7 +65,7 @@ function campaignResponsibilitySql(alias = 'LeadIntake') {
         AND crl.objective_id = 'mass_sends'
         AND COALESCE(JSON_UNQUOTE(${config('record_kind')}), 'campaign') = 'campaign'
         AND COALESCE(LOWER(JSON_UNQUOTE(${config('review_request')})), 'false') NOT IN ('true','1')
-        AND JSON_TYPE(${requiredFlag}) = 'BOOLEAN' AND JSON_UNQUOTE(${requiredFlag}) = 'true'
+        AND ${campaignProof}
         AND JSON_CONTAINS(${config('channels')}, JSON_QUOTE('${medium}')) = 1
         AND ((crl.scope_type = 'clinic' AND crl.clinica_id = ${field('clinica_id')})
           OR (crl.scope_type = 'group' AND crl.grupo_clinica_id = ${field('grupo_clinica_id')}

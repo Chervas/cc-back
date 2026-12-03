@@ -113,7 +113,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const queue = require('../../services/jobRequests.service');
   const socialEntries = new Map(),
     jobs = new Set(),
-    published = [];
+    published = [], reactivated = [];
   let classified = 0;
   const capture = create({
     db,
@@ -126,6 +126,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     },
     resolveDirectOwner: async () => 44,
     publishLead: async (e) => published.push(e.lead.id),
+    notifyReactivatedLead: lead => reactivated.push(lead.id),
     restrictions: async () => ({}),
     classify: async (entry) => {
       classified++;
@@ -317,6 +318,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(changing.result.outcome,'discarded');
   assert.equal(await db.LeadIntake.count(),before);
   assert.equal(classified,beforeAppointmentQuestion);
+
   const sg = await config.save(db, 41, 'social', 11, true);
   const sf = await db.AutomationFlowTemplateV2.findByPk(sg.template_id);
   await sf.update({ trigger_config: { ...sf.trigger_config, effective_from: since } });
@@ -515,6 +517,62 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     concurrentReplay: true,
     independentPublications: true,
   };
+  const restarted = await config.save(db, 41, 'whatsapp', 11, true);
+  const resumedFlow = await db.AutomationFlowTemplateV2.findByPk(restarted.template_id);
+  await resumedFlow.update({ trigger_config: { ...resumedFlow.trigger_config, effective_from: since } });
+
+  const discardedRequest = async (mobile, dismissedAt) => {
+    const thread = await contact('whatsapp', mobile);
+    const lead = await db.LeadIntake.create({
+      clinica_id: 41, source: 'meta_ads', channel: 'paid', source_detail: 'leadgen_form:501',
+      external_source: 'meta_leadgen', external_id: mobile, campana_id: 517, asignado_a: 44,
+      telefono: mobile, status_lead: 'descartado', motivo_descarte: 'otro: aplazó la consulta',
+    });
+    await thread.update({ lead_id: lead.id });
+    await db.LeadAttributionAudit.create({ lead_intake_id: lead.id, created_at: dismissedAt,
+      raw_payload: { status_lead: 'descartado' }, attribution_steps: { action: 'status_update' } });
+    return { lead, thread };
+  };
+  const priorDismissal = new Date(timestamp - 60000);
+  const bookingAgain = 'Para darme cita tiene que ser después del 16 de diciembre, tengo un compromiso.';
+  const openAgain = await discardedRequest('34600000820', priorDismissal);
+  const beforeReactivation = await db.LeadIntake.count();
+  const beforeNewLeadEvents = published.length;
+  const beforeNewClassification = classified;
+  const newRequest = await inbound(openAgain.thread, bookingAgain);
+  const returned = await engine(newRequest);
+  assert.equal(returned.result.outcome, 'linked');
+  assert.equal(returned.result.leadId, openAgain.lead.id);
+  assert.equal((await openAgain.lead.reload()).status_lead, 'info_recibida');
+  assert.equal(openAgain.lead.campana_id, 517);
+  assert.equal(openAgain.lead.source_detail, 'leadgen_form:501');
+  assert.equal(openAgain.lead.asignado_a, 44);
+  assert.equal(openAgain.lead.motivo_descarte, 'otro: aplazó la consulta');
+  assert.equal(await db.LeadIntake.count(), beforeReactivation);
+  assert.equal(published.length, beforeNewLeadEvents);
+  assert.equal(classified, beforeNewClassification);
+  await capture.run(returned.execution);
+  assert.deepEqual(reactivated, [openAgain.lead.id]);
+  assert.equal(await db.LeadAttributionAudit.count({ where: {
+    lead_intake_id: openAgain.lead.id, 'attribution_steps.action': 'inbound_lead_reactivated',
+  } }), 1);
+  const alreadyBooked = await discardedRequest('34600000821', priorDismissal);
+  await db.Paciente.create({ id_paciente: 820, clinica_id: 41 });
+  await db.CitaPaciente.create({ clinica_id: 41, paciente_id: 820, lead_intake_id: alreadyBooked.lead.id,
+    inicio: start, fin: new Date(+start + 900000), estado: 'info_enviada' });
+  assert.equal((await engine(await inbound(alreadyBooked.thread, bookingAgain))).result.leadId, null);
+  assert.equal((await alreadyBooked.lead.reload()).status_lead, 'descartado');
+  const closedAfterMessage = await discardedRequest('34600000822', new Date(timestamp + 1000));
+  assert.equal((await engine(await inbound(closedAfterMessage.thread, bookingAgain))).result.leadId, null);
+  assert.equal((await closedAfterMessage.lead.reload()).status_lead, 'descartado');
+  const declined = await discardedRequest('34600000823', priorDismissal);
+  assert.equal((await engine(await inbound(declined.thread, 'No quiero que me deis cita'))).result.leadId, null);
+  assert.equal((await declined.lead.reload()).status_lead, 'descartado');
+  const askingForAddress = await discardedRequest('34600000824', priorDismissal);
+  assert.equal((await engine(await inbound(askingForAddress.thread, '¿Dónde está la clínica?'))).result.leadId, null);
+  assert.equal((await askingForAddress.lead.reload()).status_lead, 'descartado');
+  assert.equal(await db.Message.count({ where: { direction: 'outbound', message_type: 'text' } }), 0);
+  report.checks.push('Renewed booking resumes the same discarded lead and attribution without a new intake, appointment or reply.');
 }).catch((e) => {
   console.error(e);
   process.exitCode = 1;
