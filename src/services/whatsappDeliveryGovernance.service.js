@@ -825,7 +825,7 @@ async function materializeFinalMessageStatus({ message, status, mappedStatus, cl
   return { applied: true, wasHeld };
 }
 
-async function getDispatchGate({ clinicId, wabaId, phoneNumberId, template, requestedBatchSize, requestedDelayMs } = {}) {
+async function getDispatchGate({ clinicId, wabaId, phoneNumberId, template, requestedBatchSize, requestedDelayMs, pacingApproval } = {}) {
   const route = await resolveRouteContext({ clinicId, wabaId, phoneNumberId });
   const senderHealth = whatsappAccountHealthService.summarizeAssetHealth(route.asset);
   const routeKey = buildRouteKey({
@@ -871,6 +871,11 @@ async function getDispatchGate({ clinicId, wabaId, phoneNumberId, template, requ
     failedMessages: deliverySignals.failed,
     availableCapacity,
   });
+  // An operator can lift our observation limit on a single campaign. A warning
+  // from Meta, a template pause or a missing provider capacity takes precedence.
+  const approved = pacingApproval && !blockedReason && templateStatus === 'APPROVED'
+    && (!templateQuality || templateQuality === 'UNKNOWN' || templateQuality === 'GREEN')
+    && !Number(template?.pause_count || 0) && availableCapacity !== null;
   await upsertSnapshot({
     ...route,
     routeKey,
@@ -901,9 +906,11 @@ async function getDispatchGate({ clinicId, wabaId, phoneNumberId, template, requ
     sender_health_state: senderHealth.state,
     sender_health_reason: senderHealth.reason_code,
     requested_batch_size: policy.requestedBatch,
-    effective_batch_size: policy.effectiveBatchSize,
+    effective_batch_size: approved ? Math.min(policy.requestedBatch, pacingApproval.batchSize, availableCapacity) : policy.effectiveBatchSize,
     requested_delay_ms: policy.requestedDelay,
-    effective_delay_ms: policy.effectiveDelayMs,
+    effective_delay_ms: approved ? pacingApproval.delayMs : policy.effectiveDelayMs,
+    ...(approved ? { pacing_approval: { approved_by: pacingApproval.approvedBy,
+      expires_at: pacingApproval.expiresAt, accepted_target: pacingApproval.acceptedTarget } } : {}),
   };
 }
 

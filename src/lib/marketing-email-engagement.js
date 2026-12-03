@@ -61,16 +61,16 @@ function staticLinks(html) {
   return result;
 }
 
-function tagLinks(html, links, systemLinks) {
+function tagLinks(html, links, systemLinks, originals = new Map()) {
   const { document, nodes } = anchors(html);
   const excluded = new Set(systemLinks);
   for (const node of nodes) {
     const href = node.attribs.href;
-    const tracking = !excluded.has(href) && links.get(href);
+    const tracking = !excluded.has(href) && links.get(originals.get(href) || href);
     if (tracking) node.attribs['ses:tags'] = `${LINK_TAG}:${tracking.id};`;
     else node.attribs['ses:no-track'] = '';
   }
   return DomUtils.getOuterHTML(document);
 }
 
-module.exports = { VERSION, LINK_TAG, settings, staticLinks, tagLinks };
+module.exports = { VERSION, LINK_TAG, settings, reportUrl, staticLinks, tagLinks };

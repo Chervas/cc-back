@@ -57,7 +57,7 @@ async function decorateEmailWhatsappLinks({ db, body, list, clinic, transaction,
     db.WhatsappChannelBinding.findAll({ where: { clinic_id: clinicId, is_active: true },
       attributes: ['clinic_id', 'asset_id', 'role', 'is_active'], raw: true, transaction }),
   ]);
-  const { whatsapp_aliases: aliases } = resolvePublicWhatsapp({ clinic, assets, bindings });
+  const { whatsapp_capture_aliases: aliases } = resolvePublicWhatsapp({ clinic, assets, bindings });
   // A manual phone or duplicated provider identity cannot receive a trusted reference.
   if (!assets.length) return body;
   const key = String(process.env.EMAIL_DATA_ENCRYPTION_KEY || '').trim();

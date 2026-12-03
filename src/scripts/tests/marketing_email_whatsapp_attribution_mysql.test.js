@@ -32,12 +32,13 @@ test('direct WhatsApp links compose across channels and materialize one campaign
         record_kind: 'campaign', template_commercial: true, channels: ['email'], campaign_name: 'Campaña ficticia',
       } };
       const clinicPhone = '34910000001';
-      const ownAsset = { id: 44, assetType: 'whatsapp_phone_number', isActive: true, assignmentScope: 'group',
-        grupoClinicaId: 11, metaAssetId: '90101', additionalData: { displayPhoneNumber: '+' + clinicPhone } };
+      const ownAsset = { id: 44, assetType: 'whatsapp_phone_number', isActive: true, assignmentScope: 'clinic',
+        clinicaId: 21, metaAssetId: '90101', additionalData: { displayPhoneNumber: '+' + clinicPhone } };
+      const boundSender = { ...ownAsset, id: 46, metaAssetId: '90106', additionalData: { displayPhoneNumber: '+34910000003' } };
       const db = { WhatsAppWebOrigin: origin, LeadAttributionAudit: audits, LeadIntake, Conversation,
         MarketingPatientList: { findByPk: async id => id === list.id ? list : null },
-        ClinicMetaAsset: { findAll: async () => [ownAsset] },
-        WhatsappChannelBinding: { findAll: async () => [{ clinic_id: 21, asset_id: 44, is_active: true, role: 'primary' }] },
+        ClinicMetaAsset: { findAll: async () => [ownAsset, boundSender] },
+        WhatsappChannelBinding: { findAll: async () => [{ clinic_id: 21, asset_id: 46, is_active: true, role: 'secondary' }] },
       };
       await sql.sync();
       const conversation = await Conversation.create({ clinic_id: 21, channel: 'whatsapp', contact_id: '+34600000001' });

@@ -11503,6 +11503,24 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     };
   }
 
+  const commercial = context === 'campaign' && usesCommercialWhatsappAudience(list, template);
+  const pacing = require('../lib/whatsapp-campaign-pacing-approval');
+  const approval = commercial && list.scope_type === 'clinic' && Number(list.clinica_id) === Number(clinicId)
+    ? pacing.readApproval() : null;
+  const pacingScope = { listId: Number(list.id), clinicId: Number(clinicId),
+    phoneNumberId: String(clinicConfig.phoneNumberId), templateId: Number(template.id) };
+  let pacingApproval = null;
+  let reservedBefore = 0;
+  const countReserved = () => MarketingPatientListItem.count({ where: { list_id: list.id, [Op.or]: [
+    { provider_message_id: { [Op.ne]: null } },
+    { dispatch_status: 'queued', app_message_id: { [Op.ne]: null } },
+  ] } });
+  if (pacing.limitsFor(approval, { ...pacingScope, accepted: 0 })
+    && !await MarketingPatientListItem.count({ where: { list_id: list.id, selected: true, status: 'ready',
+      clinica_id: { [Op.ne]: Number(clinicId) } } })) {
+    reservedBefore = await countReserved();
+    pacingApproval = pacing.limitsFor(approval, { ...pacingScope, accepted: reservedBefore });
+  }
   const deliveryGate = await whatsappDeliveryGovernanceService.getDispatchGate({
     clinicId,
     wabaId: clinicConfig.wabaId,
@@ -11510,6 +11528,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     template,
     requestedBatchSize: batchSize,
     requestedDelayMs: batchDelayMs,
+    pacingApproval,
   });
   if (!deliveryGate.allowed) {
     const gateStatus = deliveryGate.reason === 'portfolio_capacity_reached'
@@ -11537,7 +11556,6 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   }
 
   const batchLimit = Math.max(1, Number(deliveryGate.effective_batch_size || batchSize));
-  const commercial = context === 'campaign' && usesCommercialWhatsappAudience(list, template);
   let batch;
   if (commercial) {
     const rows = await MarketingPatientListItem.findAll({ where: { list_id: list.id }, attributes: WHATSAPP_AUDIENCE_COLUMNS,
@@ -11663,7 +11681,9 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   let failed = 0;
   let attempted = 0;
   let heldByMeta = false;
+  const approvedUntil = deliveryGate.pacing_approval ? Date.parse(deliveryGate.pacing_approval.expires_at) : null;
   for (const item of filteredFreshBatch) {
+    if (approvedUntil !== null && Date.now() >= approvedUntil) break;
     if (list.criteria?.whatsapp_dispatch_window && !isWithinBusinessHours(new Date(), dispatch.business_hours)) break;
     const currentList = await MarketingPatientList.findByPk(list.id);
     if (!currentList || whatsappCampaignStopped(currentList)) {
@@ -11850,10 +11870,12 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     return { status: 'completed', result: { completed: true, list_id: list.id, counters: countersAfter } };
   }
 
-  const nextAllowed = getNextBusinessAllowedAt(
-    new Date(Date.now() + Number(deliveryGate.effective_delay_ms || batchDelayMs)),
-    dispatch.business_hours
-  );
+  let nextDelay = Number(deliveryGate.effective_delay_ms || batchDelayMs);
+  if (approvedUntil !== null && (Date.now() + nextDelay >= approvedUntil
+    || (reservedBefore + attempted >= pacingApproval.acceptedTarget && await countReserved() >= pacingApproval.acceptedTarget))) {
+    nextDelay = batchDelayMs;
+  }
+  const nextAllowed = getNextBusinessAllowedAt(new Date(Date.now() + nextDelay), dispatch.business_hours);
   await list.update({
     status: 'sending',
     criteria: mergeCriteria(list, {

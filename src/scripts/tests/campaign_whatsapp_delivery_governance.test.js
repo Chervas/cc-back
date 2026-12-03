@@ -17,6 +17,19 @@ const {
   __testing,
 } = require('../../services/whatsappDeliveryGovernance.service');
 const marketingBulkSendsService = require('../../services/marketingBulkSends.service');
+const { limitsFor } = require('../../lib/whatsapp-campaign-pacing-approval');
+
+test('a temporary approval cannot accelerate another campaign, sender, template or a completed tranche', () => {
+  const approval = { version: 1, list_id: 17, clinic_id: 42, phone_number_id: '990', template_id: 55,
+    approved_by: 3, approved_at: '2026-12-03T15:00:00Z', expires_at: '2026-12-03T18:00:00Z',
+    accepted_target: 1000, batch_size: 100, delay_ms: 420000 };
+  const scope = { listId: 17, clinicId: 42, phoneNumberId: '990', templateId: 55,
+    accepted: 982, now: Date.parse('2026-12-03T17:00:00Z') };
+  assert.deepStrictEqual(limitsFor(approval, scope), { batchSize: 18, delayMs: 420000, approvedBy: 3,
+    expiresAt: '2026-12-03T18:00:00.000Z', acceptedTarget: 1000 });
+  for (const change of [{templateId: 44}, {phoneNumberId: '999'}, {listId: 12}, {clinicId: 6},
+    {accepted: 1000}, {now: Date.parse(approval.expires_at)}]) assert.strictEqual(limitsFor(approval, {...scope,...change}), null);
+});
 
 function matchesDeliveryWhere(row, where) {
   return Reflect.ownKeys(where).every(key => {
@@ -97,7 +110,7 @@ test('historical warmup counts only final receipts with exact Meta acceptance an
 test('bulk dispatch persists the remote template identity before transport', () => {
   const service = fs.readFileSync(path.resolve(__dirname, '../../services/marketingBulkSends.service.js'), 'utf8');
   const send = service.slice(service.indexOf('async function sendDispatchItem('), service.indexOf('async function runDispatchJob('));
-  assert.match(send, /await Message\.create\([\s\S]*meta_template_id: template\.meta_template_id \|\| null[\s\S]*await whatsappService\.sendMessage/);
+  assert.match(send, /const appMessageValues = \{[\s\S]*meta_template_id: template\.meta_template_id \|\| null[\s\S]*await Message\.create\(appMessageValues[\s\S]*await whatsappService\.sendMessage/);
 });
 
 assert.strictEqual(HOLD_STATUS, 'held_for_quality_assessment');

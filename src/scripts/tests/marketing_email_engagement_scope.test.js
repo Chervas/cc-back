@@ -2,7 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { settings } = require('../../lib/marketing-email-engagement');
+const engagement = require('../../lib/marketing-email-engagement');
+const { settings } = engagement;
+const { campaignWebsiteLinks } = require('../../lib/marketing-email-campaign-links');
 
 const base = 'clinicaclick-marketing';
 const tracked = 'clinicaclick-marketing-engagement';
@@ -66,4 +68,26 @@ test('scoping never bypasses configuration-set validation or changes campaign da
   assert.equal(settings(base, { ...pilot, EMAIL_MARKETING_ENGAGEMENT_CONFIGURATION_SET: base }, list), null);
   assert.equal(settings(base, { ...pilot, EMAIL_MARKETING_ENGAGEMENT_CONFIGURATION_SET: 'bad set' }, list), null);
   assert.deepEqual(list, source);
+});
+
+test('campaign web attribution preserves offer parameters, anchors and SES click linkage', () => {
+  const href = 'https://www.example.test/ads/ficha/?oferta=navidad#form';
+  const external = 'https://stripe.test/payment?token=abcd';
+  const privacy = 'https://example.test/politica-de-privacidad/';
+  const privateLink = 'https://example.test/acceso?token=abcd';
+  const source = { html: [href, external, privacy, privateLink].map(url => `<a href="${url}">Abrir</a>`).join(''), text: `Abrir ${href}` };
+  const tagged = campaignWebsiteLinks(source, { sites: ['https://example.test'], campaignId: 99, campaignName: 'Campaña ficticia' });
+  const [[taggedUrl, original]] = tagged.originals.entries();
+  const result = new URL(taggedUrl);
+  assert.equal(tagged.originals.size, 1);
+  assert.equal(original, href);
+  assert.equal(result.hash, '#form');
+  assert.equal(result.searchParams.get('oferta'), 'navidad');
+  assert.equal(result.searchParams.get('utm_source'), 'envios_masivos');
+  assert.equal(result.searchParams.get('utm_medium'), 'email');
+  assert.equal(result.searchParams.get('utm_campaign'), 'Campaña ficticia');
+  assert.equal(result.searchParams.get('utm_id'), '99');
+  assert.ok(tagged.text.includes(taggedUrl));
+  for (const unchanged of [external, privacy, privateLink]) assert.ok(tagged.html.includes(unchanged));
+  assert.match(engagement.tagLinks(tagged.html, engagement.staticLinks(source.html), [], tagged.originals), /oferta=navidad[^\"]+" ses:tags=/);
 });

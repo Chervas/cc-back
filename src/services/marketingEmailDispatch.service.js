@@ -11,6 +11,7 @@ const jobRequests = require('./jobRequests.service');
 const { resolveLastAttendedAppointmentDate } = require('../lib/marketing-template-variables');
 const publicLinks = require('../lib/marketingEmailPublicLinks');
 const engagement = require('../lib/marketing-email-engagement');
+const { campaignWebsiteLinks } = require('../lib/marketing-email-campaign-links');
 const channelSchedules = require('../lib/marketing-channel-schedules');
 const { decorateEmailWhatsappLinks } = require('./marketingEmailWhatsappAttribution.service');
 
@@ -538,10 +539,15 @@ function composeCampaignContext({ list, item, clinic, template, links = publicLi
   };
 }
 
-function prepareMessageContext({ list, item, clinic, template, scopeKey, unsubscribeUrl, trackedLinks, attributeWhatsapp = false }) {
+function prepareMessageContext({ list, item, clinic, template, scopeKey, unsubscribeUrl, trackedLinks, campaignSites = [], attributeWhatsapp = false }) {
   return async ({ publicId, recipientHash, transaction }) => {
     const links = publicLinks.messageLinks({ publicId, recipientHash, scopeKey, unsubscribeUrl });
     const context = composeCampaignContext({ list, item, clinic, template, links });
+    const website = campaignWebsiteLinks({ html: context.body_html, text: context.body_text }, {
+      sites: campaignSites, campaignId: Number(list.id), campaignName: list.criteria?.campaign_name || list.name,
+    });
+    context.body_html = website.html;
+    context.body_text = website.text;
     if (attributeWhatsapp) {
       const body = await decorateEmailWhatsappLinks({ db, body: { html: context.body_html, text: context.body_text },
         list, clinic, transaction });
@@ -552,7 +558,7 @@ function prepareMessageContext({ list, item, clinic, template, scopeKey, unsubsc
     if (trackedLinks) {
       rendered.html = engagement.tagLinks(rendered.html, trackedLinks, [
         links.unsubscribe_url, links.browser_view_url, links.preferences_url,
-      ]);
+      ], website.originals);
     }
     const group = scopeKey.startsWith('group:')
       ? await db.GrupoClinica.findByPk(Number(scopeKey.slice(6)), { transaction, attributes: ['nombre_grupo'] }) : null;
@@ -567,7 +573,7 @@ function prepareMessageContext({ list, item, clinic, template, scopeKey, unsubsc
   };
 }
 
-async function queueItem({ list, item, sender, template, scopeKey }) {
+async function queueItem({ list, item, sender, template, scopeKey, loadCampaignSites }) {
   const reviewScope = await assertReviewAllowed(list, item);
   if (list.scope_type === 'group' && !item.clinica_id) {
     fail('marketing_email_recipient_clinic_missing', 409, 'El contacto no está asignado a una clínica del grupo.');
@@ -607,6 +613,7 @@ async function queueItem({ list, item, sender, template, scopeKey }) {
     emailProvider.mapStreamToConfigurationSet('marketing', providerConfig), process.env, list
   );
   const trackedLinks = configurationSet ? engagement.staticLinks(template.rendered_html) : null;
+  const campaignSites = reviewScope.review ? [] : [...await loadCampaignSites(clinic), clinic?.url_web];
   const result = await emailDelivery.queueEmail({
     stream: 'marketing',
     templateKey: 'marketing.campaign',
@@ -641,7 +648,8 @@ async function queueItem({ list, item, sender, template, scopeKey }) {
       } : {}),
     },
   }, { prepareTemplateContext: prepareMessageContext({
-    list, item, clinic, template, scopeKey, unsubscribeUrl, trackedLinks, attributeWhatsapp: !reviewScope.review,
+    list, item, clinic, template, scopeKey, unsubscribeUrl, trackedLinks,
+    campaignSites, attributeWhatsapp: !reviewScope.review,
   }) });
   await item.update({
     email_message_id: result.emailMessage.id,
@@ -685,6 +693,17 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     return { status: 'completed', result: { completed: !awaitingDelivery, awaiting_delivery: awaitingDelivery, list_id: list.id } };
   }
   await list.update({ email_dispatch: { ...dispatch, status: 'sending', job_id: jobRequest?.id || dispatch.job_id } });
+  const sitesByGroup = new Map();
+  async function loadCampaignSites(clinic) {
+    const groupId = list.grupo_clinica_id || clinic?.grupoClinicaId;
+    if (!groupId) return [];
+    if (!sitesByGroup.has(groupId)) {
+      const clinics = await db.Clinica.findAll({ where: { grupoClinicaId: groupId, estado_clinica: true },
+        attributes: ['url_web'], raw: true });
+      sitesByGroup.set(groupId, clinics.map(row => row.url_web).filter(Boolean));
+    }
+    return sitesByGroup.get(groupId);
+  }
   let queued = 0;
   let suppressed = 0;
   let failed = 0;
@@ -693,7 +712,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     const liveDispatch = list.email_dispatch || {};
     if (liveDispatch.cancel_requested === true || ['paused', 'cancelled'].includes(String(liveDispatch.status || ''))) break;
     try {
-      const result = await queueItem({ list, item, sender, template, scopeKey });
+      const result = await queueItem({ list, item, sender, template, scopeKey, loadCampaignSites });
       if (result.skipped) suppressed += 1;
       else queued += 1;
     } catch (error) {
