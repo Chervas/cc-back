@@ -1178,31 +1178,44 @@ exports.updatePersonalMember = async (req, res) => {
             user.password_usuario = await bcrypt.hash(req.body.password_usuario, 8);
         }
 
-        await user.save();
-
-        // Actualizar pivot clinicas (sin borrar asignaciones fuera del scope)
-        if (Array.isArray(req.body.clinicas)) {
-            const allowedClinicIdsForPivot = isAdmin(actorId) ? null : actorOwnerClinicIds;
-
-            for (const clinicaData of req.body.clinicas) {
-                const id_clinica = Number(clinicaData?.id_clinica);
-                if (!Number.isFinite(id_clinica)) continue;
-
-                if (allowedClinicIdsForPivot && !allowedClinicIdsForPivot.includes(id_clinica)) {
-                    continue;
-                }
-
-                const rol = (clinicaData?.rol_clinica ? String(clinicaData.rol_clinica).trim() : 'paciente');
-                const subrol = (clinicaData?.subrol_clinica ? String(clinicaData.subrol_clinica).trim() : null);
-
-                await UsuarioClinica.upsert({
-                    id_usuario: targetUserId,
-                    id_clinica,
-                    rol_clinica: rol,
-                    subrol_clinica: subrol,
-                });
-            }
+        const removedClinics = req.body.removed_clinic_ids === undefined ? [] : req.body.removed_clinic_ids;
+        if (!Array.isArray(removedClinics) || removedClinics.some(id => !Number.isSafeInteger(id) || id <= 0)
+            || (Array.isArray(req.body.clinicas) && req.body.clinicas.some(row => removedClinics.includes(Number(row?.id_clinica))))) {
+            return res.status(400).json({ message: 'Revisa las asignaciones de clínicas antes de guardar.' });
         }
+        if (!isAdmin(actorId) && removedClinics.some(id => !actorOwnerClinicIds.includes(id))) {
+            return res.status(403).json({ message: 'No puedes quitar la colaboración en esa clínica.' });
+        }
+        await sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
+            for (const clinicaId of [...new Set(removedClinics)].sort((a, b) => a - b)) {
+                await unlinkStaffInClinic({ actorId, targetUserId, clinicaId, ignoreMissing: true }, transaction);
+            }
+            await user.save({ transaction });
+
+            // Actualizar pivot clinicas (sin borrar asignaciones fuera del scope)
+            if (Array.isArray(req.body.clinicas)) {
+                const allowedClinicIdsForPivot = isAdmin(actorId) ? null : actorOwnerClinicIds;
+
+                for (const clinicaData of req.body.clinicas) {
+                    const id_clinica = Number(clinicaData?.id_clinica);
+                    if (!Number.isFinite(id_clinica)) continue;
+
+                    if (allowedClinicIdsForPivot && !allowedClinicIdsForPivot.includes(id_clinica)) {
+                        continue;
+                    }
+
+                    const rol = (clinicaData?.rol_clinica ? String(clinicaData.rol_clinica).trim() : 'paciente');
+                    const subrol = (clinicaData?.subrol_clinica ? String(clinicaData.subrol_clinica).trim() : null);
+
+                    await UsuarioClinica.upsert({
+                        id_usuario: targetUserId,
+                        id_clinica,
+                        rol_clinica: rol,
+                        subrol_clinica: subrol,
+                    }, { transaction });
+                }
+            }
+        });
 
         // Releer para devolver datos (y evitar filtrar contrasena)
         const updatedUser = await Usuario.findByPk(targetUserId, {
@@ -1222,6 +1235,8 @@ exports.updatePersonalMember = async (req, res) => {
             user: updatedUser,
         });
     } catch (error) {
+        const rejection = clinicUnlinkRejection(error);
+        if (rejection) return res.status(rejection.status).json(rejection.body);
         console.error('[personal.updatePersonalMember] Error:', error);
         return res.status(500).json({ message: 'Error updating personal member', error: error.message });
     }
@@ -1571,110 +1586,86 @@ exports.cancelInvitation = async (req, res) => {
     }
 };
 
-async function removeClinicCollaborationInternal({ actorId, targetUserId, clinicaId, allowSelf = false }) {
-    const transaction = await sequelize.transaction({ isolationLevel: 'READ COMMITTED' });
+class ClinicUnlinkError extends Error {
+    constructor(status, message, { code } = {}) {
+        super(message);
+        this.status = status;
+        this.code = code;
+    }
+}
+
+function clinicUnlinkRejection(error) {
+    if (error instanceof ClinicUnlinkError) return { status: error.status, body: { message: error.message, code: error.code } };
+    if (/^booking_calendar_/.test(error.code || '')) return { status: 409, body: { message: error.message, code: error.code, details: error.details } };
+    return null;
+}
+
+async function removeClinicCollaborationInternal(params) {
     try {
-        if (!Number.isFinite(actorId)) {
-            await transaction.rollback();
-            return { status: 401, body: { message: 'Auth failed!' } };
+        await sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, transaction => unlinkStaffInClinic(params, transaction));
+        return { status: 200, body: { message: 'Collaboration removed successfully', id_usuario: params.targetUserId, clinica_id: params.clinicaId } };
+    } catch (error) {
+        const rejection = clinicUnlinkRejection(error);
+        if (rejection) return rejection;
+        console.error('[personal.removeClinicCollaboration] Error:', error);
+        return { status: 500, body: { message: 'Error removing clinic collaboration', error: error.message } };
+    }
+}
+
+async function unlinkStaffInClinic({ actorId, targetUserId, clinicaId, allowSelf = false, ignoreMissing = false }, transaction) {
+    if (!Number.isFinite(actorId)) throw new ClinicUnlinkError(401, 'Auth failed!');
+    if (!Number.isFinite(targetUserId) || !Number.isFinite(clinicaId)) throw new ClinicUnlinkError(400, 'Invalid params');
+
+    const isSelf = actorId === targetUserId;
+    if (!(allowSelf && isSelf)) {
+        if (!(await canManagePersonalInClinic(actorId, clinicaId))) throw new ClinicUnlinkError(403, 'Forbidden');
+        if (!isAdmin(actorId) && isSelf) {
+            throw new ClinicUnlinkError(409, 'No puedes eliminar tu propia colaboración desde esta acción.', { code: 'self_unlink_forbidden' });
         }
+    }
 
-        if (!Number.isFinite(targetUserId) || !Number.isFinite(clinicaId)) {
-            await transaction.rollback();
-            return { status: 400, body: { message: 'Invalid params' } };
-        }
+    const pivot = await UsuarioClinica.findOne({
+        where: { id_usuario: targetUserId, id_clinica: clinicaId, rol_clinica: { [Op.in]: STAFF_ROLES } },
+        transaction, lock: transaction.LOCK.UPDATE,
+    });
+    if (!pivot) {
+        if (ignoreMissing) return;
+        throw new ClinicUnlinkError(404, 'Collaboration not found');
+    }
+    if (pivot.rol_clinica === 'propietario' && !(await canManageOwnerMembershipInClinic(actorId, clinicaId))) {
+        throw new ClinicUnlinkError(403, 'No puedes eliminar a un propietario de la clínica.', { code: 'owner_unlink_forbidden' });
+    }
 
-        const isSelf = Number(actorId) === Number(targetUserId);
-        if (!(allowSelf && isSelf)) {
-            const canManage = await canManagePersonalInClinic(actorId, clinicaId);
-            if (!canManage) {
-                await transaction.rollback();
-                return { status: 403, body: { message: 'Forbidden' } };
-            }
-
-            if (!isAdmin(actorId) && isSelf) {
-                await transaction.rollback();
-                return {
-                    status: 409,
-                    body: {
-                        message: 'No puedes eliminar tu propia colaboración desde esta acción.',
-                        code: 'self_unlink_forbidden',
-                    },
-                };
-            }
-        }
-
-        const pivot = await UsuarioClinica.findOne({
-            where: {
-                id_usuario: targetUserId,
-                id_clinica: clinicaId,
-                rol_clinica: { [Op.in]: STAFF_ROLES },
-            },
-            transaction,
-        });
-
-        if (!pivot) {
-            await transaction.rollback();
-            return { status: 404, body: { message: 'Collaboration not found' } };
-        }
-
-        if (pivot.rol_clinica === 'propietario' && !(await canManageOwnerMembershipInClinic(actorId, clinicaId))) {
-            await transaction.rollback();
-            return {
-                status: 403,
-                body: {
-                    message: 'No puedes eliminar a un propietario de la clínica.',
-                    code: 'owner_unlink_forbidden',
-                },
-            };
-        }
-
-        await withCalendarMutation({ protectLegacyAppointments: true, db: require('../../models'), doctorId: targetUserId, transaction, mutate: async () => {
-        const doctorClinicaRows = await DoctorClinica.findAll({
-            where: { doctor_id: targetUserId, clinica_id: clinicaId },
-            attributes: ['id'],
-            transaction,
-        });
-        const doctorClinicaIds = doctorClinicaRows.map((row) => Number(row.id)).filter((id) => Number.isFinite(id));
-
-        if (doctorClinicaIds.length) {
-            await DoctorHorario.destroy({
-                where: { doctor_clinica_id: { [Op.in]: doctorClinicaIds } },
+    await withCalendarMutation({
+        protectLegacyAppointments: true, db: require('../../models'), doctorId: targetUserId, transaction,
+        mutate: async () => {
+            const doctorClinicaRows = await DoctorClinica.findAll({
+                where: { doctor_id: targetUserId, clinica_id: clinicaId },
+                attributes: ['id'],
                 transaction,
             });
-        }
+            const doctorClinicaIds = doctorClinicaRows.map((row) => Number(row.id)).filter((id) => Number.isFinite(id));
 
-        await DoctorClinica.destroy({
-            where: { doctor_id: targetUserId, clinica_id: clinicaId },
-            transaction,
-        });
+            if (doctorClinicaIds.length) {
+                await DoctorHorario.destroy({
+                    where: { doctor_clinica_id: { [Op.in]: doctorClinicaIds } },
+                    transaction,
+                });
+            }
 
-        await DoctorBloqueo.destroy({
-            where: { doctor_id: targetUserId, clinica_id: clinicaId },
-            transaction,
-        });
+            await DoctorClinica.destroy({
+                where: { doctor_id: targetUserId, clinica_id: clinicaId },
+                transaction,
+            });
 
-        await pivot.destroy({ transaction });
-        } });
-        await transaction.commit();
+            await DoctorBloqueo.destroy({
+                where: { doctor_id: targetUserId, clinica_id: clinicaId },
+                transaction,
+            });
 
-        return {
-            status: 200,
-            body: {
-                message: 'Collaboration removed successfully',
-                id_usuario: targetUserId,
-                clinica_id: clinicaId,
-            },
-        };
-    } catch (error) {
-        await transaction.rollback();
-        if (/^booking_calendar_/.test(error.code || '')) return { status: 409, body: { message: error.message, code: error.code, details: error.details } };
-        console.error('[personal.removeClinicCollaboration] Error:', error);
-        return {
-            status: 500,
-            body: { message: 'Error removing clinic collaboration', error: error.message },
-        };
-    }
+            await pivot.destroy({ transaction });
+        },
+    });
 }
 
 exports.removeClinicCollaboration = async (req, res) => {

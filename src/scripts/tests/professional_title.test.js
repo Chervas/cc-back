@@ -15,7 +15,7 @@ function controllerHarness(file) {
     addClinica: async () => { state.membershipWrites++; } });
   const sql = require('sequelize');
   const db = { Usuario: { findByPk: async () => user }, UsuarioClinica: { findAll: async () => [], upsert: async () => { state.membershipWrites++; } },
-    Sequelize: sql, sequelize: { escape: text => JSON.stringify(text) },
+    Sequelize: sql, sequelize: { escape: text => JSON.stringify(text), transaction: async (_options, run) => run({}) },
     DoctorClinica: { findAll: async options => {
       const included = options.include.find(row => row.as === 'doctor');
       state.queriedTitle = included.attributes.includes('tratamiento_profesional');
