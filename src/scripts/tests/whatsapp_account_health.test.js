@@ -229,8 +229,15 @@ test('131042 persiste el bloqueo, notifica el ámbito secundario y una entrega p
   const dispatched = [];
   const failures = [];
   const recoveries = [];
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   const restorers = [
-    patchProperty(db.ClinicMetaAsset, 'findOne', async () => asset),
+    patchProperty(db.sequelize, 'transaction', async (work) => work(transaction)),
+    patchProperty(db.ClinicMetaAsset, 'findOne', async (options) => {
+      assert.equal(options.transaction, transaction);
+      assert.equal(options.lock, transaction.LOCK.UPDATE);
+      const { phoneNumberId, wabaId } = options.where;
+      return phoneNumberId === asset.phoneNumberId && (!wabaId || wabaId === asset.wabaId) ? asset : null;
+    }),
     patchProperty(db.ClinicMetaAsset, 'findByPk', async () => asset),
     patchProperty(db.WhatsappChannelBinding, 'findAll', async () => [{
       clinic_id: 56,
@@ -255,12 +262,15 @@ test('131042 persiste el bloqueo, notifica el ámbito secundario y una entrega p
 
   const message = {
     id: 991,
+    direction: 'outbound',
+    message_type: 'template',
     status: 'failed',
     updatedAt: '2026-09-23T15:15:05.000Z',
     metadata: {
       phoneNumberId: asset.phoneNumberId,
       wabaId: asset.wabaId,
       wamid: 'wamid.TEST_PAYMENT',
+      wa_response: { messages: [{ id: 'wamid.TEST_PAYMENT' }] },
     },
   };
 
@@ -309,30 +319,50 @@ test('131042 persiste el bloqueo, notifica el ámbito secundario y una entrega p
     assert.equal(asset.additionalData.payment.last_message_id, 991);
     assert.equal(asset.additionalData.payment.last_error_href, currentPaymentHref);
 
-    message.status = 'delivered';
-    message.id = 990;
-    const staleDelivery = await whatsappPaymentStatusService.reconcileProviderStatus({
-      status: { status: 'delivered' },
-      message,
-      clinicId: 56,
-      source: 'test_secure_status',
+    const successfulReceipt = { id: 'wamid.TEST_PAYMENT', status: 'delivered', timestamp: '2026-09-23T15:20:00.000Z' };
+    const candidate = { ...message, id: 992, status: 'delivered' };
+    const reconcile = (row, status = successfulReceipt) => whatsappPaymentStatusService.reconcileProviderStatus({
+      status, message: row, clinicId: 56, source: 'test_secure_status',
     });
-    assert.equal(staleDelivery.cleared, false);
-    assert.equal(staleDelivery.reason, 'success_precedes_payment_failure');
+    for (const [row, receipt, reason] of [
+      [{ ...candidate, id: 990 }, successfulReceipt, 'success_precedes_payment_failure'],
+      [candidate, { ...successfulReceipt, timestamp: '2026-09-23T15:14:00.000Z' }, 'success_precedes_payment_failure'],
+      [{ ...candidate, message_type: 'text', status: 'sent', metadata: { phone_number_id: asset.phoneNumberId,
+        waba_id: asset.wabaId, wamid: 'wamid.TEST_ECHO', source_event: 'smb_message_echoes', passive_recovery: true } },
+      { status: 'sent' }, 'payment_success_without_api_evidence'],
+      [{ ...candidate, metadata: { ...candidate.metadata, coexistence: { source_event: 'smb_message_echoes' } } },
+      successfulReceipt, 'payment_success_without_api_evidence'],
+      [{ ...candidate, message_type: 'text' }, successfulReceipt, 'payment_success_without_api_evidence'],
+      [{ ...candidate, metadata: { ...candidate.metadata, wa_response: null } }, successfulReceipt, 'payment_success_without_api_evidence'],
+      [candidate, { ...successfulReceipt, timestamp: null }, 'payment_success_without_api_evidence'],
+      [candidate, { ...successfulReceipt, id: 'wamid.OTHER' }, 'payment_success_without_api_evidence'],
+      [candidate, { ...successfulReceipt, pricing: { billable: false } }, 'payment_success_without_api_evidence'],
+      [{ ...candidate, metadata: { ...candidate.metadata, wa_status_history: [{ pricing: { type: 'free_customer_service' } }] } },
+      successfulReceipt, 'payment_success_without_api_evidence'],
+      [{ ...candidate, metadata: { ...candidate.metadata, wabaId: 'other-waba' } }, successfulReceipt, 'asset_not_found'],
+      [{ ...candidate, metadata: { ...candidate.metadata, phoneNumberId: 'other-phone' } }, successfulReceipt, 'asset_not_found'],
+    ]) {
+      const skipped = await reconcile(row, receipt);
+      assert.equal(skipped.cleared, false);
+      assert.equal(skipped.reason, reason);
+    }
     assert.equal(asset.additionalData.payment.status, 'missing_payment_method');
     assert.equal(recoveries.length, 0);
 
-    message.id = 992;
-    const delivered = await whatsappPaymentStatusService.reconcileProviderStatus({
-      status: { status: 'delivered' },
-      message,
-      clinicId: 56,
-      source: 'test_secure_status',
-    });
+    const delivered = await reconcile(candidate);
     assert.equal(delivered.cleared, true);
     assert.equal(asset.additionalData.payment.status, 'active');
+    assert.equal(asset.additionalData.payment.last_success_at, '2026-09-23T15:20:00.000Z');
+    assert.equal((await reconcile(candidate)).reason, 'no_missing_marker');
     assert.equal(recoveries.length, 1);
     assert.equal(recoveries[0].explicitRecovery, true);
+
+    asset.additionalData.whatsappHealth = { state: 'blocked', reason_code: 'meta_error_131042_payment_missing' };
+    const savedCount = asset.saves;
+    const resumed = await reconcile(candidate);
+    assert.equal(resumed.cleared, true);
+    assert.equal(asset.saves, savedCount);
+    assert.equal(recoveries[1].dedupeIdentity, recoveries[0].dedupeIdentity);
 
     message.id = 900;
     message.status = 'failed';

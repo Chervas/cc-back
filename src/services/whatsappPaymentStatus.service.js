@@ -25,6 +25,10 @@ function asObject(value) {
   return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
 }
 
+function isFreePricing(pricing) {
+  return pricing?.billable === false || cleanString(pricing?.type).toLowerCase().startsWith('free_');
+}
+
 function formatPurposeConsequences(purposes = [], unavailableAction = 'pause') {
   const labels = [...new Set((Array.isArray(purposes) ? purposes : [])
     .map((purpose) => PURPOSE_LABELS[cleanString(purpose).toLowerCase()])
@@ -137,20 +141,21 @@ function derivePaymentSnapshot(additionalData = {}) {
   };
 }
 
-async function findWhatsappPhoneAssetForMetadata({ phoneId = null, wabaId = null, clinicId = null } = {}) {
+async function findWhatsappPhoneAssetForMetadata({ phoneId = null, wabaId = null, clinicId = null, transaction = null } = {}) {
   if (!ClinicMetaAsset) return null;
   const baseWhere = {
     assetType: 'whatsapp_phone_number',
     isActive: true,
   };
+  const locking = transaction ? { transaction, lock: transaction.LOCK.UPDATE } : {};
 
   if (phoneId) {
-    const asset = await ClinicMetaAsset.findOne({ where: { ...baseWhere, phoneNumberId: phoneId } });
+    const asset = await ClinicMetaAsset.findOne({ where: { ...baseWhere, phoneNumberId: phoneId }, ...locking });
     if (asset) return asset;
   }
 
   if (wabaId) {
-    const asset = await ClinicMetaAsset.findOne({ where: { ...baseWhere, wabaId } });
+    const asset = await ClinicMetaAsset.findOne({ where: { ...baseWhere, wabaId }, ...locking });
     if (asset) return asset;
   }
 
@@ -158,6 +163,7 @@ async function findWhatsappPhoneAssetForMetadata({ phoneId = null, wabaId = null
     const asset = await ClinicMetaAsset.findOne({
       where: { ...baseWhere, clinicaId: clinicId },
       order: [['updatedAt', 'DESC']],
+      ...locking,
     });
     if (asset) return asset;
   }
@@ -165,61 +171,54 @@ async function findWhatsappPhoneAssetForMetadata({ phoneId = null, wabaId = null
   return null;
 }
 
-async function clearMissingPaymentAfterSuccessfulStatus({
-  clinicId = null,
-  phoneId = null,
-  wabaId = null,
-  messageId = null,
-  wamid = null,
-  status = null,
-  reason = 'whatsapp_success_status',
-} = {}) {
-  const asset = await findWhatsappPhoneAssetForMetadata({ phoneId, wabaId, clinicId });
-  if (!asset) return { cleared: false, reason: 'asset_not_found' };
+async function clearMissingPaymentAfterSuccessfulStatus({ phoneId, wabaId, messageId, wamid, status, reason, observedAt }) {
+  return db.sequelize.transaction(async (transaction) => {
+    const asset = await ClinicMetaAsset.findOne({
+      where: { assetType: 'whatsapp_phone_number', isActive: true, phoneNumberId: phoneId, wabaId },
+      transaction,
+      lock: transaction.LOCK.UPDATE,
+    });
+    if (!asset) return { cleared: false, reason: 'asset_not_found' };
 
-  const additionalData = asset.additionalData && typeof asset.additionalData === 'object'
-    ? { ...asset.additionalData }
-    : {};
-  const payment = additionalData.payment && typeof additionalData.payment === 'object'
-    ? { ...additionalData.payment }
-    : {};
+    const additionalData = asObject(asset.additionalData);
+    const payment = { ...asObject(additionalData.payment) };
+    if (!hasMissingPaymentMarker(payment)) {
+      const health = asObject(additionalData.whatsappHealth);
+      const paymentStillBlocked = (health.blocking_reason_code || health.reason_code) === 'meta_error_131042_payment_missing';
+      // The payment write can commit before the health projection finishes.
+      // Resume that same observation without changing the saved evidence.
+      if (paymentStillBlocked && Number(payment.last_success_message_id) === messageId && payment.last_success_wamid === wamid) {
+        return { cleared: true, asset_id: asset.id };
+      }
+      return { cleared: false, reason: 'no_missing_marker' };
+    }
 
-  if (!hasMissingPaymentMarker(payment)) {
-    return { cleared: false, reason: 'no_missing_marker' };
-  }
+    if (Number(payment.last_message_id || 0) >= messageId
+      || parseDateMs(payment.last_detected_at) > parseDateMs(observedAt)) {
+      return { cleared: false, reason: 'success_precedes_payment_failure' };
+    }
 
-  const failedMessageId = Number(payment.last_message_id || 0);
-  const successfulMessageId = Number(messageId || 0);
-  if (
-    Number.isInteger(failedMessageId)
-    && failedMessageId > 0
-    && (!Number.isInteger(successfulMessageId) || successfulMessageId <= failedMessageId)
-  ) {
-    return { cleared: false, reason: 'success_precedes_payment_failure' };
-  }
-
-  const now = new Date().toISOString();
-  additionalData.payment = {
-    ...payment,
-    status: 'active',
-    last_success_at: now,
-    last_success_status: status || null,
-    last_success_reason: reason,
-    last_success_message_id: messageId || null,
-    last_success_wamid: wamid || null,
-    previous_missing_error_code: payment.last_error_code || null,
-    previous_missing_detected_at: payment.last_detected_at || null,
-  };
-  delete additionalData.payment.last_error_code;
-  delete additionalData.payment.last_error_message;
-  delete additionalData.payment.last_error_href;
-  delete additionalData.payment.last_detected_at;
-  delete additionalData.payment.last_message_id;
-  delete additionalData.payment.last_wamid;
-
-  asset.additionalData = additionalData;
-  await asset.save();
-  return { cleared: true, asset_id: asset.id };
+    const recovered = {
+      ...payment,
+      status: 'active',
+      last_success_at: observedAt,
+      last_success_status: status,
+      last_success_reason: reason,
+      last_success_message_id: messageId,
+      last_success_wamid: wamid,
+      previous_missing_error_code: payment.last_error_code || null,
+      previous_missing_detected_at: payment.last_detected_at || null,
+    };
+    delete recovered.last_error_code;
+    delete recovered.last_error_message;
+    delete recovered.last_error_href;
+    delete recovered.last_detected_at;
+    delete recovered.last_message_id;
+    delete recovered.last_wamid;
+    asset.additionalData = { ...additionalData, payment: recovered };
+    await asset.save({ transaction });
+    return { cleared: true, asset_id: asset.id };
+  });
 }
 
 function extractProviderErrorCode(error) {
@@ -327,52 +326,54 @@ async function markMissingPaymentFromProviderError({
   if (errorCode !== PAYMENT_MISSING_ERROR_CODE) {
     return { marked: false, reason: 'not_missing_payment', error_code: errorCode };
   }
-  const asset = await findWhatsappPhoneAssetForMetadata({ phoneId, wabaId, clinicId });
-  if (!asset) return { marked: false, reason: 'asset_not_found', error_code: errorCode };
+  return db.sequelize.transaction(async (transaction) => {
+    const asset = await findWhatsappPhoneAssetForMetadata({ phoneId, wabaId, clinicId, transaction });
+    if (!asset) return { marked: false, reason: 'asset_not_found', error_code: errorCode };
 
-  const additionalData = asset.additionalData && typeof asset.additionalData === 'object'
-    ? { ...asset.additionalData }
-    : {};
-  const payment = additionalData.payment && typeof additionalData.payment === 'object'
-    ? { ...additionalData.payment }
-    : {};
-  const detectedAt = normalizeObservedAt(observedAt, new Date());
-  const detectedAtMs = parseDateMs(detectedAt);
-  const existingDetectedAt = parseDateMs(payment.last_detected_at);
-  const lastSuccessAt = parseDateMs(payment.last_success_at);
-  if (lastSuccessAt && detectedAtMs && detectedAtMs <= lastSuccessAt) {
-    return {
-      marked: false,
-      reason: 'payment_failure_precedes_success',
-      error_code: errorCode,
-      asset_id: asset.id,
+    const additionalData = asset.additionalData && typeof asset.additionalData === 'object'
+      ? { ...asset.additionalData }
+      : {};
+    const payment = additionalData.payment && typeof additionalData.payment === 'object'
+      ? { ...additionalData.payment }
+      : {};
+    const detectedAt = normalizeObservedAt(observedAt, new Date());
+    const detectedAtMs = parseDateMs(detectedAt);
+    const existingDetectedAt = parseDateMs(payment.last_detected_at);
+    const lastSuccessAt = parseDateMs(payment.last_success_at);
+    if (lastSuccessAt && detectedAtMs && detectedAtMs <= lastSuccessAt) {
+      return {
+        marked: false,
+        reason: 'payment_failure_precedes_success',
+        error_code: errorCode,
+        asset_id: asset.id,
+      };
+    }
+    const shouldReplaceFailure = !existingDetectedAt || detectedAtMs >= existingDetectedAt;
+    const providerHref = extractPaymentRemediationHref(error);
+    const businessId = additionalData.whatsappBusinessHealth?.business_id
+      || additionalData.businessId
+      || null;
+    const existingHref = normalizeMetaPaymentHref(payment.last_error_href);
+    const fallbackHref = buildWhatsappManagerHref({ wabaId: asset.wabaId, businessId });
+    additionalData.payment = {
+      ...payment,
+      status: 'missing_payment_method',
+      last_error_code: PAYMENT_MISSING_ERROR_CODE,
+      last_error_message: PAYMENT_MISSING_MESSAGE,
+      last_error_href: shouldReplaceFailure
+        ? providerHref || existingHref || fallbackHref
+        : existingHref || fallbackHref,
+      ...(shouldReplaceFailure ? {
+        last_detected_at: detectedAt,
+        last_message_id: messageId || null,
+        last_wamid: wamid || null,
+        last_source: source,
+      } : {}),
     };
-  }
-  const shouldReplaceFailure = !existingDetectedAt || detectedAtMs >= existingDetectedAt;
-  const providerHref = extractPaymentRemediationHref(error);
-  const businessId = additionalData.whatsappBusinessHealth?.business_id
-    || additionalData.businessId
-    || null;
-  const existingHref = normalizeMetaPaymentHref(payment.last_error_href);
-  const fallbackHref = buildWhatsappManagerHref({ wabaId: asset.wabaId, businessId });
-  additionalData.payment = {
-    ...payment,
-    status: 'missing_payment_method',
-    last_error_code: PAYMENT_MISSING_ERROR_CODE,
-    last_error_message: PAYMENT_MISSING_MESSAGE,
-    last_error_href: shouldReplaceFailure
-      ? providerHref || existingHref || fallbackHref
-      : existingHref || fallbackHref,
-    ...(shouldReplaceFailure ? {
-      last_detected_at: detectedAt,
-      last_message_id: messageId || null,
-      last_wamid: wamid || null,
-      last_source: source,
-    } : {}),
-  };
-  asset.additionalData = additionalData;
-  await asset.save();
-  return { marked: true, asset_id: asset.id, error_code: errorCode };
+    asset.additionalData = additionalData;
+    await asset.save({ transaction });
+    return { marked: true, asset_id: asset.id, error_code: errorCode };
+  });
 }
 
 async function reconcileProviderStatus({
@@ -393,14 +394,30 @@ async function reconcileProviderStatus({
   const wamid = cleanString(metadata.wamid) || null;
 
   if (['sent', 'delivered', 'read'].includes(normalizedStatus)) {
+    const messageId = Number(messageRow.id);
+    const observedAt = normalizeObservedAt(status?.timestamp, new Date(0));
+    // The coexistence importer also projects messages from the mobile app as
+    // sent. Only a provider callback for a template submitted by our API can
+    // release a billing block. Keep free service traffic out of that decision.
+    const history = Array.isArray(metadata.wa_status_history) ? metadata.wa_status_history : [];
+    if (messageRow.direction !== 'outbound' || messageRow.message_type !== 'template'
+      || messageRow.status === 'failed' || metadata.historical === true
+      || metadata.source_event === 'smb_message_echoes' || metadata.coexistence?.source_event === 'smb_message_echoes'
+      || !Number.isSafeInteger(messageId) || messageId <= 0 || !phoneId || !wabaId || !wamid
+      || cleanString(metadata.wa_response?.messages?.[0]?.id) !== wamid
+      || (status?.id && cleanString(status.id) !== wamid)
+      || !parseDateMs(observedAt) || parseDateMs(observedAt) > Date.now() + 60000
+      || isFreePricing(status?.pricing) || history.some(receipt => isFreePricing(receipt?.pricing))) {
+      return { handled: false, cleared: false, status: normalizedStatus, reason: 'payment_success_without_api_evidence' };
+    }
     const cleared = await clearMissingPaymentAfterSuccessfulStatus({
-      clinicId,
       phoneId,
       wabaId,
-      messageId: messageRow.id,
+      messageId,
       wamid,
       status: normalizedStatus,
       reason: source,
+      observedAt,
     });
     if (cleared.cleared) {
       await require('./whatsappAccountHealth.service').recordObservationForAsset({
@@ -454,7 +471,6 @@ module.exports = {
   PAYMENT_MISSING_ERROR_CODE,
   PAYMENT_MISSING_MESSAGE,
   buildWhatsappManagerHref,
-  clearMissingPaymentAfterSuccessfulStatus,
   dispatchPaymentMissingNotifications,
   derivePaymentSnapshot,
   findWhatsappPhoneAssetForMetadata,
