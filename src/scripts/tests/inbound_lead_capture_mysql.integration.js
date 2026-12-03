@@ -54,6 +54,8 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     db[name] = require('../../../models/' + name.toLowerCase())(sql, D.DataTypes);
     await db[name].sync();
   }
+  db.PatientDirectionAssignment = require('../../../models/PatientDirectionAssignment')(sql, D.DataTypes);
+  await db.PatientDirectionAssignment.sync();
   db.FlowExecutionV2.associate(db);
   db.MarketingCompetitionHeatmapCache = require('../../../models/marketingcompetitionheatmapcache')(
     sql,
@@ -69,6 +71,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     list_id: D.INTEGER,
     clinica_id: D.INTEGER,
     phone: D.STRING,
+      paciente_id: D.INTEGER,
     name: D.STRING,
   });
   await db.MarketingPatientList.sync();
@@ -527,6 +530,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       clinica_id: 41, source: 'meta_ads', channel: 'paid', source_detail: 'leadgen_form:501',
       external_source: 'meta_leadgen', external_id: mobile, campana_id: 517, asignado_a: 44,
       telefono: mobile, status_lead: 'descartado', motivo_descarte: 'otro: aplazó la consulta',
+      created_at: new Date(timestamp - 4 * 86400000),
     });
     await thread.update({ lead_id: lead.id });
     await db.LeadAttributionAudit.create({ lead_intake_id: lead.id, created_at: dismissedAt,
@@ -573,6 +577,48 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal((await askingForAddress.lead.reload()).status_lead, 'descartado');
   assert.equal(await db.Message.count({ where: { direction: 'outbound', message_type: 'text' } }), 0);
   report.checks.push('Renewed booking resumes the same discarded lead and attribution without a new intake, appointment or reply.');
+
+  async function newCampaignReply(mobile, { active = false, dismissedAt = priorDismissal, pendingHandoff = false } = {}) {
+    const { lead, thread } = await discardedRequest(mobile, dismissedAt);
+    const oldOrigin = await db.LeadAttributionAudit.create({ lead_intake_id: lead.id, raw_payload: {},
+      attribution_steps: { advertising_identity: { campaign_id: '5151', ad_id: '3030' } } });
+    if (active) await lead.update({ status_lead: 'citado' });
+    if (pendingHandoff) {
+      await db.PatientDirectionAssignment.create({ clinic_id: 41, conversation_id: thread.id,
+        lead_intake_id: lead.id, director_user_id: 44, director_phone_asset_id: 1,
+        phone_e164: '+' + mobile, status: 'handoff_pending' });
+    }
+    const recipient = await db.MarketingPatientListItem.create({ list_id: campaign.id, clinica_id: 41, phone: mobile });
+    const quoted = 'wamid.new-campaign-' + thread.id;
+    await send('inherit', timestamp - 15000, quoted, { item_id: recipient.id, recipient: mobile }, thread);
+    const reply = await inbound(thread, 'Más info por aquí', { provider_type: 'button', context: { id: quoted },
+      button: { text: 'Más info por aquí', payload: 'Más info por aquí' } });
+    return { previous: lead, thread, oldOrigin, reply, ...(await engine(reply)) };
+  }
+  const renewedCampaign = await newCampaignReply('34600000825');
+  const newLeadId = renewedCampaign.result.leadId;
+  assert.ok(newLeadId);
+  assert.notEqual(newLeadId, renewedCampaign.previous.id);
+  assert.equal(renewedCampaign.result.campaignId, campaign.id);
+  assert.equal((await renewedCampaign.thread.reload()).lead_id, newLeadId);
+  assert.equal((await renewedCampaign.previous.reload()).status_lead, 'descartado');
+  assert.equal((await renewedCampaign.oldOrigin.reload()).attribution_steps.advertising_identity.ad_id, '3030');
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: newLeadId,
+    'attribution_steps.whatsapp_bulk_send.campaign_id': campaign.id } }), 1);
+  await capture.run(renewedCampaign.execution);
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: newLeadId,
+    'attribution_steps.action': 'whatsapp_campaign_conversation_relinked' } }), 1);
+  for (const [mobile, options] of [
+    ['34600000826', { active: true }],
+    ['34600000827', { dismissedAt: new Date(timestamp + 1000) }],
+    ['34600000828', { pendingHandoff: true }],
+  ]) {
+    const protectedLink = await newCampaignReply(mobile, options);
+    assert.ok(protectedLink.result.leadId);
+    assert.notEqual(protectedLink.result.leadId, protectedLink.previous.id);
+    assert.equal((await protectedLink.thread.reload()).lead_id, protectedLink.previous.id);
+  }
+  report.checks.push('A verified campaign reply replaces a closed chat link while preserving both attributions and protected requests.');
 }).catch((e) => {
   console.error(e);
   process.exitCode = 1;

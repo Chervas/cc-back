@@ -4,10 +4,13 @@ const { createHash } = require('node:crypto');
 const { Op, json, where } = require('sequelize');
 const { normalizePhoneDigits } = require('../lib/phone');
 
+const { ACTIVE_APPOINTMENTS } = require('./appointmentLeadLink.service');
+const { discardedAt } = require('./inboundLeadReactivation.service');
 const { asksForCommercialInformation } = require('./socialLeadInterestClassification.service');
 
 const SOURCE = 'bulk_whatsapp_reply';
 const UNQUOTED_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const CLOSED_LEAD_STATUSES = new Set(['descartado', 'acudio_cita', 'convertido']);
 const hash = value => createHash('sha256').update(value).digest('hex');
 const id = value => Number.isSafeInteger(Number(value)) && Number(value) > 0 ? Number(value) : null;
 
@@ -134,6 +137,68 @@ async function hasSelectionContext({ db, message, campaign, transaction, allowSh
   return rows.length <= 20 && require('./inboundLeadCaptureDecision.service').contextPreserved(rows, allowShortInterest);
 }
 
+async function attachCampaignLead({ db, message, conversation, lead, origin, transaction }) {
+  const previousId = id(conversation.lead_id);
+  if (previousId === Number(lead.id)) return;
+  const scope = {
+    id: conversation.id, clinic_id: origin.clinicId, channel: 'whatsapp',
+    contact_id: conversation.contact_id, lead_id: previousId,
+  };
+  if (previousId) {
+    // Keep an active request in the chat. A verified campaign can replace only
+    // its closed predecessor for the same contact.
+    const patientId = id(conversation.patient_id);
+    const recipientPatientId = id(origin.recipient.paciente_id);
+    if (!transaction || CLOSED_LEAD_STATUSES.has(lead.status_lead) ||
+      (recipientPatientId && patientId && recipientPatientId !== patientId))
+      return;
+    const current = await db.Conversation.findOne({
+      where: { ...scope, patient_id: patientId }, attributes: ['id'],
+      transaction, lock: transaction.LOCK.UPDATE,
+    });
+    if (!current) return;
+    const previous = await db.LeadIntake.findOne({
+      where: { id: previousId, clinica_id: origin.clinicId },
+      attributes: ['id', 'telefono', 'status_lead', 'archived_at', 'created_at', 'updated_at'],
+      transaction, lock: transaction.LOCK.UPDATE,
+    });
+    if (!previous || normalizePhoneDigits(previous.telefono) !== origin.phone ||
+      normalizePhoneDigits(lead.telefono) !== origin.phone ||
+      !(previous.archived_at || CLOSED_LEAD_STATUSES.has(previous.status_lead)) ||
+      !(Date.parse(lead.created_at) > Date.parse(previous.created_at)))
+      return;
+    const closedAt = previous.status_lead === 'descartado' && !previous.archived_at
+      ? await discardedAt(db, previous, transaction)
+      : Date.parse(previous.archived_at || previous.updated_at);
+    const receivedAt = new Date(message.sent_at).getTime();
+    if (!(receivedAt > closedAt)) return;
+
+    const activeBooking = await db.CitaPaciente.findOne({
+      where: { lead_intake_id: previousId, estado: { [Op.in]: [...ACTIVE_APPOINTMENTS] }, inicio: { [Op.gte]: new Date(receivedAt) } },
+      attributes: ['id_cita'], transaction, raw: true,
+    });
+    if (activeBooking) return;
+    if (db.PatientDirectionAssignment && await db.PatientDirectionAssignment.findOne({
+      where: {
+        clinic_id: origin.clinicId, lead_intake_id: previousId,
+        status: { [Op.in]: require('./patientDirection.service').ACTIVE_STATUSES },
+      },
+      attributes: ['id'], transaction, raw: true,
+    })) return;
+  }
+  const [changed] = await db.Conversation.update({ lead_id: lead.id }, { where: scope, transaction });
+  if (changed && previousId) {
+    await db.LeadAttributionAudit.create({
+      lead_intake_id: lead.id,
+      raw_payload: { message_id: message.id },
+      attribution_steps: {
+        action: 'whatsapp_campaign_conversation_relinked', previous_lead_id: previousId,
+        conversation_id: conversation.id, campaign_id: origin.campaignId,
+      },
+    }, { transaction });
+  }
+}
+
 async function attributeCampaignInfoReply({ db, message, conversation, binding, transaction, captureFrom = null, match = null, verifiedInterest = false, freshDispatch = false }) {
   // Quick replies are classified by the clinic's inbound capture flow.
   if (message.metadata?.provider_type === 'button' && !verifiedInterest) return null;
@@ -167,10 +232,7 @@ async function attributeCampaignInfoReply({ db, message, conversation, binding, 
       attribution_steps: { whatsapp_bulk_send: { campaign_id: campaignId, outbound_message_id: originalId, capture_origin: captureOrigin } },
     }, { transaction });
   }
-  if (!conversation.lead_id) {
-    await db.Conversation.update({ lead_id: lead.id },
-      { where: { id: conversation.id, clinic_id: clinicId, lead_id: null }, transaction });
-  }
+  await attachCampaignLead({ db, message, conversation, lead, origin, transaction });
   return { lead, duplicate: !created, attribution: { lead_id: lead.id, campaign_id: campaignId, capture_origin: captureOrigin, outcome: created ? 'created' : 'linked' } };
 }
 

@@ -25,12 +25,7 @@ async function findDiscardedThreadLead(db, thread, transaction) {
   return lead && normalizePhoneDigits(lead.telefono) === contact ? lead : null;
 }
 
-async function reopenDiscardedThreadLead({ db, thread, message, leadId, executionId, at, transaction, recovered = false }) {
-  if (!transaction || Number(thread.lead_id) !== Number(leadId) || message.direction !== 'inbound'
-    || Number(message.conversation_id) !== Number(thread.id) || !Number.isFinite(at)) return null;
-  const lead = await findDiscardedThreadLead(db, thread, transaction);
-  if (!lead) return null;
-
+async function discardedAt(db, lead, transaction) {
   // Follow-up notes and subsequent contact can update the lead without setting
   // its status. Compare the inbound timestamp to the actual dismissal.
   const dismissal = await db.LeadAttributionAudit.findOne({
@@ -41,7 +36,16 @@ async function reopenDiscardedThreadLead({ db, thread, message, leadId, executio
     ] },
     attributes: ['created_at'], order: [['id', 'DESC']], raw: true, transaction,
   });
-  const closedAt = Date.parse(dismissal?.created_at || lead.updated_at);
+  return Date.parse(dismissal?.created_at || lead.updated_at);
+}
+
+async function reopenDiscardedThreadLead({ db, thread, message, leadId, executionId, at, transaction, recovered = false }) {
+  if (!transaction || Number(thread.lead_id) !== Number(leadId) || message.direction !== 'inbound'
+    || Number(message.conversation_id) !== Number(thread.id) || !Number.isFinite(at)) return null;
+  const lead = await findDiscardedThreadLead(db, thread, transaction);
+  if (!lead) return null;
+
+  const closedAt = await discardedAt(db, lead, transaction);
   if (!Number.isFinite(closedAt) || at <= closedAt) return null;
 
   const appointment = await db.CitaPaciente.findOne({
@@ -65,4 +69,4 @@ async function reopenDiscardedThreadLead({ db, thread, message, leadId, executio
   return lead;
 }
 
-module.exports = { asksToBookAgain, findDiscardedThreadLead, reopenDiscardedThreadLead };
+module.exports = { asksToBookAgain, findDiscardedThreadLead, discardedAt, reopenDiscardedThreadLead };
