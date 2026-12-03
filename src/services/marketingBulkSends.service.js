@@ -1469,6 +1469,25 @@ async function getDispatchScopedCounters(list, filter = null, transaction = null
   return computeCounters(items);
 }
 
+async function getWhatsappQualityOptOuts(list, filter, counters) {
+  const channels = normalizeChannels(list.criteria?.channels || list.action_mode || list.channel);
+  if (!channels.includes('email') || !counters.sent_opt_out) return Number(counters.sent_opt_out || 0);
+  const [counts] = await db.sequelize.query(`
+    SELECT COUNT(*) AS opt_out FROM MarketingPatientListItems i
+    WHERE i.list_id = :listId AND i.status <> 'test_sample'
+      AND (i.sent_at IS NOT NULL OR i.dispatch_status IN ('sent','delivered','read','replied'))
+      AND (i.opt_out_at IS NOT NULL OR i.exclusion_reason = 'opt_out')
+      AND (
+        EXISTS (SELECT 1 FROM MarketingPatientContactEvents e WHERE e.list_id = i.list_id
+          AND e.item_id = i.id AND e.event_type = 'marketing_opt_out' AND e.channel = 'whatsapp')
+        OR NOT EXISTS (SELECT 1 FROM MarketingEmailUnsubscribes u WHERE u.list_id = i.list_id
+          AND u.item_id = i.id AND u.status = 'unsubscribed')
+      )
+      ${filter?.type === 'import_batch' ? "AND JSON_UNQUOTE(JSON_EXTRACT(i.custom_fields, '$.lote_importacion')) = :importBatchId" : ''}
+  `, { replacements: { listId: list.id, importBatchId: filter?.import_batch_id || null }, type: QueryTypes.SELECT });
+  return Number(counts?.opt_out || 0);
+}
+
 async function getReviewDispatchFollowUpCounters(list, filter = null) {
   const listId = Number(list?.id || list || 0);
   if (!listId || !JobRequest) {
@@ -1603,7 +1622,17 @@ async function getAdminBulkSendSettings() {
 }
 
 async function upsertAdminBulkSendSettings(body = {}, userId = null) {
-  if(body.quality_only===true){await require('./whatsappQueueQuality.service').current().update({rate:body.max_opt_out_rate,revision:body.expected_revision,actorId:userId});return getAdminBulkSendSettings();}
+  if (body.quality_only === true) {
+    await require('./whatsappQueueQuality.service').current().update({
+      channel: body.quality_channel,
+      rate: body.max_opt_out_rate,
+      earlyWindow: body.early_window,
+      earlyLimit: body.early_limit,
+      revision: body.expected_revision,
+      actorId: userId,
+    });
+    return getAdminBulkSendSettings();
+  }
   const current=await getAdminBulkSendSettings();
   if(body.max_opt_out_rate!==undefined&&Number(body.max_opt_out_rate)!==current.settings.max_opt_out_rate)throw Object.assign(Error('El límite global de calidad se configura en Monitorización → WhatsApp → Cuentas.'),{status:409});
   const settings = normalizeBulkSendSettingsPayload({...current.settings,...body,max_opt_out_rate:current.settings.max_opt_out_rate});
@@ -8752,6 +8781,7 @@ function getDispatchProgress(list, counters = null, accountQuality = null) {
     quality_severity: quality.severity,
     spam_reports_supported: false,
     paused_reason: config.paused_reason || null,
+    quality_warning: config.quality_warning || null,
     cancel_requested: config.cancel_requested === true,
     next_allowed_at: config.next_allowed_at || null,
     completed_at: completedAt || null,
@@ -10741,6 +10771,7 @@ async function pauseCampaignDispatch(scope, campaignId, body = {}, userId = null
 
 async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null) {
   const userId = getActorUserId(actor);
+  const canReviewEmailQuality = isActorGlobalAdmin(actor);
   const list = await MarketingPatientList.findByPk(campaignId);
   ensureScopeAccess(list, scope);
   await guardReviewCare(scope, list, [], { background: !scope.reviewCareAuthority });
@@ -10749,8 +10780,11 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   const channels = Array.isArray(list.criteria?.channels)
     ? list.criteria.channels
     : normalizeChannels(list.action_mode || list.channel);
-  if (!channels.includes('whatsapp')) {
-    const emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId });
+  if (body.channel === 'email' && !channels.includes('email')) {
+    throw Object.assign(new Error('La campaña no tiene un envío de email.'), { status: 409 });
+  }
+  if (body.channel === 'email' || !channels.includes('whatsapp')) {
+    const emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId, canReviewQuality: canReviewEmailQuality });
     await refreshResumedCampaignStatus(list, { email: emailDispatch.status }, emailDispatch.status === 'scheduled' ? 'scheduled' : 'sending');
     return {
       success: true,
@@ -10761,7 +10795,7 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   const dispatch = getDispatchConfig(list);
   if (['completed', 'cancelled', 'archived', 'failed'].includes(String(dispatch.status || '').toLowerCase())
     && channels.includes('email')) {
-    const emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId });
+    const emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId, canReviewQuality: canReviewEmailQuality });
     if (!['queued', 'scheduled', 'sending', 'waiting_next_batch', 'awaiting_delivery'].includes(String(emailDispatch.status || '').toLowerCase())) {
       const err = new Error('Esta cola ya no tiene envíos pendientes que reanudar.');
       err.status = 409;
@@ -10786,8 +10820,9 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
     && dispatch.cancel_requested !== true
   ) {
     let emailDispatch = list.email_dispatch || null;
-    if (channels.includes('email') && ['paused', 'cancelled', 'failed'].includes(String(emailDispatch?.status || ''))) {
-      emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId });
+    if (channels.includes('email') && !emailDispatch?.requires_admin_review
+      && ['paused', 'cancelled', 'failed'].includes(String(emailDispatch?.status || ''))) {
+      emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId, canReviewQuality: canReviewEmailQuality });
     }
     if (list.criteria?.channel_schedules) await refreshResumedCampaignStatus(list);
     const counters = await getDispatchScopedCounters(list, filter);
@@ -10932,8 +10967,9 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   }
   const job = committed.job;
   let emailDispatch = (primedList || list).email_dispatch || null;
-  if (channels.includes('email') && ['paused', 'cancelled', 'failed'].includes(String(emailDispatch?.status || ''))) {
-    emailDispatch = await marketingEmailDispatchService.resumeDispatch(primedList || list, { userId });
+  if (channels.includes('email') && !emailDispatch?.requires_admin_review
+    && ['paused', 'cancelled', 'failed'].includes(String(emailDispatch?.status || ''))) {
+    emailDispatch = await marketingEmailDispatchService.resumeDispatch(primedList || list, { userId, canReviewQuality: canReviewEmailQuality });
   }
   if ((primedList || list).criteria?.channel_schedules) await refreshResumedCampaignStatus(primedList || list);
   await triggerDispatchJobIfReady(job, nextRunAt);
@@ -11379,14 +11415,17 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
 
   const countersBefore = await getDispatchScopedCounters(list, filter);
   const sentBefore = Number(countersBefore.sent || 0);
-  const optOutCount = Number(countersBefore.sent_opt_out || 0);
+  const optOutCount = await getWhatsappQualityOptOuts(list, filter, countersBefore);
   const readRate = sentBefore > 0 ? Number(countersBefore.read || 0) / sentBefore : 1;
   const optOutRate = sentBefore > 0 ? optOutCount / sentBefore : 0;
   const batchSize = Number(dispatch.batch_size || DISPATCH_BATCH_SIZE) || DISPATCH_BATCH_SIZE;
   const batchDelayMs = Number(dispatch.delay_ms || DISPATCH_BATCH_DELAY_MS) || DISPATCH_BATCH_DELAY_MS;
   const globalQuality=await require('./whatsappQueueQuality.service').current().read();
   const maxOptOutRate=globalQuality.max_opt_out_rate;
-  const qualityDecision=require('../lib/marketing-quality-policy').evaluate({list,dispatch,sent:sentBefore,optOut:optOutCount,batchSize,maxOptOutRate});
+  const qualityDecision = require('../lib/marketing-quality-policy').evaluate({
+    list, dispatch, sent: sentBefore, optOut: optOutCount, batchSize, maxOptOutRate,
+    earlyWindow: globalQuality.early_window, earlyLimit: globalQuality.early_limit,
+  });
   const earlyWarmupOptOut=qualityDecision.reason==='early_warmup_opt_out';
   if (qualityDecision.paused) {
     await list.update({
@@ -11400,6 +11439,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
           requires_admin_review: true,
           resume_automatically: false,
           quality_snapshot: { sent: sentBefore, read_rate: readRate, opt_out_rate: optOutRate },
+          quality_warning: null,
           max_opt_out_rate:maxOptOutRate,quality_policy_revision:globalQuality.revision,
           quality_exception:null,admin_resolution:null,
         },
@@ -11555,7 +11595,19 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     return { status: 'completed', result: { paused: true, reason: deliveryGate.reason, list_id: list.id } };
   }
 
-  const batchLimit = Math.max(1, Number(deliveryGate.effective_batch_size || batchSize));
+  let batchLimit = Math.min(Math.max(1, Number(deliveryGate.effective_batch_size || batchSize)),
+    qualityDecision.initial_remaining || Infinity);
+  if (commercial && qualityDecision.initial_remaining && !filter) {
+    const queued = await MarketingPatientListItem.count({ where: {
+      list_id: list.id, dispatch_status: 'queued', app_message_id: { [Op.ne]: null }, provider_message_id: null,
+    } });
+    batchLimit = Math.min(batchLimit, qualityDecision.initial_remaining - queued);
+    if (batchLimit <= 0) {
+      const next = getNextBusinessAllowedAt(new Date(Date.now() + batchDelayMs), dispatch.business_hours);
+      return { status: 'waiting', nextRunAt: next, nextAllowedAt: next,
+        result: { list_id: list.id, waiting_for_initial_sample: true } };
+    }
+  }
   let batch;
   if (commercial) {
     const rows = await MarketingPatientListItem.findAll({ where: { list_id: list.id }, attributes: WHATSAPP_AUDIENCE_COLUMNS,
@@ -11659,6 +11711,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
         next_allowed_at: null,
         account_quality: accountQuality,
         delivery_governance: deliveryGate,
+        quality_warning: qualityDecision.warning,
       },
     }),
   });

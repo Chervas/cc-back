@@ -59,7 +59,7 @@ test('a new template gets the mandatory language-specific button without replaci
   assert.equal(buttons.sendComponent({ language: 'ca', components: original }), null);
 });
 
-function fixture(category = 'UTILITY') {
+function fixture(category = 'UTILITY', previousOptOut = null) {
   const input = { id: 101, direction: 'inbound', content: 'Pedir baja', sent_at: new Date('2026-11-20T10:00:00Z'),
     metadata: { context: { id: 'wamid.provider-outbound' }, provider_type: 'button', phone_number_id: '333', waba_id: '444',
       button: { payload: buttons.OPT_OUT_PAYLOAD } } };
@@ -74,7 +74,7 @@ function fixture(category = 'UTILITY') {
   const contactEvents = [];
   const notices = [];
   const itemChanges = [];
-  const item = { id: 92, paciente_id: 71, status: 'ready', selected: true, opt_out_at: null,
+  const item = { id: 92, paciente_id: 71, status: 'ready', selected: true, opt_out_at: previousOptOut,
     update: async patch => { itemChanges.push(patch); Object.assign(item, patch); },
     get() { return item; } };
   const transaction = { LOCK: { UPDATE: 'update' } };
@@ -106,6 +106,9 @@ function fixture(category = 'UTILITY') {
   };
   db.MarketingPatientListItem.findAll = async () => [item];
   db.MarketingPatientList.update = async () => {};
+  db.MarketingPatientContactEvent.findOne = async ({ where }) => contactEvents.find(event =>
+    event.list_id === where.list_id && event.item_id === where.item_id
+    && event.event_type === where.event_type && event.channel === where.channel);
   db.MarketingPatientContactEvent.create = async event => contactEvents.push(event);
   const apply = overrides => optOut.applyBulkWhatsappOptOut({ clinicId: 61, conversation, inboundMessage: input, ...overrides });
   return { apply, input, conversation, origin, records, contactEvents, notices, itemChanges };
@@ -125,6 +128,15 @@ test('Utility stops WhatsApp at its own clinic and marks only the origin item', 
   assert.equal(f.records.size, 1);
   assert.equal(f.contactEvents.length, 1);
   assert.equal(f.notices.length, 1);
+});
+
+test('a previous email opt-out does not hide a later WhatsApp opt-out', async () => {
+  const f = fixture('MARKETING', new Date('2026-11-19T10:00:00Z'));
+  await f.apply();
+  await f.apply();
+  assert.equal(f.itemChanges.length, 0);
+  assert.equal(f.contactEvents.length, 1);
+  assert.equal(f.contactEvents[0].channel, 'whatsapp');
 });
 
 test('Marketing stops WhatsApp promotions and does not write legacy generic consent', async () => {

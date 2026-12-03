@@ -7,7 +7,8 @@ const enabled = ownedMysqlTestEntry(process.env, { allowSkip: true });
 
 test('email progress counts only the scoped audience, with separate confirmed delivery and incident counts', { skip: !enabled }, async () => {
   await withIsolatedCampaignMysql(async ({ sql, models, report }) => {
-    const { getEmailDispatchProgress, getEmailCampaignReport, getEmailRecipientStates, getEmailQueueProgress } = require('../../services/marketingEmailDispatch.service');
+    const { getEmailDispatchProgress, getEmailCampaignReport, getEmailRecipientStates, getEmailQueueProgress,
+      __testing: { readEmailQualityCounts } } = require('../../services/marketingEmailDispatch.service');
     await sql.query(`CREATE TABLE MarketingPatientListItems (
       id BIGINT AUTO_INCREMENT PRIMARY KEY, list_id BIGINT NOT NULL,
       selected BOOLEAN NOT NULL, status VARCHAR(40) NOT NULL,
@@ -85,6 +86,11 @@ test('email progress counts only the scoped audience, with separate confirmed de
     assert.equal(queueProgress.get(6).total_to_send, 1);
     assert.deepEqual(current.links, [{ url: 'https://example.test/menu', clicks: 3, unique_clicks: 2 }]);
     report.checks.push('Historical coverage, distinct opens and clicks, scope and counts by URL come from native MySQL.');
+    assert.deepEqual(await readEmailQualityCounts(list), { sent: 3, optOut: 1, inFlight: 0 });
+    await sql.query(`UPDATE MarketingPatientListItems SET email_message_id = 5, opt_out_at = NOW() WHERE id = 5`);
+    await sql.query(`INSERT INTO EmailMessages VALUES (5, 'marketing', 'marketing_bulk_send', '5:5', 'queued', NULL, NULL, NULL)`);
+    assert.deepEqual(await readEmailQualityCounts(list), { sent: 3, optOut: 1, inFlight: 1 });
+    report.checks.push('The email pause counts only confirmed, scoped email opt-outs and reserves outbox messages in flight.');
 
     await sql.query(`ALTER TABLE EmailMessages ADD bounced_at DATETIME, ADD complained_at DATETIME,
       ADD rejected_at DATETIME, ADD last_error_code VARCHAR(80)`);

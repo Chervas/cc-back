@@ -321,9 +321,14 @@ async function recordBulkOptOutOnOriginItem(trigger, inboundMessage, scope, tran
     transaction,
     lock: transaction.LOCK.UPDATE,
   });
-  if (!item || item.opt_out_at) return false;
+  if (!item) return false;
+  // Email can have set the shared timestamp first. The WhatsApp event records
+  // the actual channel and remains idempotent under the item lock.
+  if (item.opt_out_at && await MarketingPatientContactEvent.findOne({
+    where: { list_id: listId, item_id: itemId, event_type: 'marketing_opt_out', channel: 'whatsapp' }, transaction,
+  })) return false;
   const optedOutAt = inboundMessage.sent_at || inboundMessage.createdAt || new Date();
-  await item.update({ opt_out_at: optedOutAt }, { transaction });
+  if (!item.opt_out_at) await item.update({ opt_out_at: optedOutAt }, { transaction });
   await MarketingPatientContactEvent.create({
     list_id: listId,
     item_id: itemId,

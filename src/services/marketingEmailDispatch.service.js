@@ -14,6 +14,7 @@ const engagement = require('../lib/marketing-email-engagement');
 const { campaignWebsiteLinks } = require('../lib/marketing-email-campaign-links');
 const channelSchedules = require('../lib/marketing-channel-schedules');
 const { decorateEmailWhatsappLinks } = require('./marketingEmailWhatsappAttribution.service');
+const qualityPolicy = require('../lib/marketing-quality-policy');
 
 const JOB_TYPE = 'marketing_bulk_email_dispatch';
 const DEFAULT_BATCH_SIZE = Math.max(1, Number.parseInt(process.env.MARKETING_EMAIL_BATCH_SIZE || '100', 10) || 100);
@@ -232,6 +233,48 @@ async function readEmailAudienceCounts(list) {
   return Object.fromEntries(Object.entries(counts || {}).map(([key, value]) => [key, Number(value || 0)]));
 }
 
+async function readEmailQualityCounts(list) {
+  const [counts] = await db.sequelize.query(`
+    SELECT COUNT(m.sent_at) AS sent,
+      SUM(m.sent_at IS NOT NULL AND EXISTS (
+        SELECT 1 FROM MarketingEmailUnsubscribes u WHERE u.list_id = i.list_id AND u.item_id = i.id
+          AND u.scope_key = :scopeKey AND u.status = 'unsubscribed'
+      )) AS opt_out,
+      SUM(m.status IN ('queued', 'sending') AND m.sent_at IS NULL) AS in_flight
+    FROM MarketingPatientListItems i
+    JOIN EmailMessages m ON m.id = i.email_message_id AND m.related_type = 'marketing_bulk_send'
+      AND m.related_id = CONCAT(i.list_id, ':', i.id) AND m.stream = 'marketing'
+    WHERE i.list_id = :listId
+  `, { replacements: { listId: list.id, scopeKey: scopeKeyForList(list) }, type: QueryTypes.SELECT });
+  return { sent: Number(counts?.sent || 0), optOut: Number(counts?.opt_out || 0), inFlight: Number(counts?.in_flight || 0) };
+}
+
+function emailQualityDispatch(list) {
+  const dispatch = list.email_dispatch || {};
+  return { ...dispatch, started_at: dispatch.started_at || dispatch.queued_at,
+    template_snapshot: { id: list.criteria?.email_template_id },
+    sender_snapshot: { asset_id: list.criteria?.email_sender_identity_id } };
+}
+
+async function pauseEmailOnQuality(listId, jobId, decision, counts, policy) {
+  return db.sequelize.transaction(async transaction => {
+    const list = await db.MarketingPatientList.findByPk(listId, { transaction, lock: transaction.LOCK.UPDATE });
+    const dispatch = list?.email_dispatch;
+    if (!dispatch || !['queued', 'scheduled', 'waiting_next_batch', 'sending'].includes(dispatch.status)
+      || dispatch.cancel_requested || (jobId && Number(dispatch.job_id) !== Number(jobId))) return false;
+    const snapshot = { sent: counts.sent, opt_out_rate: counts.sent ? counts.optOut / counts.sent : 0 };
+    const channels = list.criteria?.channels || [list.action_mode || list.channel || 'email'];
+    const status = channelSchedules.campaignStatus(list, { email: 'paused' }, channels.includes('whatsapp') ? list.status : 'paused');
+    await list.update({ status, email_dispatch: { ...dispatch, status: 'paused', paused_reason: decision.reason,
+      next_allowed_at: null, paused_at: new Date().toISOString(), requires_admin_review: true, quality_warning: null,
+      quality_exception: null, quality_snapshot: snapshot, max_opt_out_rate: policy.max_opt_out_rate } }, { transaction });
+    await db.MarketingPatientContactEvent.create({ list_id: list.id, channel: 'email',
+      event_type: 'mass_campaign_email_paused_quality', payload: { reason: decision.reason, ...snapshot }, occurred_at: new Date(),
+    }, { transaction });
+    return true;
+  });
+}
+
 async function getEmailDispatchProgress(list) {
   const { total_to_send: total = 0, sent = 0, delivered = 0, failed = 0, excluded = 0, pending_send = 0 } = await readEmailAudienceCounts(list);
   return {
@@ -410,12 +453,31 @@ async function pauseDispatch(list, { userId = null, reason = 'paused_by_user' } 
   });
 }
 
-async function resumeDispatch(list, { userId = null } = {}) {
+async function resumeDispatch(list, { userId = null, canReviewQuality = false } = {}) {
   const current = list.email_dispatch || {};
   if (!['paused', 'cancelled', 'failed'].includes(String(current.status || ''))) return current;
+  if (current.requires_admin_review) {
+    if (!canReviewQuality || !Number(userId)) fail('email_quality_requires_admin', 403, 'Un administrador debe revisar las bajas antes de reanudar el email.');
+    const result = await db.sequelize.transaction(async transaction => {
+      const fresh = await db.MarketingPatientList.findByPk(list.id, { transaction, lock: transaction.LOCK.UPDATE });
+      if (fresh?.email_dispatch?.status !== 'paused' || !fresh.email_dispatch.requires_admin_review) {
+        return { dispatch: fresh?.email_dispatch || current, resumed: false };
+      }
+      const exception = qualityPolicy.approval(fresh, emailQualityDispatch(fresh), userId);
+      if (!exception) fail('email_quality_snapshot_missing', 409, 'No se pudo verificar el motivo de la pausa.');
+      const dispatch = await enqueueDispatch(fresh, { userId, resume: true, transaction, exception });
+      return { dispatch, resumed: true };
+    });
+    await list.reload();
+    if (result.resumed && result.dispatch.status === 'queued') await triggerEmailJob(result.dispatch.job_id);
+    return result.dispatch;
+  }
   await setDispatchState(list, 'ready', {
     cancel_requested: false,
     paused_reason: null,
+    requires_admin_review: false,
+    quality_warning: null,
+    started_at: current.started_at || current.queued_at,
     next_allowed_at: null,
     resumed_at: new Date().toISOString(),
     resumed_by: userId,
@@ -425,7 +487,11 @@ async function resumeDispatch(list, { userId = null } = {}) {
   return enqueueDispatch(list, { userId, resume: true });
 }
 
-async function enqueueDispatch(list, { userId = null, scheduledAt = undefined, resume = false } = {}) {
+async function triggerEmailJob(jobId) {
+  try { await require('./jobScheduler.service').triggerImmediate(jobId); } catch (_) { /* scheduler polling remains the owner */ }
+}
+
+async function enqueueDispatch(list, { userId = null, scheduledAt = undefined, resume = false, transaction = null, exception = null } = {}) {
   const current = list.email_dispatch || {};
   if (['queued', 'sending', 'waiting_next_batch', 'scheduled'].includes(String(current.status || ''))) {
     return current;
@@ -444,27 +510,29 @@ async function enqueueDispatch(list, { userId = null, scheduledAt = undefined, r
     requestedBy: userId,
     maxAttempts: 1,
     nextRunAt,
-  });
+  }, { transaction });
   const dispatch = {
     status: nextRunAt ? 'scheduled' : 'queued',
     job_id: job.id,
     batch_size: Number(current.batch_size || DEFAULT_BATCH_SIZE),
     delay_ms: Number(current.delay_ms || DEFAULT_BATCH_DELAY_MS),
     queued_at: new Date().toISOString(),
+    started_at: current.started_at || current.queued_at || new Date().toISOString(),
+    quality_exception: exception || current.quality_exception || null,
+    ...(resume ? { resumed_at: new Date().toISOString(), resumed_by: userId } : {}),
     next_allowed_at: nextRunAt?.toISOString() || null,
     cancel_requested: false,
   };
-  await list.update({ email_dispatch: dispatch });
-  if (!nextRunAt) {
-    try { await require('./jobScheduler.service').triggerImmediate(job.id); } catch (_) { /* scheduler polling remains the owner */ }
-  }
+  await list.update({ email_dispatch: dispatch }, { transaction });
   await db.MarketingPatientContactEvent.create({
     list_id: list.id,
     event_type: 'mass_campaign_email_dispatch_queued',
     channel: 'email',
-    payload: { job_id: job.id, scheduled_at: nextRunAt?.toISOString() || null },
+    payload: { job_id: job.id, scheduled_at: nextRunAt?.toISOString() || null,
+      ...(exception ? { reviewed_by: userId, baseline_sent: exception.baseline_sent, baseline_opt_out: exception.baseline_opt_out } : {}) },
     occurred_at: new Date(),
-  });
+  }, { transaction });
+  if (!nextRunAt && !transaction) await triggerEmailJob(job.id);
   return dispatch;
 }
 
@@ -664,14 +732,17 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   const list = await db.MarketingPatientList.findByPk(listId);
   if (!list || list.status === 'archived') return { status: 'completed', result: { skipped: true, reason: 'campaign_unavailable' } };
   const dispatch = list.email_dispatch || {};
-  if (dispatch.cancel_requested === true) return { status: 'completed', result: { cancelled: true, list_id: list.id } };
+  if (dispatch.cancel_requested === true || ['paused', 'cancelled'].includes(dispatch.status)
+    || (jobRequest?.id && Number(dispatch.job_id) !== Number(jobRequest.id))) {
+    return { status: 'completed', result: { list_id: list.id, interrupted: dispatch.status } };
+  }
   const { sender, template, scopeKey } = await assertReady(list);
   const rows = await db.MarketingPatientListItem.findAll({
     where: { list_id: list.id, status: 'ready', selected: true, email: { [Op.ne]: null } },
     order: [['id', 'ASC']],
   });
-  const batch = rows.filter(emailPending).slice(0, Math.max(1, Number(dispatch.batch_size || DEFAULT_BATCH_SIZE)));
-  if (!batch.length) {
+  const pending = rows.filter(emailPending);
+  if (!pending.length) {
     await list.reload();
     const latestDispatch = list.email_dispatch || {};
     if (latestDispatch.cancel_requested === true || ['paused', 'cancelled'].includes(String(latestDispatch.status || ''))) {
@@ -692,7 +763,29 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     });
     return { status: 'completed', result: { completed: !awaitingDelivery, awaiting_delivery: awaitingDelivery, list_id: list.id } };
   }
-  await list.update({ email_dispatch: { ...dispatch, status: 'sending', job_id: jobRequest?.id || dispatch.job_id } });
+  const batchSize = Math.max(1, Number(dispatch.batch_size || DEFAULT_BATCH_SIZE));
+  const { channels: { email: policy } } = await require('./whatsappQueueQuality.service').current().read();
+  const counts = await readEmailQualityCounts(list);
+  const quality = qualityPolicy.evaluate({ list, dispatch: emailQualityDispatch(list), ...counts, batchSize,
+    maxOptOutRate: policy.max_opt_out_rate, earlyWindow: policy.early_window, earlyLimit: policy.early_limit });
+  if (quality.paused) {
+    const paused = await pauseEmailOnQuality(list.id, jobRequest?.id, quality, counts, policy);
+    return { status: 'completed', result: { list_id: list.id, paused, reason: quality.reason } };
+  }
+  const sampleRoom = quality.initial_remaining ? Math.max(0, quality.initial_remaining - counts.inFlight) : Infinity;
+  if (!sampleRoom) {
+    const next = new Date(Date.now() + Math.max(60 * 1000, Number(dispatch.delay_ms || DEFAULT_BATCH_DELAY_MS)));
+    return { status: 'waiting', nextRunAt: next, nextAllowedAt: next, result: { list_id: list.id, waiting_for_initial_sample: true } };
+  }
+  const batch = pending.slice(0, Math.min(batchSize, sampleRoom));
+  await list.reload();
+  const beforeBatch = list.email_dispatch || {};
+  if (beforeBatch.cancel_requested || ['paused', 'cancelled'].includes(beforeBatch.status)
+    || (jobRequest?.id && Number(beforeBatch.job_id) !== Number(jobRequest.id))) {
+    return { status: 'completed', result: { list_id: list.id, interrupted: beforeBatch.status } };
+  }
+  await list.update({ email_dispatch: { ...beforeBatch, status: 'sending', job_id: jobRequest?.id || beforeBatch.job_id,
+    quality_warning: quality.warning } });
   const sitesByGroup = new Map();
   async function loadCampaignSites(clinic) {
     const groupId = list.grupo_clinica_id || clinic?.grupoClinicaId;
@@ -754,7 +847,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     return { status: 'completed', result: { completed: !awaitingDelivery, awaiting_delivery: awaitingDelivery, list_id: list.id, queued, failed } };
   }
   const next = new Date(Date.now() + Math.max(60 * 1000, Number(dispatch.delay_ms || DEFAULT_BATCH_DELAY_MS)));
-  await list.update({ email_dispatch: { ...dispatch, status: 'waiting_next_batch', next_allowed_at: next.toISOString() } });
+  await list.update({ email_dispatch: { ...liveDispatch, status: 'waiting_next_batch', next_allowed_at: next.toISOString() } });
   return { status: 'waiting', nextRunAt: next, nextAllowedAt: next, result: { list_id: list.id, queued, failed, remaining } };
 }
 
@@ -910,5 +1003,6 @@ module.exports = {
   __testing: {
     templateContext,
     testConfiguration,
+    readEmailQualityCounts,
   },
 };

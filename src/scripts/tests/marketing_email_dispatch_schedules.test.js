@@ -105,6 +105,8 @@ test('a previously bounced address is excluded before another outbox or unsubscr
   t.mock.method(db.EmailSenderIdentity, 'findOne', async () => ({ status: 'active', verification_status: 'verified', domain: { verification_status: 'verified', dkim_status: 'verified' } }));
   t.mock.method(db.MarketingEmailTemplate, 'findOne', async () => ({ id: 31, subject: 'Hola', rendered_html: '<p>Hola</p>', rendered_text: 'Hola' }));
   t.mock.method(emailDelivery, 'hashEmail', () => 'fixture-email-hash');
+  t.mock.method(db.MarketingBulkSendSetting, 'findOne', async () => null);
+  t.mock.method(db.sequelize, 'query', async () => [{ sent: 0, opt_out: 0, in_flight: 0 }]);
   t.mock.method(emailDelivery, 'findActiveSuppression', async ({ clinicaId, stream }) => {
     assert.equal(clinicaId, 21);
     assert.equal(stream, 'marketing');
@@ -122,4 +124,38 @@ test('a previously bounced address is excluded before another outbox or unsubscr
   assert.equal(item.channel_status.email.suppression_reason, 'bounce');
   assert.equal(item.channel_status.whatsapp.status, 'sent');
   assert.equal(events.mock.calls[0].arguments[0].payload.suppressed, 1);
+});
+
+test('email quality pauses the email channel and only an administrator can acknowledge its baseline', async t => {
+  const future = new Date(Date.now() + 3600000).toISOString();
+  const list = campaign(future, future);
+  list.scope_type = 'clinic';
+  list.clinica_id = 21;
+  list.email_dispatch = { status: 'waiting_next_batch', job_id: 11, queued_at: new Date().toISOString() };
+  t.mock.method(db.MarketingPatientList, 'findByPk', async () => list);
+  t.mock.method(db.MarketingPatientListItem, 'findAll', async () => [{ id: 32, email: 'fictitious@example.test' }]);
+  t.mock.method(db.MarketingPatientListItem, 'count', async () => 1);
+  t.mock.method(provider, 'publicConfig', () => ({ provider: 'mock', enabled: true, marketingEnabled: true }));
+  t.mock.method(db.EmailSenderIdentity, 'findOne', async () => ({ status: 'active', verification_status: 'verified', domain: { verification_status: 'verified', dkim_status: 'verified' } }));
+  t.mock.method(db.MarketingEmailTemplate, 'findOne', async () => ({ id: 31, subject: 'Hola', rendered_html: '<p>Hola</p>', rendered_text: 'Hola' }));
+  t.mock.method(db.MarketingBulkSendSetting, 'findOne', async () => null);
+  t.mock.method(db.sequelize, 'query', async () => [{ sent: 10, opt_out: 2, in_flight: 0 }]);
+  t.mock.method(db.sequelize, 'transaction', async callback => callback({ LOCK: { UPDATE: 'UPDATE' } }));
+  const events = t.mock.method(db.MarketingPatientContactEvent, 'create', async () => ({}));
+  const queue = t.mock.method(emailDelivery, 'queueEmail', async () => { throw Error('Must never send'); });
+  t.mock.method(jobs, 'enqueueJobRequest', async () => ({ id: 12 }));
+
+  const result = await dispatch.runDispatchJob({ list_id: list.id }, { id: 11 });
+  assert.equal(result.result.paused, true);
+  assert.equal(list.status, 'scheduled');
+  assert.equal(list.criteria.dispatch.status, 'scheduled');
+  assert.equal(list.email_dispatch.paused_reason, 'early_warmup_opt_out');
+  assert.equal(list.email_dispatch.requires_admin_review, true);
+  assert.equal(events.mock.calls[0].arguments[0].event_type, 'mass_campaign_email_paused_quality');
+  assert.equal(queue.mock.callCount(), 0);
+  await assert.rejects(dispatch.resumeDispatch(list, { userId: 3 }), { status: 403 });
+  await dispatch.resumeDispatch(list, { userId: 8, canReviewQuality: true });
+  assert.equal(list.email_dispatch.job_id, 12);
+  assert.equal(list.email_dispatch.quality_exception.baseline_opt_out, 2);
+  assert.equal(list.email_dispatch.quality_exception.authorized_by, 8);
 });

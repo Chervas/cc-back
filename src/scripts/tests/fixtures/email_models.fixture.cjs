@@ -8,7 +8,7 @@ const db = { sequelize: stub(), Sequelize: require('sequelize') };
 for (const name of ['literal','fn','col','where']) db.sequelize[name] = db.Sequelize[name];
 for (const name of [
   'EmailMessage','EmailProviderEvent','EmailSuppression','PasswordResetToken','SystemNotificationDelivery','Usuario','JobRequest',
-  'MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','MarketingEmailUnsubscribe',
+  'MarketingPatientList','MarketingPatientListItem','MarketingPatientContactEvent','MarketingEmailUnsubscribe','MarketingBulkSendSetting',
   'EmailSenderIdentity','EmailSendingDomain','MarketingEmailTemplate','MarketingEmailTemplateCatalog','Clinica','GrupoClinica',
 ]) db[name] = stub();
 const id = require.resolve('../../../../models');
