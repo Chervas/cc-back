@@ -702,6 +702,9 @@ class WhatsAppService {
             });
             patientId = Number(conversation.patient_id) || null;
         }
+        if (commercial && !verifiedWhatsappReview && await require('./marketingBulkSends.service').assertStoredCampaignWhatsappAudience({
+            message, phone: payload.to, clinicId,
+        })) return;
         await require('../lib/bs-privacy-commercial-preferences').assertCommercialAllowed({ db, clinicIds: [clinicId],
             patientIds: patientId ? [patientId] : null, phone: payload.to, channel: verifiedWhatsappReview ? null : 'whatsapp' });
         await require('./marketingOptOut.service').assertStoredCommunicationAllowed({

@@ -38,6 +38,26 @@ async function assertReviewAllowed(list, item, forceReview = false) {
     list, item, forceReview, channel: 'email',
   });
 }
+async function estimateCommercialEmailRestrictions(items, clinicIds) {
+  const patientIds = [...new Set(items.filter(item => item.selected && isMarketingEmailAddress(item.email))
+    .map(item => Number(item.paciente_id)).filter(Boolean))];
+  if (!patientIds.length) return new Set();
+  const [privacy, incidents] = await Promise.all([
+    require('../lib/bs-privacy-commercial-preferences').commercialRefusals({ db, clinicIds, patientIds, channel: 'email' }),
+    db.PatientOperationalEvent ? db.PatientOperationalEvent.findAll({ where: { patient_id: { [Op.in]: patientIds },
+      event_type: 'patient.incident.unwanted' }, attributes: ['patient_id', 'metadata'], order: [['id', 'DESC']], raw: true }) : [],
+  ]);
+  const blocked = new Set(privacy.patientIds);
+  const seen = new Set();
+  for (const event of incidents) {
+    const id = Number(event.patient_id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (event.metadata?.active === true) blocked.add(id);
+  }
+  return blocked;
+}
+
 function denyUnverifiedReviewScope(message) {
   throw Object.assign(new Error(message || 'review_communication_scope_unverified'), {
     code: 'review_communication_scope_unverified', reason: 'review_communication_scope_unverified',
@@ -851,6 +871,7 @@ async function reconcileEmailDispatchCompletion(listId, { transaction = null } =
 }
 
 module.exports = {
+  estimateCommercialEmailRestrictions,
   assertEmailReviewCanDispatch,
   JOB_TYPE,
   assertReady,

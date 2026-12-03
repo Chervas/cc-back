@@ -117,6 +117,7 @@ test('the dispatch excludes an exact-recipient conflict before creating or sendi
   const failureMessage = 'El teléfono de destino no coincide con la conversación. Revisa la ficha antes de enviar.';
   const conflict = Object.assign(new Error(failureMessage), { code: 'whatsapp_contact_identity_conflict' });
   let recipientError = conflict;
+  let isReview = true;
   const changes = [];
   const calls = [];
   const { canResumeIdentityConflict, sendDispatchItem } = vm.runInNewContext(
@@ -126,7 +127,10 @@ test('the dispatch excludes an exact-recipient conflict before creating or sendi
       normalizeDispatchContext: value => value,
       buildTemplateParams: async () => [],
       buildTemplateComponentsForSend: async () => [],
-      isReviewRequestList: () => true,
+      isReviewRequestList: () => isReview,
+      resolveTemplateUsageFromMetaCategory: () => 'promocion',
+      resolveTemplateCommercialFromMetaCategory: () => !isReview,
+      isCommercialTemplateUsage: () => !isReview,
       renderTemplatePreview: async () => 'Solicitud de reseña ficticia',
       findCanonicalWhatsappConversation: async options => {
         assert.equal(options.requireExactContact, true);
@@ -150,6 +154,12 @@ test('the dispatch excludes an exact-recipient conflict before creating or sendi
   recipientError = new Error('database_unavailable');
   await assert.rejects(sendDispatchItem(context), /database_unavailable/);
   assert.equal(changes.length, 1);
+  recipientError = conflict;
+  isReview = false;
+  await sendDispatchItem(context);
+  assert.equal(changes[1].dispatch_status, 'skipped');
+  assert.equal(changes[1].selected, undefined);
+  assert.equal(changes[1].status, undefined);
   const interrupted = { status: 'failed', job_status: 'failed', last_error: failureMessage };
   assert.equal(canResumeIdentityConflict(interrupted), true);
   assert.equal(canResumeIdentityConflict({ ...interrupted, last_error: 'database_unavailable' }), false);

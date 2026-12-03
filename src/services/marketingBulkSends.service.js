@@ -49,6 +49,7 @@ const marketingEmailService = require('./marketingEmail.service');
 const { hashEmail } = require('./emailDelivery.service');
 const marketingEmailDispatchService = require('./marketingEmailDispatch.service');
 const channelSchedules = require('../lib/marketing-channel-schedules');
+const whatsappAudience = require('./marketingWhatsappAudience.service');
 
 const {
   Clinica,
@@ -2081,10 +2082,12 @@ async function attachImportedClinicContext(itemPayloads, scope, transaction = nu
 function missingRequiredFields({ channels, name, phoneDigits, email }) {
   const missing = [];
   if (!name) missing.push('nombre');
-  if ((channels.includes('whatsapp') || channels.includes('managed_calls')) && (!phoneDigits || phoneDigits.length < 8)) {
+  const hasAlternativeDestination = channels.includes('whatsapp') && channels.includes('email') && !channels.includes('managed_calls');
+  if ((channels.includes('whatsapp') || channels.includes('managed_calls')) && (!phoneDigits || phoneDigits.length < 8)
+    && !(hasAlternativeDestination && email)) {
     missing.push('teléfono');
   }
-  if (channels.includes('email') && !email) missing.push('email');
+  if (channels.includes('email') && !email && !(hasAlternativeDestination && phoneDigits?.length >= 8)) missing.push('email');
   return Array.from(new Set(missing));
 }
 
@@ -2342,9 +2345,52 @@ function currentPatientContact(patient) {
   };
 }
 
+const WHATSAPP_AUDIENCE_COLUMNS = ['id', 'paciente_id', 'clinica_id', 'phone', 'email', 'name', 'status', 'selected',
+  'dispatch_status', 'sent_at', 'provider_message_id', 'app_message_id', 'last_error_code', 'custom_fields', 'last_visit_at', 'treatment', 'channel_status'];
+
+function usesCommercialWhatsappAudience(list, template = null) {
+  return !isReviewRequestList(list) && resolveTemplateCommercialFromMetaCategory(template,
+    list.criteria?.template_commercial === true || isCommercialTemplateUsage(list.criteria?.template_usage));
+}
+
+function assessCampaignWhatsapp(list, rows, scope, extra = {}) {
+  return whatsappAudience.assess(db, rows, {
+    clinicIds: list.clinic_ids?.length ? list.clinic_ids : scope.clinicIds,
+    clinicId: getClinicIdForList(list, scope), externalConsent: list.criteria?.consent_acknowledged === true,
+    ...extra,
+  });
+}
+
+function whatsappCampaignStopped(list) {
+  const dispatch = getDispatchConfig(list);
+  return list.status === 'archived' || dispatch.cancel_requested === true
+    || ['paused', 'pause_requested', 'cancel_requested', 'cancelled'].includes(dispatch.status);
+}
+
+async function assertStoredCampaignWhatsappAudience({ message, phone, clinicId }) {
+  const metadata = message?.metadata;
+  if (metadata?.source !== 'marketing_bulk_sends' || metadata.dispatch_context !== 'campaign' || metadata.test_send
+    || metadata.kind !== 'mass_campaign_send') return false;
+  const list = await MarketingPatientList.findByPk(metadata.list_id);
+  const refuse = (code) => { throw Object.assign(new Error(whatsappAudience.labels[code] || 'La campaña de WhatsApp no puede enviar este mensaje.'),
+    { code, statusCode: 409, retryable: false }); };
+  if (!list || list.objective_id !== OBJECTIVE_ID || isReviewRequestList(list) || whatsappCampaignStopped(list)) {
+    refuse('whatsapp_campaign_stopped');
+  }
+  const item = await MarketingPatientListItem.findOne({ where: { id: metadata.item_id, list_id: list.id }, raw: true,
+    attributes: WHATSAPP_AUDIENCE_COLUMNS });
+  const clinic = getClinicIdForList(list);
+  if (!item || Number(item.clinica_id || clinic) !== Number(clinicId) || !item.selected || item.status !== 'ready'
+    || whatsappAudience.mobile(item.phone) !== whatsappAudience.mobile(phone) || Number(item.app_message_id) !== Number(message.id)
+    || item.provider_message_id || item.sent_at || item.dispatch_status !== 'queued') refuse('whatsapp_campaign_recipient_unverified');
+  const audience = await assessCampaignWhatsapp(list, [item], { clinicIds: [clinicId] }, { clinicIds: [clinicId], inFlightId: Number(item.id) });
+  if (audience.reasons.has(Number(item.id))) refuse(audience.reasons.get(Number(item.id)));
+  return true;
+}
+
 async function previewCurrentPatientAudience(scope) {
   const where = currentPatientsWhere(scope);
-  const rows = await Paciente.findAll({ where, attributes: ['telefono_movil', 'email'], raw: true });
+  const rows = await Paciente.findAll({ where, attributes: ['id_paciente', 'clinica_id', 'telefono_movil', 'email'], raw: true });
   const counts = { total: rows.length, with_email: 0, with_phone: 0, with_contact: 0 };
   for (const row of rows) {
     const { email, phone } = currentPatientContact(row);
@@ -2352,7 +2398,9 @@ async function previewCurrentPatientAudience(scope) {
     if (phone) counts.with_phone++;
     if (email || phone) counts.with_contact++;
   }
-  return counts;
+  const contacts = rows.map(row => ({ id: row.id_paciente, paciente_id: row.id_paciente, clinica_id: row.clinica_id, phone: row.telefono_movil }));
+  const { stats } = await assessCampaignWhatsapp({}, contacts, scope);
+  return { ...counts, whatsapp: stats };
 }
 
 async function buildItemsFromCurrentPatients(scope, body, channels = normalizeChannels(body?.channels), transaction = null) {
@@ -6770,7 +6818,7 @@ function getBlockedGates(gates) {
   return REQUIRED_SEND_GATES.filter((key) => gates?.[key] !== true);
 }
 
-function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false, emailQueue = null } = {}) {
+function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false, emailQueue = null, emailTemplateName = null } = {}) {
   const plain = list?.get ? list.get({ plain: true }) : list;
   return {
     id: plain.id,
@@ -6788,6 +6836,7 @@ function serializeCampaign(list, { itemsPreview = [], allowReviewCare = false, e
     channel: plain.channel,
     template_id: plain.template_id,
     email_template_id: plain.email_template_id || plain.criteria?.email_template_id || null,
+    email_template_name: emailTemplateName,
     email_sender_identity_id: plain.email_sender_identity_id || plain.criteria?.email_sender_identity_id || null,
     template_snapshot: plain.template_snapshot || null,
     counters: plain.counters || {},
@@ -6869,15 +6918,20 @@ async function listCampaigns(scope, options = {}) {
     const protectedList = lists.find(list => Number(list.criteria?.review_care_version) === 1);
     if (protectedList) await guardReviewCare(scope, protectedList);
     await hydrateListTemplateSnapshots(lists);
-    const [projectedLists, emailQueues] = await Promise.all([
+    const emailTemplateIds = [...new Set(lists.map(list => Number(list.email_template_id || list.criteria?.email_template_id)).filter(Boolean))];
+    const [projectedLists, emailQueues, emailTemplates] = await Promise.all([
       projectDispatchJobs(lists),
       pagination.record_kind === 'campaign' ? marketingEmailDispatchService.getEmailQueueProgress(lists) : new Map(),
+      emailTemplateIds.length ? db.MarketingEmailTemplate.findAll({ where: { id: { [Op.in]: emailTemplateIds } },
+        attributes: ['id', 'name', 'scope_key'], raw: true }) : [],
     ]);
+    const templateNames = new Map(emailTemplates.map(row => [`${row.scope_key}:${row.id}`, row.name]));
     // Pages reuse stored counters. Contact DISTINCT aggregates and recipient
     // previews belong to the unchanged legacy statistics response below.
     return {
       success: true,
-      items: projectedLists.map(list => serializeCampaign(list, { emailQueue: emailQueues.get(Number(list.id)) })),
+      items: projectedLists.map(list => serializeCampaign(list, { emailQueue: emailQueues.get(Number(list.id)),
+        emailTemplateName: templateNames.get(`${list.grupo_clinica_id ? `group:${list.grupo_clinica_id}` : `clinic:${list.clinica_id}`}:${list.email_template_id || list.criteria?.email_template_id}`) })),
       pagination: { page: pagination.page, page_size: pagination.page_size, total: Number(count) },
     };
   }
@@ -7276,7 +7330,10 @@ async function estimateCampaign(scope, campaignId, options = {}) {
   const useWhatsapp = channels.includes('whatsapp');
   const body = list.get({ plain: true });
   body.criteria = { ...body.criteria, channels };
-  if (options.whatsapp_category) body.criteria.template_commercial = options.whatsapp_category === 'marketing';
+  if (options.whatsapp_category) {
+    body.criteria.template_commercial = options.whatsapp_category === 'marketing';
+    body.criteria.template_usage = options.whatsapp_category === 'marketing' ? 'promocion' : 'informativa';
+  }
   const segmentId = options.segment_id ?? list.criteria?.active_segment_id;
   const segment = segmentId ? findListSegment(list.criteria || {}, segmentId) : null;
   if (segmentId && !segment) throw Object.assign(new Error('El segmento ya no está disponible.'), { status: 409 });
@@ -7285,32 +7342,34 @@ async function estimateCampaign(scope, campaignId, options = {}) {
       .map(item => ({ ...item, id: item.paciente_id }))
     : await MarketingPatientListItem.findAll({
       where: { list_id: list.id },
-      attributes: ['id', 'paciente_id', 'clinica_id', 'name', 'phone', 'email', 'status',
-        'selected', 'dispatch_status', 'sent_at', 'custom_fields', 'last_visit_at', 'treatment'],
-      raw: true,
+      attributes: WHATSAPP_AUDIENCE_COLUMNS, order: [['id', 'ASC']], raw: true,
     });
   await guardReviewCare(scope, list, rows);
   const audience = segment ? rows.filter(item => itemMatchesSegment(item, segment)) : rows;
-  const eligible = audience.map(item => ({ ...item, ...buildItemChannelEligibilityPatch(item, channels) }))
-    .filter(item => item.status === 'ready' && !item.dispatch_status && !item.sent_at)
-    .map(item => ({ ...item, selected: true }));
-  const restrictions = await revalidateDispatchExclusions(body, eligible, scope, null, null, { preview: true });
-  const denied = new Map(restrictions.map(({ item, whatsappOnly }) => [item.id, whatsappOnly]));
+  const frozen = !!list.prepared_at || !!list.email_dispatch?.status || !!getDispatchConfig(list).job_id;
+  const candidates = frozen ? audience : audience.map(item => ({ ...item, ...buildItemChannelEligibilityPatch(item, channels) }));
+  const eligible = candidates.filter(item => item.status === 'ready' && !item.dispatch_status && !item.sent_at && item.selected);
+  const commercial = useWhatsapp && usesCommercialWhatsappAudience(body);
+  const whatsappStats = commercial ? (await assessCampaignWhatsapp(body, candidates, scope)).stats : null;
+  const restrictions = useWhatsapp && !commercial
+    ? await revalidateDispatchExclusions(body, eligible, scope, null, null, { preview: true }) : [];
+  const denied = new Set(restrictions.map(({ item }) => item.id));
   const emailCandidates = [];
-  let whatsapp = 0;
-  let nonSpanishWhatsapp = 0;
-  for (const item of eligible) {
-    if (useWhatsapp && !denied.has(item.id)) {
-      whatsapp++;
-      const phone = normalizePhoneDigits(item.phone);
-      if (!isSpanishWhatsappNumber(phone)) nonSpanishWhatsapp++;
-    }
-    if (!useEmail || denied.get(item.id) === false
-      || !marketingEmailDispatchService.isMarketingEmailAddress(item.email)
+  let whatsapp = whatsappStats?.recipients || 0;
+  let nonSpanishWhatsapp = whatsappStats?.unpriced || 0;
+  if (useWhatsapp && !commercial) for (const item of eligible) {
+    if (denied.has(item.id) || !whatsappAudience.mobile(item.phone)) continue;
+    whatsapp++;
+    if (!isSpanishWhatsappNumber(normalizePhoneDigits(item.phone))) nonSpanishWhatsapp++;
+  }
+  const emailPolicy = useEmail && list.email_dispatch?.status !== 'completed'
+    ? await marketingEmailDispatchService.estimateCommercialEmailRestrictions(candidates, scope.clinicIds) : new Set();
+  if (useEmail && list.email_dispatch?.status !== 'completed') for (const item of candidates) {
+    if (!item.selected || item.status !== 'ready' || !marketingEmailDispatchService.isMarketingEmailAddress(item.email)
       || (list.scope_type === 'group' && !item.clinica_id)) continue;
     const hash = hashEmail(item.email);
     const clinicId = item.clinica_id || list.clinica_id;
-    emailCandidates.push({ hash, scope: clinicId ? `clinic:${clinicId}` : null });
+    emailCandidates.push({ hash, scope: clinicId ? `clinic:${clinicId}` : null, blocked: emailPolicy.has(Number(item.paciente_id)) });
   }
   const groupScope = list.grupo_clinica_id ? `group:${list.grupo_clinica_id}` : null;
   const hashes = [...new Set(emailCandidates.map(entry => entry.hash))];
@@ -7325,17 +7384,18 @@ async function estimateCampaign(scope, campaignId, options = {}) {
     });
     for (const match of matches) suppressed.add(`${match.scope}:${match.email_hash}`);
   }
-  const email = emailCandidates.filter(({ hash, scope: clinicScope }) =>
-    ![clinicScope, groupScope, 'global'].some(key => key && suppressed.has(`${key}:${hash}`))).length;
+  const uniqueEmail = new Set(emailCandidates.map(item => item.hash));
+  const email = new Set(emailCandidates.filter(({ hash, scope: clinicScope, blocked }) =>
+    !blocked && ![clinicScope, groupScope, 'global'].some(key => key && suppressed.has(`${key}:${hash}`))).map(item => item.hash)).size;
   const cadence = useWhatsapp ? normalizeBulkSendSettingsPayload((await getAdminBulkSendSettings().catch(() => null))?.settings) : null;
   return {
     success: true,
     audience: audience.length,
     ...(cadence ? { whatsapp_cadence: { batch_size: cadence.batch_size, delay_ms: cadence.delay_ms } } : {}),
-    ...(useWhatsapp ? { whatsapp: { recipients: whatsapp, excluded: audience.length - whatsapp,
+    ...(useWhatsapp ? { whatsapp: { recipients: whatsapp, excluded: eligible.length - whatsapp, ...whatsappStats,
       unpriced: nonSpanishWhatsapp,
       cost: marketingEmailService.whatsappProviderCostEstimate(whatsapp - nonSpanishWhatsapp, options.whatsapp_category) } } : {}),
-    ...(useEmail ? { email: { recipients: email, excluded: audience.length - email,
+    ...(useEmail ? { email: { recipients: email, excluded: uniqueEmail.size - email, unique_addresses: uniqueEmail.size,
       cost: marketingEmailService.providerCostEstimate(email) } } : {}),
   };
 }
@@ -10945,6 +11005,10 @@ async function sendDispatchItem({
   const plainItem = item.get ? item.get({ plain: true }) : item;
   const dispatch = getDispatchConfig(list);
   const dispatchContext = normalizeDispatchContext(dispatchContextOverride || dispatch.context) || 'campaign';
+  const templateUsage = resolveTemplateUsageFromMetaCategory(template, list.criteria?.template_usage || 'promocion');
+  const templateCommercial = resolveTemplateCommercialFromMetaCategory(template,
+    list.criteria?.template_commercial === true || isCommercialTemplateUsage(templateUsage));
+  const claimCommercial = dispatchContext === 'campaign' && templateCommercial && !isReviewRequestList(list);
   const params = await buildTemplateParams({ template, item: plainItem, list, clinic });
   const templateComponents = await buildTemplateComponentsForSend({
     template,
@@ -10973,21 +11037,16 @@ async function sendDispatchItem({
   } catch (error) {
     if (error?.code !== 'whatsapp_contact_identity_conflict') throw error;
     await item.update({
-      status: 'excluded_whatsapp_identity_conflict',
-      selected: false,
-      exclusion_reason: 'whatsapp_contact_identity_conflict',
-      reason: error.message,
-      dispatch_status: 'failed',
+      ...(!claimCommercial ? { status: 'excluded_whatsapp_identity_conflict', selected: false,
+        exclusion_reason: 'whatsapp_contact_identity_conflict', reason: error.message } : {}),
+      dispatch_status: claimCommercial ? 'skipped' : 'failed',
       failed_at: new Date(),
       last_error_code: error.code,
       last_error_message: error.message,
     });
     return { sent: false, error_code: error.code };
   }
-  const templateUsage = resolveTemplateUsageFromMetaCategory(template, list.criteria?.template_usage || 'promocion');
-  const templateCommercial = resolveTemplateCommercialFromMetaCategory(template,
-    list.criteria?.template_commercial === true || isCommercialTemplateUsage(templateUsage));
-  const appMessage = await Message.create({
+  const appMessageValues = {
     conversation_id: conversation.id,
     sender_id: null,
     direction: 'outbound',
@@ -11026,7 +11085,19 @@ async function sendDispatchItem({
       whatsapp_channel_role: resolveWhatsappChannelRole(clinicConfig),
     },
     sent_at: null,
-  });
+  };
+  const appMessage = claimCommercial ? await db.sequelize.transaction(async transaction => {
+    const currentList = await MarketingPatientList.findByPk(list.id, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!currentList || whatsappCampaignStopped(currentList)) return null;
+    const current = await MarketingPatientListItem.findByPk(item.id, { transaction, lock: transaction.LOCK.UPDATE });
+    if (!current || Number(current.list_id) !== Number(list.id) || !current.selected || current.status !== 'ready'
+      || current.dispatch_status === 'skipped' || whatsappAudience.alreadyProcessed(current)) return null;
+    const message = await Message.create(appMessageValues, { transaction });
+    await current.update({ app_message_id: message.id, conversation_id: conversation.id, dispatch_status: 'queued',
+      send_batch_index: batchIndex, last_error_code: 'whatsapp_dispatch_claimed' }, { transaction });
+    return message;
+  }) : await Message.create(appMessageValues);
+  if (!appMessage) return { sent: false, deferred: true };
   emitQuickChatMessageCreated(conversation, appMessage);
 
   try {
@@ -11136,7 +11207,7 @@ async function sendDispatchItem({
     });
     emitQuickChatMessageUpdated(conversation, appMessage);
     await item.update({
-      dispatch_status: 'failed',
+      dispatch_status: claimCommercial && whatsappAudience.labels[error?.code] ? 'skipped' : 'failed',
       app_message_id: appMessage.id,
       conversation_id: conversation.id,
       send_batch_index: batchIndex,
@@ -11200,7 +11271,10 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     ? payload.filter
     : null;
   const filter = payloadFilter || getDispatchItemFilter(dispatch);
-  const context = normalizeDispatchContext(payload.context || dispatch.context);
+  const context = normalizeDispatchContext(payload.context || dispatch.context) || 'campaign';
+  if (!dispatch.cancel_requested && whatsappCampaignStopped(list)) {
+    return { status: 'completed', result: { skipped: true, reason: 'dispatch_paused', list_id: list.id } };
+  }
   if (dispatch.cancel_requested === true) {
     const pausedByUser = String(dispatch.stop_action || '').toLowerCase() === 'pause';
     await list.update({
@@ -11404,11 +11478,47 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   }
 
   const batchLimit = Math.max(1, Number(deliveryGate.effective_batch_size || batchSize));
-  const batch = batchLimit > 0
-    ? await findDispatchCandidateBatch(list.id, filter, batchLimit, isReviewRequestList(list))
-    : [];
+  const commercial = context === 'campaign' && usesCommercialWhatsappAudience(list, template);
+  let batch;
+  if (commercial) {
+    const rows = await MarketingPatientListItem.findAll({ where: { list_id: list.id }, attributes: WHATSAPP_AUDIENCE_COLUMNS,
+      order: [['id', 'ASC']], raw: true });
+    // Evaluate the whole frozen audience so an earlier lot, a duplicate, or a
+    // shared phone outside this batch cannot reopen a destination.
+    const audience = await assessCampaignWhatsapp(list, rows, scope);
+    const pending = rows.filter(row => row.selected && row.status === 'ready' && !whatsappAudience.alreadyProcessed(row)
+      && row.dispatch_status !== 'skipped' && itemMatchesDispatchFilter(row, filter));
+    const exclusions = new Map();
+    for (const row of pending) {
+      const reason = audience.reasons.get(Number(row.id));
+      if (!reason) continue;
+      if (!exclusions.has(reason)) exclusions.set(reason, []);
+      exclusions.get(reason).push(row.id);
+    }
+    for (const [reason, ids] of exclusions) {
+      await MarketingPatientListItem.update({ dispatch_status: 'skipped', last_error_code: reason,
+        last_error_message: whatsappAudience.labels[reason] || 'Destinatario excluido de WhatsApp.' }, {
+        where: { list_id: list.id, id: { [Op.in]: ids }, app_message_id: null,
+          [Op.or]: [{ dispatch_status: null }, { dispatch_status: 'pending' }] },
+      });
+    }
+    batch = await MarketingPatientListItem.findAll({ where: { list_id: list.id,
+      id: { [Op.in]: pending.filter(row => !audience.reasons.has(Number(row.id))).slice(0, batchLimit).map(row => row.id) } },
+      order: [['id', 'ASC']] });
+  } else {
+    batch = await findDispatchCandidateBatch(list.id, filter, batchLimit, isReviewRequestList(list));
+  }
 
+  const beforeBatch = await MarketingPatientList.findByPk(list.id);
+  if (!beforeBatch || whatsappCampaignStopped(beforeBatch)) {
+    return { status: 'completed', result: { skipped: true, reason: 'dispatch_paused', list_id: list.id } };
+  }
   if (!batch.length) {
+    if (commercial) await MarketingPatientListItem.update({ dispatch_status: 'failed', failed_at: new Date(),
+      last_error_code: 'whatsapp_dispatch_unconfirmed', last_error_message: 'El envío no se pudo confirmar. Se conserva el intento para evitar duplicados.' }, {
+      where: { list_id: list.id, dispatch_status: 'queued', last_error_code: 'whatsapp_dispatch_claimed',
+        provider_message_id: null, updated_at: { [Op.lt]: new Date(Date.now() - 15 * 60 * 1000) } },
+    });
     const transportPending = await MarketingPatientListItem.count({ where: { list_id: list.id, dispatch_status: 'queued' } });
     if (transportPending) return { status: 'waiting', nextAllowedAt: new Date(Date.now() + 60000),
       result: { list_id: list.id, waiting_transport: transportPending, provider_accepted: false } };
@@ -11476,7 +11586,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     }),
   });
 
-  await revalidateDispatchExclusions(list, batch, scope, template);
+  if (!commercial) await revalidateDispatchExclusions(list, batch, scope, template);
   const freshBatch = await MarketingPatientListItem.findAll({
     where: {
       id: { [Op.in]: batch.map((item) => item.id) },
@@ -11497,7 +11607,7 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
   for (const item of filteredFreshBatch) {
     if (list.criteria?.whatsapp_dispatch_window && !isWithinBusinessHours(new Date(), dispatch.business_hours)) break;
     const currentList = await MarketingPatientList.findByPk(list.id);
-    if (!currentList || String(currentList.status || '').toLowerCase() === 'archived' || getDispatchConfig(currentList).cancel_requested === true) {
+    if (!currentList || whatsappCampaignStopped(currentList)) {
       break;
     }
     attempted += 1;
@@ -11548,13 +11658,10 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
     }
     const missingVariables = buildMissingVariablesSummary({ template: itemTemplate, items: [plainItem], list, clinic: itemClinic });
     if (missingVariables.length) {
-      await item.update({
-        status: 'excluded_missing_variables',
-        exclusion_reason: 'variables_faltantes',
-        selected: false,
-        reason: formatMissingVariablesMessage(missingVariables),
-        missing_variables: missingVariables,
-      });
+      const message = formatMissingVariablesMessage(missingVariables);
+      await item.update(commercial ? { dispatch_status: 'skipped', last_error_code: 'variables_faltantes', last_error_message: message }
+        : { status: 'excluded_missing_variables', exclusion_reason: 'variables_faltantes', selected: false, reason: message,
+          missing_variables: missingVariables });
       continue;
     }
     const result = await sendDispatchItem({
@@ -11575,6 +11682,9 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
 
   const stoppedList = await MarketingPatientList.findByPk(list.id);
   const stoppedDispatch = getDispatchConfig(stoppedList);
+  if (stoppedList && whatsappCampaignStopped(stoppedList) && !stoppedDispatch.cancel_requested) {
+    return { status: 'completed', result: { skipped: true, reason: 'dispatch_paused', list_id: list.id } };
+  }
   if (stoppedDispatch.cancel_requested === true) {
     const pausedByUser = String(stoppedDispatch.stop_action || '').toLowerCase() === 'pause';
     await stoppedList.update({
@@ -12321,6 +12431,7 @@ module.exports = {
   deferredDispatchAllowedAt,
   listCampaigns,
   previewCurrentPatientAudience,
+  assertStoredCampaignWhatsappAudience,
   createCampaign,
   getCampaign,
   estimateCampaign,
