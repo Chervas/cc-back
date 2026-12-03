@@ -165,7 +165,7 @@ exports.getAdminStandardRegistrationDraft = asyncHandler(async (req, res) => {
 exports.createAdminTemplate = asyncHandler(async (req, res) => {
     try {
         requireAdminConsentCatalog(req);
-        const item = await consentimientosService.createAdminTemplate(req.body || {}, getUserId(req));
+        const item = await consentimientosService.createAdminTemplate(req.body || {}, getUserId(req), requestActor(req));
         return res.status(201).json(item);
     } catch (error) {
         return sendError(res, error);
@@ -175,7 +175,7 @@ exports.createAdminTemplate = asyncHandler(async (req, res) => {
 exports.updateAdminTemplate = asyncHandler(async (req, res) => {
     try {
         requireAdminConsentCatalog(req);
-        const item = await consentimientosService.updateAdminTemplate(req.params.id, req.body || {}, getUserId(req));
+        const item = await consentimientosService.updateAdminTemplate(req.params.id, req.body || {}, getUserId(req), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -188,6 +188,7 @@ exports.propagateAdminTemplate = asyncHandler(async (req, res) => {
         const result = await consentimientosService.propagateAdminTemplateToClinics(req.params.id, {
             ...(req.body || {}),
             userId: getUserId(req),
+            auditActor: requestActor(req),
         });
         return res.json(result);
     } catch (error) {
@@ -212,7 +213,7 @@ exports.listClinicTemplates = asyncHandler(async (req, res) => {
 exports.createClinicTemplate = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.body?.clinic_id ?? req.body?.clinica_id);
-        const item = await consentimientosService.createClinicTemplate(req.body || {}, getUserId(req));
+        const item = await consentimientosService.createClinicTemplate(req.body || {}, getUserId(req), requestActor(req));
         return res.status(201).json(item);
     } catch (error) {
         return sendError(res, error);
@@ -222,7 +223,7 @@ exports.createClinicTemplate = asyncHandler(async (req, res) => {
 exports.updateClinicTemplate = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', await resolveClinicTemplateClinicId(req.params.id));
-        const item = await consentimientosService.updateClinicTemplate(req.params.id, req.body || {}, getUserId(req));
+        const item = await consentimientosService.updateClinicTemplate(req.params.id, req.body || {}, getUserId(req), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -235,7 +236,8 @@ exports.syncClinicTemplates = asyncHandler(async (req, res) => {
         await requireConsentFeature(req, 'consents.manage', clinicId);
         const result = await consentimientosService.syncClinicTemplatesFromCatalog(
             clinicId,
-            getUserId(req)
+            getUserId(req),
+            requestActor(req)
         );
         return res.json(result);
     } catch (error) {
@@ -261,7 +263,7 @@ exports.getTreatmentRequirements = asyncHandler(async (req, res) => {
 exports.saveTreatmentRequirements = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.body?.clinic_id ?? req.body?.clinica_id);
-        const items = await consentimientosService.saveTreatmentRequirements(req.params.id, req.body || {});
+        const items = await consentimientosService.saveTreatmentRequirements(req.params.id, req.body || {}, null, requestActor(req));
         return res.json(items);
     } catch (error) {
         return sendError(res, error);
@@ -275,7 +277,7 @@ exports.listPatientDocuments = asyncHandler(async (req, res) => {
             'consents.view',
             await resolvePatientClinicId(req.params.id, req.query?.clinic_id ?? req.query?.clinica_id)
         );
-        const result = await consentimientosService.listPatientDocuments(req.params.id, withClinicFilter(req.query || {}, clinicId));
+        const result = await consentimientosService.listPatientDocuments(req.params.id, withClinicFilter(req.query || {}, clinicId), requestActor(req));
         return res.json(result);
     } catch (error) {
         return sendError(res, error);
@@ -289,7 +291,7 @@ exports.listPatientExternalAttestations = asyncHandler(async (req, res) => {
             'consents.view',
             await resolvePatientClinicId(req.params.id, req.query?.clinic_id ?? req.query?.clinica_id)
         );
-        const items = await consentimientosService.listPatientExternalAttestations(req.params.id, withClinicFilter(req.query || {}, clinicId));
+        const items = await consentimientosService.listPatientExternalAttestations(req.params.id, withClinicFilter(req.query || {}, clinicId), requestActor(req));
         return res.json(items);
     } catch (error) {
         return sendError(res, error);
@@ -426,7 +428,7 @@ exports.getClinicKioskAccess = asyncHandler(async (req, res) => {
 exports.resetClinicKioskAccess = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.params.clinicId);
-        const item = await consentimientosService.resetClinicKioskAccess(req.params.clinicId, getUserId(req));
+        const item = await consentimientosService.resetClinicKioskAccess(req.params.clinicId, getUserId(req), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -436,7 +438,7 @@ exports.resetClinicKioskAccess = asyncHandler(async (req, res) => {
 exports.createClinicKioskAccess = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.params.clinicId);
-        const item = await consentimientosService.createClinicKioskAccess(req.params.clinicId, getUserId(req), req.body || {});
+        const item = await consentimientosService.createClinicKioskAccess(req.params.clinicId, getUserId(req), req.body || {}, requestActor(req));
         return res.status(201).json(item);
     } catch (error) {
         return sendError(res, error);
@@ -446,7 +448,7 @@ exports.createClinicKioskAccess = asyncHandler(async (req, res) => {
 exports.regenerateClinicKioskAccess = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.params.clinicId);
-        const item = await consentimientosService.regenerateClinicKioskAccess(req.params.clinicId, req.params.kioskId, getUserId(req));
+        const item = await consentimientosService.regenerateClinicKioskAccess(req.params.clinicId, req.params.kioskId, getUserId(req), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -457,7 +459,7 @@ exports.updateClinicKioskScope = asyncHandler(async (req, res) => {
     try {
         await requireConsentFeature(req, 'consents.manage', req.params.clinicId);
         return res.json(await consentimientosService.updateClinicKioskScope(
-            req.params.clinicId, req.params.kioskId, getUserId(req), req.body || {}
+            req.params.clinicId, req.params.kioskId, getUserId(req), req.body || {}, requestActor(req)
         ));
     } catch (error) {
         return sendError(res, error);
@@ -561,8 +563,8 @@ exports.updatePublicDocumentPersonalData = asyncHandler(async (req, res) => {
 
 exports.getDocument = asyncHandler(async (req, res) => {
     try {
-        await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
-        const item = await consentimientosService.getConsentDocument(req.params.id);
+        const clinicId = await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
+        const item = await consentimientosService.getConsentDocument(req.params.id, { clinicId, actor: requestActor(req) });
         return res.json(item);
     } catch (error) {
         return sendError(res, error);
@@ -571,8 +573,8 @@ exports.getDocument = asyncHandler(async (req, res) => {
 
 exports.renderDocument = asyncHandler(async (req, res) => {
     try {
-        await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
-        const html = await consentimientosService.renderConsentDocument(req.params.id);
+        const clinicId = await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
+        const html = await consentimientosService.renderConsentDocument(req.params.id, { clinicId, actor: requestActor(req) });
         res.setHeader('Content-Type', 'text/html; charset=utf-8');
         return res.send(html);
     } catch (error) {
@@ -582,8 +584,8 @@ exports.renderDocument = asyncHandler(async (req, res) => {
 
 exports.getDocumentPdf = asyncHandler(async (req, res) => {
     try {
-        await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
-        const { buffer, filename } = await consentimientosService.generateConsentDocumentPdf(req.params.id);
+        const clinicId = await requireConsentFeature(req, 'consents.view', await resolveDocumentClinicId(req.params.id));
+        const { buffer, filename } = await consentimientosService.generateConsentDocumentPdf(req.params.id, { clinicId, actor: requestActor(req) });
         res.setHeader('Content-Type', 'application/pdf');
         res.setHeader('Content-Disposition', `inline; filename="${filename}"`);
         res.setHeader('Content-Length', buffer.length);
@@ -679,7 +681,7 @@ exports.exportPatientAudit = asyncHandler(async (req, res) => {
             'consents.view',
             await resolvePatientClinicId(req.params.id, req.query?.clinic_id ?? req.query?.clinica_id)
         );
-        const item = await consentimientosService.exportPatientConsentAudit(req.params.id, withClinicFilter(req.query || {}, clinicId));
+        const item = await consentimientosService.exportPatientConsentAudit(req.params.id, withClinicFilter(req.query || {}, clinicId), requestActor(req));
         return res.json(item);
     } catch (error) {
         return sendError(res, error);

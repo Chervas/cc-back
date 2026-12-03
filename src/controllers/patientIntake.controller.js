@@ -1,6 +1,7 @@
 'use strict';
 const db = require('../../models');
 const service = require('../services/patientIntake.service');
+const clinicalAudit = require('../services/platformAudit.clinicalActions');
 const { canUserAccessFeature } = require('../lib/access-policy');
 const { error } = require('../lib/patient-intake-questionnaire');
 const { patientForIntakeClinic } = require('../lib/patient-intake-clinic-scope');
@@ -14,14 +15,14 @@ async function access(req, feature) {
   if (!await canUserAccessFeature({ actorId, featureKey: feature, clinicId })) throw error('intake_access_forbidden', 'No tienes permiso para esta operación.', 403);
   const patient = await patientForIntakeClinic({ db, identifier: id, clinicId, attributes: ['id_paciente', 'clinica_id'],
     failureCode: 'intake_patient_not_found', failureMessage: 'Paciente no encontrado en esta clínica.', failureStatus: 404 });
-  return { patientId: patient.id_paciente, clinicId, actorId };
+  return { patientId: patient.id_paciente, clinicId, actorId, auditActor: clinicalAudit.requestActor(req) };
 }
 exports.prepare = handler(async req => service.prepare(await access(req, 'consents.manage')));
 exports.review = handler(async req => service.reviewView(await access(req, 'clinical.reports.view')));
 exports.confirm = handler(async req => service.confirm({ ...await access(req, 'clinical.reports.manage'), payload: req.body }));
 exports.submit = handler(async req => {
-  const pkg = await require('../services/consentimientos.service').resolveActivePublicPackage(req.params.token);
-  const result = await service.submit(pkg, req.body);
+  const { packageRow: pkg, channel } = await require('../services/consentimientos.service').resolveActivePublicPackage(req.params.token, { includeChannel: true });
+  const result = await service.submit(pkg, req.body, clinicalAudit.consentChannelActor(channel));
   await require('../services/consentimientos.service').refreshPackageCounts(pkg.id);
   return result;
 });

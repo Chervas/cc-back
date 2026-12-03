@@ -5,7 +5,7 @@ function createClinicalAttendanceCorrectionService({ db, canAccess = input => re
   now = () => new Date(), loadPatientLinks = (...args) => require('./appointmentPatientLinks.service').load(...args),
   hasClinicalHistory = (...args) => require('../lib/appointment-clinical-history').hasAppointmentClinicalHistory(...args),
   managedVisits, recordStatus = input => require('./appointmentActivity.service').recordAppointmentStatusChange(input) }) {
-  async function correct({ appointmentId, clinicId, actorId, payload }) {
+  async function correct({ appointmentId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, payload }) {
     if (!actorId) throw C.error(401, 'unauthenticated', 'Usuario no autenticado.');
     appointmentId = C.integer(appointmentId); clinicId = C.integer(clinicId); actorId = C.integer(actorId);
     if (!C.object(payload) || Object.keys(payload).some(key => !['confirmed', 'reason', 'expected_status', 'expected_start', 'expected_end', 'idempotency_key'].includes(key)) || payload.confirmed !== true) throw C.error(428, 'clinical_attendance_confirmation_required', 'Confirma que el paciente sí acudió y que deseas corregir su asistencia antes de documentar.');
@@ -51,6 +51,8 @@ function createClinicalAttendanceCorrectionService({ db, canAccess = input => re
       const item = { appointment_id: appointmentId, patient_id: Number(patient.id_paciente), clinic_id: clinicId, estado: 'ha_acudido', inicio: start, fin: end,
         recorded_at: at.toISOString(), care: require('../lib/appointment-care').careState(appointment, at, { timeZone }) };
       await db.AppointmentAttendanceCorrection.create({ appointment_id: appointmentId, clinic_id: clinicId, actor_id: actorId, command_key: key, command_hash: hash, reason, snapshot: item }, { transaction });
+      await require('./platformAudit.clinicalActions').recordAppointment({ db, transaction, actor: auditActor,
+        action: 'appointment.attendance_corrected', appointment, previousStatus, nextStatus: appointment.estado });
       return { item, replayed: false };
     });
   }

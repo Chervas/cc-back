@@ -16,7 +16,7 @@ async function consentClinicIds(db, kiosk) {
     return [...new Set([own, ...clinics.map(c => id(c.id_clinica)).filter(Boolean)])];
 }
 
-async function setConsentGroupScope({ db, assertAccess, clinicId, kioskId, actorId, enabled }) {
+async function setConsentGroupScope({ db, assertAccess, clinicId, kioskId, actorId, enabled, onChange }) {
     if (![clinicId, kioskId, actorId].every(value => id(value))) fail('tablet_kiosk_scope_parameters_invalid', 400);
     if (typeof enabled !== 'boolean') fail('tablet_kiosk_group_scope_boolean_required', 400);
     await assertAccess({ actorId: id(actorId), featureKey: 'consents.manage', clinicId: id(clinicId) });
@@ -33,7 +33,10 @@ async function setConsentGroupScope({ db, assertAccess, clinicId, kioskId, actor
                 await assertAccess({ actorId: id(actorId), featureKey: 'consents.manage', clinicId: id(member.id_clinica) });
             }
         }
-        await kiosk.update({ consent_group_id: groupId }, { transaction });
+        if (id(kiosk.consent_group_id) !== groupId) {
+            await kiosk.update({ consent_group_id: groupId }, { transaction });
+            if (onChange) await onChange(kiosk, transaction);
+        }
         return kiosk;
     });
 }

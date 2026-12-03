@@ -2,6 +2,7 @@
 const { randomUUID, createHash } = require('node:crypto');
 const { isDeepStrictEqual } = require('node:util');
 const db = require('../../models');
+const clinicalAudit = require('./platformAudit.clinicalActions');
 const q = require('../lib/patient-intake-questionnaire');
 const { patientForIntakeClinic } = require('../lib/patient-intake-clinic-scope');
 const { assertMedicalQuestionnaireEnabled, clinicMedicalQuestionnaireEnabled } = require('../lib/patient-intake-configuration');
@@ -13,7 +14,7 @@ async function scopedPatient(patientId, clinicId, transaction) {
   return patientForIntakeClinic({ db, identifier: patientId, clinicId, transaction });
 }
 
-async function prepare({ patientId, clinicId, actorId }) {
+async function prepare({ patientId, clinicId, actorId, auditActor = { type: 'user', id: actorId } }) {
   await scopedPatient(patientId, clinicId);
   await assertMedicalQuestionnaireEnabled({ db, clinicId });
   const pendingReview = await db.PatientIntakeRequest.findOne({ where: { patient_id: patientId, clinic_id: clinicId }, order: [['id', 'DESC']] });
@@ -44,6 +45,8 @@ async function prepare({ patientId, clinicId, actorId }) {
       expires_at: new Date(Date.now() + 30 * 86400000) }, { transaction });
     const request = await db.PatientIntakeRequest.create({ package_id: pkg.id, patient_id: patientId, clinic_id: clinicId,
       schema_version: q.VERSION, personal_snapshot: q.personalSnapshot(patient), created_by: actorId }, { transaction });
+    await clinicalAudit.record({ db, transaction, actor: auditActor, action: 'consent.questionnaire_prepared',
+      clinicId, patientId, resourceId: request.id });
     return { package_id: pkg.id, intake_id: request.id, reused: false };
   });
 }
@@ -63,7 +66,7 @@ async function publicView(pkg) {
     fields: q.fields, personal: request.submitted_personal || request.personal_snapshot, answers, submitted_at: request.submitted_at };
 }
 
-async function submit(pkg, payload) {
+async function submit(pkg, payload, auditActor) {
   return db.sequelize.transaction(async transaction => {
     await assertMedicalQuestionnaireEnabled({ db, clinicId: pkg.clinica_id, transaction, lock: true });
     const input = q.validateSubmission(payload);
@@ -88,6 +91,8 @@ async function submit(pkg, payload) {
       'Este formulario se ha sustituido. Vuelve a la tablet y abre el formulario más reciente.', 409);
     if (request.version !== payload.expected_version) throw q.error('intake_version_conflict', 'El formulario ha cambiado. Vuelve a abrirlo.', 409);
     await request.update({ answers: input.answers, submitted_personal: input.personal, status: 'submitted', submitted_at: new Date(), version: request.version + 1 }, { transaction });
+    if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor, action: 'consent.questionnaire_submitted',
+      clinicId: pkg.clinica_id, patientId: pkg.paciente_id, resourceId: request.id });
     // No Patient update, clinical diagnosis, signature, provider delivery or
     // appointment completion occurs when the patient submits answers.
     return { submitted: true, replayed: false };
@@ -105,7 +110,7 @@ async function reviewView({ patientId, clinicId }) {
   });
 }
 
-async function confirm({ patientId, clinicId, actorId, payload }) {
+async function confirm({ patientId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, payload }) {
   if (!Number.isSafeInteger(payload?.id) || payload.id < 1 || !Number.isSafeInteger(payload.expected_version) || payload.expected_version < 1) {
     throw q.error('intake_review_invalid', 'Vuelve a abrir las respuestas antes de confirmar.');
   }
@@ -131,6 +136,8 @@ async function confirm({ patientId, clinicId, actorId, payload }) {
     await patient.update(patch, { transaction });
     await request.update({ status: 'reviewed', reviewed_at: new Date(), reviewed_by: actorId, version: request.version + 1,
       confirmed_summary: { ...confirmed, applied_personal_changes: payload.apply_personal_changes, previous } }, { transaction });
+    await clinicalAudit.record({ db, transaction, actor: auditActor, action: 'consent.questionnaire_reviewed',
+      clinicId, patientId, resourceId: request.id });
     return { reviewed: true };
   });
 }

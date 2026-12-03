@@ -6,7 +6,8 @@ const { criteriaFor, cursorCodec, APPOINTMENT_FILTER_KEYS, CLINICAL_FILTER_KEYS 
 function fail(code, status) { throw Object.assign(Error(code), { code, status }); }
 function createView({ model, audit, reader, codec, now = () => new Date(),
   appointmentFiltersEnabled = require('./platformAudit.appointmentDeletions').enabled,
-  clinicalActionsEnabled = require('./platformAudit.clinicalActions').enabled }) {
+  clinicalActionsEnabled = require('./platformAudit.clinicalActions').enabled,
+  clinicalAccessEnabled = require('./platformAudit.clinicalActions').accessEnabled }) {
   async function page(criteria, state) {
     // Untyped Date replacements in Sequelize/MySQL discard milliseconds. Keep the
     // validated UTC DATETIME(3) precision for snapshots and keyset boundaries.
@@ -42,6 +43,7 @@ function createView({ model, audit, reader, codec, now = () => new Date(),
       let criteria; let state;
       const appointmentFilters = appointmentFiltersEnabled();
       const clinicalActions = clinicalActionsEnabled();
+      const clinicalAccess = clinicalAccessEnabled();
       try {
         const filterKeys = [...(appointmentFilters || clinicalActions ? APPOINTMENT_FILTER_KEYS : []),
           ...(clinicalActions ? CLINICAL_FILTER_KEYS : [])];
@@ -81,11 +83,12 @@ function createView({ model, audit, reader, codec, now = () => new Date(),
       }
       return { version: 1, status: 'available', criteria, snapshot: state.snapshot, nextCursor,
         coverage: 'confirmed_platform_index_only', ...(appointmentFilters || clinicalActions ? { appointmentFilters: true } : {}),
-        ...(clinicalActions ? { clinicalActions: true } : {}), events: verified.map(v => ({ eventId: v.eventId, occurredAt: v.occurredAt,
+        ...(clinicalActions ? { clinicalActions: true } : {}), ...(clinicalAccess ? { clinicalAccess: true } : {}),
+        events: verified.map(v => ({ eventId: v.eventId, occurredAt: v.occurredAt,
           action: v.action, stage: v.stage, outcome: v.outcome, reason: v.reason, actorType: v.actor.type, actorId: v.actor.id,
           correlationId: v.correlationId,
           ...(v.version === 33 ? { appointmentDeletion: { appointmentId: v.resource.id, clinicId: v.scope.id, previousStatus: v.previousStatus } } : {}),
-          ...(v.version === 34 ? { clinicalAction: { resource: v.resource, patientId: v.patientId, appointmentId: v.appointmentId,
+          ...([34, 35].includes(v.version) ? { clinicalAction: { resource: v.resource, patientId: v.patientId, appointmentId: v.appointmentId,
             previousStatus: v.previousStatus, nextStatus: v.nextStatus } } : {}),
           delegation: v.version === 27 ? { adminUserId: v.adminUserId, effectiveUserId: v.effectiveActor.id,
             delegationId: v.delegationId, parentSessionRef: v.parentSessionRef, requestCorrelationId: v.requestCorrelationId,

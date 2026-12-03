@@ -5,18 +5,20 @@ const { randomUUID, randomBytes } = require('node:crypto');
 const { pack, unpack, keyFor } = require('../src/event');
 const { refFor } = require('../src/reader-protocol');
 const { criteriaFor, cursorCodec } = require('../src/view-contract');
-const { CLINICAL_ACTIONS, definitions } = require('../src/clinical-action-contract');
+const { CLINICAL_ACTIONS, CLINICAL_CONFIGURATION_TYPES, definitions, versionForAction } = require('../src/clinical-action-contract');
 
 function clinicalAction(action = 'consent.signed') {
   const [type, [actorType]] = definitions[action];
+  const changesState = ['appointment.status_changed', 'appointment.automation_status_changed'].includes(action);
   return {
-    version: 34, eventId: randomUUID(), correlationId: randomUUID(), sequence: 0,
+    version: versionForAction(action), eventId: randomUUID(), correlationId: randomUUID(), sequence: 0,
     occurredAt: '2026-12-02T18:14:21.000Z', action, stage: 'completed', outcome: 'success',
-    actor: { type: actorType, id: actorType === 'user' ? '18' : null },
-    sessionRef: actorType === 'user' ? randomUUID() : null, scope: { type: 'clinic', id: '4' },
-    resource: { type, id: '21' }, patientId: type === 'patient' ? '21' : '5', appointmentId: type === 'appointment' ? '21' : null,
-    previousStatus: action === 'appointment.status_changed' ? 'pendiente' : null,
-    nextStatus: action === 'appointment.status_changed' ? 'cancelada' : null, capturePolicy: 'clinical-mutation-v1',
+    actor: { type: actorType, id: actorType === 'user' ? '18' : actorType === 'job' ? 'appointment_automation' : null },
+    sessionRef: actorType === 'user' ? randomUUID() : null,
+    scope: type === 'consent_catalog' ? { type: 'platform', id: null } : { type: 'clinic', id: '4' },
+    resource: { type, id: '21' }, patientId: type === 'patient' ? '21' : CLINICAL_CONFIGURATION_TYPES.includes(type) ? null : '5',
+    appointmentId: type === 'appointment' ? '21' : null,
+    previousStatus: changesState ? 'pendiente' : null, nextStatus: changesState ? 'cancelada' : null, capturePolicy: 'clinical-mutation-v1',
   };
 }
 
@@ -27,7 +29,7 @@ test('all supported clinical actions have canonical round trips and valid extern
     assert.deepEqual(unpack(row).event, value);
     const ref = { key: keyFor(row), digest: row.digest, versionId: 'owned-version' };
     assert.deepEqual(refFor(ref, 'confirmed'), ref);
-    assert.throws(() => refFor({ ...ref, key: ref.key.replace('/v34/', '/v35/') }, 'confirmed'));
+    assert.throws(() => refFor({ ...ref, key: ref.key.replace(`/v${value.version}/`, '/v36/') }, 'confirmed'));
     assert.equal(criteriaFor({ from: '2026-12-02', to: '2026-12-02', userId: null, action }).action, action);
   }
 });
@@ -44,6 +46,16 @@ test('consent channel cannot impersonate a staff user or store signatures, expla
   const child = clinicalAction('appointment.deleted_with_patient');
   assert.throws(() => pack({ ...child, appointmentId: '22' }));
   assert.throws(() => pack({ ...clinicalAction('appointment.status_changed'), nextStatus: 'pendiente' }));
+});
+
+test('access and configuration events identify the resource and reject older schemas and out-of-scope data', () => {
+  const global = clinicalAction('consent.global_template_created');
+  assert.throws(() => pack({ ...global, version: 34 }));
+  assert.throws(() => pack({ ...global, scope: { type: 'clinic', id: '4' } }));
+  assert.throws(() => pack({ ...global, patientId: '4' }));
+  const job = clinicalAction('appointment.automation_status_changed');
+  assert.throws(() => pack({ ...job, actor: { type: 'job', id: 'arbitrary_actor' } }));
+  assert.throws(() => pack({ ...job, actor: { type: 'user', id: '4' } }));
 });
 
 test('signed cursor binds clinic, patient, appointment and consent criteria', () => {

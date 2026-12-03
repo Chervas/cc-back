@@ -2,7 +2,7 @@
 
 // Each action has a single resource type and an explicit set of actor sources.
 // The shared contract is used by the application, the vault and the audit view.
-const definitions = Object.freeze({
+const mutations = {
   'patient.created': ['patient', ['user']],
   'patient.updated': ['patient', ['user']],
   'patient.deleted': ['patient', ['user']],
@@ -33,7 +33,33 @@ const definitions = Object.freeze({
   'consent.package_deleted_with_patient': ['consent_package', ['user']],
   'consent.package_simulated_dispatch': ['consent_package', ['user']],
   'consent.tablet_session_created': ['consent_package', ['user', 'consent_tablet']],
-});
+};
+const accessAndConfiguration = {
+  'consent.document_read': ['consent', ['user']],
+  'consent.document_rendered': ['consent', ['user']],
+  'consent.pdf_retrieved': ['consent', ['user']],
+  'consent.package_opened': ['consent_package', ['consent_link', 'consent_tablet']],
+  'consent.audit_exported': ['patient', ['user']],
+  'consent.patient_documents_listed': ['patient', ['user']],
+  'consent.external_attestations_listed': ['patient', ['user']],
+  'consent.questionnaire_prepared': ['questionnaire', ['user']],
+  'consent.questionnaire_submitted': ['questionnaire', ['consent_link', 'consent_tablet']],
+  'consent.questionnaire_reviewed': ['questionnaire', ['user']],
+  'consent.tablet_created': ['tablet_configuration', ['user']],
+  'consent.tablet_password_reset': ['tablet_configuration', ['user']],
+  'consent.tablet_scope_changed': ['tablet_configuration', ['user']],
+  'consent.tablet_logged_in': ['tablet_configuration', ['consent_tablet']],
+  'consent.global_template_created': ['consent_catalog', ['user']],
+  'consent.global_template_updated': ['consent_catalog', ['user']],
+  'consent.clinic_template_created': ['consent_template', ['user']],
+  'consent.clinic_template_updated': ['consent_template', ['user']],
+  'consent.treatment_requirements_changed': ['treatment_requirements', ['user']],
+  'appointment.attendance_corrected': ['appointment', ['user']],
+  'appointment.automation_status_changed': ['appointment', ['job']],
+};
+const definitions = Object.freeze({ ...mutations, ...accessAndConfiguration });
+const CLINICAL_CONFIGURATION_TYPES = Object.freeze(['tablet_configuration', 'consent_catalog', 'consent_template', 'treatment_requirements']);
+const versionForAction = action => Object.hasOwn(mutations, action) ? 34 : Object.hasOwn(accessAndConfiguration, action) ? 35 : null;
 const CLINICAL_ACTIONS = Object.freeze(Object.keys(definitions));
 
-module.exports = { definitions, CLINICAL_ACTIONS };
+module.exports = { definitions, CLINICAL_ACTIONS, CLINICAL_CONFIGURATION_TYPES, versionForAction };

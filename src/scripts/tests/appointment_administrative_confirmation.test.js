@@ -8,7 +8,7 @@ const end = source.indexOf('\nasync function handleUpdateLeadInfo(', start);
 assert(start >= 0 && end > start);
 
 function fixture(status) {
-  const updates = [], events = [], activity = [];
+  const updates = [], events = [], activity = [], platformAudit = [];
   const appointment = { id_cita: 101, clinica_id: 72, paciente_id: 20, estado: status,
     async update(values) { updates.push(values); Object.assign(this, values); return this; },
     toJSON() { return { id_cita: this.id_cita, clinica_id: this.clinica_id, paciente_id: this.paciente_id, estado: this.estado }; } };
@@ -19,6 +19,7 @@ function fixture(status) {
       if (name === './treatmentBookingProfile.service') return { bookingCapabilities: () => ({ simple: true }) };
       if (name === './appointmentBookingCommand.service') return { mutateAppointmentBooking: async opts =>
         opts.persist({ existing: appointment, values: opts.appointmentValues, transaction: opts.transaction }) };
+      if (name === './platformAudit.clinicalActions') return { recordAppointmentStatus: async record => platformAudit.push(record) };
       throw Error('Unexpected offline flow dependency: ' + name);
     },
     db: { sequelize: { transaction: async (_, work) => work({ LOCK: { UPDATE: 'UPDATE' } }) } },
@@ -35,7 +36,7 @@ function fixture(status) {
     isAppointmentIntentResolvedByConcurrentChange: () => false,
   };
   vm.createContext(s); vm.runInContext(source.slice(start, end), s);
-  return { appointment, updates, events, activity, async run({ reason = 'administrative_error', trigger = 'appointment_rescheduled',
+  return { appointment, updates, events, activity, platformAudit, async run({ reason = 'administrative_error', trigger = 'appointment_rescheduled',
     next = 'info_confirmada', captured = status } = {}) {
     const context = { trigger: { type: trigger, data: { reschedule_reason: reason } }, appointment: { estado: captured } };
     const result = await s.handleChangeStatus({ config: { new_status: next, target_entity: 'appointment' }, outputs: { on_success: null } },
@@ -57,6 +58,10 @@ test('administrative correction still confirms initial details when attendance w
   const f = fixture('recordatorio_enviado'), { result } = await f.run();
   assert.equal(f.appointment.estado, 'info_confirmada'); assert.equal(result.output.new_status, 'info_confirmada');
   assert.equal(f.updates.length, 1); assert.equal(f.activity.length, 1);
+  assert.equal(f.platformAudit.length, 1);
+  assert.equal(f.platformAudit[0].actor.type, 'job');
+  assert.equal(f.platformAudit[0].actor.id, 'appointment_automation');
+  assert.equal(f.platformAudit[0].transaction, f.activity[0].transaction);
 });
 
 test('administrative reason on an unrelated reminder event is not a silent-reschedule override', async () => {

@@ -2,11 +2,16 @@
 
 const { randomUUID } = require('node:crypto');
 const { UUID } = require('../../services/platform-audit/src/event');
-const { definitions } = require('../../services/platform-audit/src/clinical-action-contract');
+const { definitions, versionForAction } = require('../../services/platform-audit/src/clinical-action-contract');
 const { createRepository } = require('./platformAudit.repository');
 
 function enabled(value = process.env.PLATFORM_AUDIT_CLINICAL_ACTIONS_ENABLED) {
   if (![undefined, '', 'false', 'true'].includes(value)) throw Error('clinical_action_audit_invalid_configuration');
+  return value === 'true';
+}
+
+function accessEnabled(value = process.env.PLATFORM_AUDIT_CLINICAL_ACCESS_ENABLED) {
+  if (![undefined, '', 'false', 'true'].includes(value)) throw Error('clinical_access_audit_invalid_configuration');
   return value === 'true';
 }
 
@@ -20,14 +25,17 @@ function consentChannelActor(channel) {
 
 async function record({ db, transaction, actor, action, clinicId, resourceId, patientId, appointmentId = null,
   previousStatus = null, nextStatus = null, correlationId = randomUUID(), sequence = 0 }) {
-  if (!enabled()) return;
-  if (!transaction || !Object.hasOwn(definitions, action)) throw Error('clinical_action_audit_requires_transaction');
+  const version = versionForAction(action);
+  if (!version) throw Error('clinical_action_audit_action_invalid');
+  if (version === 35 ? !accessEnabled() : !enabled()) return;
+  if (!transaction) throw Error('clinical_action_audit_requires_transaction');
   const sessionRef = typeof actor?.sessionRef === 'string' && UUID.test(actor.sessionRef) ? actor.sessionRef : null;
   return createRepository(db.PlatformAuditEvent).append({
-    version: 34, eventId: randomUUID(), correlationId, sequence, occurredAt: new Date().toISOString(),
+    version, eventId: randomUUID(), correlationId, sequence, occurredAt: new Date().toISOString(),
     action, stage: 'completed', outcome: 'success', actor: { type: actor?.type, id: actor?.id == null ? null : String(actor.id) },
-    sessionRef, scope: { type: 'clinic', id: String(clinicId) }, resource: { type: definitions[action][0], id: String(resourceId) },
-    patientId: String(patientId), appointmentId: appointmentId == null ? null : String(appointmentId),
+    sessionRef, scope: clinicId == null ? { type: 'platform', id: null } : { type: 'clinic', id: String(clinicId) },
+    resource: { type: definitions[action][0], id: String(resourceId) },
+    patientId: patientId == null ? null : String(patientId), appointmentId: appointmentId == null ? null : String(appointmentId),
     previousStatus, nextStatus, capturePolicy: 'clinical-mutation-v1',
   }, { transaction });
 }
@@ -40,7 +48,8 @@ function recordAppointment({ db, transaction, actor, action, appointment, previo
 
 function recordAppointmentStatus({ db, transaction, actor, appointment, previousStatus }) {
   if (previousStatus === appointment.estado) return;
-  return recordAppointment({ db, transaction, actor, action: 'appointment.status_changed',
+  const action = actor.type === 'job' ? 'appointment.automation_status_changed' : 'appointment.status_changed';
+  return recordAppointment({ db, transaction, actor, action,
     appointment, previousStatus, nextStatus: appointment.estado });
 }
 
@@ -54,5 +63,5 @@ function recordConsentPackage({ db, transaction, actor, action, consentPackage }
     patientId: consentPackage.paciente_id, appointmentId: consentPackage.cita_id ?? null });
 }
 
-module.exports = { enabled, requestActor, consentChannelActor, record, recordAppointment, recordAppointmentStatus,
+module.exports = { enabled, accessEnabled, requestActor, consentChannelActor, record, recordAppointment, recordAppointmentStatus,
   recordConsent, recordConsentPackage };

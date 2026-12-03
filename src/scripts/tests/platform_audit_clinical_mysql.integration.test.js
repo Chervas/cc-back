@@ -108,5 +108,22 @@ test('clinical audit commits public/tablet signatures and appointment cascades a
         from: day, to: day, action: 'consent.signed', patientId: '1', consentId: String(doc.id), clinicId: '200',
       } });
       assert.equal(elsewhere.events.length, 0);
+
+      if (process.env.PLATFORM_AUDIT_CLINICAL_ACCESS_ENABLED === 'true') {
+        await consents.getConsentDocument(doc.id, { clinicId: 100, actor });
+        await assert.rejects(consents.getConsentDocument(doc.id, { clinicId: 200, actor }), { message: 'consent_document_clinic_changed' });
+        const foreignKiosk = await db.ClinicTabletKiosk.findOne({ where: { clinic_id: 200 } });
+        await consents.regenerateClinicKioskAccess(200, foreignKiosk.id, 7, actor);
+        const extra = (await records()).filter(row => row.version === 35);
+        assert.equal(extra.filter(row => row.action === 'consent.document_read').length, 1);
+        assert.equal(extra.filter(row => row.action === 'consent.package_opened').length, 1);
+        assert.equal(extra.filter(row => row.action === 'consent.tablet_logged_in').length, 1);
+        const reset = extra.find(row => row.action === 'consent.tablet_password_reset');
+        assert.equal(reset.patientId, null);
+        assert.equal(reset.actor.id, '7');
+        assert.equal(reset.resource.id, String(foreignKiosk.id));
+        assert(!JSON.stringify(extra).includes('password_hash'));
+        context.report.checks.push('Document access persists once in scope; tablet authentication and password reset record only device, clinic and actor, with no credential data.');
+      }
     });
   });

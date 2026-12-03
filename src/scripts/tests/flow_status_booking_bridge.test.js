@@ -10,7 +10,7 @@ const rest = source.slice(start);
 const end = rest.search(/\n(?:async )?function \w+/);
 assert(end > 0);
 for (const enabled of [true, false]) test(`automation status writer uses canonical booking only with gate ${enabled}`, async () => {
-  let mutations = 0, events = 0, writes = 0; const completed = Error('END_TRANSACTION_TEST');
+  let mutations = 0, events = 0, writes = 0, auditEvents = 0; const completed = Error('END_TRANSACTION_TEST');
   const appointment = { id_cita: 1, estado: 'pendiente', toJSON() { return { id_cita: this.id_cita, estado: this.estado }; }, async update(values) { Object.assign(this, values); writes++; return this; } };
   const tx = { options: { isolationLevel: 'READ COMMITTED' }, LOCK: { UPDATE: 'UPDATE' } };
   const sandbox = { cleanString: value => value || '', resolveRuntimeTargets: () => ({ appointment_id: 1 }), backfillRuntimeTargets: async (_, targets) => targets,
@@ -19,6 +19,9 @@ for (const enabled of [true, false]) test(`automation status writer uses canonic
     CitaPaciente: { findByPk: async () => appointment }, recordAppointmentStatusChange: async () => { events++; },
     db: { sequelize: { transaction: async (options, callback) => { assert.equal(options.isolationLevel, 'READ COMMITTED'); await callback(tx); throw completed; } } },
     require: name => name.endsWith('appointmentPatientLinks.service') ? { load: async () => [], confirmTogether: async () => [] }
+      : name.endsWith('platformAudit.clinicalActions') ? { recordAppointmentStatus: async options => {
+        assert.equal(options.transaction, tx); assert.equal(options.actor.type, 'job'); auditEvents++;
+      } }
       : name.endsWith('treatmentBookingProfile.service') ? { bookingCapabilities: () => ({ simple: enabled }) }
       : name.endsWith('appointmentConsentEligibility.service') ? { assertClinicalCompletion: async options => {
         assert.equal(options.previous.estado, 'pendiente'); assert.equal(options.appointment.estado, 'completada'); assert.equal(options.transaction, tx);
@@ -28,5 +31,6 @@ for (const enabled of [true, false]) test(`automation status writer uses canonic
   };
   vm.createContext(sandbox); vm.runInContext(rest.slice(0, end), sandbox);
   await assert.rejects(sandbox.handleChangeStatus({ config: { new_status: 'completada', target_entity: 'appointment' } }, {}, {}), error => error === completed);
-  assert.equal(mutations, enabled ? 1 : 0); assert.equal(writes, 1); assert.equal(events, 1); assert.equal(appointment.estado, 'completada');
+  assert.equal(mutations, enabled ? 1 : 0); assert.equal(writes, 1); assert.equal(events, 1); assert.equal(auditEvents, 1);
+  assert.equal(appointment.estado, 'completada');
 });

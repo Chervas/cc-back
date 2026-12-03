@@ -2690,8 +2690,12 @@ async function handleChangeStatus(node, context, runtime) {
           await appointment.update(changes, { transaction });
           if (mutation) await managed.persistMutation(mutation, { appointment, transaction });
         }
+        const auditActor = { type: 'job', id: 'appointment_automation' };
         linkedConfirmations = await require('./appointmentPatientLinks.service').confirmTogether(db, appointment,
-          appointmentStatus, transaction, actorUserId);
+          appointmentStatus, transaction, actorUserId, auditActor);
+        await require('./platformAudit.clinicalActions').recordAppointmentStatus({
+          db, transaction, actor: auditActor, appointment, previousStatus,
+        });
         const templateVersion = runtime?.execution?.templateVersion || null;
         await recordAppointmentStatusChange({
           appointment,

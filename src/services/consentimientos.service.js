@@ -986,7 +986,8 @@ async function listAdminTemplates(filters = {}) {
     });
 }
 
-async function createAdminTemplate(payload = {}, userId = null) {
+async function createAdminTemplate(payload = {}, userId = null, auditActor, transaction = null) {
+    if (!transaction) return db.sequelize.transaction(tx => createAdminTemplate(payload, userId, auditActor, tx));
     const data = normalizeTemplatePayload(payload, { status: 'active', is_generic: true });
     if (!data.name) {
         const err = new Error('name_required');
@@ -995,13 +996,13 @@ async function createAdminTemplate(payload = {}, userId = null) {
     }
     const version = normalizeVersionPayload(payload, { title: data.name, body_html: buildDefaultBodyHtml(data.name) });
     documentCompletion.validateTemplate(version, data);
-    const publicId = await generateUniquePublicId(db.ConsentTemplateCatalog, 'cadmin');
+    const publicId = await generateUniquePublicId(db.ConsentTemplateCatalog, 'cadmin', transaction);
     const catalog = await db.ConsentTemplateCatalog.create({
         ...data,
         public_id: publicId,
         catalog_key: data.catalog_key || publicId,
         created_by: userId,
-    });
+    }, { transaction });
 
     await db.ConsentTemplateCatalogVersion.create({
         catalog_id: catalog.id,
@@ -1014,13 +1015,13 @@ async function createAdminTemplate(payload = {}, userId = null) {
         status: version.status,
         published_at: version.published_at,
         created_by: userId,
-    });
+    }, { transaction });
 
     const disciplineCodes = normalizeStringList(payload.disciplina_codes ?? payload.disciplinas);
     if (disciplineCodes.length) {
         await db.ConsentTemplateCatalogDiscipline.bulkCreate(
             disciplineCodes.map((disciplina_code) => ({ catalog_id: catalog.id, disciplina_code })),
-            { ignoreDuplicates: true }
+            { ignoreDuplicates: true, transaction }
         );
     }
 
@@ -1030,11 +1031,13 @@ async function createAdminTemplate(payload = {}, userId = null) {
     if (treatmentIds.length) {
         await db.ConsentTemplateCatalogTreatment.bulkCreate(
             treatmentIds.map((tratamiento_id) => ({ catalog_id: catalog.id, tratamiento_id })),
-            { ignoreDuplicates: true }
+            { ignoreDuplicates: true, transaction }
         );
     }
 
-    return db.ConsentTemplateCatalog.findByPk(catalog.id, {
+    if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+        action: 'consent.global_template_created', resourceId: catalog.id });
+    return db.ConsentTemplateCatalog.findByPk(catalog.id, { transaction,
         include: [
             { model: db.ConsentTemplateCatalogVersion, as: 'versions' },
             { model: db.ConsentTemplateCatalogDiscipline, as: 'disciplines' },
@@ -1054,9 +1057,10 @@ async function createAdminTemplate(payload = {}, userId = null) {
     });
 }
 
-async function updateAdminTemplate(id, payload = {}, userId = null) {
+async function updateAdminTemplate(id, payload = {}, userId = null, auditActor, transaction = null) {
+    if (!transaction) return db.sequelize.transaction(tx => updateAdminTemplate(id, payload, userId, auditActor, tx));
     const catalogId = toIntOrNull(id);
-    const catalog = catalogId ? await db.ConsentTemplateCatalog.findByPk(catalogId) : null;
+    const catalog = catalogId ? await db.ConsentTemplateCatalog.findByPk(catalogId, { transaction, lock: transaction.LOCK.UPDATE }) : null;
     if (!catalog) {
         const err = new Error('admin_consent_template_not_found');
         err.statusCode = 404;
@@ -1069,9 +1073,9 @@ async function updateAdminTemplate(id, payload = {}, userId = null) {
         throw err;
     }
 
-    const currentVersion = await getLatestCatalogVersion(catalog.id, toCleanString(payload.locale) || 'es');
+    const currentVersion = await getLatestCatalogVersion(catalog.id, toCleanString(payload.locale) || 'es', transaction);
     documentCompletion.validateTemplate(normalizeVersionPayload(payload, { body_json: currentVersion?.body_json || null }), data);
-    await catalog.update(data);
+    await catalog.update(data, { transaction });
 
     const shouldCreateVersion =
         Object.prototype.hasOwnProperty.call(payload, 'body_html') ||
@@ -1081,7 +1085,7 @@ async function updateAdminTemplate(id, payload = {}, userId = null) {
         Object.prototype.hasOwnProperty.call(payload, 'titulo');
 
     if (shouldCreateVersion) {
-        const latest = await getLatestCatalogVersion(catalog.id, toCleanString(payload.locale) || 'es');
+        const latest = await getLatestCatalogVersion(catalog.id, toCleanString(payload.locale) || 'es', transaction);
         const version = normalizeVersionPayload(payload, {
             version: (latest?.version || 0) + 1,
             title: data.name,
@@ -1100,32 +1104,34 @@ async function updateAdminTemplate(id, payload = {}, userId = null) {
             status: version.status,
             published_at: version.published_at,
             created_by: userId,
-        });
+        }, { transaction });
     }
 
     if (Array.isArray(payload.disciplina_codes) || Array.isArray(payload.disciplinas)) {
         const disciplineCodes = normalizeStringList(payload.disciplina_codes ?? payload.disciplinas);
-        await db.ConsentTemplateCatalogDiscipline.destroy({ where: { catalog_id: catalog.id } });
+        await db.ConsentTemplateCatalogDiscipline.destroy({ where: { catalog_id: catalog.id }, transaction });
         if (disciplineCodes.length) {
             await db.ConsentTemplateCatalogDiscipline.bulkCreate(
                 disciplineCodes.map((disciplina_code) => ({ catalog_id: catalog.id, disciplina_code })),
-                { ignoreDuplicates: true }
+                { ignoreDuplicates: true, transaction }
             );
         }
     }
 
     if (Array.isArray(payload.tratamiento_ids)) {
         const treatmentIds = Array.from(new Set(payload.tratamiento_ids.map(toIntOrNull).filter(Boolean)));
-        await db.ConsentTemplateCatalogTreatment.destroy({ where: { catalog_id: catalog.id } });
+        await db.ConsentTemplateCatalogTreatment.destroy({ where: { catalog_id: catalog.id }, transaction });
         if (treatmentIds.length) {
             await db.ConsentTemplateCatalogTreatment.bulkCreate(
                 treatmentIds.map((tratamiento_id) => ({ catalog_id: catalog.id, tratamiento_id })),
-                { ignoreDuplicates: true }
+                { ignoreDuplicates: true, transaction }
             );
         }
     }
 
-    return db.ConsentTemplateCatalog.findByPk(catalog.id, {
+    if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+        action: 'consent.global_template_updated', resourceId: catalog.id });
+    return db.ConsentTemplateCatalog.findByPk(catalog.id, { transaction,
         include: [
             { model: db.ConsentTemplateCatalogVersion, as: 'versions' },
             { model: db.ConsentTemplateCatalogDiscipline, as: 'disciplines' },
@@ -1196,13 +1202,13 @@ function normalizeTreatmentIds(value) {
     return Array.from(new Set(value.map(toIntOrNull).filter(Boolean)));
 }
 
-async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, treatmentIdsRaw = []) {
+async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, treatmentIdsRaw = [], transaction = null) {
     const templateId = toIntOrNull(templateIdRaw);
     const clinicId = toIntOrNull(clinicIdRaw);
     if (!templateId || !clinicId) return;
 
     const treatmentIds = normalizeTreatmentIds(treatmentIdsRaw);
-    await db.TreatmentConsentRequirement.destroy({
+    await db.TreatmentConsentRequirement.destroy({ transaction,
         where: {
             clinic_template_id: templateId,
             clinica_id: clinicId,
@@ -1223,7 +1229,7 @@ async function syncClinicTemplateTreatmentLinks(templateIdRaw, clinicIdRaw, trea
             blocking_policy: 'hard',
             sort_order: index,
         })),
-        { ignoreDuplicates: true }
+        { ignoreDuplicates: true, transaction }
     );
 }
 
@@ -1254,7 +1260,8 @@ function clinicTemplateInclude() {
     ];
 }
 
-async function createClinicTemplate(payload = {}, userId = null) {
+async function createClinicTemplate(payload = {}, userId = null, auditActor, transaction = null) {
+    if (!transaction) return db.sequelize.transaction(tx => createClinicTemplate(payload, userId, auditActor, tx));
     const clinicId = toIntOrNull(payload.clinic_id ?? payload.clinica_id);
     if (!clinicId) {
         const err = new Error('clinic_id_required');
@@ -1271,7 +1278,7 @@ async function createClinicTemplate(payload = {}, userId = null) {
     const sourceVersionId = toIntOrNull(payload.source_catalog_version_id);
     const version = normalizeVersionPayload(payload, { title: data.name, body_html: buildDefaultBodyHtml(data.name) });
     documentCompletion.validateTemplate(version, data);
-    const publicId = await generateUniquePublicId(db.ClinicConsentTemplate, 'cclin');
+    const publicId = await generateUniquePublicId(db.ClinicConsentTemplate, 'cclin', transaction);
     const template = await db.ClinicConsentTemplate.create({
         ...data,
         public_id: publicId,
@@ -1280,7 +1287,7 @@ async function createClinicTemplate(payload = {}, userId = null) {
         source_catalog_version_id: sourceVersionId,
         catalog_key: data.catalog_key || publicId,
         created_by: userId,
-    });
+    }, { transaction });
     await db.ClinicConsentTemplateVersion.create({
         clinic_template_id: template.id,
         source_catalog_version_id: sourceVersionId,
@@ -1293,21 +1300,23 @@ async function createClinicTemplate(payload = {}, userId = null) {
         status: version.status,
         published_at: version.published_at,
         created_by: userId,
-    });
+    }, { transaction });
     if (Array.isArray(payload.tratamiento_ids)) {
-        await syncClinicTemplateTreatmentLinks(template.id, clinicId, payload.tratamiento_ids);
+        await syncClinicTemplateTreatmentLinks(template.id, clinicId, payload.tratamiento_ids, transaction);
     }
 
-    const createdTemplate = await db.ClinicConsentTemplate.findByPk(template.id, {
+    if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+        action: 'consent.clinic_template_created', clinicId, resourceId: template.id });
+    const createdTemplate = await db.ClinicConsentTemplate.findByPk(template.id, { transaction,
         include: clinicTemplateInclude(),
     });
 
     const applyToGroup = normalizeBoolean(payload.apply_to_group ?? payload.aplicar_a_grupo ?? payload.usar_en_grupo, false);
     if (applyToGroup) {
-        const clinic = await db.Clinica.findByPk(clinicId, { raw: true });
+        const clinic = await db.Clinica.findByPk(clinicId, { raw: true, transaction });
         const groupId = toIntOrNull(clinic?.grupoClinicaId ?? clinic?.grupo_clinica_id);
         if (groupId) {
-            const groupClinics = await db.Clinica.findAll({
+            const groupClinics = await db.Clinica.findAll({ transaction,
                 where: { grupoClinicaId: groupId },
                 attributes: ['id_clinica'],
                 raw: true,
@@ -1317,7 +1326,7 @@ async function createClinicTemplate(payload = {}, userId = null) {
                 const targetClinicId = toIntOrNull(targetClinic.id_clinica);
                 if (!targetClinicId || targetClinicId === clinicId) continue;
                 const existing = sharedCatalogKey
-                    ? await db.ClinicConsentTemplate.findOne({
+                    ? await db.ClinicConsentTemplate.findOne({ transaction,
                         where: { clinic_id: targetClinicId, catalog_key: sharedCatalogKey },
                         attributes: ['id'],
                     })
@@ -1332,7 +1341,7 @@ async function createClinicTemplate(payload = {}, userId = null) {
                     apply_to_group: false,
                     aplicar_a_grupo: false,
                     usar_en_grupo: false,
-                }, userId);
+                }, userId, auditActor, transaction);
             }
         }
     }
@@ -1340,9 +1349,10 @@ async function createClinicTemplate(payload = {}, userId = null) {
     return createdTemplate;
 }
 
-async function updateClinicTemplate(id, payload = {}, userId = null) {
+async function updateClinicTemplate(id, payload = {}, userId = null, auditActor, transaction = null) {
+    if (!transaction) return db.sequelize.transaction(tx => updateClinicTemplate(id, payload, userId, auditActor, tx));
     const templateId = toIntOrNull(id);
-    const template = templateId ? await db.ClinicConsentTemplate.findByPk(templateId) : null;
+    const template = templateId ? await db.ClinicConsentTemplate.findByPk(templateId, { transaction, lock: transaction.LOCK.UPDATE }) : null;
     if (!template) {
         const err = new Error('clinic_consent_template_not_found');
         err.statusCode = 404;
@@ -1354,9 +1364,9 @@ async function updateClinicTemplate(id, payload = {}, userId = null) {
         err.statusCode = 400;
         throw err;
     }
-    const currentVersion = await getLatestClinicVersion(template.id, toCleanString(payload.locale) || 'es');
+    const currentVersion = await getLatestClinicVersion(template.id, toCleanString(payload.locale) || 'es', transaction);
     documentCompletion.validateTemplate(normalizeVersionPayload(payload, { body_json: currentVersion?.body_json || null }), data);
-    await template.update(data);
+    await template.update(data, { transaction });
 
     const shouldCreateVersion =
         Object.prototype.hasOwnProperty.call(payload, 'body_html') ||
@@ -1366,7 +1376,7 @@ async function updateClinicTemplate(id, payload = {}, userId = null) {
         Object.prototype.hasOwnProperty.call(payload, 'titulo');
 
     if (shouldCreateVersion) {
-        const latest = await getLatestClinicVersion(template.id, toCleanString(payload.locale) || 'es');
+        const latest = await getLatestClinicVersion(template.id, toCleanString(payload.locale) || 'es', transaction);
         const version = normalizeVersionPayload(payload, {
             version: (latest?.version || 0) + 1,
             title: data.name,
@@ -1386,19 +1396,21 @@ async function updateClinicTemplate(id, payload = {}, userId = null) {
             status: version.status,
             published_at: version.published_at,
             created_by: userId,
-        });
+        }, { transaction });
     }
 
     if (Array.isArray(payload.tratamiento_ids)) {
-        await syncClinicTemplateTreatmentLinks(template.id, template.clinic_id, payload.tratamiento_ids);
+        await syncClinicTemplateTreatmentLinks(template.id, template.clinic_id, payload.tratamiento_ids, transaction);
     }
 
-    return db.ClinicConsentTemplate.findByPk(template.id, {
+    if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+        action: 'consent.clinic_template_updated', clinicId: template.clinic_id, resourceId: template.id });
+    return db.ClinicConsentTemplate.findByPk(template.id, { transaction,
         include: clinicTemplateInclude(),
     });
 }
 
-async function syncClinicTemplatesFromCatalog(clinicIdRaw, userId = null) {
+async function syncClinicTemplatesFromCatalog(clinicIdRaw, userId = null, auditActor) {
     const clinicId = toIntOrNull(clinicIdRaw);
     if (!clinicId) {
         const err = new Error('clinic_id_required');
@@ -1467,7 +1479,7 @@ async function syncClinicTemplatesFromCatalog(clinicIdRaw, userId = null) {
             body_html: sourceVersion?.body_html || buildDefaultBodyHtml(plain.name),
             variable_schema: sourceVersion?.variable_schema || null,
             tratamiento_ids: resolvedTreatmentIds,
-        }, userId);
+        }, userId, auditActor);
         created.push(copy);
     }
 
@@ -1628,7 +1640,7 @@ async function propagateAdminTemplateToClinics(catalogIdRaw, options = {}) {
             body_html: sourceVersion?.body_html || buildDefaultBodyHtml(catalogPlain.name),
             variable_schema: sourceVersion?.variable_schema || null,
             tratamiento_ids: resolvedTreatmentIds,
-        }, options.userId || null);
+        }, options.userId || null, options.auditActor);
         created.push(copy);
     }
 
@@ -1664,7 +1676,7 @@ async function getTreatmentRequirements({ tratamientoId, tratamientoIds = null, 
     });
 }
 
-async function saveTreatmentRequirements(tratamientoIdRaw, payload = {}, transaction = null) {
+async function saveTreatmentRequirements(tratamientoIdRaw, payload = {}, transaction = null, auditActor) {
     const tratamientoId = toIntOrNull(tratamientoIdRaw);
     if (!tratamientoId) {
         const err = new Error('tratamiento_id_required');
@@ -1700,6 +1712,8 @@ async function saveTreatmentRequirements(tratamientoIdRaw, payload = {}, transac
             transaction: tx,
         });
         if (normalized.length) await db.TreatmentConsentRequirement.bulkCreate(normalized, { transaction: tx });
+        if (auditActor) await clinicalAudit.record({ db, transaction: tx, actor: auditActor,
+            action: 'consent.treatment_requirements_changed', clinicId, resourceId: tratamientoId });
         return getTreatmentRequirements({ tratamientoId, clinicaId: clinicId, transaction: tx });
     };
     return transaction ? execute(transaction)
@@ -1895,7 +1909,14 @@ async function resolveRequirementsForAppointment(citaLike, transaction = null) {
     });
 }
 
-async function listPatientDocuments(identifier, filters = {}) {
+async function auditPatientConsentAccess(patientId, clinicId, actor, action) {
+    if (!actor || !clinicalAudit.accessEnabled()) return;
+    await db.sequelize.transaction(transaction => clinicalAudit.record({
+        db, transaction, actor, action, clinicId, resourceId: patientId, patientId,
+    }));
+}
+
+async function listPatientDocuments(identifier, filters = {}, auditActor) {
     const paciente = await findPacienteByIdentifier(identifier);
     if (!paciente) {
         const err = new Error('patient_not_found');
@@ -1926,15 +1947,17 @@ async function listPatientDocuments(identifier, filters = {}) {
             order: [['createdAt', 'DESC']],
         })
         : [];
+    const items = documents.map(doc => ({ ...withConsentClinicTime(doc), ...documentCompletion.publicFields(doc) }));
+    await auditPatientConsentAccess(paciente.id_paciente, clinicId, auditActor, 'consent.patient_documents_listed');
     return {
         paciente: getPlain(paciente),
-        items: documents.map(doc => ({ ...withConsentClinicTime(doc), ...documentCompletion.publicFields(doc) })),
+        items,
         legacy_items: legacyItems,
         summary: summarizeDocuments(documents),
     };
 }
 
-async function listPatientExternalAttestations(identifier, filters = {}) {
+async function listPatientExternalAttestations(identifier, filters = {}, auditActor) {
     const paciente = await findPacienteByIdentifier(identifier);
     if (!paciente) {
         const err = new Error('patient_not_found');
@@ -1959,7 +1982,9 @@ async function listPatientExternalAttestations(identifier, filters = {}) {
         ].filter(Boolean),
         order: [['attested_at', 'DESC'], ['id', 'DESC']],
     });
-    return rows.map(withConsentClinicTime);
+    const items = rows.map(withConsentClinicTime);
+    await auditPatientConsentAccess(paciente.id_paciente, clinicId, auditActor, 'consent.external_attestations_listed');
+    return items;
 }
 
 async function createPatientExternalAttestation(identifier, payload = {}, actorId = null, auditActor = { type: 'user', id: actorId }) {
@@ -2931,13 +2956,16 @@ async function buildUniqueKioskUsername(clinicId, clinicName, preferred = null) 
     return candidate;
 }
 
-async function updateClinicKioskScope(clinicId, kioskId, actorId, payload = {}) {
+async function updateClinicKioskScope(clinicId, kioskId, actorId, payload = {}, auditActor = { type: 'user', id: actorId }) {
     await setConsentGroupScope({ db, assertAccess: require('../lib/access-policy').assertUserCanAccessFeature,
-        clinicId, kioskId, actorId, enabled: payload.include_group_consents });
+        clinicId, kioskId, actorId, enabled: payload.include_group_consents,
+        onChange: (kiosk, transaction) => clinicalAudit.record({ db, transaction, actor: auditActor,
+            action: 'consent.tablet_scope_changed', clinicId, resourceId: kiosk.id }),
+    });
     return getClinicKioskAccess(clinicId);
 }
 
-async function createClinicKioskAccess(clinicIdRaw, userId = null, payload = {}) {
+async function createClinicKioskAccess(clinicIdRaw, userId = null, payload = {}, auditActor) {
     const clinicId = toIntOrNull(clinicIdRaw);
     if (!clinicId) {
         const err = new Error('clinic_id_required');
@@ -2960,7 +2988,7 @@ async function createClinicKioskAccess(clinicIdRaw, userId = null, payload = {})
         clinic.nombre_clinica,
         payload.username || `tablet-${clinicId}-${displayName}`
     );
-    const kiosk = await db.ClinicTabletKiosk.create({
+    const values = {
         public_id: await generateUniquePublicId(db.ClinicTabletKiosk, 'kiosk'),
         clinic_id: clinicId,
         username,
@@ -2968,6 +2996,12 @@ async function createClinicKioskAccess(clinicIdRaw, userId = null, payload = {})
         display_name: displayName,
         status: 'active',
         created_by: toIntOrNull(userId),
+    };
+    const kiosk = await db.sequelize.transaction(async transaction => {
+        const row = await db.ClinicTabletKiosk.create(values, { transaction });
+        if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+            action: 'consent.tablet_created', clinicId, resourceId: row.id });
+        return row;
     });
     const access = await getClinicKioskAccess(clinicId);
     return {
@@ -2978,7 +3012,7 @@ async function createClinicKioskAccess(clinicIdRaw, userId = null, payload = {})
     };
 }
 
-async function regenerateClinicKioskAccess(clinicIdRaw, kioskIdRaw, userId = null) {
+async function regenerateClinicKioskAccess(clinicIdRaw, kioskIdRaw, userId = null, auditActor) {
     const clinicId = toIntOrNull(clinicIdRaw);
     const kioskId = toIntOrNull(kioskIdRaw);
     if (!clinicId || !kioskId) {
@@ -2986,18 +3020,16 @@ async function regenerateClinicKioskAccess(clinicIdRaw, kioskIdRaw, userId = nul
         err.statusCode = 400;
         throw err;
     }
-    const kiosk = await db.ClinicTabletKiosk.findOne({ where: { id: kioskId, clinic_id: clinicId } });
-    if (!kiosk) {
-        const err = new Error('tablet_kiosk_not_found');
-        err.statusCode = 404;
-        throw err;
-    }
     const password = generateReadablePassword();
     const passwordHash = await bcrypt.hash(password, 12);
-    await kiosk.update({
-        password_hash: passwordHash,
-        status: 'active',
-        created_by: toIntOrNull(userId) || kiosk.created_by || null,
+    const kiosk = await db.sequelize.transaction(async transaction => {
+        const row = await db.ClinicTabletKiosk.findOne({ where: { id: kioskId, clinic_id: clinicId }, transaction, lock: transaction.LOCK.UPDATE });
+        if (!row) throw Object.assign(Error('tablet_kiosk_not_found'), { statusCode: 404 });
+        await row.update({ password_hash: passwordHash, status: 'active',
+            created_by: toIntOrNull(userId) || row.created_by || null }, { transaction });
+        if (auditActor) await clinicalAudit.record({ db, transaction, actor: auditActor,
+            action: 'consent.tablet_password_reset', clinicId, resourceId: row.id });
+        return row;
     });
     const access = await getClinicKioskAccess(clinicId);
     return {
@@ -3008,7 +3040,7 @@ async function regenerateClinicKioskAccess(clinicIdRaw, kioskIdRaw, userId = nul
     };
 }
 
-async function resetClinicKioskAccess(clinicIdRaw, userId = null) {
+async function resetClinicKioskAccess(clinicIdRaw, userId = null, auditActor) {
     const clinicId = toIntOrNull(clinicIdRaw);
     if (!clinicId) {
         const err = new Error('clinic_id_required');
@@ -3023,9 +3055,9 @@ async function resetClinicKioskAccess(clinicIdRaw, userId = null) {
         ],
     });
     if (existing) {
-        return regenerateClinicKioskAccess(clinicId, existing.id, userId);
+        return regenerateClinicKioskAccess(clinicId, existing.id, userId, auditActor);
     }
-    return createClinicKioskAccess(clinicId, userId);
+    return createClinicKioskAccess(clinicId, userId, {}, auditActor);
 }
 
 function consentPresentationClinicInclude(as) {
@@ -3089,7 +3121,19 @@ async function loginTabletKiosk(payload = {}) {
         username: kiosk.username,
         scope: 'consent_kiosk',
     }, KIOSK_TOKEN_SECRET, { expiresIn: KIOSK_TOKEN_TTL });
-    await kiosk.update({ last_login_at: new Date(), last_used_at: new Date() });
+    const usage = { last_login_at: new Date(), last_used_at: new Date() };
+    if (clinicalAudit.accessEnabled()) {
+        await db.sequelize.transaction(async transaction => {
+            const current = await db.ClinicTabletKiosk.findByPk(kiosk.id, { transaction, lock: transaction.LOCK.UPDATE });
+            if (!current || current.status !== 'active' || current.password_hash !== kiosk.password_hash
+                || String(current.clinic_id) !== String(kiosk.clinic_id) || current.username !== kiosk.username) {
+                throw Object.assign(Error('invalid_tablet_kiosk_credentials'), { statusCode: 401 });
+            }
+            await kiosk.update(usage, { transaction });
+            await clinicalAudit.record({ db, transaction, actor: clinicalAudit.consentChannelActor('tablet'),
+                action: 'consent.tablet_logged_in', clinicId: kiosk.clinic_id, resourceId: kiosk.id });
+        });
+    } else await kiosk.update(usage);
     const decoded = jwt.decode(token);
     return {
         token,
@@ -3356,12 +3400,12 @@ async function serializePublicPackage(packageRow) {
     };
 }
 
-async function resolveActivePublicPackage(tokenRaw) {
+async function resolveActivePublicPackage(tokenRaw, { includeChannel = false } = {}) {
     const token = verifyPackageToken(tokenRaw);
     const packageRow = await getPackageWithDocumentsByPublicId(token.package_public_id);
     if (!packageRow) throw Object.assign(new Error('consent_package_not_found'), { statusCode: 404 });
     requireActiveConsentPackage(packageRow);
-    return packageRow;
+    return includeChannel ? { packageRow, channel: token.channel || 'tablet' } : packageRow;
 }
 
 async function getPublicPackage(tokenRaw, requestMeta = {}) {
@@ -3397,6 +3441,8 @@ async function getPublicPackage(tokenRaw, requestMeta = {}) {
         await db.ConsentSignaturePackage.update({ status: 'viewed' }, {
             where: { id: packageRow.id, status: { [Op.in]: ['draft', 'pending', 'sent', 'viewed'] } }, transaction,
         });
+        await clinicalAudit.recordConsentPackage({ db, transaction, actor: clinicalAudit.consentChannelActor(token.channel || 'tablet'),
+            action: 'consent.package_opened', consentPackage: packageRow });
         await refreshPackageCounts(packageRow.id, transaction);
     });
     const refreshed = await getPackageWithDocumentsById(packageRow.id);
@@ -3939,17 +3985,28 @@ async function revokeConsentDocument(identifier, payload = {}, requestMeta = {})
     return findDocumentByIdentifier(displayed.id);
 }
 
-async function renderConsentDocument(identifier) {
+async function auditDocumentAccess(document, access, action) {
+    if (!access || !clinicalAudit.accessEnabled()) return;
+    if (Number(document.clinica_id) !== Number(access.clinicId)) {
+        throw Object.assign(Error('consent_document_clinic_changed'), { statusCode: 409 });
+    }
+    await db.sequelize.transaction(transaction => clinicalAudit.recordConsent({ db, transaction, actor: access.actor,
+        action, document, previousStatus: document.status, nextStatus: document.status }));
+}
+
+async function renderConsentDocument(identifier, access) {
     const doc = await findDocumentByIdentifier(identifier);
     if (!doc) {
         const err = new Error('consent_document_not_found');
         err.statusCode = 404;
         throw err;
     }
-    return buildPrintableHtml(doc);
+    const html = buildPrintableHtml(doc);
+    await auditDocumentAccess(getPlain(doc), access, 'consent.document_rendered');
+    return html;
 }
 
-async function generateConsentDocumentPdf(identifier) {
+async function generateConsentDocumentPdf(identifier, access) {
     const doc = await findDocumentByIdentifier(identifier);
     if (!doc) {
         const err = new Error('consent_document_not_found');
@@ -3958,19 +4015,22 @@ async function generateConsentDocumentPdf(identifier) {
     }
     const html = buildPrintableHtml(doc);
     const plain = getPlain(doc);
-    return {
+    const result = {
         filename: `${String(plain.public_id || plain.id || 'consentimiento')}.pdf`,
         buffer: await htmlToPdfBuffer(html, plain.public_id || plain.id || 'consentimiento'),
     };
+    await auditDocumentAccess(plain, access, 'consent.pdf_retrieved');
+    return result;
 }
 
-async function getConsentDocument(identifier) {
+async function getConsentDocument(identifier, access) {
     const doc = await findDocumentByIdentifier(identifier);
     if (!doc) {
         const err = new Error('consent_document_not_found');
         err.statusCode = 404;
         throw err;
     }
+    await auditDocumentAccess(getPlain(doc), access, 'consent.document_read');
     return { ...withConsentClinicTime(doc), ...documentCompletion.publicFields(doc) };
 }
 
@@ -3987,7 +4047,7 @@ async function ensurePackageForAppointment(citaIdRaw, options = {}) {
     }
 }
 
-async function exportPatientConsentAudit(identifier, filters = {}) {
+async function exportPatientConsentAudit(identifier, filters = {}, auditActor) {
     const response = await listPatientDocuments(identifier, filters);
     const documents = response.items || [];
     const documentIds = documents.map((doc) => doc.id);
@@ -3997,6 +4057,8 @@ async function exportPatientConsentAudit(identifier, filters = {}) {
             order: [['createdAt', 'ASC']],
         })
         : [];
+    await auditPatientConsentAccess(response.paciente.id_paciente, toIntOrNull(filters.clinic_id ?? filters.clinica_id),
+        auditActor, 'consent.audit_exported');
     return {
         paciente: response.paciente,
         summary: response.summary,
