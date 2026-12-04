@@ -189,7 +189,7 @@ async function loadWorkspaceInventory({ models, scope, transaction = null, accou
     return { ...account, shared: owners.some(owner => owner.groupId) || new Set(owners.map(owner => owner.clinicId)).size > 1,
       sharedOutsideScope: !ownsCampaignAccount({ ...scope, authorizedGroupIds: authorizedGroups }, owners) };
   });
-  return { selectedClinics, groups, authorizedGroups, google, meta, campaigns, accounts };
+  return { selectedClinics, groups, authorizedGroups, google, meta, campaigns, accounts, ...(accountReference ? { inventory } : {}) };
 }
 
 function workspaceAccounts(google, meta) {

@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { checkInput, TTL_MS, CHECK_LEASE_MS, loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../../services/campaignWorkspaceMetaSignalPreparation.service');
 const { createWorkspaceConfigurationHandlers } = require('../../controllers/campaignWorkspace.controller');
+const { selectConfiguredDataset } = require('../../services/campaignWorkspaceMetaDataset.service');
 
 function harness() {
   const scope = { clinicIds: [1], groupId: null };
@@ -41,7 +42,8 @@ function harness() {
     if (path === 'act_20') return { data: { id: 'act_20', account_id: '20' } };
     assert.equal(path, 'act_20/adspixels'); return { data: { data: state.datasets } };
   };
-  const deps = { models, scope, actorId: 7, hasAccess: async () => state.allowed, now: () => state.date, read };
+  const deps = { models, scope, actorId: 7, hasAccess: async () => state.allowed, now: () => state.date, read,
+    recommend: async () => state.recommended || null };
   return { state, scope, models,
     run: (input = { account_id: '20', dataset_id: '30', expected_version: state.setting.version }) => checkMetaSignalPreparation({ ...deps, input }),
     load: (options = {}) => loadMetaSignalPreparation({ ...deps, ...options, input: { account_id: '20' } }),
@@ -68,12 +70,15 @@ test('an enrolled account reads only its pixel catalogue through the broker, wit
         : { results: [{ id: '30', name: 'El píxel ficticio' }], nextPageToken: null };
     },
   };
+  h.state.recommended = '30';
   const result = await h.load({ adsReader });
   assert.deepEqual(pages, [null, 'next']);
   assert.equal(result.catalogue_only, true);
   assert.equal(result.preparation.state, null);
+  assert.equal(result.recommended_dataset_id, '30');
   assert.deepEqual(result.datasets.map(item => item.id), ['30', '31']);
   await assert.rejects(h.run(), { code: 'workspace_meta_capi_pending' });
+  await assert.rejects(h.run({ account_id: '20', automatic: true, expected_version: 1 }), { code: 'workspace_meta_capi_pending' });
   assert.equal(h.state.setting.version, 1);
   assert.deepEqual(h.state.calls, []);
   assert.deepEqual(h.state.audits, []);
@@ -89,8 +94,85 @@ test('an enrolled account reads only its pixel catalogue through the broker, wit
 test('client input cannot supply events, permissions, alternate scopes or provider URLs', () => {
   for (const input of [null, [], {}, { account_id: 20 }, { account_id: 'act_20' }, { account_id: 'https://invalid' },
     { account_id: '20', dataset_id: '30', expected_version: 0 }, { account_id: '20', dataset_id: '30', expected_version: 1, events: ['purchase'] },
-    { account_id: '20', dataset_id: '30', expected_version: 1, authorized: true }]) assert.throws(() => checkInput(input, true));
+    { account_id: '20', dataset_id: '30', expected_version: 1, authorized: true },
+    { account_id: '20', automatic: false, expected_version: 1 },
+    { account_id: '20', automatic: true, dataset_id: '30', expected_version: 1 }]) assert.throws(() => checkInput(input, true));
   assert.throws(() => checkInput({ account_id: '20', dataset_id: '30' }));
+});
+
+test('automatic verification requires the installed dataset and checks the account before saving', async () => {
+  const h = harness();
+  const request = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version });
+  await assert.rejects(request(), { code: 'workspace_meta_automatic_destination_unavailable' });
+  assert.deepEqual(h.state.calls, []);
+  assert.deepEqual(h.state.audits, []);
+
+  h.state.recommended = '99';
+  assert.equal((await h.load()).recommended_dataset_id, undefined);
+  assert.equal((await request()).preparation.error, 'workspace_meta_dataset_not_available');
+  h.state.date = new Date(+h.state.date + TTL_MS);
+  h.state.recommended = '30';
+  assert.equal((await h.load()).recommended_dataset_id, '30');
+  assert.equal((await request()).preparation.state, 'access_verified');
+  assert.ok(h.state.audits.every(row => row.changes.automatic && row.changes.provider_mutation === false));
+  assert.equal(h.state.setting.activation, null);
+  await assert.rejects(request(), { code: 'workspace_meta_automatic_destination_unavailable' });
+});
+
+test('automatic results are rejected when the installed dataset changes during the read', async () => {
+  const h = harness();
+  h.state.recommended = '30';
+  h.state.onRead = path => { if (path.endsWith('/adspixels')) h.state.recommended = '31'; };
+  await assert.rejects(h.run({ account_id: '20', automatic: true, expected_version: 1 }), { code: 'workspace_meta_check_conflict' });
+  assert.deepEqual(h.state.audits.map(row => row.event_type), ['meta_signal_check_started']);
+  assert.equal((await h.load()).preparation.state, null);
+});
+
+test('recommendation needs a matching verified website for every selected web campaign', () => {
+  const now = new Date('2026-09-10T20:00:00Z');
+  const fixture = () => {
+    const campaign = id => ({ provider: 'meta_ads', account_id: '20', campaign_id: String(30 + id), assigned: true,
+      clinicId: id, urls: [`https://www.clinic-${id}.example/landing`], destinationCheckedAt: now, destinationComplete: true,
+      paused: false, destination: 'web' });
+    const inventory = { accounts: [{ provider: 'meta_ads', id: '20', sharedOutsideScope: false }], inventory: [],
+      campaigns: [campaign(1), { ...campaign(2), destination: 'mixed' },
+      { ...campaign(1), campaign_id: '33', destination: 'native', urls: [] }],
+    selectedClinics: [{ id_clinica: 1, grupoClinicaId: 8, estado_clinica: true }, { id_clinica: 2, grupoClinicaId: 8, estado_clinica: 1 }] };
+    const records = [1, 2].map(clinic_id => ({ assignment_scope: 'clinic', clinic_id, domains: [`clinic-${clinic_id}.example`],
+      config: { meta_ads: { connection_id: 4, ad_account_id: 'act_20', pixel_id: '30' } } }));
+    return { now, accountId: '20', connectionId: 4, inventory, records,
+      setting: { accounts: [{ provider: 'meta_ads', account_id: '20', campaign_ids: [], include_future: true }] },
+      assess: state => ({ ready: true, domains: (state.records.clinicRecord || state.records.groupRecord).domains }) };
+  };
+  assert.equal(selectConfiguredDataset(fixture()), '30');
+  for (const change of [
+    f => { f.inventory.accounts[0].sharedOutsideScope = true; },
+    f => { f.inventory.inventory.push({ provider: 'meta_ads', customer_id: 'act_20', campaign_id: '45', status: 'ACTIVE' }); },
+    f => { f.inventory.campaigns[1].assigned = false; },
+    f => { f.inventory.campaigns[1].destination = 'unknown'; },
+    f => { f.inventory.campaigns[1].destinationComplete = false; },
+    f => { f.inventory.campaigns[1].destinationCheckedAt = new Date(+now - TTL_MS); },
+    f => { f.inventory.campaigns[1].urls = ['https://other.example/offer']; },
+    f => { f.inventory.campaigns[1].urls = ['http://clinic-2.example/offer']; },
+    f => { f.inventory.campaigns = f.inventory.campaigns.slice(2); },
+    f => { f.records[1].config.meta_ads.pixel_id = '31'; },
+    f => { f.records[1].config.meta_ads.ad_account_id = 'act_21'; },
+    f => { f.records[1].config.meta_ads.connection_id = 5; },
+    f => { f.records[1].config.meta_ads.enabled = false; },
+    f => { Object.assign(f.records[1], { assignment_scope: 'group', group_id: 8, clinic_id: null }); },
+    f => { f.inventory.selectedClinics[1].estado_clinica = false; },
+    f => { f.assess = () => ({ ready: false, domains: [] }); },
+    f => { f.setting.signal_preparation = { meta_ads: { '20': { dataset_id: '31' } } }; },
+  ]) {
+    const input = fixture(); change(input); assert.equal(selectConfiguredDataset(input), null, change.toString());
+  }
+  const paused = fixture();
+  Object.assign(paused.inventory.campaigns[1], { paused: true, destination: 'unknown', assigned: false });
+  assert.equal(selectConfiguredDataset(paused), '30');
+  const excluded = fixture();
+  Object.assign(excluded.setting.accounts[0], { include_future: false, campaign_ids: ['31'] });
+  excluded.inventory.campaigns[1].destination = 'unknown';
+  assert.equal(selectConfiguredDataset(excluded), '30');
 });
 
 test('native-independent destination check persists and reopens, without installing a web or authorizing events', async () => {

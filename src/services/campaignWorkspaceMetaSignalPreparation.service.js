@@ -5,6 +5,7 @@ const { Op } = require('sequelize');
 const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
 const { EVENTS } = require('./campaignWorkspacePreferences.service');
 const { graphId, graphList, revision } = require('./campaignWorkspaceMetaDestination.service');
+const { loadRecommendedMetaDataset } = require('./campaignWorkspaceMetaDataset.service');
 
 const TTL_MS = 24 * 3600000;
 const CHECK_LEASE_MS = 120000;
@@ -17,10 +18,12 @@ const options = transaction => ({ transaction, ...(transaction ? { lock: transac
 const sorted = rows => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 
 function checkInput(input, write = false) {
-  const keys = write ? ['account_id', 'dataset_id', 'expected_version'] : ['account_id'];
+  const keys = write ? ['account_id', 'dataset_id', 'expected_version', 'automatic'] : ['account_id'];
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !keys.includes(key))
-    || !graphId(input.account_id) || write && (!graphId(input.dataset_id)
-      || !Number.isSafeInteger(input.expected_version) || input.expected_version < 1)) fail('invalid_meta_signal_preparation', 400);
+    || !graphId(input.account_id) || write && (!Number.isSafeInteger(input.expected_version) || input.expected_version < 1
+      || (Object.hasOwn(input, 'automatic') ? input.automatic !== true || Object.hasOwn(input, 'dataset_id') : !graphId(input.dataset_id)))) {
+    fail('invalid_meta_signal_preparation', 400);
+  }
   return input;
 }
 
@@ -64,7 +67,7 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     const authority = await reader.assert(brokerContext);
     if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
     if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
-    return { setting, accountId, reader, brokerContext, catalogueOnly: true,
+    return { setting, accountId, connectionId: Number(eligible[0].metaConnectionId), reader, brokerContext, catalogueOnly: true,
       fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
   }
   const assignments = mappings.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
@@ -90,7 +93,7 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     connection.id, connection.metaUserId]);
   const fingerprint = revision([grantFingerprint, setting.preferences,
     sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() })))]);
-  return { setting, accountId, connection, fingerprint, grantFingerprint, events: [...new Set(signals.events)].sort() };
+  return { setting, accountId, connection, connectionId: Number(connection.id), fingerprint, grantFingerprint, events: [...new Set(signals.events)].sort() };
 }
 
 function publicProof(context, now = new Date()) {
@@ -171,7 +174,8 @@ async function listBrokerDatasets(context, authorize) {
   fail('workspace_meta_inventory_incomplete');
 }
 
-async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader }) {
+async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader,
+  recommend = loadRecommendedMetaDataset }) {
   const accountId = checkInput(input).account_id;
   const authorize = async () => {
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'read' })) fail('marketing_scope_forbidden', 403);
@@ -191,11 +195,15 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   if (current.fingerprint !== context.fingerprint) fail('workspace_meta_check_conflict');
   let preparation = publicProof(current, now());
   if (preparation.state === 'access_verified' && !datasets.some(row => row.id === preparation.dataset_id)) preparation = { ...preparation, status: 'stale', state: null };
+  const suggested = datasets.length ? await recommend({ models, scope, accountId, connectionId: current.connectionId,
+    setting: current.setting, now: now() }) : null;
+  await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
+    ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
     ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }
 
-async function saveProof({ models, context, scope, actorId, record, transaction, now, eventType }) {
+async function saveProof({ models, context, scope, actorId, record, transaction, now, eventType, automatic }) {
   const setting = context.setting;
   const signal_preparation = { ...setting.signal_preparation, meta_ads: { ...setting.signal_preparation?.meta_ads,
     [context.accountId]: { ...record, schema_version: 1 } } };
@@ -204,40 +212,48 @@ async function saveProof({ models, context, scope, actorId, record, transaction,
   await models.CampaignWorkspaceEvent.create({ id: crypto.randomUUID(), setting_id: setting.id, version,
     actor_user_id: actorId, event_type: eventType, created_at: now(), changes: { account_id: context.accountId,
       dataset_id: record.dataset_id, state: record.state || 'checking', error: record.error || null, run_id: record.run_id,
-      events: context.events, provider_mutation: false } }, { transaction });
+      events: context.events, ...(automatic ? { automatic: true } : {}), provider_mutation: false } }, { transaction });
   return { success: true, configuration: publicSettings(setting, scope), preparation: publicProof(context, now()) };
 }
 
-async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAccess, now = () => new Date(), read }) {
+async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAccess, now = () => new Date(), read,
+  recommend = loadRecommendedMetaDataset }) {
   checkInput(input, true);
   if (!Number.isSafeInteger(actorId) || actorId < 1) fail('unauthenticated', 401);
   const permitted = async () => {
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'write' })) fail('marketing_scope_forbidden', 403);
   };
+  const automatic = input.automatic === true;
+  const recommendFor = (context, transaction) => recommend({ models, scope, accountId: input.account_id,
+    connectionId: context.connectionId, setting: context.setting, now: now(), transaction });
   const runId = crypto.randomUUID();
   const started = await models.sequelize.transaction(async transaction => {
     await permitted();
     const context = await metaSignalPreparationContext({ models, scope, accountId: input.account_id, now: now(), transaction });
     if (Number(context.setting.version) !== input.expected_version) fail('workspace_version_conflict');
-    if (publicProof(context, now()).status === 'checking') fail('workspace_meta_check_busy');
-    await saveProof({ models, context, scope, actorId, transaction, now, eventType: 'meta_signal_check_started', record: {
-      status: 'checking', fingerprint: context.fingerprint, run_id: runId, dataset_id: input.dataset_id, started_at: now().toISOString() } });
-    return context;
+    const status = publicProof(context, now()).status;
+    if (status === 'checking') fail('workspace_meta_check_busy');
+    const datasetId = automatic && status !== 'checked' ? await recommendFor(context, transaction) : input.dataset_id;
+    if (!graphId(datasetId)) fail('workspace_meta_automatic_destination_unavailable');
+    await saveProof({ models, context, actorId, scope, transaction, now, automatic, eventType: 'meta_signal_check_started', record: {
+      status: 'checking', fingerprint: context.fingerprint, run_id: runId, dataset_id: datasetId, started_at: now().toISOString() } });
+    return { ...context, datasetId };
   });
   let dataset = null; let error = null;
   try {
     const datasets = await listAccountDatasets(started, read);
-    dataset = datasets.find(row => row.id === input.dataset_id);
+    dataset = datasets.find(row => row.id === started.datasetId);
     if (!dataset) fail('workspace_meta_dataset_not_available');
   } catch (failure) { error = checkError(failure); }
   return models.sequelize.transaction(async transaction => {
     await permitted();
     const context = await metaSignalPreparationContext({ models, scope, accountId: input.account_id, now: now(), transaction });
     const pending = context.setting.signal_preparation?.meta_ads?.[context.accountId];
-    if (context.fingerprint !== started.fingerprint || pending?.run_id !== runId || pending?.status !== 'checking') fail('workspace_meta_check_conflict');
+    if (context.fingerprint !== started.fingerprint || pending?.run_id !== runId || pending?.status !== 'checking'
+      || automatic && await recommendFor(context, transaction) !== started.datasetId) fail('workspace_meta_check_conflict');
     const checkedAt = now();
-    return saveProof({ models, context, scope, actorId, transaction, now, eventType: 'meta_signal_check_completed', record: {
-      status: 'checked', fingerprint: context.fingerprint, run_id: runId, dataset_id: input.dataset_id,
+    return saveProof({ models, context, scope, actorId, transaction, now, automatic, eventType: 'meta_signal_check_completed', record: {
+      status: 'checked', fingerprint: context.fingerprint, run_id: runId, dataset_id: started.datasetId,
       dataset_name: dataset?.name || null, state: error ? 'failed' : 'access_verified', error,
       checked_at: checkedAt.toISOString(), expires_at: new Date(+checkedAt + TTL_MS).toISOString() } });
   });
