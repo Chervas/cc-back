@@ -341,14 +341,26 @@ test('Google workspace mandates never replace visitor consent or verified CRM mi
 test('the existing CRM lifecycle reaches the prepared Google destination without web advertising settings', async () => {
   const h = harness(); await h.prepare(); await h.authorize(); delete h.record.config.google_ads;
   h.models.Clinica.findOne = async () => h.state.clinic;
+  let attribution = [];
+  h.models.LeadAttributionAudit = { findAll: async ({ where }) => {
+    assert.equal(where.lead_intake_id, 1);
+    return attribution;
+  } };
+  const dependencies = { ...h.models, models: h.models,
+    maybeUploadGoogleConversion: input => maybeUploadCampaignGoogleConversion({ ...input, dependencies: h.workspaceDependencies }) };
+  const lead = { id: 1, clinica_id: 1, google_ads_customer_id: '10', google_ads_campaign_id: '40', gclid: 'test-click',
+    consentimiento_canal: { ad_user_data: 'granted', ad_personalization: 'denied' } };
   const result = await maybeUploadLeadLifecycleConversion({
-    lead: { id: 1, clinica_id: 1, google_ads_customer_id: '10', google_ads_campaign_id: '40', gclid: 'test-click',
-      consentimiento_canal: { ad_user_data: 'granted', ad_personalization: 'denied' } },
-    eventName: 'Schedule', eventId: 'appointment-1', occurredAt: h.state.date,
-    dependencies: { ...h.models, maybeUploadGoogleConversion: input => maybeUploadCampaignGoogleConversion({ ...input, dependencies: h.workspaceDependencies }) },
+    lead, eventName: 'Schedule', eventId: 'appointment-1', occurredAt: h.state.date, dependencies,
   });
   assert.equal(result.sent, true); assert.equal(h.state.uploads[0].conversionAction, 'customers/10/conversionActions/102');
   assert.equal((await h.googleHealth()).get('google_ads:10:40').processing, 1);
+  attribution = [{ attribution_steps: { type: 'lead_patient_context_v1',
+    lead_patient_context_v1: { version: 1, request_kind: 'patient_care' } } }];
+  assert.deepEqual(await maybeUploadLeadLifecycleConversion({
+    lead, eventName: 'Schedule', eventId: 'appointment-2', occurredAt: h.state.date, dependencies,
+  }), { sent: false, reason: 'patient_care_request' });
+  assert.equal(h.state.uploads.length, 1);
 });
 
 test('Google report checks v2 receipts against current web and campaign permission, not a credential refresh', async () => {

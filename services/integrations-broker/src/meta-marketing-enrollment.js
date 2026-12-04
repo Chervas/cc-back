@@ -229,6 +229,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
       }
       if(adsOperation(request.operation)){
         if(asset.kind!=='ad_account'||!b.scopes.includes('ads_read'))fail('scope_denied');
+        if(request.operation===A.OPERATIONS.pixels&&!adsRead?.pixelReadAssetRefs?.includes(request.assetRef))fail('scope_denied');
         if(!admittedAdsRead(binding)){
           if(!adsRead)fail('scope_denied');
           if(!adsRead.assetRefs.includes(request.assetRef))enrolledAuthority(row,binding);
@@ -497,7 +498,10 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
   const operations=Object.fromEntries(Object.entries(E.OPERATIONS).map(([name,op])=>[op,{provider:C.PROVIDER,control:'meta_marketing_oauth',validate:E.validators[name],
     authorize:context=>E.authorize(context,environment),...(name==='assets'?{persistResult:false}:{}),execute:name==='assets'?inventory:execute}]));
   for(const op of M.OPERATIONS)operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:payload=>M.validate(op,payload),execute};
-  if(adsRead||admittedAdsScopes.length)for(const op of Object.values(A.OPERATIONS))operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:payload=>A.validate(op,payload),execute};
+  if(adsRead||admittedAdsScopes.length)for(const op of Object.values(A.OPERATIONS)){
+    if(op===A.OPERATIONS.pixels&&!adsRead?.pixelReadAssetRefs?.length)continue;
+    operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:payload=>A.validate(op,payload),execute};
+  }
   if(socialInbox || socialInboxAdvancedChannels.length)for(const op of Social.ops)operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:Social.checks[op],persistResult:false,execute};
   if(leadAds)for(const op of Object.values(L.OPERATIONS))operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:payload=>L.validate(op,payload),persistResult:false,execute};
   operations[M.REVOKE]={provider:C.PROVIDER,control:'revoke_asset',validate:payload=>M.validate(M.REVOKE,payload),onRevoked:request=>abortAsset(request.assetRef)};

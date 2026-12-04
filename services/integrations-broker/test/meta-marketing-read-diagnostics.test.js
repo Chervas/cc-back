@@ -52,7 +52,7 @@ async function capture(work,{throwObserver=false}={}){
 function closed(c){assert.equal(c.lines.length,1);assert(Buffer.byteLength(c.lines[0])<=2048);assert(!c.lines[0].includes(CANARY));assert(!c.lines[0].includes(TOKEN));assert(!c.lines[0].includes(APP));
  const e=c.events[0];assert.deepEqual(Object.keys(e).sort(),['assetRef','credentialContext','debugScopes','error','event','httpStatus','metaCode','metaSubcode','operation','pagination','paginationPathVariant','paginationPathShape','phase','shape','stage','version'].sort());assert.equal(e.event,R.EVENT);return e;}
 test('five successful Ads reads retain exact results/calls/pacing and emit no event',async()=>{
- for(const family of Object.keys(A.OPERATIONS)){const f=fixture({family}),b=fixture({family,base:true}),c=await capture(f.run),original=await capture(b.run);assert.ifError(c.error);assert.equal(c.lines.length,0);assert.deepEqual(c.result,original.result);assert.deepEqual(f.calls,b.calls);assert.deepEqual([...f.state],[...b.state]);}
+ for(const family of ['campaigns','adsets','ads','insights','actions']){const f=fixture({family}),b=fixture({family,base:true}),c=await capture(f.run),original=await capture(b.run);assert.ifError(c.error);assert.equal(c.lines.length,0);assert.deepEqual(c.result,original.result);assert.deepEqual(f.calls,b.calls);assert.deepEqual([...f.state],[...b.state]);}
 });
 test('Ads HTTP failure emits only closed numeric error metadata, never provider message/body/unknown keys',async()=>{
  const alter=(kind)=>kind==='ads_data'?{status:400,raw:{error:{code:100,error_subcode:33,message:CANARY,error_user_title:TOKEN,unknown:APP},[CANARY]:CANARY}}:null;
@@ -65,7 +65,7 @@ test('Ads projection identifies the first row rejected by the existing validator
  const f=fixture({alter:k=>k==='ads_data'?{raw:{data:[row('insights'),bad,{...bad,ad_id:CANARY}]}}:null}),c=await capture(f.run),e=closed(c);
  assert.equal(c.error.code,'provider_failed');assert.equal(e.phase,'data_projection');assert.equal(e.httpStatus,200);assert.equal(e.shape.rowIndex,1);assert.equal(e.shape.fields.ad_id,'number_bad');assert(!c.lines[0].includes('123456789'));assert(!c.lines[0].includes('name'));assert.equal(e.metaCode,null);
 });
-test('all five Ads row families produce fixed field shapes on normal-validator failure',async()=>{
+test('all Ads row families produce fixed field shapes on normal-validator failure',async()=>{
  for(const family of Object.keys(A.OPERATIONS)){const f=fixture({family,alter:k=>k==='ads_data'?{raw:{data:[{[CANARY]:CANARY}]}}:null}),c=await capture(f.run),e=closed(c);assert.equal(e.phase,'data_projection');assert.equal(e.shape.rowIndex,0);assert.equal(e.shape.kind,'ads_row');assert.equal(c.error.code,'provider_failed');}
 });
 test('page-level projection failure does not invent a rejected-row shape',async()=>{

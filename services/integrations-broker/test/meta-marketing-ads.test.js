@@ -7,14 +7,16 @@ const {fixture,TOKEN,APP}=require('./meta-marketing-oauth-fixture.cjs');
 const {createMetaMarketingEnrollment}=require('../src/meta-marketing-enrollment'),{createMetaMarketingOAuthOperations}=require('../src/meta-marketing-oauth');
 const REF='meta-ad_account:301',config={enabled:true,cohort:A.COHORT,assetRefs:[REF]};
 const payload=name=>['insights','actions'].includes(name)?{pageToken:null,startDate:'2026-10-01',endDate:'2026-10-03'}:{pageToken:null};
+const edge=family=>['actions','insights'].includes(family)?'insights':family==='pixels'?'adspixels':family;
 function row(name,id='601'){
   if(name==='campaigns')return {id,name:'Campaña ficticia',status:'ACTIVE',effective_status:'ACTIVE',objective:'OUTCOME_LEADS',buying_type:'AUCTION',created_time:'2026-10-01T12:00:00+0000',updated_time:'2026-10-01T12:00:00+0000'};
   if(name==='adsets')return {id,name:'Conjunto ficticio',campaign_id:'601',status:'ACTIVE'};
   if(name==='ads')return {id,name:'Anuncio ficticio',campaign_id:'601',adset_id:'602',creative:{id:'604',effective_instagram_media_id:'605',effective_object_story_id:'401_606',instagram_permalink_url:'https://www.instagram.com/p/Fictitious/'}};
+  if(name==='pixels')return {id,name:'Píxel ficticio'};
   const base={ad_id:id,date_start:'2026-10-01',date_stop:'2026-10-01',publisher_platform:'instagram',platform_position:'feed'};
   return name==='actions'?{...base,actions:[{action_type:'lead',value:'2'}]}:{...base,impressions:'120',reach:'100',clicks:'7',inline_link_clicks:'6',spend:'10.25',cpc:'1.464',cpm:'85.41',ctr:'5.83',frequency:'1.2'};
 }
-async function ready(t,{optin=true}={}){
+async function ready(t,{optin=true,pixelReadAssetRefs}={}){
   const f=fixture(t,{enrollment:true}),flow=await f.begin(),candidate=(await f.finish(flow)).data.candidate,id=randomUUID();
   const p=(await f.execute(E.OPERATIONS.prepare,{enrollmentId:id,flowId:flow.flowId,scopeDigest:flow.payload.scopeDigest,candidateDigest:candidate.digest,assetRefs:[REF]})).data;
   await f.execute(E.OPERATIONS.activate,{enrollmentId:id,scopeDigest:flow.payload.scopeDigest,selectionDigest:p.selectionDigest});
@@ -32,7 +34,8 @@ async function ready(t,{optin=true}={}){
   };
   const pacingState=sqliteState(f.current.store.db),pacer=createPacing({state:pacingState,now:f.now,wait:async ms=>{f.state.clock+=ms;}});
   const adsHttp=createMetaMarketingAdsHttp({request,pacer,cursor:cursorCodec(randomBytes(32),f.now),now:f.now});
-  const enrollment=createMetaMarketingEnrollment({store:f.current.store,secrets:f.secrets,http:f.http,environment:'staging',now:f.now,...(optin?{adsRead:config,adsHttp}:{})});
+  const adsRead = pixelReadAssetRefs ? {...config,pixelReadAssetRefs} : config;
+  const enrollment=createMetaMarketingEnrollment({store:f.current.store,secrets:f.secrets,http:f.http,environment:'staging',now:f.now,...(optin?{adsRead,adsHttp}:{})});
   t.after(()=>enrollment.close());
   const broker=new Broker({store:f.current.store,policy:f.policy,secrets:f.secrets,policyResolver:enrollment,operations:{...createMetaMarketingOAuthOperations(f.current.engine,{assetDiscovery:true}),...enrollment.operations},now:f.now});
   const current={broker,store:f.current.store};
@@ -45,19 +48,29 @@ test('Ads remains denied by default after enrollment; metadata operations and or
   assert.equal(M.OPERATIONS.length,2);assert.equal(M.SCOPES.includes('ads_management'),false);
   const response=await r.f.execute(M.ASSET,{}, {assetRef:REF},'reader',r.current);assert.equal(response.data.id,'act_301');
 });
-test('five typed Ads families use fixed fields and preserve daily dimensions; no credentials, provider URL or unknown fields escape',async t=>{
-  const r=await ready(t);
+test('typed Ads reads use fixed fields and preserve daily dimensions; no credentials, provider URL or unknown fields escape',async t=>{
+  const r=await ready(t,{pixelReadAssetRefs:[REF]});
   for(const name of Object.keys(A.OPERATIONS)){
     r.state.raw={data:[{...row(name),access_token:TOKEN,unknown:APP}]};const response=(await r.execute(name)).data;
     assert.deepEqual(response.results,[A.projectRow(name,row(name),payload(name))]);assert.equal(response.nextPageToken,null);A.validatePage(A.OPERATIONS[name],response,payload(name));
     assert(!JSON.stringify(response).includes(TOKEN));assert(!JSON.stringify(response).includes(APP));
-    const call=r.state.calls.at(-2);assert.equal(call.path,`/v24.0/act_301/${['actions','insights'].includes(name)?'insights':name}`);assert.equal(call.query.fields,A.FIELDS[name]);assert.equal(call.query.limit,'50');
+    const call=r.state.calls.at(-2);assert.equal(call.path,`/v24.0/act_301/${edge(name)}`);assert.equal(call.query.fields,A.FIELDS[name]);assert.equal(call.query.limit,'50');
     if(['actions','insights'].includes(name)){assert.equal(call.query.level,'ad');assert.equal(call.query.time_increment,'1');assert.equal(call.query.breakdowns,'publisher_platform,platform_position');}
   }
   for(let i=1;i<r.state.calls.length;i++)assert(r.state.calls[i].at-r.state.calls[i-1].at>=1000);
   assert.equal(r.f.state.codes,1);assert.equal(r.f.state.puts,1);
   const stored=JSON.stringify(r.current.store.db.prepare('SELECT * FROM commands').all())+JSON.stringify(r.current.store.db.prepare('SELECT * FROM audit_outbox').all());
   assert(!stored.includes('Campaña ficticia'));assert(!stored.includes(TOKEN));assert(!stored.includes(APP));
+});
+test('the pixel catalogue requires its own opt-in for the exact enrolled account',async t=>{
+  for(const pixelReadAssetRefs of [undefined,['meta-ad_account:999']]){
+    const r=await ready(t,{pixelReadAssetRefs});
+    const before=r.f.state.awsCalls.length;
+    await assert.rejects(r.execute('pixels'),error=>['operation_denied','scope_denied'].includes(error.code));
+    assert.equal(r.f.state.awsCalls.length,before);
+    assert.equal(r.state.calls.length,0);
+    assert.equal((await r.execute('campaigns')).data.results[0].id,'601');
+  }
 });
 test('exact payload schemas reject arbitrary URLs, fields, tokens and windows over three days before Secrets or Graph',async t=>{
   const r=await ready(t),before=r.f.state.awsCalls.length;
@@ -77,14 +90,14 @@ test('opaque cursors bind account, operation, dates and TTL; never return a prov
 });
 test('the observed v24 to v25 paging alias uses only an opaque cursor and keeps the fixed request account, edge and fields',async t=>{
  for(const family of Object.keys(A.OPERATIONS)){
-  const r=await ready(t);r.state.raw=url=>({data:[row(family,url.searchParams.has('after')?'608':'607')],
+  const r=await ready(t,{pixelReadAssetRefs:[REF]});r.state.raw=url=>({data:[row(family,url.searchParams.has('after')?'608':'607')],
    ...(url.searchParams.has('after')?{}:{paging:{cursors:{after:'FICTITIOUS_UPGRADE_AFTER'},
-    next:`https://graph.facebook.com/v25.0/act_301/${['actions','insights'].includes(family)?'insights':family}?after=FICTITIOUS_UPGRADE_AFTER&access_token=${TOKEN}&fields=untrusted`}})});
+    next:`https://graph.facebook.com/v25.0/act_301/${edge(family)}?after=FICTITIOUS_UPGRADE_AFTER&access_token=${TOKEN}&fields=untrusted`}})});
   const first=(await r.execute(family)).data;assert(first.nextPageToken);assert(!JSON.stringify(first).includes('FICTITIOUS_UPGRADE_AFTER'));assert(!JSON.stringify(first).includes(TOKEN));
   const second=(await r.execute(family,{...payload(family),pageToken:first.nextPageToken})).data;assert.equal(second.nextPageToken,null);assert.equal(second.results.length,1);
   const dataCalls=r.state.calls.filter(v=>!v.path.endsWith('/debug_token'));
   assert.equal(dataCalls.length,2);
-  for(const call of dataCalls){assert.equal(call.path,`/v24.0/act_301/${['actions','insights'].includes(family)?'insights':family}`);assert.equal(call.query.fields,A.FIELDS[family]);assert.equal(call.query.limit,'50');}
+  for(const call of dataCalls){assert.equal(call.path,`/v24.0/act_301/${edge(family)}`);assert.equal(call.query.fields,A.FIELDS[family]);assert.equal(call.query.limit,'50');}
   assert.equal(dataCalls[1].query.after,'FICTITIOUS_UPGRADE_AFTER');assert(!Object.hasOwn(dataCalls[1].query,'access_token'));
  }
 });

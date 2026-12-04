@@ -24,7 +24,8 @@ function checkInput(input, write = false) {
   return input;
 }
 
-async function metaSignalPreparationContext({ models, scope, accountId, now = new Date(), transaction = null, signalEvents = null }) {
+async function metaSignalPreparationContext({ models, scope, accountId, now = new Date(), transaction = null, signalEvents = null,
+  catalogueOnly = false, adsReader }) {
   const owner = settingScope(scope); const query = options(transaction);
   const ownerRow = await (scope.groupId ? models.GrupoClinica : models.Clinica).findByPk(owner.scope_id, query);
   if (!ownerRow) fail('scope_not_found', 404);
@@ -42,7 +43,30 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     metaAssetId: { [Op.in]: [accountId, `act_${accountId}`] },
     [Op.or]: [{ assignmentScope: 'clinic', clinicaId: { [Op.in]: clinicIds } },
       ...(groups.length ? [{ assignmentScope: 'group', grupoClinicaId: { [Op.in]: groups } }] : [])],
-  }, ...query });
+  }, attributes: ['id', 'metaConnectionId', 'metaAssetId', 'assignmentScope', 'clinicaId', 'grupoClinicaId'], ...query });
+  const bindings = mappings.length && models.MetaMarketingBrokerBinding
+    ? await models.MetaMarketingBrokerBinding.findAll({ where: { mapping_id: { [Op.in]: mappings.map(row => row.id) } },
+      attributes: ['mapping_id', 'state'], ...query })
+    : [];
+  const connectionIds = [...new Set(mappings.map(row => Number(row.metaConnectionId)))];
+  const identities = await Promise.all(connectionIds.map(id => models.MetaConnection.findByPk(id,
+    { attributes: ['id', 'credentials_external', 'broker_app_id'], ...query })));
+  const externalIds = new Set(identities.filter(row => row?.credentials_external || row?.broker_app_id).map(row => Number(row.id)));
+  const brokerMappings = mappings.filter(row => externalIds.has(Number(row.metaConnectionId))
+    || bindings.some(binding => Number(binding.mapping_id) === Number(row.id)));
+  if (brokerMappings.length) {
+    if (!catalogueOnly) fail('workspace_meta_capi_pending');
+    const preferred = brokerMappings.filter(row => scopeKey(row) === `${owner.scope_type}:${owner.scope_id}`);
+    const eligible = preferred.length ? preferred : brokerMappings;
+    if (eligible.length !== 1) fail('workspace_meta_connection_ambiguous');
+    const reader = adsReader || require('./metaMarketingAdsReader.service').forModels(models);
+    const brokerContext = await reader.prepare(Number(eligible[0].id));
+    const authority = await reader.assert(brokerContext);
+    if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
+    if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
+    return { setting, accountId, reader, brokerContext, catalogueOnly: true,
+      fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
+  }
   const assignments = mappings.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
     scopeKey: { [Op.in]: mappings.map(scopeKey) } }, ...query }) : [];
   const authorized = mappings.filter(row => assignments.some(assignment => assignment.scopeKey === scopeKey(row)
@@ -53,7 +77,9 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
   const eligible = preferred.length ? preferred : authorized;
   if (!eligible.length) fail('workspace_meta_permissions_required');
   if (new Set(eligible.map(row => Number(row.metaConnectionId))).size !== 1) fail('workspace_meta_connection_ambiguous');
-  const connection = await models.MetaConnection.findByPk(eligible[0].metaConnectionId, query);
+  const connection = await models.MetaConnection.findByPk(eligible[0].metaConnectionId,
+    { attributes: ['id', 'metaUserId', 'accessToken', 'expiresAt', 'credentials_external', 'broker_app_id'], ...query });
+  if (connection?.credentials_external || connection?.broker_app_id) fail('workspace_meta_capi_pending');
   if (Number(connection?.id) !== Number(eligible[0].metaConnectionId) || !connection?.accessToken || !connection.metaUserId || connection.expiresAt && (!Number.isFinite(+new Date(connection.expiresAt))
     || +new Date(connection.expiresAt) <= +now)) fail('workspace_meta_permissions_required');
   const grants = assignments.filter(assignment => eligible.some(row => assignment.scopeKey === scopeKey(row)
@@ -88,6 +114,14 @@ function publicProof(context, now = new Date()) {
 function checkError(error) {
   const code = Number(error.response?.data?.error?.code);
   if (ERRORS.includes(error.code)) return error.code;
+  if (['broker_cohort_disabled', 'meta_ads_sync_disabled', 'operation_denied', 'broker_configuration_invalid'].includes(error.code)) return 'workspace_meta_pixel_catalogue_pending';
+  if (['workspace_meta_pixel_group_required', 'workspace_meta_connection_ambiguous', 'workspace_meta_capi_pending',
+    'workspace_account_not_selected', 'workspace_scope_changed', 'scope_not_found', 'workspace_signal_preferences_required'].includes(error.code)) return error.code;
+  if (error.code === 'scope_denied') return 'workspace_meta_pixel_catalogue_pending';
+  if (['provider_unauthorized', 'asset_revoked', 'credential_revoked', 'meta_credential_renewal_required'].includes(error.code)) return 'workspace_meta_permissions_required';
+  if (['broker_timeout', 'provider_timeout'].includes(error.code)) return 'workspace_meta_check_timeout';
+  if (error.code === 'meta_broker_scope_changed') return 'workspace_meta_check_conflict';
+  if (error.code === 'rate_limited') return 'workspace_meta_rate_limited';
   if (/^META_RATE_LIMIT/.test(error.code || '') || [4, 17, 613].includes(code) || error.response?.status === 429) return 'workspace_meta_rate_limited';
   if ([10, 190, 200].includes(code) || [401, 403].includes(error.response?.status)) return 'workspace_meta_permissions_required';
   return 'workspace_meta_unavailable';
@@ -116,16 +150,49 @@ async function listAccountDatasets(context, read = require('../lib/metaClient').
   return [...unique.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read }) {
-  const context = await metaSignalPreparationContext({ models, scope, accountId: checkInput(input).account_id, now: now() });
-  let datasets;
-  try { datasets = await listAccountDatasets(context, read); } catch (error) { fail(checkError(error)); }
-  if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'read' })) fail('marketing_scope_forbidden', 403);
-  const current = await metaSignalPreparationContext({ models, scope, accountId: context.accountId, now: now() });
+async function listBrokerDatasets(context, authorize) {
+  const deadline = Date.now() + 40000;
+  const datasets = new Map(), cursors = new Set();
+  let pageToken = null;
+  for (let page = 0; page < 5; page++) {
+    await authorize();
+    const timeoutMs = Math.min(30000, deadline - Date.now());
+    if (timeoutMs < 1000) fail('workspace_meta_check_timeout');
+    const result = await context.reader.read(context.brokerContext, 'pixels', { pageToken }, { timeoutMs });
+    for (const row of result.results) {
+      if (datasets.has(row.id)) fail('workspace_meta_inventory_incomplete');
+      datasets.set(row.id, row);
+    }
+    if (result.nextPageToken === null) return [...datasets.values()].sort((a, b) => a.name.localeCompare(b.name));
+    if (cursors.has(result.nextPageToken)) fail('workspace_meta_inventory_incomplete');
+    cursors.add(result.nextPageToken);
+    pageToken = result.nextPageToken;
+  }
+  fail('workspace_meta_inventory_incomplete');
+}
+
+async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader }) {
+  const accountId = checkInput(input).account_id;
+  const authorize = async () => {
+    if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'read' })) fail('marketing_scope_forbidden', 403);
+  };
+  const loadContext = () => metaSignalPreparationContext({ models, scope, accountId, now: now(), catalogueOnly: true, adsReader });
+  await authorize();
+  let context, current, datasets;
+  try {
+    context = await loadContext();
+    datasets = context.catalogueOnly ? await listBrokerDatasets(context, authorize) : await listAccountDatasets(context, read);
+    current = await loadContext();
+  } catch (error) {
+    if (error.code === 'marketing_scope_forbidden' || error.code?.startsWith('workspace_') || error.code === 'scope_not_found') throw error;
+    fail(checkError(error));
+  }
+  await authorize();
   if (current.fingerprint !== context.fingerprint) fail('workspace_meta_check_conflict');
   let preparation = publicProof(current, now());
   if (preparation.state === 'access_verified' && !datasets.some(row => row.id === preparation.dataset_id)) preparation = { ...preparation, status: 'stale', state: null };
-  return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets };
+  return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
+    ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }
 
 async function saveProof({ models, context, scope, actorId, record, transaction, now, eventType }) {

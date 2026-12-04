@@ -44,9 +44,47 @@ function harness() {
   const deps = { models, scope, actorId: 7, hasAccess: async () => state.allowed, now: () => state.date, read };
   return { state, scope, models,
     run: (input = { account_id: '20', dataset_id: '30', expected_version: state.setting.version }) => checkMetaSignalPreparation({ ...deps, input }),
-    load: () => loadMetaSignalPreparation({ ...deps, input: { account_id: '20' } }),
+    load: (options = {}) => loadMetaSignalPreparation({ ...deps, ...options, input: { account_id: '20' } }),
   };
 }
+
+test('an enrolled account reads only its pixel catalogue through the broker, without granting CAPI or loading a token', async () => {
+  const h = harness();
+  h.models.MetaConnection.findByPk = async (id, options) => {
+    assert.equal(id, 4);
+    assert.ok(!options.attributes.includes('accessToken'));
+    return { id, credentials_external: true, broker_app_id: '42' };
+  };
+  const context = {};
+  const meta = { id: '20', clinicIds: [1], enrollmentId: 'approved-account' };
+  const pages = [];
+  const adsReader = {
+    async prepare(mappingId) { assert.equal(mappingId, 3); return context; },
+    async assert(value) { assert.equal(value, context); return meta; },
+    async read(value, family, { pageToken }) {
+      assert.equal(value, context); assert.equal(family, 'pixels'); pages.push(pageToken);
+      return pageToken === null
+        ? { results: [{ id: '31', name: 'Otro píxel ficticio' }], nextPageToken: 'next' }
+        : { results: [{ id: '30', name: 'El píxel ficticio' }], nextPageToken: null };
+    },
+  };
+  const result = await h.load({ adsReader });
+  assert.deepEqual(pages, [null, 'next']);
+  assert.equal(result.catalogue_only, true);
+  assert.equal(result.preparation.state, null);
+  assert.deepEqual(result.datasets.map(item => item.id), ['30', '31']);
+  await assert.rejects(h.run(), { code: 'workspace_meta_capi_pending' });
+  assert.equal(h.state.setting.version, 1);
+  assert.deepEqual(h.state.calls, []);
+  assert.deepEqual(h.state.audits, []);
+
+  await assert.rejects(h.load({ adsReader: { ...adsReader,
+    read: async () => { throw Object.assign(new Error('private data'), { code: 'scope_denied' }); },
+  } }), { code: 'workspace_meta_pixel_catalogue_pending' });
+  meta.clinicIds = [1, 2];
+  await assert.rejects(h.load({ adsReader }), { code: 'workspace_meta_pixel_group_required' });
+  assert.deepEqual(pages, [null, 'next']);
+});
 
 test('client input cannot supply events, permissions, alternate scopes or provider URLs', () => {
   for (const input of [null, [], {}, { account_id: 20 }, { account_id: 'act_20' }, { account_id: 'https://invalid' },

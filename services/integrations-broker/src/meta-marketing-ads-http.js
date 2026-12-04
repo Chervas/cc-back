@@ -33,7 +33,7 @@ function createMetaMarketingAdsHttp({request=https.request,pacer,cursor,timeoutM
     const check=()=>{if(signal.aborted||now()>=deadline)fail('provider_timeout');authorize();};
     const pacedRequest=(work)=>pacer.run(scope,{signal,deadline},async()=>{check();const result=await work();check();return result;});
     const transport=(settings,callback)=>request(settings,res=>{diagnostic.status(res.statusCode);const pct=usage(res.headers);observed=Math.max(observed,pct);pacer.observe(scope,pct);callback(res);});
-    const graphVersion=metadata.graphVersion||M.GRAPH_VERSION,edge=['insights','actions'].includes(name)?'insights':name;
+    const graphVersion=metadata.graphVersion||M.GRAPH_VERSION,edge=['insights','actions'].includes(name)?'insights':name==='pixels'?'adspixels':name;
     const path=`/${graphVersion}/act_${asset.id}/${edge}`;
     const fetchGraph=(targetPath,bearer)=>{diagnostic.begin();diagnostic.credential(bearer===appToken?'application':'primary');return pacedRequest(()=>new Promise((resolve,reject)=>{
         diagnostic.stage('request');
@@ -128,8 +128,8 @@ function createMetaMarketingAdsHttp({request=https.request,pacer,cursor,timeoutM
           trailingSlash:next.pathname.endsWith('/'),percentEncoding:next.pathname.includes('%'),version,
           versionRelation:version?(version===graphVersion?'current':'other'):/^(?:act_)?[1-9][0-9]{0,29}$/.test(pathParts[0])?'versionless':'invalid',
           account:accountPart===`act_${asset.id}`?'same_act':accountPart===asset.id?'same_numeric':!accountPart?'missing':/^(?:act_)?[1-9][0-9]{0,29}$/.test(accountPart)?'other_numeric':'other',
-          edge:['ads','adsets','campaigns','insights'].includes(edgePart)?edgePart:null,edgeMatches:edgePart===edge,
-          canonicalPattern:/^\/(?:v[0-9]{1,3}\.[0-9]{1,2}\/)?(?:act_)?[1-9][0-9]{0,29}\/(?:ads|adsets|campaigns|insights)\/?$/.test(next.pathname)});
+          edge:['ads','adsets','campaigns','insights','adspixels'].includes(edgePart)?edgePart:null,edgeMatches:edgePart===edge,
+          canonicalPattern:/^\/(?:v[0-9]{1,3}\.[0-9]{1,2}\/)?(?:act_)?[1-9][0-9]{0,29}\/(?:ads|adsets|campaigns|insights|adspixels)\/?$/.test(next.pathname)});
         // Meta's observed v24 request response supplies a canonical v25 paging
         // path. Admit only that exact version pair and the same account/edge.
         // Next is never fetched: requests keep their fixed path and only the

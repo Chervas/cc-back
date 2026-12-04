@@ -3,12 +3,13 @@ const { schema } = require('./contracts'), { fail } = require('./errors');
 const M = require('./meta-marketing-contract');
 const creative = require('./meta-marketing-ads-creative');
 const COHORT = 'meta-marketing-ads-read-v1';
-const OPERATIONS = Object.freeze(Object.fromEntries(['campaigns','adsets','ads','insights','actions'].map(k=>[k,`meta.marketing.ads.${k}.read.v1`])));
+const OPERATIONS = Object.freeze(Object.fromEntries(['campaigns','adsets','ads','insights','actions','pixels'].map(k=>[k,`meta.marketing.ads.${k}.read.v1`])));
 const FIELDS = Object.freeze({
   campaigns:'id,name,status,effective_status,objective,buying_type,created_time,updated_time',
   adsets:'id,name,campaign_id,status,effective_status,created_time,updated_time',
   ads:'id,name,adset_id,campaign_id,status,effective_status,created_time,updated_time,creative{id,effective_instagram_media_id,effective_object_story_id,instagram_permalink_url}',
   insights:'ad_id,impressions,reach,clicks,inline_link_clicks,spend,cpc,cpm,ctr,frequency', actions:'ad_id,actions',
+  pixels:'id,name',
 });
 const CREATIVE_FIELDS = 'id,account_id,name,adset_id,campaign_id,status,effective_status,created_time,updated_time,creative{id,title,body,image_url,image_hash,thumbnail_url,video_id,effective_instagram_media_id,effective_object_story_id,instagram_permalink_url,object_story_spec,asset_feed_spec,platform_customizations}';
 const entity = schema({pageToken:{type:['string','null'],minLength:40,maxLength:4096}});
@@ -19,10 +20,15 @@ const date = value => typeof value==='string'&&/^\d{4}-\d{2}-\d{2}$/.test(value)
 function validate(operation,payload){const name=family(operation);(['insights','actions'].includes(name)?metrics:name==='ads'&&Object.hasOwn(payload||{},'creativeVersion')?creativeEntity:entity)(payload);
   if(['insights','actions'].includes(name)&&(!date(payload.startDate)||!date(payload.endDate)||payload.endDate<payload.startDate||Date.parse(payload.endDate)-Date.parse(payload.startDate)>2*86400000))fail('invalid_request');return name;}
 function config(value){
-  if(!value||Object.getPrototypeOf(value)!==Object.prototype||Object.keys(value).sort().join(',')!=='assetRefs,cohort,enabled'||value.enabled!==true||value.cohort!==COHORT
-    ||!Array.isArray(value.assetRefs)||!value.assetRefs.length||value.assetRefs.length>100||new Set(value.assetRefs).size!==value.assetRefs.length
-    ||value.assetRefs.some(v=>typeof v!=='string'||!/^meta-ad_account:[1-9][0-9]{0,29}$/.test(v)))fail('invalid_request');return value;
+  const keys=['assetRefs','cohort','enabled'];
+  if(value && Object.hasOwn(value,'pixelReadAssetRefs'))keys.push('pixelReadAssetRefs');
+  if(!value||Object.getPrototypeOf(value)!==Object.prototype||Object.keys(value).sort().join(',')!==keys.join(',')
+    ||value.enabled!==true||value.cohort!==COHORT||!validAssetRefs(value.assetRefs)||!value.assetRefs.length
+    ||keys.length===4&&!validAssetRefs(value.pixelReadAssetRefs))fail('invalid_request');
+  return value;
 }
+const validAssetRefs=value=>Array.isArray(value)&&value.length<=100&&new Set(value).size===value.length
+  &&value.every(ref=>typeof ref==='string'&&/^meta-ad_account:[1-9][0-9]{0,29}$/.test(ref));
 const text=(value,max=256)=>{if(typeof value!=='string'||!value.length||value.length>max||/[\x00-\x1f\x7f]/.test(value))fail('provider_failed');return value;};
 const id=value=>{if(!M.graphId(value))fail('provider_failed');return value;};
 const number=(value,{integer=false}={})=>{
@@ -31,6 +37,7 @@ const number=(value,{integer=false}={})=>{
 };
 function projectRow(name,row,payload,normalized=false){
   if(!row||typeof row!=='object'||Array.isArray(row))fail('provider_failed');
+  if(name==='pixels')return {id:id(row.id),name:text(row.name,255)};
   const out={};
   if(!['insights','actions'].includes(name)){
     out.id=id(row.id);out.name=text(row.name);
