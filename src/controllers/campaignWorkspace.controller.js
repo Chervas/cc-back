@@ -18,6 +18,7 @@ const { loadGooglePreparation, checkGooglePreparation } = require('../services/c
 const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../services/campaignWorkspaceMetaSignalPreparation.service');
 const { googleCampaignReference, googleDestinationContext, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
+const { providerEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
 const { loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
 const { loadOptimizationPreparation, checkOptimizationPreparation } = require('../services/campaignWorkspaceOptimizationPreparation.service');
 const { pauseWorkspaceOptimization } = require('../services/campaignWorkspaceOptimizationAuthorization.service');
@@ -79,7 +80,8 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
   optimization = loadOptimizationPreparation, checkOptimization = checkOptimizationPreparation,
   pauseOptimization = pauseWorkspaceOptimization,
   resolveOptimization = resolveOptimizationReview,
-  metaSignals = loadMetaSignalPreparation, checkMetaSignals = checkMetaSignalPreparation } = {}) {
+  metaSignals = loadMetaSignalPreparation, checkMetaSignals = checkMetaSignalPreparation,
+  requestReception = requestSetupChecks } = {}) {
   async function authorize(req, res, access) {
     const actorId = Number(req.userData?.userId);
     if (!Number.isSafeInteger(actorId) || actorId <= 0) { res.status(401).json({ success: false, error: 'unauthenticated' }); return null; }
@@ -313,7 +315,22 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     preparation: async (req, res) => {
       const context = await authorize(req, res, 'read');
       if (!context) return;
-      return res.json(await prepare({ models, scope: context.scope, loadInventory }));
+      const result = await prepare({ models, scope: context.scope, loadInventory });
+      const now = new Date();
+      const campaigns = (result.campaigns || []).map(item => ({ ...item, automaticReceptionCheck:
+        providerEnabled(item.campaign.provider, process.env) && needsSetupCheck(item.campaign, now) }));
+      return res.json({ ...result, campaigns, automaticReceptionCheck: campaigns.some(item => item.automaticReceptionCheck) });
+    },
+    requestReception: async (req, res) => {
+      const context = await authorize(req, res, 'write');
+      if (!context) return;
+      try { return res.json(await requestReception({ models, ...context, input: req.body, hasAccess, loadInventory })); }
+      catch (error) {
+        const status = error.status || { marketing_scope_forbidden: 403, workspace_scope_changed: 409,
+          workspace_destination_scope_inactive: 409 }[error.code];
+        if (status >= 400 && status < 500) return res.status(status).json({ success: false, error: error.code });
+        throw error;
+      }
     },
     get: async (req, res) => {
       const context = await authorize(req, res, 'read');
@@ -350,6 +367,7 @@ const configurationHandlers = createWorkspaceConfigurationHandlers();
 exports.getConfiguration = asyncHandler(configurationHandlers.get);
 exports.saveAccounts = asyncHandler(configurationHandlers.put);
 exports.getPreparation = asyncHandler(configurationHandlers.preparation);
+exports.requestReceptionChecks = asyncHandler(configurationHandlers.requestReception);
 exports.activateMeasurement = asyncHandler(configurationHandlers.activate);
 exports.assignCampaign = asyncHandler(configurationHandlers.assign);
 exports.getMetaPreparation = asyncHandler(configurationHandlers.metaPreparation);

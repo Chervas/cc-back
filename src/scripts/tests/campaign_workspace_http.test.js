@@ -47,6 +47,7 @@ const writeRoutes = [
   ['POST', '/optimization/history/run-test/resolve', 'resolveOptimizationReview'],
   ['POST', '/shared-account/assignment', 'assignSharedAccountCampaigns'],
   ['POST', '/shared-account/refresh', 'requestSharedAccountRefresh'],
+  ['POST', '/preparation/reception-check', 'requestSetupChecks'],
   ['POST', '/google-destinations/check', 'refreshGoogleDestinations'],
   ['POST', '/google-preparation/check', 'checkGooglePreparation'],
   ['POST', '/meta-signals/check', 'checkMetaSignalPreparation'],

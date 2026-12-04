@@ -22,7 +22,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.LeadAttributionAudit.associate(models);
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
-  const tables = ['GrupoClinica', 'Clinica', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset',
+  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset',
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
@@ -56,11 +56,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     CAMPAIGN_GOOGLE_LEAD_SYNC_ENABLED: 'false', JOBS_WORKER_ENABLED: 'false', JOBS_CRON_LEADER: 'false',
     JOBS_AUTO_START: 'false', RUNTIME_ROLE: 'backend', JOB_RUNTIME_NAMESPACE: 'qa-workspace-lifecycle' });
   const { createWorkspaceConfigurationHandlers, createWorkspaceHandler } = require('../../controllers/campaignWorkspace.controller');
+  const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
   const accessOptions = { membershipModel: models.UsuarioClinica, globalAdminCheck: () => false };
   const hasAccess = input => hasMarketingClinicScopeAccess({ ...input, ...accessOptions });
-  const handlers = createWorkspaceConfigurationHandlers({ models, hasAccess });
+  const scheduledChecks = [];
+  const handlers = createWorkspaceConfigurationHandlers({ models, hasAccess,
+    requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
   const { ingestLead } = require('../../controllers/intake.controller');
   const { loadCampaignWorkspace } = require('../../services/campaignWorkspace.service');
   const express = require('express'), asyncHandler = require('express-async-handler'), jwt = require('jsonwebtoken');
@@ -77,7 +80,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     load: options => loadCampaignWorkspace({ ...options, now: new Date(Date.now() + 86400000) }),
     accessibleClinics: input => getAccessibleMarketingClinicIds({ ...input, ...accessOptions }) })));
   for (const [method, suffix, handler] of [['get', '/configuration', 'get'], ['put', '/configuration', 'put'],
-    ['get', '/preparation', 'preparation'], ['put', '/preferences', 'preferences'], ['put', '/activation', 'activate']]) {
+    ['get', '/preparation', 'preparation'], ['post', '/preparation/reception-check', 'requestReception'],
+    ['put', '/preferences', 'preferences'], ['put', '/activation', 'activate']]) {
     app[method](base + suffix, asyncHandler(handlers[handler]));
   }
   const unexpected = [];
@@ -277,6 +281,28 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count(), eventsBefore);
     assert.equal(await models.JobRequest.count(), 0); assert.deepEqual(unexpected, []);
     report.checks.push('revoked membership refuses subsequent reads/writes; no business job or provider request is needed for this lifecycle');
+    await models.Usuario.create({ id_usuario: actor, nombre: 'Editor ficticio' });
+    await models.UsuarioClinica.update({ estado_invitacion: 'aceptada' }, { where: { id_usuario: actor, id_clinica: [81, 82] } });
+    const groupScope = { scope: 'group:6' };
+    const groupSelection = [{ provider: 'google_ads', account_id: groupAccount, include_future: true, campaign_ids: [] }];
+    await ok(request('PUT', '/configuration', { expected_version: 0, accounts: groupSelection }, groupScope));
+    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, groupScope));
+    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    const groupPreparation = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(groupPreparation.automaticReceptionCheck, true);
+    assert.equal(groupPreparation.receptionReady, false);
+    assert.equal(await models.JobRequest.count(), 0);
+    const concurrentChecks = await Promise.all([1, 2].map(() => ok(request('POST', '/preparation/reception-check', {}, groupScope))));
+    assert.deepEqual(concurrentChecks, Array(2).fill({ success: true, pending: 1 }));
+    const jobs = await models.JobRequest.findAll({ raw: true });
+    assert.equal(jobs.length, 1);
+    assert.equal(jobs[0].requested_by, actor);
+    assert.equal(jobs[0].type, JOB_TYPE);
+    assert.equal(jobs[0].origin, SETUP_ORIGIN);
+    assert.equal(jobs[0].payload.account_id, groupAccount);
+    assert.deepEqual(scheduledChecks, [jobs[0].id]);
+    assert.deepEqual(unexpected, []);
+    report.checks.push('concurrent setup requests lock one MySQL workspace and create one scoped destination job without exposing lead or advertising data');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

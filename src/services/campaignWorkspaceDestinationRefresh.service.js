@@ -1,16 +1,21 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { Op } = require('sequelize');
 const { reconcileAutomaticSharedAssignments } = require('./campaignWorkspaceSharedAccount.service');
-const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
+const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
+const { freshObservation } = require('./campaignWorkspaceReport.service');
 const google = require('./campaignWorkspaceGoogleDestination.service');
 const meta = require('./campaignWorkspaceMetaDestination.service');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
 const ORIGIN = 'campaign_workspace_destination_cache';
+const SETUP_ORIGIN = 'campaign_workspace_reception_setup';
 const PAGE_SIZE = 50;
 const DAY_MS = 86400000;
+const SETUP_COOLDOWN_MS = 15 * 60000;
+const ACTIVE_STATUSES = ['pending', 'queued', 'running', 'waiting'];
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(value);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value);
 const enabled = env => env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED === 'true';
@@ -24,6 +29,14 @@ const inventoryFor = deps => deps.loadInventory || require('./campaignWorkspace.
 const query = transaction => ({ raw: true, transaction });
 const signature = setting => JSON.stringify([setting.id, setting.scope_type, setting.scope_id,
   setting.updated_by_user_id, setting.version, setting.accounts]);
+const selectionDigest = setting => createHash('sha256').update(JSON.stringify([
+  setting.id, setting.scope_type, Number(setting.scope_id),
+  (setting.accounts || []).map(account => [
+    account.provider, account.account_id, account.include_future, [...(account.campaign_ids || [])].sort(),
+  ]).sort(),
+])).digest('hex');
+const sameScope = (first, second) => first.groupId === (second.groupId || null)
+  && JSON.stringify(first.clinicIds) === JSON.stringify([...second.clinicIds].sort((a, b) => a - b));
 const scopeErrors = new Set(['marketing_scope_forbidden', 'workspace_account_not_selected', 'workspace_campaign_not_in_scope',
   'workspace_scope_changed', 'workspace_clinic_assignment_required', 'workspace_clinic_inactive', 'scope_not_found',
   'invalid_google_destination', 'invalid_meta_preparation']);
@@ -80,10 +93,9 @@ async function enqueueDestinationRefreshes(payload = {}, deps = {}) {
   }
 }
 
-async function refreshScope({ models, setting, hasAccess, transaction = null }) {
+async function refreshScope({ models, setting, actorId = Number(setting?.updated_by_user_id), hasAccess, transaction = null }) {
   if (!setting || !['clinic', 'group'].includes(setting.scope_type) || !Number.isSafeInteger(Number(setting.scope_id))
     || Number(setting.scope_id) <= 0) fail('workspace_destination_setting_invalid');
-  const actorId = Number(setting.updated_by_user_id);
   const user = Number.isSafeInteger(actorId) && actorId > 0
     ? await models.Usuario.findByPk(actorId, { attributes: ['id_usuario', 'estado_cuenta'], ...query(transaction) }) : null;
   if (user?.estado_cuenta !== 'activo') fail('marketing_scope_forbidden');
@@ -98,6 +110,50 @@ async function refreshScope({ models, setting, hasAccess, transaction = null }) 
   return { actorId, scope: { groupId: setting.scope_type === 'group' ? Number(setting.scope_id) : null, clinicIds } };
 }
 
+function needsSetupCheck(campaign, now) {
+  if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status) return false;
+  if (!freshObservation(campaign.lastSeenAt, now)) return false;
+  const checkedAt = new Date(campaign.destinationCheckedAt || '').getTime();
+  return !Number.isFinite(checkedAt) || checkedAt > +now || +now - checkedAt >= DAY_MS;
+}
+
+async function requestSetupChecks({ models, scope, actorId, input, hasAccess, loadInventory = inventoryFor({}),
+  enqueue = enqueueFor({}), schedule = id => require('./jobScheduler.service').triggerImmediate(id),
+  env = process.env, now = new Date() }) {
+  if (!input || Object.getPrototypeOf(input) !== Object.prototype || Object.keys(input).length) {
+    throw Object.assign(new Error('workspace_reception_check_invalid'), { code: 'workspace_reception_check_invalid', status: 400 });
+  }
+  if (!enabled(env)) return { success: true, pending: 0 };
+  const where = settingScope(scope);
+  const queue = await models.sequelize.transaction(async transaction => {
+    const setting = await models.CampaignWorkspaceSetting.findOne({ where, raw: true, transaction, lock: transaction.LOCK.UPDATE });
+    if (!setting?.accounts?.length || setting.preferences?.mode !== 'measurement') return [];
+    const current = await refreshScope({ models, setting, actorId, hasAccess, transaction });
+    if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
+    const inventory = await loadInventory({ models, scope, transaction });
+    const requested = new Set(inventory.campaigns.filter(row => providerEnabled(row.provider, env)
+      && campaignIncluded(row, setting) && needsSetupCheck(row, now)).map(row => `${row.provider}:${row.account_id}`));
+    const selection = selectionDigest(setting);
+    const cycleAt = now.toISOString();
+    const results = [];
+    for (const account of setting.accounts) {
+      const key = `${account.provider}:${account.account_id}`;
+      if (!requested.delete(key) || !id(account.account_id)) continue;
+      results.push(await enqueue({ type: JOB_TYPE, origin: SETUP_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
+        payload: { schema_version: 1, setting_id: setting.id, provider: account.provider,
+          account_id: account.account_id, cycle_at: cycleAt, selection_revision: selection },
+        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
+      { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
+        activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
+    }
+    return results;
+  });
+  for (const result of queue) {
+    if (result.created) void Promise.resolve().then(() => schedule(result.job.id)).catch(() => { /* The regular worker can pick this up. */ });
+  }
+  return { success: true, pending: queue.filter(({ job }) => ACTIVE_STATUSES.includes(job.status)).length };
+}
+
 function cacheOutcome(context, provider) {
   const detection = provider === 'google_ads' ? context.detection : context.cached?.destination_detection;
   return { detection, error: provider === 'google_ads' ? detection?.error : meta.destinationCheck(detection).error,
@@ -109,9 +165,13 @@ async function runDestinationRefresh(payload, job, deps = {}) {
   const env = deps.env || process.env;
   if (!enabled(env)) return { status: 'completed', disabled: true };
   try {
-    if (job?.type !== JOB_TYPE || job.origin !== ORIGIN || job.requested_by != null
+    const setup = job?.origin === SETUP_ORIGIN;
+    if (job?.type !== JOB_TYPE || (!setup && job.origin !== ORIGIN)
+      || (setup ? !Number.isSafeInteger(Number(job.requested_by)) || Number(job.requested_by) <= 0 : job.requested_by != null)
       || !payload || Array.isArray(payload) || payload.schema_version !== 1
-      || Object.keys(payload).some(key => ![...runtimeKeys, 'schema_version', 'setting_id', 'provider', 'account_id', 'cycle_at', 'after_campaign_id'].includes(key))
+      || Object.keys(payload).some(key => ![...runtimeKeys, 'schema_version', 'setting_id', 'provider', 'account_id', 'cycle_at', 'after_campaign_id',
+        ...(setup ? ['selection_revision'] : [])].includes(key))
+      || setup && (typeof payload.selection_revision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.selection_revision))
       || !uuid(payload.setting_id) || !['google_ads', 'meta_ads'].includes(payload.provider)
       || !id(payload.account_id) || payload.after_campaign_id != null && !id(payload.after_campaign_id)) fail('workspace_destination_job_invalid');
     if (!providerEnabled(payload.provider, env)) return { status: 'completed', disabled: true };
@@ -119,13 +179,15 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const models = modelsFor(deps); const loadInventory = inventoryFor(deps);
     const hasAccess = deps.hasAccess || require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess;
     const setting = await models.CampaignWorkspaceSetting.findByPk(payload.setting_id, { raw: true });
-    const { scope, actorId } = await refreshScope({ models, setting, hasAccess });
-    const initialSetting = signature(setting);
+    const { scope, actorId } = await refreshScope({ models, setting, ...(setup ? { actorId: Number(job.requested_by) } : {}), hasAccess });
+    const settingsSignature = setup ? selectionDigest : signature;
+    const initialSetting = settingsSignature(setting);
+    if (setup && (initialSetting !== payload.selection_revision || setting.preferences?.mode !== 'measurement')) fail('workspace_destination_scope_changed');
     const selected = setting.accounts?.filter(row => row.provider === payload.provider && row.account_id === payload.account_id);
     if (selected?.length !== 1) fail('workspace_destination_account_not_selected');
     const accountReference = { provider: payload.provider, account_id: payload.account_id };
     let inventory = await loadInventory({ models, scope, accountReference });
-    if (scope.groupId && inventory.campaigns.some(row => !row.assigned && campaignIncluded(row, setting))) {
+    if (!setup && scope.groupId && inventory.campaigns.some(row => !row.assigned && campaignIncluded(row, setting))) {
       const group = await models.GrupoClinica.findByPk(scope.groupId, { attributes: ['ads_assignment_mode'], raw: true });
       if (group?.ads_assignment_mode === 'automatic') {
         try {
@@ -146,7 +208,8 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       && campaignIncluded(row, setting) && campaignIncluded(row, clinicSettings.find(local => Number(local.scope_id) === row.clinicId))
       && !/REMOVED|DELETED|ARCHIVED/i.test(row.status || ''));
     const pendingAssignment = campaigns.filter(row => !row.assigned).length;
-    const candidates = campaigns.filter(row => row.assigned && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
+    const candidates = campaigns.filter(row => row.assigned && (!setup || needsSetupCheck(row, instant(deps)))
+      && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
       .sort((a, b) => a.campaign_id < b.campaign_id ? -1 : a.campaign_id > b.campaign_id ? 1 : 0);
     if (!candidates.length) return { status: 'completed', checked: 0, pending_assignment: pendingAssignment };
     const campaign = candidates[0];
@@ -156,8 +219,8 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       if (!providerEnabled(payload.provider, env)) fail('workspace_destination_refresh_disabled');
       cycleTime(payload.cycle_at, instant(deps));
       const latest = await models.CampaignWorkspaceSetting.findByPk(setting.id, query(transaction));
-      if (!latest || signature(latest) !== initialSetting) fail('workspace_destination_scope_changed');
-      const current = await refreshScope({ models, setting: latest, hasAccess, transaction });
+      if (!latest || settingsSignature(latest) !== initialSetting || setup && latest.preferences?.mode !== 'measurement') fail('workspace_destination_scope_changed');
+      const current = await refreshScope({ models, setting: latest, ...(setup ? { actorId } : {}), hasAccess, transaction });
       if (JSON.stringify(current.scope) !== JSON.stringify(scope)) fail('workspace_destination_scope_changed');
       if (scope.groupId) {
         const local = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'clinic', scope_id: campaign.clinicId },
@@ -187,9 +250,11 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       if (outcome.status !== 'checked') fail('workspace_destination_check_pending');
     }
     await authorize();
-    if (candidates.length > 1) await enqueueFor(deps)({ type: JOB_TYPE, origin: ORIGIN, priority: 'low', maxAttempts: 3,
+    if (candidates.length > 1) await enqueueFor(deps)({ type: JOB_TYPE, origin: job.origin, priority: 'low', maxAttempts: setup ? 2 : 3,
+      ...(setup ? { requestedBy: actorId } : {}),
       payload: { schema_version: 1, setting_id: setting.id, provider: payload.provider, account_id: payload.account_id,
-        cycle_at: payload.cycle_at, after_campaign_id: campaign.campaign_id },
+        cycle_at: payload.cycle_at, after_campaign_id: campaign.campaign_id,
+        ...(setup ? { selection_revision: payload.selection_revision } : {}) },
       dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:${campaign.campaign_id}` });
     return { status: 'completed', checked: fresh ? 0 : 1, cached: fresh ? 1 : 0,
       pending_assignment: pendingAssignment, continued: candidates.length > 1, campaign_id: campaign.campaign_id };
@@ -201,5 +266,5 @@ async function runDestinationRefresh(payload, job, deps = {}) {
   }
 }
 
-module.exports = { DISPATCH_TYPE, JOB_TYPE, ORIGIN, PAGE_SIZE, enabled, providerEnabled,
-  enqueueDestinationRefreshes, refreshScope, runDestinationRefresh };
+module.exports = { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enabled, providerEnabled,
+  enqueueDestinationRefreshes, refreshScope, needsSetupCheck, requestSetupChecks, runDestinationRefresh };

@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
-const { DISPATCH_TYPE, JOB_TYPE, ORIGIN, PAGE_SIZE, enqueueDestinationRefreshes, runDestinationRefresh } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+const { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enqueueDestinationRefreshes, requestSetupChecks, runDestinationRefresh } = require('../../services/campaignWorkspaceDestinationRefresh.service');
 
 const NOW = new Date('2026-09-11T01:15:00.000Z');
 const uid = index => `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`;
@@ -56,6 +56,73 @@ test('closed gates do not read the database, enqueue work or touch a provider', 
   assert.equal((await runDestinationRefresh(payload(), job(), { env: {}, models: unavailable })).disabled, true);
   const h = harness('meta_ads'); delete h.state.env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED;
   assert.equal((await h.run()).disabled, true); assert.equal(h.state.calls.length, 0);
+  assert.deepEqual(await requestSetupChecks({ input: {}, env: {}, models: unavailable }), { success: true, pending: 0 });
+});
+
+function setupHarness(provider = 'google_ads') {
+  const h = harness(provider);
+  const { state, deps } = h;
+  state.setting.preferences = { mode: 'measurement' };
+  state.campaigns.forEach(row => { row.lastSeenAt = NOW.toISOString(); });
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+  const jobs = new Map(), started = [];
+  deps.models.sequelize = { transaction: fn => fn(transaction) };
+  const lookup = deps.models.CampaignWorkspaceSetting.findOne;
+  deps.models.CampaignWorkspaceSetting.findOne = async options => {
+    if (options.lock !== 'UPDATE') return lookup(options);
+    assert.equal(options.transaction, transaction);
+    return structuredClone(state.setting);
+  };
+  const enqueue = async (item, options) => {
+    assert.equal(options.transaction, transaction);
+    if (jobs.has(item.dedupeScope)) return { created: false, job: jobs.get(item.dedupeScope) };
+    const stored = { ...item, requested_by: item.requestedBy, status: 'pending', id: jobs.size + 1 };
+    jobs.set(item.dedupeScope, stored);
+    return { created: true, job: stored };
+  };
+  return { ...h, jobs, started, request: (overrides = {}) => requestSetupChecks({ ...deps, enqueue,
+    loadInventory: async () => ({ campaigns: state.campaigns }), now: state.now, input: {},
+    scope: { groupId: null, clinicIds: [1] }, actorId: 7, schedule: async id => { started.push(id); }, ...overrides }) };
+}
+
+for (const provider of ['google_ads', 'meta_ads']) {
+  test(`${provider}: setup queues one authorized account, reuses it on reload and scans only assigned active stale destinations`, async () => {
+    const h = setupHarness(provider);
+    h.state.setting.updated_by_user_id = 8; // This request uses the logged-in editor, not its predecessor.
+    h.state.campaigns[1].destinationCheckedAt = NOW.toISOString();
+    h.state.campaigns[2].status = 'PAUSED';
+    h.state.campaigns.push({ ...h.state.campaigns[0], campaign_id: '33', assigned: false },
+      { ...h.state.campaigns[0], campaign_id: '34', destinationCheck: { status: 'failed' } },
+      { ...h.state.campaigns[0], campaign_id: '35', lastSeenAt: '2026-09-01T00:00:00Z' },
+      { ...h.state.campaigns[0], campaign_id: '36', account_id: '99' });
+    assert.deepEqual(await h.request(), { success: true, pending: 1 });
+    assert.deepEqual(await h.request({ now: new Date(+NOW + 1000) }), { success: true, pending: 1 });
+    assert.equal(h.jobs.size, 1);
+    assert.deepEqual(h.started, [1]);
+    const [queued] = h.jobs.values();
+    assert.equal(queued.origin, SETUP_ORIGIN);
+    assert.deepEqual(Object.keys(queued.payload).sort(), ['account_id', 'cycle_at', 'provider', 'schema_version', 'selection_revision', 'setting_id']);
+    assert.equal(h.state.calls.length, 0);
+    h.state.duringRead = () => { h.state.setting.version++; };
+    const result = await h.run(queued.payload, queued);
+    assert.equal(result.status, 'completed');
+    assert.deepEqual(h.state.refreshed, ['30']);
+    assert.equal(result.continued, false);
+  });
+}
+
+test('setup rejects caller-supplied targets, changed workspace selections and revoked permission before external checks', async () => {
+  const h = setupHarness();
+  await assert.rejects(h.request({ input: { provider: 'meta_ads' } }), { code: 'workspace_reception_check_invalid' });
+  await assert.rejects(h.request({ scope: { clinicIds: [2], groupId: null } }), { code: 'workspace_scope_changed' });
+  await h.request();
+  const [work] = h.jobs.values();
+  h.state.access = false;
+  assert.equal((await h.run(work.payload, work)).error_message, 'marketing_scope_forbidden');
+  h.state.access = true;
+  h.state.setting.accounts[0].campaign_ids.push('33');
+  assert.equal((await h.run(work.payload, work)).error_message, 'workspace_destination_scope_changed');
+  assert.equal(h.state.calls.length, 0);
 });
 
 test('the dispatcher pages all settings by immutable ID and continues without tokens or provider calls', async () => {

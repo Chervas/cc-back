@@ -263,6 +263,7 @@ router.get('/ad-sharing', adSharingController.getAdSharing);
 router.get('/campaign-workspace/configuration', campaignWorkspaceController.getConfiguration);
 router.put('/campaign-workspace/configuration', campaignWorkspaceController.saveAccounts);
 router.get('/campaign-workspace/preparation', campaignWorkspaceController.getPreparation);
+router.post('/campaign-workspace/preparation/reception-check', campaignWorkspaceController.requestReceptionChecks);
 router.put('/campaign-workspace/activation', campaignWorkspaceController.activateMeasurement);
 router.put('/campaign-workspace/assignment', campaignWorkspaceController.assignCampaign);
 router.get('/campaign-workspace/meta-preparation', campaignWorkspaceController.getMetaPreparation);
