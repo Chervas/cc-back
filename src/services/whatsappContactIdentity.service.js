@@ -43,8 +43,10 @@ async function enrich(rows, { searchQuery = '' } = {}) {
         return rows;
     const ids = rows.map(r => Number(r.id)), marks = ids.map(() => '?').join(',');
     const q = queryFor();
-    const links = await q(`SELECT conversation_id,canonical_id,clinic_id FROM WhatsappConversationLinks WHERE canonical_id IN (${marks})`, ids);
-    const identities = await q(`SELECT i.*,COALESCE(l.canonical_id,i.conversation_id) canonical_id FROM WhatsappContactIdentities i LEFT JOIN WhatsappConversationLinks l ON l.conversation_id=i.conversation_id AND l.clinic_id=i.clinic_id WHERE COALESCE(l.canonical_id,i.conversation_id) IN (${marks}) ORDER BY i.updated_at DESC`, ids);
+    const [links, identities] = await Promise.all([
+        q(`SELECT conversation_id,canonical_id,clinic_id FROM WhatsappConversationLinks WHERE canonical_id IN (${marks})`, ids),
+        q(`SELECT i.*,COALESCE(l.canonical_id,i.conversation_id) canonical_id FROM WhatsappContactIdentities i LEFT JOIN WhatsappConversationLinks l ON l.conversation_id=i.conversation_id AND l.clinic_id=i.clinic_id WHERE COALESCE(l.canonical_id,i.conversation_id) IN (${marks}) ORDER BY i.updated_at DESC`, ids),
+    ]);
     return rows.map(row => {
         const own = identities.filter(i => Number(i.canonical_id) === Number(row.id) && Number(i.clinic_id) === Number(row.clinic_id));
         const bsuid = own.find(i => i.identity_type === 'bsuid');
@@ -96,7 +98,7 @@ async function recentMessages(conversations, { hideUnansweredBulk = false } = {}
     if (!conversations.length || !await enabled())
         return new Map();
     const ids = conversations.map(c => Number(c.id));
-    const ordinary = hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').bulkOutboundSql('m')}` : '';
+    const ordinary = hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').filteredMessageSql('m')}` : '';
     const rows = await queryFor()(`SELECT * FROM (
     SELECT m.id,m.conversation_id,m.direction,m.content,m.message_type,m.status,m.sent_at,m.createdAt,m.metadata,
       l.canonical_id,ROW_NUMBER() OVER(PARTITION BY l.canonical_id ORDER BY COALESCE(m.sent_at,m.createdAt) DESC,m.id DESC) history_rank
@@ -162,12 +164,12 @@ async function reconcilePatientChange({ patientId, clinicId, previousPhone, next
         await I.bind(q, { clinicId, businessId: 'patient', type: 'phone', value, conversationId: value === current?.slice(1) ? target.id : old[0].id, source: 'patient_phone_edit' });
     return { unified: true, ...result };
 }
-async function aggregatePending(rows, getPending, userId) {
+async function aggregatePending(rows, getPending, userId, { hideUnansweredBulk = false } = {}) {
     if (!rows.length || !await enabled())
-        return getPending(rows.map(c => Number(c.id)), { userId });
+        return getPending(rows.map(c => Number(c.id)), { userId, hideUnansweredBulk });
     const groups = await Promise.all(rows.map(c => cluster(c)));
     const all = [...new Set(groups.flatMap(g => g.ids))];
-    const pending = await getPending(all, { userId });
+    const pending = await getPending(all, { userId, hideUnansweredBulk });
     const result = new Map();
     rows.forEach((row, index) => {
         const states = groups[index].ids.map(id => pending.get(id)).filter(Boolean);

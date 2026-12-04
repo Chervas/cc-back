@@ -127,6 +127,7 @@ async function getPendingReplyStatesByConversationIds(conversationIds, options =
      AND inbound.message_type <> 'event'
      AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(inbound.metadata, '$.qa_cleanup')), 'false') <> 'true'
      AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(inbound.metadata, '$.hide_from_quickchat')), 'false') <> 'true'
+     ${options.hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').optOutReplySql('inbound')}` : ''}
      AND inbound.id > COALESCE(last_outbound.last_outbound_id, 0)
     GROUP BY base.conversation_id
   `, queryOptions);

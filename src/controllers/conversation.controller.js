@@ -20,7 +20,7 @@ const { canUserSelectWhatsappTemplate } = require('../lib/whatsapp-template-owne
 const { isReviewWorkflowWhatsappTemplate } = require('../lib/whatsapp-template-workflow');
 const { findCurrentConversation } = require('../services/patientWhatsappContactChange.service');
 const { normalizePhoneE164 } = require('../lib/phone');
-const { bulkOutboundSql, quickChatActivitySql, quickChatHasLeadSql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
+const { filteredMessageSql, quickChatActivitySql, quickChatHasLeadSql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
 const {
   extractWhatsappTemplateDisplayButtons,
 } = require('../lib/whatsapp-template-display');
@@ -886,41 +886,38 @@ async function enrichConversationUnreadForUser(userId, conversationLike) {
     return plain;
   }
 
-  const pendingStates = await contactIdentity.aggregatePending([plain],getPendingReplyStatesByConversationIds,userId);
+  const serviceWindow = plain.channel === 'whatsapp' ? resolveConversationWhatsappRoute(plain, {
+    userId, previewOnly: true,
+  }).then(({ serviceWindow: window }) => window, error => {
+    console.warn('No se pudo resolver la ventana de WhatsApp para QuickChat', {
+      conversationId, clinicId: plain.clinic_id, error: error?.message || error,
+    });
+    return null;
+  }) : null;
+  const [pendingStates, [withLeadAppointment], window] = await Promise.all([
+    contactIdentity.aggregatePending([plain], getPendingReplyStatesByConversationIds, userId),
+    enrichQuickChatLeadAppointments([plain], userId),
+    serviceWindow,
+  ]);
+  const projected = withLeadAppointment || plain;
   const pendingState = pendingStates.get(conversationId);
-  plain.unread_count = pendingState?.unreadCount ?? 0;
-  plain.pending_automation_attention = pendingState?.requiresAutomationAttention === true;
-  plain.pending_automation_count = pendingState?.requiresAutomationAttention === true
+  projected.unread_count = pendingState?.unreadCount ?? 0;
+  projected.pending_automation_attention = pendingState?.requiresAutomationAttention === true;
+  projected.pending_automation_count = pendingState?.requiresAutomationAttention === true
     ? Math.max(1, Number(pendingState?.automationAttentionCount || 0))
     : 0;
-  plain.pending_automation_message_id = pendingState?.requiresAutomationAttention === true
+  projected.pending_automation_message_id = pendingState?.requiresAutomationAttention === true
     ? (Number(pendingState?.automationAttentionMessageId || 0) || null)
     : null;
-  applyAutomationProcessingState(plain, pendingState);
+  applyAutomationProcessingState(projected, pendingState);
   if (plain.channel === 'whatsapp') {
-    plain.last_inbound_at_any_sender = plain.last_inbound_at || null;
-    try {
-      const { serviceWindow } = await resolveConversationWhatsappRoute(plain, {
-        userId,
-        previewOnly: true,
-      });
-      plain.whatsapp_service_window_open = serviceWindow.open;
-      plain.whatsapp_service_window_last_inbound_at = serviceWindow.lastInboundAt;
-      plain.whatsapp_service_window_phone_number_id = serviceWindow.phoneNumberId;
-    } catch (error) {
-      console.warn('No se pudo resolver la ventana de WhatsApp para QuickChat', {
-        conversationId,
-        clinicId: plain.clinic_id,
-        error: error?.message || error,
-      });
-      plain.whatsapp_service_window_open = false;
-      plain.whatsapp_service_window_last_inbound_at = null;
-      plain.whatsapp_service_window_phone_number_id = null;
-    }
+    projected.last_inbound_at_any_sender = plain.last_inbound_at || null;
+    projected.whatsapp_service_window_open = window?.open ?? false;
+    projected.whatsapp_service_window_last_inbound_at = window?.lastInboundAt ?? null;
+    projected.whatsapp_service_window_phone_number_id = window?.phoneNumberId ?? null;
   }
-  const [withLeadAppointment] = await enrichQuickChatLeadAppointments([plain], userId);
-  const [hydrated] = await hydrateMarketingContactFallbacks([withLeadAppointment || plain]);
-  return hydrated || plain;
+  const [hydrated] = await hydrateMarketingContactFallbacks([projected]);
+  return hydrated || projected;
 }
 
 function normalizePhoneDigits(value) {
@@ -1640,7 +1637,7 @@ exports.listConversations = async (req, res) => {
           limit: 6,
           order: messageChronologicalOrder('DESC'),
           attributes: ['id', 'direction', 'content', 'message_type', 'status', 'sent_at', 'createdAt', 'metadata'],
-          ...(hideUnansweredBulk ? { where: db.Sequelize.literal(`NOT ${bulkOutboundSql('Message')}`) } : {}),
+          ...(hideUnansweredBulk ? { where: db.Sequelize.literal(`NOT ${filteredMessageSql('Message')}`) } : {}),
         },
       ],
     });
@@ -1648,8 +1645,10 @@ exports.listConversations = async (req, res) => {
     const conversations = hasMore ? conversationsPlusOne.slice(0, limit) : conversationsPlusOne;
 
     const conversationIds = conversations.map((c) => c.id);
-    const pendingStates = await contactIdentity.aggregatePending(conversations,getPendingReplyStatesByConversationIds,userId);
-    const sharedRecent = await contactIdentity.recentMessages(conversations, { hideUnansweredBulk });
+    const [pendingStates, sharedRecent] = await Promise.all([
+      contactIdentity.aggregatePending(conversations, getPendingReplyStatesByConversationIds, userId, { hideUnansweredBulk }),
+      contactIdentity.recentMessages(conversations, { hideUnansweredBulk }),
+    ]);
 
     const rawPayload = await Promise.all(conversations.map(async (c) => {
       const data = c.toJSON();
@@ -1801,12 +1800,20 @@ exports.getMessages = async (req, res) => {
       return sendQuickChatCategoryForbidden(res, accessError);
     }
 
-    const unreadConversationPayload = await enrichConversationUnreadForUser(userId, conversation);
-    const [restrictedConversationPayload] = await attachContactRestrictions([unreadConversationPayload]);
-    const [conversationPayload] = await enrichPatientDirectionAssignments([restrictedConversationPayload], userId, true);
-    const { messages, messagesPage } = await getConversationMessagePage(conversation, req.query || {}, null, userId);
-    const [withRouting] = await attachRoutingReviews([conversationPayload], userId);
-    const [identified] = await contactIdentity.enrich([withRouting]);
+    // The message page and the sidebar projections all use the same authorized
+    // conversation. Read them together and keep the permission-checked lead DTO.
+    const row = toPlain(conversation);
+    const [unread, [restrictions], [attention], [routing], { messages, messagesPage }] = await Promise.all([
+      enrichConversationUnreadForUser(userId, row),
+      attachContactRestrictions([row]),
+      enrichPatientDirectionAssignments([row], userId, true),
+      attachRoutingReviews([row], userId),
+      getConversationMessagePage(conversation, req.query || {}, null, userId),
+    ]);
+    const [identified] = await contactIdentity.enrich([{
+      ...attention, ...unread, patient_unwanted: restrictions.patient_unwanted,
+      contact_restrictions: restrictions.contact_restrictions, routing_reviews: routing.routing_reviews,
+    }]);
     if (['instagram', 'whatsapp', 'messenger'].includes(conversation.channel)) {
       if (identified.lead_assistant_state === 'active') Object.assign(identified, leadAssistantProcessing.presentation(messages));
     }

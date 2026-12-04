@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert/strict');
 const { DataTypes: D, Sequelize } = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
-const { bulkOutboundSql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds } = require('../../lib/quickchat-bulk-visibility');
+const { filteredMessageSql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds } = require('../../lib/quickchat-bulk-visibility');
 
 test('classifies outgoing mass messages and review requests without suppressing their incoming replies', () => {
   assert.equal(isBulkOutbound({ direction: 'outbound', metadata: { source: 'marketing_bulk_sends' } }), true);
@@ -69,7 +69,7 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
   const withPreviews = await Conversation.findAll({ ...makeQuery(true), raw: false,
     where: { id: [1, 1001], clinic_id: 56 },
     include: [{ model: Message, as: 'messages', separate: true, limit: 6,
-      where: Sequelize.literal(`NOT ${bulkOutboundSql('Message')}`) }],
+      where: Sequelize.literal(`NOT ${filteredMessageSql('Message')}`) }],
   });
   assert.deepEqual(withPreviews.map(row => row.messages.map(message => message.direction)), [['inbound'], ['outbound']]);
   assert.ok(await Conversation.findOne({ where: { id: 99, clinic_id: 56 } }), 'a direct search can reach an unanswered campaign');
@@ -95,4 +95,23 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
   await Link.update({ clinic_id: 57 }, { where: { canonical_id: 1002 } });
   assert.equal((await Conversation.findAll({ ...makeQuery(true), where: { id: 1002, clinic_id: 56 } })).length, 0);
   assert.deepEqual((await leadPage(true, 1)).map(row => row.id), [99], 'a reply admits a linked lead, a different clinic cannot supply its link');
+
+  const withdrawal = await Message.create({ ...incoming, conversation_id: 100 });
+  const notice = { direction: 'outbound', message_type: 'event', sent_at: replyAt, metadata: {
+    source: 'marketing_opt_out', reason: 'marketing_opt_out', inbound_message_id: withdrawal.id,
+  } };
+  await Message.create({ ...notice, conversation_id: 100 });
+  assert.deepEqual((await changed()).map(row => row.id), [99], 'a historical marked opt-out does not count as a reply');
+  await Message.create({ ...incoming, conversation_id: 101, metadata: { bulk_whatsapp_opt_out: { applied: true } } });
+  await Message.create({ ...incoming, conversation_id: 102, metadata: { bulk_whatsapp_opt_out: { applied: false } } });
+  const actualReply = await Message.create({ ...incoming, conversation_id: 100, sent_at: new Date(+replyAt + 1000) });
+  const list = await Conversation.findAll({ ...makeQuery(true), raw: false, where: { clinic_id: 56, id: [100, 101, 102] },
+    include: [{ model: Message, as: 'messages', separate: true, limit: 6,
+      where: Sequelize.literal(`NOT ${filteredMessageSql('Message')}`) }] });
+  assert.deepEqual(list.map(row => row.id), [100, 102], 'only verified opt-outs disappear');
+  assert.deepEqual(list[0].messages.map(message => message.id), [actualReply.id]);
+  assert.equal(await Message.count({ where: { conversation_id: 100 } }), 4, 'the full chat retains both opt-out entries');
+  await Message.create({ ...notice, conversation_id: 102 });
+  assert.equal((await Conversation.findAll({ ...makeQuery(true), where: { id: 102, clinic_id: 56 } })).length, 1,
+    'a notice cannot hide a reply from another chat');
 }));

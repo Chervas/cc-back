@@ -225,7 +225,8 @@ test('abrir una conversación actualiza solo la lectura del usuario', () => {
   assert.match(controller, /pending_automation_count = pendingState\?\.requiresAutomationAttention === true\s*\? Math\.max\(1, Number\(pendingState\?\.automationAttentionCount \|\| 0\)\)/);
   assert.match(controller, /exports\.resolveAutomationAttention = async/);
   assert.match(controller, /allUsers:\s*true/);
-  assert.match(controller, /completeManualAutomationStateForConversation\(conversationId\)/);
+  const resolve = controller.slice(controller.indexOf('exports.resolveAutomationAttention = async'), controller.indexOf('exports.postMessage'));
+  assert.match(resolve, /completeManualAutomationStateForConversation\(id\)/);
 });
 
 test('la resolución del servicio puede cerrar avisos del usuario y conversación indicados', async (t) => {

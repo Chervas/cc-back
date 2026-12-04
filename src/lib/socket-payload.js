@@ -43,6 +43,7 @@ function packetFor(event, payload) {
   }
   if (family === 'message') {
     body.realtime_refresh = true;
+    if (require('./quickchat-bulk-visibility').isBulkOutbound(payload)) body.bulk_outbound = true;
     body.metadata = {};
     for (const key of ['phoneNumberId', 'phoneId', 'phone_number_id', 'phone_id']) {
       const value = payload.metadata?.[key];

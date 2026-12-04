@@ -631,6 +631,7 @@ async function runInboundDispatchJob(payload = {}, jobRequest = null) {
         await markClaimCompleted(claim, 'marketing_opt_out', bulkOptOut.record_id || null, {
           scope: bulkOptOut.scope || null, reason: bulkOptOut.reason || null,
         });
+        if (bulkOptOut.applied) refreshOptOutMessage(clinicId, conversation.id, message.id);
         return { status: 'completed', result: { claim_id: claim.id, owner: 'marketing_opt_out' } };
       }
     }
@@ -675,6 +676,7 @@ async function runInboundDispatchJob(payload = {}, jobRequest = null) {
       await markClaimCompleted(claim, 'marketing_opt_out', optOutResult.record_id, {
         intent: cleanString(optOutResult.intent),
       });
+      if (optOutResult.intent === 'marketing_opt_out') refreshOptOutMessage(clinicId, conversation.id, message.id);
       return { status: 'completed', result: { claim_id: claim.id, owner: 'marketing_opt_out' } };
     }
     if (channel === 'whatsapp' && require('./socialLeadInterestClassification.service').explicitOptOut(message.content)) {
@@ -888,6 +890,10 @@ async function reassignBufferedClaimsToWaitingExecution({ claims, conversation, 
     }
   }
   return { reassigned, remaining };
+}
+
+function refreshOptOutMessage(clinicId, conversationId, messageId) {
+  getIO()?.to(`clinic:${clinicId}`).emit('message:refresh', { id: messageId, conversation_id: conversationId });
 }
 
 function emitExecutionCreated(execution) {
