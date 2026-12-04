@@ -84,10 +84,12 @@ async function getPendingReplyStatesByConversationIds(conversationIds, options =
 
   const userId = Number(options.userId);
   const hasUser = Number.isInteger(userId) && userId > 0;
+  const historicalOptOutIds = options.historicalOptOutIds ?? null;
   const queryOptions = {
     replacements: {
       conversationIds: ids,
       ...(hasUser ? { userId } : {}),
+      ...(historicalOptOutIds?.length ? { historicalOptOutIds } : {}),
     },
     type: db.Sequelize.QueryTypes.SELECT,
     ...(options.transaction ? { transaction: options.transaction } : {}),
@@ -127,7 +129,7 @@ async function getPendingReplyStatesByConversationIds(conversationIds, options =
      AND inbound.message_type <> 'event'
      AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(inbound.metadata, '$.qa_cleanup')), 'false') <> 'true'
      AND COALESCE(JSON_UNQUOTE(JSON_EXTRACT(inbound.metadata, '$.hide_from_quickchat')), 'false') <> 'true'
-     ${options.hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').optOutReplySql('inbound')}` : ''}
+     ${options.hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').optOutReplySql('inbound', { historicalIds: historicalOptOutIds })}` : ''}
      AND inbound.id > COALESCE(last_outbound.last_outbound_id, 0)
     GROUP BY base.conversation_id
   `, queryOptions);

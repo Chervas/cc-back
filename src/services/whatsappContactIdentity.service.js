@@ -1,6 +1,7 @@
 'use strict';
 const db = require('../../models');
 const I = require('../lib/whatsapp-contact-identity');
+const { filteredMessageSql, historicalOptOutIdsSql } = require('../lib/quickchat-bulk-visibility');
 const caches = new WeakMap();
 function queryFor(transaction = null, database = db) { return async (sql, values = []) => { const [result] = await database.sequelize.query(sql, { replacements: values, transaction }); return typeof result === 'number' ? { insertId: result } : result; }; }
 async function enabled(transaction = null, database = db) {
@@ -94,26 +95,64 @@ async function canonicalListIds(ids, clinicIds, query = queryFor()) {
          WHERE c.id IN (?) AND c.clinic_id IN (?)`, [ids, clinicIds]);
     return rows.map(row => Number(row.id));
 }
-async function recentMessages(conversations, { hideUnansweredBulk = false } = {}) {
-    if (!conversations.length || !await enabled())
-        return new Map();
-    const ids = conversations.map(c => Number(c.id));
-    const ordinary = hideUnansweredBulk ? `AND NOT ${require('../lib/quickchat-bulk-visibility').filteredMessageSql('m')}` : '';
-    const rows = await queryFor()(`SELECT * FROM (
-    SELECT m.id,m.conversation_id,m.direction,m.content,m.message_type,m.status,m.sent_at,m.createdAt,m.metadata,
-      l.canonical_id,ROW_NUMBER() OVER(PARTITION BY l.canonical_id ORDER BY COALESCE(m.sent_at,m.createdAt) DESC,m.id DESC) history_rank
-    FROM WhatsappConversationLinks l JOIN Messages m ON m.conversation_id=l.conversation_id
-    JOIN Conversations c ON c.id = l.canonical_id AND c.clinic_id = l.clinic_id
-    WHERE l.canonical_id IN (${ids.map(() => '?').join(',')}) ${ordinary}
-  ) history WHERE history_rank<=6 ORDER BY canonical_id,history_rank`, ids);
+async function inboxHistoryGroups(conversations, linkedHistory, query = queryFor()) {
+    const groups = new Map(conversations.map(row => {
+        const id = Number(row.id);
+        return [id, { canonicalId: id, ids: [id] }];
+    }));
+    const whatsapp = new Map(conversations.filter(row => row.channel === 'whatsapp')
+        .map(row => [Number(row.id), Number(row.clinic_id)]));
+    if (!linkedHistory || !whatsapp.size) return groups;
+
+    const links = await query(`SELECT link.canonical_id, link.conversation_id, link.clinic_id
+      FROM WhatsappConversationLinks link
+      JOIN Conversations member ON member.id=link.conversation_id AND member.clinic_id=link.clinic_id
+        AND member.channel='whatsapp'
+      WHERE link.canonical_id IN (?) AND link.conversation_id<>link.canonical_id
+      ORDER BY link.conversation_id`, [[...whatsapp.keys()]]);
+    for (const link of links) {
+        const root = Number(link.canonical_id);
+        if (whatsapp.get(root) === Number(link.clinic_id)) groups.get(root).ids.push(Number(link.conversation_id));
+    }
+    for (const group of groups.values()) group.ids.sort((a, b) => a - b);
+    return groups;
+}
+
+async function inboxHistoricalOptOutIds(groups, query = queryFor()) {
+    const ids = [...new Set([...groups.values()].flatMap(group => group.ids))];
+    if (!ids.length) return [];
+    return (await query(historicalOptOutIdsSql(), [ids])).map(row => Number(row.id));
+}
+
+async function recentMessages(groups, { hideUnansweredBulk = false, historicalOptOutIds = null, query = queryFor() } = {}) {
+    if (!groups.size) return new Map();
+    const members = [...groups.values()].flatMap(({ canonicalId, ids }) =>
+        ids.map(id => ({ canonicalId, id })));
+    const ordinary = hideUnansweredBulk ? `AND NOT ${filteredMessageSql('m', { historicalIds: historicalOptOutIds })}` : '';
+    const rows = await query(`SELECT roots.canonical_id, latest.*
+      FROM JSON_TABLE(:members, '$[*]' COLUMNS(
+        canonical_id INT PATH '$.canonicalId', conversation_id INT PATH '$.id'
+      )) roots
+      JOIN LATERAL (
+        SELECT m.id, m.conversation_id, m.direction, m.content, m.message_type, m.status, m.sent_at, m.createdAt, m.metadata
+        FROM Messages m
+        WHERE m.conversation_id=roots.conversation_id ${ordinary}
+        ORDER BY COALESCE(m.sent_at,m.createdAt) DESC, m.id DESC
+        LIMIT 6
+      ) latest ON TRUE
+      ORDER BY roots.canonical_id, COALESCE(latest.sent_at,latest.createdAt) DESC, latest.id DESC`, {
+        members: JSON.stringify(members), ...(historicalOptOutIds?.length ? { historicalOptOutIds } : {}),
+    });
     const result = new Map();
     for (const row of rows) {
-        const { canonical_id, history_rank, ...message } = row;
+        const { canonical_id, ...message } = row;
+        const root = Number(canonical_id);
+        if (!result.has(root)) result.set(root, []);
+        const previews = result.get(root);
+        if (previews.length >= 6) continue;
         if (typeof message.metadata === 'string')
             message.metadata = JSON.parse(message.metadata);
-        if (!result.has(Number(canonical_id)))
-            result.set(Number(canonical_id), []);
-        result.get(Number(canonical_id)).push(message);
+        previews.push(message);
     }
     return result;
 }
@@ -164,12 +203,13 @@ async function reconcilePatientChange({ patientId, clinicId, previousPhone, next
         await I.bind(q, { clinicId, businessId: 'patient', type: 'phone', value, conversationId: value === current?.slice(1) ? target.id : old[0].id, source: 'patient_phone_edit' });
     return { unified: true, ...result };
 }
-async function aggregatePending(rows, getPending, userId, { hideUnansweredBulk = false } = {}) {
-    if (!rows.length || !await enabled())
-        return getPending(rows.map(c => Number(c.id)), { userId, hideUnansweredBulk });
-    const groups = await Promise.all(rows.map(c => cluster(c)));
+async function aggregatePending(rows, getPending, userId, { hideUnansweredBulk = false, historyGroups, historicalOptOutIds = null } = {}) {
+    const options = { userId, hideUnansweredBulk, historicalOptOutIds };
+    if (!historyGroups && (!rows.length || !await enabled()))
+        return getPending(rows.map(c => Number(c.id)), options);
+    const groups = historyGroups ? rows.map(row => historyGroups.get(Number(row.id))) : await Promise.all(rows.map(c => cluster(c)));
     const all = [...new Set(groups.flatMap(g => g.ids))];
-    const pending = await getPending(all, { userId, hideUnansweredBulk });
+    const pending = await getPending(all, options);
     const result = new Map();
     rows.forEach((row, index) => {
         const states = groups[index].ids.map(id => pending.get(id)).filter(Boolean);
@@ -276,4 +316,4 @@ async function reviewSupersededInbound({ message, conversation, transaction }) {
         appointmentId: null, appointmentStatus: null, intent: 'otra', failureCode: 'previous_contact_identity_review', deadlineAt: null }, { transaction });
     return true;
 }
-module.exports = { queryFor, enabled, cluster, canonical, hasProviderPhoneProof, memberIds, enrich, searchClause, canonicalListIds, recentMessages, reconcilePatientChange, aggregatePending, assertDestination, restrict, windowMemberIds, windowContext, assertPhoneEndpointCurrent, reviewSupersededInbound };
+module.exports = { queryFor, enabled, cluster, canonical, hasProviderPhoneProof, memberIds, enrich, searchClause, canonicalListIds, inboxHistoryGroups, inboxHistoricalOptOutIds, recentMessages, reconcilePatientChange, aggregatePending, assertDestination, restrict, windowMemberIds, windowContext, assertPhoneEndpointCurrent, reviewSupersededInbound };

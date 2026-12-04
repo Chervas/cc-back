@@ -143,7 +143,9 @@ test('scoped provider identities and linked histories preserve endpoints, owners
             await c.rollback();
             assert.equal((await q("SELECT COUNT(*) n FROM Messages WHERE JSON_EXTRACT(metadata,'$.automatic_actions_allowed')=CAST('true' AS JSON)"))[0].n, 0);
             await q("INSERT INTO Messages(conversation_id,direction,content,message_type,status,metadata,sent_at,createdAt,updatedAt) VALUES(?,'inbound','Fictitious latest alias preview','text','sent',JSON_OBJECT(),DATE_ADD(NOW(3),INTERVAL 1 SECOND),NOW(3),NOW(3))", [originalId]);
-            const previews = await require('../../services/whatsappContactIdentity.service').recentMessages([{ id: destination.id }]);
+            const identity = require('../../services/whatsappContactIdentity.service');
+            const history = await identity.inboxHistoryGroups([{ id: destination.id, channel: 'whatsapp', clinic_id: 71 }], true);
+            const previews = await identity.recentMessages(history);
             assert.equal(previews.get(destination.id)[0].content, 'Fictitious latest alias preview');
             assert.equal(previews.get(destination.id)[0].conversation_id, originalId, 'the list preview uses the shared history without rewriting its endpoint');
             // The real inbox account has table grants, unlike the fixture owner.

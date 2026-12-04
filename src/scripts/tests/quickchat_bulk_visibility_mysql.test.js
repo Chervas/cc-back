@@ -28,7 +28,8 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
     clinic_id: D.INTEGER, channel: D.STRING, last_message_at: D.DATE, lead_id: D.INTEGER, patient_id: D.INTEGER,
   });
   const Message = sql.define('Message', {
-    conversation_id: D.INTEGER, direction: D.STRING, message_type: D.STRING, sent_at: D.DATE, metadata: D.JSON,
+    conversation_id: D.INTEGER, direction: D.STRING, content: D.STRING, message_type: D.STRING, status: D.STRING,
+    sent_at: D.DATE, metadata: D.JSON,
   }, { indexes: [{ fields: ['conversation_id', 'direction', 'createdAt'] }] });
   const Link = sql.define('WhatsappConversationLink', {
     clinic_id: D.INTEGER, canonical_id: D.INTEGER, conversation_id: D.INTEGER,
@@ -114,4 +115,20 @@ test('QuickChat filters and sorts before pagination while preserving direct sear
   await Message.create({ ...notice, conversation_id: 102 });
   assert.equal((await Conversation.findAll({ ...makeQuery(true), where: { id: 102, clinic_id: 56 } })).length, 1,
     'a notice cannot hide a reply from another chat');
+
+  const query = async (statement, values) => (await sql.query(statement, { replacements: values }))[0];
+  await Link.update({ clinic_id: 56 }, { where: { canonical_id: 1002 } });
+  const roots = await Conversation.findAll({ where: { id: [100, 101, 102, 1002] }, raw: true });
+  const groups = await identity.inboxHistoryGroups(roots, true, query);
+  assert.deepEqual(groups.get(1002).ids, [1002, 1003]);
+  const historicalOptOutIds = await identity.inboxHistoricalOptOutIds(groups, query);
+  assert.deepEqual(historicalOptOutIds, [withdrawal.id], 'only the exact historical inbound is hidden');
+  const previews = await identity.recentMessages(groups, { hideUnansweredBulk: true, historicalOptOutIds, query });
+  assert.deepEqual(previews.get(100).map(message => message.id), [actualReply.id]);
+  assert.equal(previews.has(101), false, 'a persisted opt-out needs no historical notice');
+  assert.equal(previews.get(102)[0].direction, 'inbound', 'an unapplied request is still visible');
+  assert.equal(previews.get(1002)[0].conversation_id, 1003, 'a linked reply supplies the preview');
+  const unfiltered = await identity.recentMessages(groups, { query });
+  assert.ok(unfiltered.get(100).some(message => message.id === withdrawal.id));
+  assert.equal((await identity.inboxHistoryGroups(roots, false, query)).get(1002).ids.length, 1);
 }));

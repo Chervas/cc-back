@@ -19,17 +19,27 @@ function optOutMarkerSql(alias) {
       AND ${field(alias, 'marketing_opt_out.intent')} = 'marketing_opt_out'))`;
 }
 
-function optOutReplySql(alias, { historical = true } = {}) {
+function optOutReplySql(alias, { historical = true, historicalIds = null } = {}) {
+  const scopedIds = historicalIds?.length ? `OR ${alias}.id IN (:historicalOptOutIds)` : '';
   // Old replies may only have their persisted internal notice. Match its exact
   // inbound ID in this chat; a blocked contact's next message is still activity.
-  const notice = historical ? `OR EXISTS (SELECT 1 FROM Messages qc_opt_out
+  const notice = historical && historicalIds === null ? `OR EXISTS (SELECT 1 FROM Messages qc_opt_out
     WHERE qc_opt_out.conversation_id = ${alias}.conversation_id AND ${optOutNoticeSql('qc_opt_out')}
-      AND ${field('qc_opt_out', 'inbound_message_id')} = CAST(${alias}.id AS CHAR))` : '';
+      AND ${field('qc_opt_out', 'inbound_message_id')} = CAST(${alias}.id AS CHAR))` : scopedIds;
   return `(${alias}.direction = 'inbound' AND (${optOutMarkerSql(alias)} ${notice}))`;
 }
 
 function filteredMessageSql(alias, options) {
   return `(${bulkOutboundSql(alias)} OR ${optOutNoticeSql(alias)} OR ${optOutReplySql(alias, options)})`;
+}
+
+function historicalOptOutIdsSql() {
+  return `SELECT DISTINCT reply.id FROM Messages notice
+    JOIN Messages reply ON reply.id = CAST(${field('notice', 'inbound_message_id')} AS UNSIGNED)
+      AND reply.conversation_id = notice.conversation_id
+      AND ${field('notice', 'inbound_message_id')} = CAST(reply.id AS CHAR)
+    WHERE notice.conversation_id IN (?) AND ${optOutNoticeSql('notice')}
+      AND reply.direction = 'inbound' AND NOT ${optOutMarkerSql('reply')}`;
 }
 
 function quickChatHasLeadSql({ linkedHistory = false } = {}) {
@@ -95,5 +105,5 @@ function isBulkOutbound(message) {
 }
 
 module.exports = {
-  bulkOutboundSql, filteredMessageSql, optOutReplySql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds,
+  bulkOutboundSql, filteredMessageSql, optOutReplySql, historicalOptOutIdsSql, quickChatActivitySql, quickChatHasLeadSql, isBulkOutbound, parseChangedConversationIds,
 };

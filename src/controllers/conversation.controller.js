@@ -20,7 +20,7 @@ const { canUserSelectWhatsappTemplate } = require('../lib/whatsapp-template-owne
 const { isReviewWorkflowWhatsappTemplate } = require('../lib/whatsapp-template-workflow');
 const { findCurrentConversation } = require('../services/patientWhatsappContactChange.service');
 const { normalizePhoneE164 } = require('../lib/phone');
-const { filteredMessageSql, quickChatActivitySql, quickChatHasLeadSql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
+const { quickChatActivitySql, quickChatHasLeadSql, parseChangedConversationIds } = require('../lib/quickchat-bulk-visibility');
 const {
   extractWhatsappTemplateDisplayButtons,
 } = require('../lib/whatsapp-template-display');
@@ -79,9 +79,11 @@ async function routingAuthorizer(userId) {
     return cache.get(key);
   };
 }
-async function attachRoutingReviews(conversations, userId) {
+async function attachRoutingReviews(conversations, userId, historyGroups) {
   if (!routingReview.enabled()) return conversations;
-  const groups=await Promise.all(conversations.filter(c=>c.channel==='whatsapp').map(c=>contactIdentity.cluster(c)));
+  const whatsapp = conversations.filter(row => row.channel === 'whatsapp');
+  const groups = historyGroups ? whatsapp.map(row => historyGroups.get(Number(row.id)))
+    : await Promise.all(whatsapp.map(row => contactIdentity.cluster(row)));
   const ids=[...new Set(groups.flatMap(g=>g.ids))];
   if (!ids.length) return conversations;
   const authorize = await routingAuthorizer(userId);
@@ -522,7 +524,7 @@ async function hydrateTemplateMessagePreviews(messages, { clinicId = null } = {}
     const name = cleanText(plain.name);
     const language = cleanText(plain.language).toLowerCase();
     byId.set(Number(plain.id), plain);
-    if (!name) continue;
+    if (!name || (plain.clinic_id !== null && Number(plain.clinic_id) !== numericClinicId)) continue;
     if (!byName.has(name)) byName.set(name, plain);
     if (language) byNameLanguage.set(`${name}:${language}`, plain);
   }
@@ -1630,38 +1632,45 @@ exports.listConversations = async (req, res) => {
       include: [
         { model: Paciente, as: 'paciente', attributes: ['id_paciente', 'public_id', 'nombre', 'apellidos', 'foto', 'telefono_movil', 'email'] },
         { model: LeadIntake, as: 'lead', attributes: ['id', 'nombre', 'telefono', 'email', 'status_lead', 'created_at', 'call_initiated', 'call_outcome_appointment_id', ...groupBookingFields] },
-        {
-          model: Message,
-          as: 'messages',
-          separate: true,
-          limit: 6,
-          order: messageChronologicalOrder('DESC'),
-          attributes: ['id', 'direction', 'content', 'message_type', 'status', 'sent_at', 'createdAt', 'metadata'],
-          ...(hideUnansweredBulk ? { where: db.Sequelize.literal(`NOT ${filteredMessageSql('Message')}`) } : {}),
-        },
       ],
     });
     const hasMore = !changedIds && conversationsPlusOne.length > limit;
-    const conversations = hasMore ? conversationsPlusOne.slice(0, limit) : conversationsPlusOne;
+    const conversations = (hasMore ? conversationsPlusOne.slice(0, limit) : conversationsPlusOne).map(toPlain);
 
-    const conversationIds = conversations.map((c) => c.id);
-    const [pendingStates, sharedRecent] = await Promise.all([
-      contactIdentity.aggregatePending(conversations, getPendingReplyStatesByConversationIds, userId, { hideUnansweredBulk }),
-      contactIdentity.recentMessages(conversations, { hideUnansweredBulk }),
+    // Both the previews and pending counts use the same authorized page and
+    // historical opt-outs. A notice is resolved once by its exact message ID.
+    const historyGroups = await contactIdentity.inboxHistoryGroups(conversations, linkedHistory);
+    const historicalOptOutIds = hideUnansweredBulk ? await contactIdentity.inboxHistoricalOptOutIds(historyGroups) : null;
+    const historyOptions = { hideUnansweredBulk, historyGroups, historicalOptOutIds };
+    const [pendingStates, previews, restrictions, appointments, attention, contacts, routing] = await Promise.all([
+      contactIdentity.aggregatePending(conversations, getPendingReplyStatesByConversationIds, userId, historyOptions),
+      contactIdentity.recentMessages(historyGroups, historyOptions),
+      attachContactRestrictions(conversations),
+      enrichQuickChatLeadAppointments(conversations, userId),
+      enrichPatientDirectionAssignments(conversations, userId),
+      hydrateMarketingContactFallbacks(conversations, { searchQuery }),
+      attachRoutingReviews(conversations, userId, historyGroups),
     ]);
 
-    const rawPayload = await Promise.all(conversations.map(async (c) => {
-      const data = c.toJSON();
-      const recentMessages = await hydrateTemplateMessagePreviews(
-        filterQuickChatVisibleMessages(sharedRecent.get(Number(data.id)) || data.messages),
-        { clinicId: data.clinic_id }
-      );
+    const previewsByClinic = new Map();
+    for (const row of conversations) {
+      const recent = filterQuickChatVisibleMessages(previews.get(Number(row.id)));
+      previews.set(Number(row.id), recent);
+      if (!previewsByClinic.has(row.clinic_id)) previewsByClinic.set(row.clinic_id, []);
+      previewsByClinic.get(row.clinic_id).push(...recent);
+    }
+    await Promise.all([...previewsByClinic].map(([clinicId, messages]) => hydrateTemplateMessagePreviews(messages, { clinicId })));
+
+    const projected = attention.map((row, i) => {
+      const data = { ...row, lead: appointments[i].lead, contact: contacts[i].contact,
+        patient_unwanted: restrictions[i].patient_unwanted, contact_restrictions: restrictions[i].contact_restrictions,
+        routing_reviews: routing[i].routing_reviews };
+      const recentMessages = previews.get(Number(data.id));
       data.lastMessage = capturePresentation.stripInternalCapture(recentMessages.find(message => !isTechnicalWhatsappFailureNotice(message))
         || recentMessages[0] || null);
       Object.assign(data, leadAssistantProcessing.presentation(recentMessages));
       if (hideUnansweredBulk) data.last_message_at = data.quickchat_activity_at;
       delete data.quickchat_activity_at;
-      delete data.messages;
       const pendingState = pendingStates.get(Number(data.id));
       data.unread_count = pendingState?.unreadCount ?? 0;
       data.pending_automation_attention = pendingState?.requiresAutomationAttention === true;
@@ -1673,12 +1682,8 @@ exports.listConversations = async (req, res) => {
         : null;
       applyAutomationProcessingState(data, pendingState);
       return data;
-    }));
-    const withRestrictions = await attachContactRestrictions(rawPayload);
-    const withLeadAppointments = await enrichQuickChatLeadAppointments(withRestrictions, userId);
-    const withPatientDirection = await enrichPatientDirectionAssignments(withLeadAppointments, userId);
-    const withRouting = await attachRoutingReviews(await hydrateMarketingContactFallbacks(withPatientDirection, { searchQuery }), userId);
-    const payload = await contactIdentity.enrich(withRouting, {searchQuery});
+    });
+    const payload = await contactIdentity.enrich(projected, { searchQuery });
     const totalUnread = payload.reduce((total, item) => {
       const unread = Number(item?.unread_count || 0);
       const automationPending = item?.pending_automation_attention
