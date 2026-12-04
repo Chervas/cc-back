@@ -54,7 +54,14 @@ function preparedAccount(context, account, events, now) {
   });
   result.ready = result.events.every(row => row.ready);
   result.status = result.ready ? 'ready' : 'failed';
-  if (!result.ready) result.error = 'workspace_signal_preparation_required';
+  if (!result.ready) {
+    const failedGoogleEvents = account.provider === 'google_ads' && completeEvents ? proof.events.filter(row => row.state !== 'verified') : [];
+    if (failedGoogleEvents.some(row => row.error === 'workspace_google_catalogue_pending')) result.error = 'workspace_google_catalogue_pending';
+    else if (failedGoogleEvents.some(row => row.state === 'review')) result.error = 'workspace_signal_preparation_required';
+    else if (failedGoogleEvents.some(row => row.state === 'missing')) result.error = 'workspace_google_actions_missing';
+    else if (failedGoogleEvents.some(row => row.error === 'workspace_google_delivery_permission_pending')) result.error = 'workspace_google_delivery_permission_pending';
+    else result.error = 'workspace_signal_preparation_required';
+  }
   return { review: result, destination: result.ready ? {
     provider: account.provider, account_id: account.account_id, grant_fingerprint: context.grantFingerprint,
     connection_id: Number(context.connection.id), login_customer_id: context.loginCustomerId || null,

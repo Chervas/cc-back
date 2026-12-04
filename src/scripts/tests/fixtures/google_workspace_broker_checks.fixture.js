@@ -51,6 +51,22 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     assert.equal(validations.filter(body => body.events[0].eventSource === 'OTHER').length, 2);
     report.checks.push('actual workspace preparation lists actions through the signed Ads broker and validates web/native origins with five fictitious validate-only calls and no event ingestion');
 
+    const deny = async () => { throw Object.assign(new Error('fictitious private error'), { code: 'scope_denied' }); };
+    for (const [method, expected] of [['read', 'workspace_google_catalogue_pending'],
+      ['conversion', 'workspace_google_delivery_permission_pending']]) {
+      B.forModels = requested => { assert.equal(requested, models); return { ...broker, [method]: deny }; };
+      const denied = await prepare();
+      assert(denied.preparation.events.every(row => row.state === 'failed' && row.error === expected));
+      const review = await authorization.loadSignalAuthorizationReview({ models, scope, setting: await getSetting(), now: now() });
+      assert.equal(review.review.accounts[0].error, expected);
+      assert.equal(review.authorization, null);
+      assert.doesNotMatch(JSON.stringify(denied), /fictitious private error/);
+    }
+    B.forModels = requested => { assert.equal(requested, models); return broker; };
+    assert((await prepare()).preparation.events.every(row => row.state === 'verified'));
+    assert.equal(writes(), beforeValidation);
+    report.checks.push('workspace distinguishes denied catalogue access from denied destination checks without stale green status, raw errors or event ingestion');
+
     await require('./google_onboarding_broker_checks.fixture')({ models, sql, report, broker, mapping, writes, calls, validations, setAfterRemote });
 
     const context = await preparation.googlePreparationContext({ models, scope, accountId: mapping.customerId });

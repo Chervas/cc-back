@@ -94,6 +94,13 @@ function checkError(error) {
   return 'workspace_google_check_failed';
 }
 
+function operationError(error, operation) {
+  if (['scope_denied', 'operation_denied', 'broker_cohort_disabled'].includes(error?.code)) {
+    return operation === 'catalogue' ? 'workspace_google_catalogue_pending' : 'workspace_google_delivery_permission_pending';
+  }
+  return checkError(error);
+}
+
 async function checkConversions(context, { list = listConversionActions, ensureToken = ensureGoogleConnectionAccessToken,
   upload = uploadConversionEvent, now = () => new Date(), beforeExecute } = {}) {
   const rows = context.events.map(event => ({ event, action_id: null, action_fingerprint: null, state: 'failed', error: null }));
@@ -111,10 +118,12 @@ async function checkConversions(context, { list = listConversionActions, ensureT
     }
     return true;
   };
+  let actionRead = false;
   try {
     if (context.brokerGrant) {
       await guard();
       const runtime = await assertGoogleAdsGrantTransport(context.brokerGrant);
+      actionRead = true;
       const actions = (await runtime.broker.read(runtime.account, runtime.brokerContext, 'conversion_actions', {},
         { timeoutMs: remaining(15000), beforeExecute: guard })).map(mapConversionActionRow)
         .filter(action => action.id && action.status !== 'REMOVED');
@@ -125,7 +134,7 @@ async function checkConversions(context, { list = listConversionActions, ensureT
         includeAllTypes: true, timeoutMs: remaining(15000) });
     }
     if (!Array.isArray(listed?.actions)) fail('workspace_google_check_failed');
-  } catch (error) { return rows.map(row => ({ ...row, error: checkError(error) })); }
+  } catch (error) { return rows.map(row => ({ ...row, error: actionRead ? operationError(error, 'catalogue') : checkError(error) })); }
   for (const row of rows) {
     const matches = listed.actions.filter(action => action.name?.trim().toLowerCase() === EVENT_CATALOG[row.event].name.toLowerCase());
     if (!matches.length) { row.state = 'missing'; row.error = 'canonical_conversion_action_required'; continue; }
@@ -154,7 +163,7 @@ async function checkConversions(context, { list = listConversionActions, ensureT
       });
       if (!successfulValidationResponse(response)) fail('data_manager_validation_unconfirmed');
       row.state = 'verified';
-    } catch (error) { row.error = checkError(error); }
+    } catch (error) { row.error = context.brokerGrant ? operationError(error, 'delivery') : checkError(error); }
   }
   return rows;
 }
