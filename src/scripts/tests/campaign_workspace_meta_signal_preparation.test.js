@@ -4,7 +4,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { checkInput, TTL_MS, CHECK_LEASE_MS, loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../../services/campaignWorkspaceMetaSignalPreparation.service');
 const { createWorkspaceConfigurationHandlers } = require('../../controllers/campaignWorkspace.controller');
-const { selectConfiguredDataset } = require('../../services/campaignWorkspaceMetaDataset.service');
+const { selectConfiguredDataset, selectConfiguredDestinations } = require('../../services/campaignWorkspaceMetaDataset.service');
+const { createMetaWorkspaceCapiBroker } = require('../../services/metaWorkspaceCapiBroker.service');
 
 function harness() {
   const scope = { clinicIds: [1], groupId: null };
@@ -45,7 +46,8 @@ function harness() {
   const deps = { models, scope, actorId: 7, hasAccess: async () => state.allowed, now: () => state.date, read,
     recommend: async () => state.recommended || null };
   return { state, scope, models,
-    run: (input = { account_id: '20', dataset_id: '30', expected_version: state.setting.version }) => checkMetaSignalPreparation({ ...deps, input }),
+    run: (input = { account_id: '20', dataset_id: '30', expected_version: state.setting.version }, options = {}) =>
+      checkMetaSignalPreparation({ ...deps, ...options, input }),
     load: (options = {}) => loadMetaSignalPreparation({ ...deps, ...options, input: { account_id: '20' } }),
   };
 }
@@ -100,6 +102,96 @@ test('client input cannot supply events, permissions, alternate scopes or provid
   assert.throws(() => checkInput({ account_id: '20', dataset_id: '30' }));
 });
 
+test('a shared account checks the configured pixel separately for each clinic and leaves signal activation untouched', async () => {
+  const h = harness();
+  h.scope.groupId = 8;
+  h.scope.clinicIds = [1, 2];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async (id, options) => {
+    assert(!options.attributes.includes('accessToken'));
+    return { id, credentials_external: true, broker_app_id: '42' };
+  };
+  const brokerContext = {};
+  const sites = [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: '31' }];
+  const checked = [];
+  let secondAvailable = false;
+  const options = {
+    capiEnabled: () => true,
+    recommendDestinations: async () => sites,
+    adsReader: {
+      async prepare() { return brokerContext; },
+      async assert(context) {
+        assert.equal(context, brokerContext);
+        return { id: '20', clinicIds: [1, 2] };
+      },
+      async read() { return { results: sites.map(row => ({ id: row.datasetId, name: 'Fictitious pixel' })), nextPageToken: null }; },
+    },
+    capiBroker: {
+      async check(context, clinicId, datasetId) {
+        assert.equal(context, brokerContext);
+        checked.push([clinicId, datasetId]);
+        if (clinicId === 2 && !secondAvailable) throw Object.assign(Error('Fictitious missing CAPI grant'), { code: 'scope_denied' });
+        return { clinicId, datasetId, datasetReadVerified: true, deliveryVerified: false };
+      },
+    },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  assert.equal((await h.load(options)).capi_access.status, 'unchecked');
+  assert.deepEqual((await run()).capi_access.targets.map(row => row.verified), [true, false]);
+  secondAvailable = true;
+  const result = await run();
+  assert.equal(result.catalogue_only, true);
+  assert.deepEqual(result.capi_access, { status: 'checked', targets: [
+    { clinic_id: 1, dataset_id: '30', verified: true }, { clinic_id: 2, dataset_id: '31', verified: true },
+  ] });
+  assert.deepEqual(checked, [[1, '30'], [2, '31'], [2, '31']]);
+  assert.equal(h.state.setting.activation, null);
+  assert.equal(result.preparation.state, null);
+  assert.deepEqual((await h.load(options)).capi_access, result.capi_access);
+  assert.deepEqual((await run()).capi_access, result.capi_access);
+  assert.equal(checked.length, 3);
+  assert(!h.state.setting.signal_preparation.meta_ads);
+  assert.deepEqual(h.state.audits.map(row => row.event_type), [
+    'meta_capi_check_started', 'meta_capi_check_completed', 'meta_capi_check_started', 'meta_capi_check_completed',
+  ]);
+
+  sites[1] = { clinicId: 2, datasetId: '39' };
+  assert.equal((await h.load(options)).capi_access.status, 'unchecked');
+  assert.equal(checked.length, 3);
+});
+
+test('CRM CAPI check is signed for the account and only accepts a current read proof for the requested clinic and pixel', async () => {
+  const context = {};
+  const now = 1796000000000;
+  const calls = [];
+  let asserted = 0;
+  let gate = true;
+  const safe = { clinicId: 2, datasetId: '31', credentialVerified: true, datasetReadVerified: true,
+    deliveryVerified: false, destinationRevision: '1'.repeat(64), verifiedAt: now };
+  let data = safe;
+  const client = createMetaWorkspaceCapiBroker({
+    now: () => now, enabled: () => gate,
+    scope: { async assertContext(current) {
+      asserted++; assert.equal(current, context);
+      return { kind: 'ad_account', clinicIds: [1, 2], tenantRef: 'clinic:1', assetRef: 'meta-ad_account:20', connectionRef: 'connection:meta-test' };
+    } },
+    reader: { async execute(command) { calls.push(command); return { requestId: command.requestId, data }; } },
+  });
+  assert.deepEqual(await client.check(context, 2, '31'), safe);
+  assert.equal(asserted, 2);
+  assert.deepEqual(calls[0].payload, { clinicId: 2, datasetId: '31' });
+  assert.equal(calls[0].assetRef, 'meta-ad_account:20');
+  assert.equal(calls[0].tenantRef, 'clinic:1');
+  await assert.rejects(client.check(context, 3, '31'), { code: 'scope_denied' });
+  assert.equal(calls.length, 1);
+  for (const patch of [{ clinicId: 1 }, { datasetId: '30' }, { deliveryVerified: true }, { verifiedAt: now - 60001 }, { token: 'fictitious' }]) {
+    data = { ...safe, ...patch };
+    await assert.rejects(client.check(context, 2, '31'), { code: 'broker_response_invalid' });
+  }
+  gate = false;
+  await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
+});
+
 test('automatic verification requires the installed dataset and checks the account before saving', async () => {
   const h = harness();
   const request = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version });
@@ -145,6 +237,10 @@ test('recommendation needs a matching verified website for every selected web ca
       assess: state => ({ ready: true, domains: (state.records.clinicRecord || state.records.groupRecord).domains }) };
   };
   assert.equal(selectConfiguredDataset(fixture()), '30');
+  const shared = fixture();
+  shared.records[1].config.meta_ads.pixel_id = '31';
+  assert.deepEqual(selectConfiguredDestinations(shared), [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: '31' }]);
+  assert.equal(selectConfiguredDataset(shared), null);
   for (const change of [
     f => { f.inventory.accounts[0].sharedOutsideScope = true; },
     f => { f.inventory.inventory.push({ provider: 'meta_ads', customer_id: 'act_20', campaign_id: '45', status: 'ACTIVE' }); },

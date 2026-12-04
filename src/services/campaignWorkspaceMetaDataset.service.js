@@ -37,53 +37,63 @@ function verifiedCampaignDomains(campaign, now) {
   } catch { return []; }
 }
 
-function selectConfiguredDataset({ inventory, records, accountId, connectionId, setting, now, assess = assessConsentMeasurementReadiness }) {
+function selectConfiguredDestinations({ inventory, records, accountId, connectionId, setting, now, assess = assessConsentMeasurementReadiness }) {
   const campaigns = selectedActiveCampaigns(inventory, accountId, setting);
-  if (campaigns.some(row => !row.assigned || !['web', 'mixed', 'native'].includes(row.destination))) return null;
+  if (campaigns.some(row => !row.assigned || !['web', 'mixed', 'native'].includes(row.destination))) return [];
   const web = campaigns.filter(row => row.destination === 'web' || row.destination === 'mixed');
-  if (!web.length) return null;
-
-  const destinations = new Set();
   const byClinic = new Map();
   for (const campaign of web) {
     const domains = verifiedCampaignDomains(campaign, now);
-    if (!domains.length) return null;
+    if (!domains.length) return [];
     const clinicId = campaign.clinicId;
     if (!byClinic.has(clinicId)) {
       const clinic = inventory.selectedClinics.find(row => Number(row.id_clinica) === clinicId);
-      if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return null;
+      if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return [];
       const groupId = Number(clinic.grupoClinicaId) || null;
       const clinicRecord = records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === clinicId);
       const groupRecord = groupId ? records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === groupId) : null;
       const state = resolveWebMeasurementMarketingState({ assignment_scope: 'clinic', clinic_id: clinicId, group_id: groupId },
         { records: { clinicRecord, groupRecord } });
-      if (!state.record || state.source === 'group_fallback') return null;
+      if (!state.record || state.source === 'group_fallback') return [];
       const meta = normalizeMetaAdsConfig(state.record.config?.meta_ads);
       if (!meta.enabled || meta.connection_id !== connectionId || String(meta.ad_account_id || '').replace(/^act_/, '') !== accountId
-        || !graphId(meta.pixel_id)) return null;
+        || !graphId(meta.pixel_id)) return [];
       const readiness = assess(state.marketingState);
-      if (!readiness.ready) return null;
-      byClinic.set(clinicId, new Set(readiness.domains));
-      destinations.add(meta.pixel_id);
-      if (destinations.size > 1) return null;
+      if (!readiness.ready) return [];
+      byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id, domains: new Set(readiness.domains) });
     }
-    if (domains.some(domain => !byClinic.get(clinicId).has(domain))) return null;
+    if (domains.some(domain => !byClinic.get(clinicId).domains.has(domain))) return [];
   }
+  return [...byClinic.values()].map(({ clinicId, datasetId }) => ({ clinicId, datasetId })).sort((a, b) => a.clinicId - b.clinicId);
+}
+
+function selectConfiguredDataset(input) {
+  const { setting, accountId } = input;
+  const destinations = new Set(selectConfiguredDestinations(input).map(row => row.datasetId));
+  if (destinations.size !== 1) return null;
   const [dataset] = destinations;
   const previous = setting.signal_preparation?.meta_ads?.[accountId]?.dataset_id;
   // Keep the user's existing selection when the installation points elsewhere.
   return graphId(previous) && previous !== dataset ? null : dataset;
 }
 
-async function loadRecommendedMetaDataset({ models, scope, accountId, connectionId, setting, now, transaction = null }) {
+async function loadMetaDatasetInputs({ models, scope, accountId, connectionId, setting, now, transaction = null }) {
   const inventory = await require('./campaignWorkspace.service').loadWorkspaceInventory({ models, scope, transaction,
     accountReference: { provider: 'meta_ads', account_id: accountId } });
-  if (!selectedActiveCampaigns(inventory, accountId, setting).some(row => row.assigned && ['web', 'mixed'].includes(row.destination))) return null;
-  const records = await models.IntakeConfig.findAll({ where: { [Op.or]: [
+  const hasWeb = selectedActiveCampaigns(inventory, accountId, setting).some(row => row.assigned && ['web', 'mixed'].includes(row.destination));
+  const records = hasWeb ? await models.IntakeConfig.findAll({ where: { [Op.or]: [
     { assignment_scope: 'clinic', clinic_id: { [Op.in]: scope.clinicIds } },
     ...(inventory.groups.length ? [{ assignment_scope: 'group', group_id: { [Op.in]: inventory.groups } }] : []),
-  ] }, raw: true, transaction });
-  return selectConfiguredDataset({ inventory, records, accountId, connectionId, setting, now });
+  ] }, raw: true, transaction }) : [];
+  return { inventory, records, accountId, connectionId, setting, now };
 }
 
-module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset };
+async function loadRecommendedMetaDataset(input) {
+  return selectConfiguredDataset(await loadMetaDatasetInputs(input));
+}
+
+async function loadRecommendedMetaDestinations(input) {
+  return selectConfiguredDestinations(await loadMetaDatasetInputs(input));
+}
+
+module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset, loadRecommendedMetaDestinations, selectConfiguredDestinations };

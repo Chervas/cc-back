@@ -5,7 +5,8 @@ const { Op } = require('sequelize');
 const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
 const { EVENTS } = require('./campaignWorkspacePreferences.service');
 const { graphId, graphList, revision } = require('./campaignWorkspaceMetaDestination.service');
-const { loadRecommendedMetaDataset } = require('./campaignWorkspaceMetaDataset.service');
+const { loadRecommendedMetaDataset, loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
+const capi = require('./campaignWorkspaceCapiPreparation.service');
 
 const TTL_MS = 24 * 3600000;
 const CHECK_LEASE_MS = 120000;
@@ -68,6 +69,7 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
     if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
     return { setting, accountId, connectionId: Number(eligible[0].metaConnectionId), reader, brokerContext, catalogueOnly: true,
+      capiFingerprint: revision([authority, setting.preferences, setting.accounts]),
       fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
   }
   const assignments = mappings.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
@@ -175,7 +177,7 @@ async function listBrokerDatasets(context, authorize) {
 }
 
 async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader,
-  recommend = loadRecommendedMetaDataset }) {
+  recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled }) {
   const accountId = checkInput(input).account_id;
   const authorize = async () => {
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'read' })) fail('marketing_scope_forbidden', 403);
@@ -197,9 +199,14 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   if (preparation.state === 'access_verified' && !datasets.some(row => row.id === preparation.dataset_id)) preparation = { ...preparation, status: 'stale', state: null };
   const suggested = datasets.length ? await recommend({ models, scope, accountId, connectionId: current.connectionId,
     setting: current.setting, now: now() }) : null;
+  const targets = current.catalogueOnly && capiEnabled() && datasets.length ? await recommendDestinations({ models, scope,
+    accountId, connectionId: current.connectionId, setting: current.setting, now: now() }) : [];
+  const capiAccess = targets.length && targets.every(target => datasets.some(row => row.id === target.datasetId))
+    ? capi.projection(capi.currentProof(current, targets, now()), targets, now()) : null;
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
+    ...(capiAccess ? { capi_access: capiAccess } : {}),
     ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }
 
@@ -216,8 +223,8 @@ async function saveProof({ models, context, scope, actorId, record, transaction,
   return { success: true, configuration: publicSettings(setting, scope), preparation: publicProof(context, now()) };
 }
 
-async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAccess, now = () => new Date(), read,
-  recommend = loadRecommendedMetaDataset }) {
+async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAccess, now = () => new Date(), read, adsReader,
+  recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled, capiBroker }) {
   checkInput(input, true);
   if (!Number.isSafeInteger(actorId) || actorId < 1) fail('unauthenticated', 401);
   const permitted = async () => {
@@ -226,6 +233,20 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
   const automatic = input.automatic === true;
   const recommendFor = (context, transaction) => recommend({ models, scope, accountId: input.account_id,
     connectionId: context.connectionId, setting: context.setting, now: now(), transaction });
+  if (capiEnabled()) {
+    const loadContext = transaction => metaSignalPreparationContext({ models, scope, accountId: input.account_id,
+      now: now(), catalogueOnly: true, adsReader, transaction });
+    await permitted();
+    const context = await loadContext(null);
+    if (context.catalogueOnly) {
+      const { context: result, proof } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext,
+        loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
+          connectionId: current.connectionId, setting: current.setting, now: now(), transaction }),
+        assureEnabled: capiEnabled, broker: capiBroker, now });
+      return { success: true, configuration: publicSettings(result.setting, scope),
+        preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof };
+    }
+  }
   const runId = crypto.randomUUID();
   const started = await models.sequelize.transaction(async transaction => {
     await permitted();
