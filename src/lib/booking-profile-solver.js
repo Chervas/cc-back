@@ -85,7 +85,9 @@ function solveStrictBookingProfile({ profile: input, start, doctors, installatio
       const fitsRoom = (id, roomId) => {
         if (!installationAllowsStaff(installations.get(roomId), [id])) return false;
         const policies = attentionFor(roomId);
-        if (!policies.some(policy => !isDefaultAttention(policy))) {
+        // Explicit continuous attention must survive in the written phase
+        // snapshot, just as a partial intervention does.
+        if (!phase.staff_attention && policies.every(isDefaultAttention)) {
           return isFree(resourceForConfirmedOverlap(doctors.get(id), phaseStart, phaseEnd, confirmOrdinaryOverlap), phaseStart, phaseEnd);
         }
         const plan = planStaffAttention({ resource: doctors.get(id), start: phaseStart, end: phaseEnd, policies });

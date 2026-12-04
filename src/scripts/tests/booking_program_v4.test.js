@@ -11,6 +11,8 @@ const { treatmentDto } = require('../../lib/treatmentPrograms.contract');
 const { solveBookingProfile } = require('../../lib/booking-profile-solver');
 const { normalizeBookingProfile } = require('../../lib/booking-profile');
 const { addVirtualBusy } = require('../../services/patientProgramBooking.service');
+const { bookingDefinitionHash, applyBookingRevision } = require('../../lib/program-booking-revision');
+const { effectiveSelections } = require('../../lib/program-reschedule');
 const clone = value => structuredClone(value);
 const start = '2030-01-07T09:00:00.000Z';
 const phase = (key, doctor, room, offset, duration = 30) => ({ key, duration_minutes: duration,
@@ -24,6 +26,28 @@ const free = () => ({ windows: [{ start, end: '2030-01-07T20:00:00Z' }], busy: [
 const context = () => ({ doctors: new Map([[5, free()], [6, free()], [7, free()]]),
   installations: new Map([[9, free()], [10, free()], [11, free()]]),
   installationKeys: new Map([[9, 'installation:9'], [10, 'installation:10'], [11, 'installation:11']]), equipment: new Map() });
+
+test('a scoped booking amendment keeps the purchase and retakes resources in the amended order', () => {
+  const original = compose([relative()]);
+  const bought = { program_version: 3, catalog_total_price: 150, sha256: 'commercial',
+    appointments: [{ key: 'first', offset_days: 0, treatment_ids: [20], booking_profile: original.profile, duration_minutes: 45 }] };
+  const revised = compose([{ version: 4, phases: [phase('apply', 6, 10, 0), phase('draw', 5, 9, 30, 10)] }]);
+  const amendment = { from_program_version: 3, appointments: [{ key: 'first',
+    previous_definition_sha256: bookingDefinitionHash(bought.appointments[0]), booking_profile: revised.profile }] };
+  const before = clone(bought);
+  const result = applyBookingRevision(bought, amendment, 4);
+  assert.equal(result.appointments[0].duration_minutes, 40);
+  assert.deepEqual(bought, before);
+  assert.equal(applyBookingRevision({ ...bought, program_version: 2 }, amendment, 4), null);
+  assert.equal(applyBookingRevision({ ...bought, appointments: [{ ...bought.appointments[0], offset_days: 7 }] }, amendment, 4), null);
+  const appointment = { import_metadata: { booking: { phases: [
+    { installation_id: 9, doctor_ids: [5] }, { installation_id: 10, doctor_ids: [6] },
+  ] } } };
+  assert.deepEqual(effectiveSelections({ ...result.appointments[0], appointment, booking_revision: 4 }), {
+    t1_p1: { installation_id: 10, doctor_id: 6 }, t1_p2: { installation_id: 9, doctor_id: 5 },
+  });
+  assert.throws(() => effectiveSelections({ ...result.appointments[0], appointment }), { code: 'program_reschedule_resources_invalid' });
+});
 
 test('virtual v4 preparation preserves same-start capacity but cannot free a later legacy or flexible destination', () => {
   const p = normalizeBookingProfile({ version: 4, phases: [{ ...phase('setup', 5, 9, 0), installation_ids: [9, 10, 11],

@@ -74,6 +74,22 @@ test('old attention snapshots retain their rules after equipment defaults change
   assert.throws(()=>mergeClinicalConfig({booking_profile:frozen},{booking_profile:profile(9,1)}),{code:'booking_equipment_client_outdated'});
   assert.throws(()=>normalizeBookingProfile({...frozen,version:2}),{code:'booking_profile_invalid'});
 });
+test('explicit continuous attention stays visible in new and legacy multicabin reservations', () => {
+  const continuous = normalizeAttentionPolicy(null);
+  const p = normalizeBookingProfile({ version: 3, phases: [
+    { ...phase(9, 1, 15), key: 'first', staff_attention: [continuous] },
+    { ...phase(10, 2, 15), key: 'second', staff_attention: [continuous] },
+  ] });
+  const solution = solveBookingProfile({ profile: p, start, ...context() });
+  assert(solution);
+  assert(solution.phases.every(item => item.staff_intervals.length === 1 && item.staff_intervals[0].kind === 'continuous'));
+  const appointment = phases => ({ id_cita: 9, inicio: start, fin: end, import_metadata: { booking: { version: 1, profile: p, phases } } });
+  assert.deepEqual(bookingSegments(appointment(solution.phases)).map(item => item.installation_id), [9, 10]);
+  const legacy = solution.phases.map(({ staff_attention, staff_intervals, ...item }) => item);
+  assert.deepEqual(bookingSegments(appointment(legacy)).map(item => item.installation_id), [9, 10]);
+  assert.deepEqual(bookingSegments(appointment([{ ...legacy[0], staff_attention: [continuous] }, legacy[1]])), []);
+  assert.deepEqual(bookingSegments(appointment([{ ...legacy[0], end_at: start }, legacy[1]])), []);
+});
 test('ordinary overlap requires operator confirmation, not professional/room flags or capacity', () => {
   const c = context(), p = {version:1,phases:[{...phase(9,1),equipment_requirements:[]}]};
   const busy = {start,end,appointment_id:1,can_share:true};

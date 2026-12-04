@@ -17,6 +17,7 @@ function planRevision(plan) {
   // Normalize ORM Date instances before canonical hashing; otherwise a Date
   // has no enumerable keys and two different appointment times hash equally.
   return hash(JSON.parse(JSON.stringify({ snapshot:plan.snapshot.sha256, voucher:plain(plan.voucher), budget:plain(plan.budget),
+    ...(plan.bookingRevision ? { booking_revision: plan.bookingRevision } : {}),
     sessions:plan.sessions.map(row=>({key:row.key,record:plain(row.record)||null,appointment:plain(row.appointment)||null})) })));
 }
 const completed = row => row.scheduling_status === 'completed' || !!row.record?.consumption_movement_id;

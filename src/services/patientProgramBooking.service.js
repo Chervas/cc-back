@@ -4,6 +4,7 @@ const { domainError } = require('../lib/treatmentPrograms.contract');
 const { appointmentLinkRequest, compatibleLinkedAppointment } = require('../lib/program-appointment-link');
 const { programBookingEnabled, bookingRequest, seriesIssues, schedulingMode, materializeSession, durationChoice } = require('../lib/program-booking');
 const { operationalSnapshot } = require('../lib/economicProgramSnapshot');
+const { loadBookingRevision } = require('../lib/program-booking-revision');
 const { resolveClinicTimezone, formatDateLocal } = require('../lib/availability-calendar');
 const { resolveLocalInstant } = require('../lib/voucher-schedule-calendar');
 const { addDays } = require('../lib/personal-schedule-recurring');
@@ -113,6 +114,7 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       operationallyAuthorized = true; origin = 'program_enrollment';
     }
     if (Number(voucher.total_units) !== snapshot.appointments.length || records.some(row => row.snapshot_sha256 !== snapshot.sha256)) fail('program_purchase_changed', 'La composición comprada no coincide con sus sesiones. Revisa el presupuesto.');
+    const bookingRevision = await loadBookingRevision({ db, snapshot, clinicId, transaction });
     const ids = records.map(row => row.appointment_id).filter(Boolean);
     const appointments = ids.length ? await db.CitaPaciente.findAll({ where: { id_cita: { [db.Sequelize.Op.in]: ids },
       voucher_id: voucher.id, paciente_id: voucher.patient_id, clinica_id: clinicId }, transaction,
@@ -126,9 +128,12 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       const status = unrecorded ? 'unrecorded' : schedulingState(record, appointment);
       const scheduled = appointment && ['reserved', 'completed'].includes(status);
       const bookedSnapshot = json(record?.snapshot || {});
-      const durationSnapshot = definition.duration_minutes == null && bookedSnapshot.duration_selection
-        ? materializeSession(definition, bookedSnapshot.duration_selection) : definition;
+      const revised = bookingRevision && !['completed', 'unrecorded'].includes(status);
+      const operationalDefinition = revised ? bookingRevision.appointments[position] : definition;
+      const durationSnapshot = operationalDefinition.duration_minutes == null && bookedSnapshot.duration_selection
+        ? materializeSession(operationalDefinition, bookedSnapshot.duration_selection) : operationalDefinition;
       return { ...durationSnapshot, position, record, appointment, scheduling_status: status,
+        ...(revised ? { booking_revision: bookingRevision.version } : {}),
         start_at: scheduled ? new Date(appointment.inicio).toISOString() : null,
         end_at: scheduled ? new Date(appointment.fin).toISOString() : null };
     });
@@ -147,7 +152,8 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
     const resourceOptions = { installations: rooms.filter(row => roomIds.includes(Number(row.id))).map(row => ({ id: Number(row.id), name: row.nombre || `Instalación ${row.id}` })),
       professionals: doctors.filter(row => doctorIds.includes(Number(row.doctor_id))).map(row => ({ id: Number(row.doctor_id),
         name: [row.doctor?.nombre, row.doctor?.apellidos].filter(Boolean).join(' ') || `Profesional ${row.doctor_id}` })) };
-    return { voucher, budget, operationallyAuthorized, origin, clinic, snapshot, sessions, resourceOptions, readableBlockClinicIds, timeZone: resolveClinicTimezone(clinic) };
+    return { voucher, budget, operationallyAuthorized, origin, clinic, snapshot, sessions, resourceOptions, readableBlockClinicIds,
+      bookingRevision: bookingRevision?.version, timeZone: resolveClinicTimezone(clinic) };
   }
   function assertSchedulable(plan) {
     if (!plan.operationallyAuthorized || plan.voucher.status !== 'active'
@@ -538,11 +544,17 @@ function createPatientProgramBookingService({ db, enabled = programBookingEnable
       }
       for (const session of selected) {
         const definition = plan.snapshot.appointments[session.position];
-        const sessionSnapshot = { ...definition, booking_profile: session.booking_profile, duration_minutes: session.duration_minutes,
+        const previousSnapshot = json(session.record?.snapshot || {});
+        const sessionSnapshot = { ...definition, ...previousSnapshot, booking_profile: session.booking_profile, duration_minutes: session.duration_minutes,
+          ...(session.booking_revision ? { booking_revision: session.booking_revision } : {}),
           ...(session.duration_selection ? { duration_selection: session.duration_selection } : {}), program_cadence: plan.snapshot.cadence };
-        session.record ||= await db.PatientProgramSession.create({ voucher_id: plan.voucher.id, session_key: session.key,
-          position: session.position, snapshot_sha256: plan.snapshot.sha256, snapshot: sessionSnapshot }, { transaction });
-        if (definition.duration_minutes == null && !json(session.record.snapshot).duration_selection) await session.record.update({ snapshot: sessionSnapshot }, { transaction });
+        if (!session.record) {
+          session.record = await db.PatientProgramSession.create({ voucher_id: plan.voucher.id, session_key: session.key,
+            position: session.position, snapshot_sha256: plan.snapshot.sha256, snapshot: sessionSnapshot }, { transaction });
+        } else if (definition.duration_minutes == null && !previousSnapshot.duration_selection
+          || session.booking_revision && previousSnapshot.booking_revision !== session.booking_revision) {
+          await session.record.update({ snapshot: sessionSnapshot }, { transaction });
+        }
       }
       const trustedProgramSeries = createSeriesContext({ transaction, plan, selected, series, scheduleExceptions });
       const created = [];

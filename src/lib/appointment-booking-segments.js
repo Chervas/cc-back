@@ -1,6 +1,6 @@
 'use strict';
 const { normalizeBookingProfile, bookingPhaseOffsets, bookingProfileDurationMinutes, pendingAttentionRequirements } = require('./booking-profile');
-const { validStaffIntervals, normalizeAttentionPolicy } = require('./booking-attention');
+const { validStaffIntervals, normalizeAttentionPolicy, isDefaultAttention } = require('./booking-attention');
 
 // Segments are projections of ONE appointment, never independent appointments.
 function bookingSegments(appointment, { includeClinicalLabels = true } = {}) {
@@ -32,7 +32,11 @@ function bookingSegments(appointment, { includeClinicalLabels = true } = {}) {
     previousEnd = end;
     const attentionRequirement = requirement.staff_attention || (relative && requirement.professionals.mode === 'any'
       && !(requirement.equipment_requirements || []).length ? [normalizeAttentionPolicy(null)] : null);
-    if (attentionRequirement) {
+    // The sequential solver used to omit both fields for explicit full-phase
+    // attention. That shape was reserved continuously, with no staff gap.
+    const implicitContinuous = profile.version === 3 && attentionRequirement?.every(isDefaultAttention)
+      && phase.staff_attention == null && phase.staff_intervals == null;
+    if (attentionRequirement && !implicitContinuous) {
       // MySQL JSON reorders object keys. Compare normalized contracts, not the
       // serialization returned by the driver, and fail closed on bad snapshots.
       let attention;

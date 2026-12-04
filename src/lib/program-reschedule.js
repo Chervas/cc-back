@@ -52,7 +52,10 @@ function effectiveSelections(session) {
   const phases = object(session.appointment?.import_metadata)?.booking?.phases;
   if (!Array.isArray(phases) || phases.length !== session.booking_profile.phases.length) fail('program_reschedule_resources_invalid', 'La cita no acredita todos sus recursos. Revisa su reserva antes de moverla.');
   return Object.fromEntries(session.booking_profile.phases.map((profile, index) => {
-    const phase = phases[index], ids = Array.isArray(phase?.doctor_ids) ? phase.doctor_ids.map(Number) : null;
+    const original = phases[index];
+    const phase = session.booking_revision && !profile.installation_ids.includes(Number(original?.installation_id))
+      ? phases.find(item => profile.installation_ids.includes(Number(item.installation_id))) : original;
+    const ids = Array.isArray(phase?.doctor_ids) ? phase.doctor_ids.map(Number) : null;
     if (!Number.isSafeInteger(Number(phase?.installation_id)) || !profile.installation_ids.includes(Number(phase.installation_id))
       || !Array.isArray(ids) || !ids.length || ids.some(id => !profile.professionals.ids.includes(id))
       || profile.professionals.mode === 'any' && ids.length !== 1
