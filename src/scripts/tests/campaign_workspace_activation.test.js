@@ -3,6 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
+const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { normalizeCampaignConfig } = require('../../services/campaignMode.service');
 
 function fixture() {
@@ -148,6 +149,67 @@ test('the atomic mandate snapshots only server-checked destinations and selected
   assert.equal(f.calls.at(-1).event_type, 'measurement_activated');
 });
 
+function partialSignalFixture() {
+  const f = signalFixture();
+  const google = { provider: 'google_ads', account_id: '123' }, meta = { provider: 'meta_ads', account_id: '456' };
+  const metaCampaign = { ...meta, assigned: true, campaign_id: '8', clinicId: 1 };
+  f.setting.accounts.push({ ...meta, include_future: true, campaign_ids: [] });
+  f.preparation.campaigns.push({ campaign: metaCampaign, configurationScope: { scope_type: 'clinic', scope_id: 1 } });
+  const baseInventory = f.options.loadInventory;
+  f.options.loadInventory = async () => {
+    const inventory = await baseInventory();
+    return { ...inventory, meta: [{ metaAssetId: 'act_456' }], campaigns: [...inventory.campaigns, metaCampaign] };
+  };
+  const review = { enabled: true, ready: false, accounts: [{ ...google, ready: true }, { ...meta, ready: false }] };
+  f.preparation.signals = review;
+  f.options.loadSignalReview = async () => ({ review, authorization: null, readyAuthorization: f.authorization });
+  return { ...f, google, meta, review };
+}
+
+test('a confirmed prepared account activates conversions only for that account while the other account stays selected', async () => {
+  const f = partialSignalFixture();
+  f.input.signals.accounts = [f.google];
+  const baseRoute = f.options.resolveRoute;
+  f.options.resolveRoute = async input => {
+    assert.equal(input.accountId, f.google.account_id);
+    return baseRoute(input);
+  };
+  const result = await f.run();
+  assert.equal(f.setting.accounts.length, 2);
+  assert.deepEqual(result.configuration.activation.signals.accounts, [f.google]);
+  assert.deepEqual(f.setting.activation.account_authorizations, [f.setting.accounts[0]]);
+  assert.deepEqual(f.setting.activation.signals.authorization.destinations, f.authorization.destinations);
+  const decision = workspaceSignalDecision({ setting: f.setting, provider: f.meta.provider,
+    accountId: f.meta.account_id, campaignId: '8', eventName: 'Lead' });
+  assert.equal(decision.reason, 'workspace_account_not_authorized');
+  assert.equal(decision.allowed, false);
+  assert.doesNotMatch(JSON.stringify(result), /private-grant|grant_fingerprint|destination_id/);
+});
+
+test('a partial authorization requires explicit, fresh scope and preserves prior active accounts', async () => {
+  for (const kind of ['omitted', 'pending', 'foreign', 'expired', 'previously_authorized']) {
+    const f = partialSignalFixture();
+    if (kind === 'pending') f.input.signals.accounts = [f.meta];
+    if (kind === 'foreign') f.input.signals.accounts = [{ ...f.google, account_id: '777' }];
+    if (kind === 'expired') {
+      f.input.signals.accounts = [f.google];
+      f.options.loadSignalReview = async () => ({ review: { ready: false }, authorization: null, readyAuthorization: null });
+    }
+    if (kind === 'previously_authorized') {
+      f.input.signals.accounts = [f.google];
+      f.setting.activation = { schema_version: 2, status: 'active', signals: {
+        enabled: true, authorization: { destinations: [f.meta] },
+      } };
+    }
+    const before = structuredClone(f.setting.activation);
+    await assert.rejects(f.run(), { code: kind === 'previously_authorized'
+      ? 'workspace_signal_existing_accounts_required' : 'workspace_signal_preparation_required' });
+    assert.equal(f.setting.version, 2);
+    assert.deepEqual(f.setting.activation, before);
+    assert.ok(!f.calls.includes('intake'));
+  }
+});
+
 test('a native-only scope stores its mandate without creating a website', async () => {
   const f = signalFixture(); f.options.models.IntakeConfig = { findOne: async () => null,
     create: async () => assert.fail('Native reception must not create a website') };
@@ -184,7 +246,9 @@ test('a changed group membership, inactive clinic or revoked write permission ca
 });
 
 test('activation does not accept destinations, event lists or grant fingerprints from the browser', async () => {
-  for (const signals of [{ enabled: true, events: ['lead'] }, { enabled: true, authorization: {} }]) {
+  for (const signals of [{ enabled: true, events: ['lead'] }, { enabled: true, authorization: {} },
+    { enabled: true, accounts: [{ provider: 'google_ads', account_id: '123', destination: '10' }] },
+    { enabled: false, accounts: [{ provider: 'google_ads', account_id: '123' }] }]) {
     const f = signalFixture(); f.input.signals = signals;
     await assert.rejects(f.run(), /invalid_workspace_activation/); assert.deepEqual(f.calls, []);
   }

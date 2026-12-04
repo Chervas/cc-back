@@ -26,8 +26,13 @@ function settingScope(scope) {
 }
 function publicSettings(row, scope) {
   const value = row?.get ? row.get({ plain: true }) : row;
-  const activation = value?.activation ? { ...value.activation, signals: value.activation.signals
-    ? { enabled: value.activation.signals.enabled, events: value.activation.signals.events } : undefined } : null;
+  const signals = value?.activation?.signals;
+  const destinations = signals?.authorization?.destinations;
+  const activation = value?.activation ? { ...value.activation, signals: signals
+    ? { enabled: signals.enabled, events: signals.events, ...(Array.isArray(destinations) ? {
+      accounts: destinations.filter(row => ['google_ads', 'meta_ads'].includes(row?.provider) && typeof row.account_id === 'string')
+        .map(({ provider, account_id }) => ({ provider, account_id })),
+    } : {}) } : undefined } : null;
   if (activation?.optimization) {
     const mandate = activation.optimization;
     activation.optimization = { status: mandate.status, authorized_at: mandate.authorized_at, paused_at: mandate.paused_at || null,

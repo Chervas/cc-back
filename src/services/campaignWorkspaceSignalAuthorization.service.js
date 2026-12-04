@@ -85,9 +85,10 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
     }
   }
   const ready = accounts.length > 0 && accounts.every(row => row.ready);
-  return { review: { enabled: true, ready, accounts }, authorization: ready ? {
+  const readyAuthorization = destinations.length ? {
     schema_version: 1, clinic_ids: [...scope.clinicIds].sort((a, b) => a - b), destinations,
-  } : null };
+  } : null;
+  return { review: { enabled: true, ready, accounts }, authorization: ready ? readyAuthorization : null, readyAuthorization };
 }
 
 async function verifySignalDestination({ models, setting, provider, accountId, clinicId, eventName, destinationId,

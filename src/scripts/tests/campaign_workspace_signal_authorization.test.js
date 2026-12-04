@@ -139,7 +139,7 @@ test('real preparation services feed a private destination contract and a token-
   assert.doesNotMatch(JSON.stringify(result), /private-|accessToken|refreshToken/);
   assert.doesNotMatch(JSON.stringify(result.review), /grant_fingerprint|connection_id|proof_run_id/);
 });
-test('every selected account and event must be checked; partial, stale, forged or failed proofs do not yield a mandate', async () => {
+test('partial, stale, forged or failed proofs never become a mandate for the entire selection', async () => {
   for (const mutate of [s => { s.setting.signal_preparation.meta_ads['20'].state = 'failed'; },
     s => { s.setting.signal_preparation.google_ads['10'].events.pop(); },
     s => { s.setting.signal_preparation.google_ads['10'].events[0].action_fingerprint = null; },
@@ -153,11 +153,22 @@ test('every selected account and event must be checked; partial, stale, forged o
     assert.equal(result.review.ready, false); assert.equal(result.authorization, null);
   }
 });
+test('a pending Meta proof leaves only the checked Google account available for an explicit subset', async () => {
+  const h = harness(); await h.prepare(); h.state.setting.signal_preparation.meta_ads['20'].status = 'checking';
+  const result = await h.review();
+  assert.equal(result.review.ready, false);
+  assert.equal(result.authorization, null);
+  assert.equal(result.readyAuthorization.destinations.length, 1);
+  assert.equal(result.readyAuthorization.destinations[0].provider, 'google_ads');
+  assert.equal(result.review.accounts.find(row => row.provider === 'meta_ads').ready, false);
+  assert.doesNotMatch(JSON.stringify(result.review), /grant_fingerprint|connection_id|proof_run_id/);
+});
 test('configuration responses keep the destination mandate private without altering the saved authorization', async () => {
   const h = harness(); await h.prepare(); await h.authorize();
   const original = structuredClone(h.state.setting.activation);
   const response = publicSettings(h.state.setting, h.scope);
-  assert.deepEqual(response.activation.signals, { enabled: true, events: ['lead', 'schedule'] });
+  assert.deepEqual(response.activation.signals, { enabled: true, events: ['lead', 'schedule'],
+    accounts: [{ provider: 'google_ads', account_id: '10' }, { provider: 'meta_ads', account_id: '20' }] });
   assert.doesNotMatch(JSON.stringify(response), /grant_fingerprint|connection_id|proof_run_id/);
   assert.equal(response.activation.signals.authorization, undefined);
   assert.deepEqual(h.state.setting.activation, original);

@@ -19,10 +19,39 @@ const validate = new Ajv({ allErrors: true }).compile({
     expected_version: { type: 'integer', minimum: 1 },
     preparation_revision: { type: 'string', pattern: '^[a-f0-9]{64}$' },
     mode: { enum: ['measurement', 'optimize'] }, confirmed: { const: true },
-    signals: { type: 'object', additionalProperties: false, required: ['enabled'], properties: { enabled: { type: 'boolean' } } },
+    signals: { type: 'object', additionalProperties: false, required: ['enabled'], properties: {
+      enabled: { type: 'boolean' }, accounts: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: {
+        type: 'object', additionalProperties: false, required: ['provider', 'account_id'], properties: {
+          provider: { enum: ['google_ads', 'meta_ads'] }, account_id: { type: 'string', pattern: '^[0-9]{1,64}$' },
+        },
+      } },
+    } },
   },
 });
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
+const accountKey = ({ provider, account_id }) => `${provider}:${account_id}`;
+
+function selectActivationSignals({ requested, preparation, signalReview, accounts, previous }) {
+  if (!requested) {
+    if (!preparation.signals?.ready || !signalReview?.review.ready || !signalReview.authorization) fail('workspace_signal_preparation_required');
+    return { authorization: signalReview.authorization, accounts };
+  }
+  const selected = new Set(requested.map(accountKey));
+  const allowed = new Set(accounts.map(accountKey));
+  const reviewed = new Set((preparation.signals?.accounts || []).filter(account => account.ready === true).map(accountKey));
+  const readyAuthorization = signalReview?.readyAuthorization || signalReview?.authorization;
+  const destinations = readyAuthorization?.destinations?.filter(destination => selected.has(accountKey(destination))) || [];
+  if (selected.size !== requested.length || requested.some(account => !allowed.has(accountKey(account)) || !reviewed.has(accountKey(account)))
+      || destinations.length !== selected.size || new Set(destinations.map(accountKey)).size !== selected.size) fail('workspace_signal_preparation_required');
+  const prior = previous?.signals?.authorization?.destinations;
+  const priorDestinations = previous?.status === 'active' && previous.signals?.enabled
+    ? (Array.isArray(prior) ? prior : previous.account_authorizations || []) : [];
+  if (priorDestinations.some(account => allowed.has(accountKey(account)) && !selected.has(accountKey(account)))) {
+    fail('workspace_signal_existing_accounts_required');
+  }
+  return { authorization: { ...readyAuthorization, destinations },
+    accounts: accounts.filter(account => selected.has(accountKey(account))) };
+}
 
 async function activateWorkspace({ models, scope, actorId, input, now = () => new Date(),
   loadPreparation = loadWorkspacePreparation, loadInventory = loadWorkspaceInventory,
@@ -31,7 +60,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
   optimizationDeploymentReady = process.env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true',
   deploymentReady = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true' }) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) fail('unauthenticated', 401);
-  if (!validate(input)) fail('invalid_workspace_activation', 400);
+  if (!validate(input) || input.signals.accounts && (input.mode !== 'measurement' || !input.signals.enabled)) fail('invalid_workspace_activation', 400);
   // DEV and workers can share a database. Do not migrate a scope until every sender understands its policy.
   if (!deploymentReady) fail('workspace_activation_deployment_pending');
   if (input.mode === 'optimize' && !optimizationDeploymentReady) fail('workspace_optimization_deployment_pending');
@@ -79,7 +108,9 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     const accounts = validateAccountSelection({ expected_version: input.expected_version, accounts: setting.accounts },
       inventory, setting);
     const signalReview = input.signals.enabled ? await loadSignalReview({ models, scope, setting, transaction, now: now() }) : null;
-    if (input.signals.enabled && (!preparation.signals?.ready || !signalReview?.review.ready || !signalReview.authorization)) fail('workspace_signal_preparation_required');
+    const previous = setting.activation || null;
+    const signals = input.signals.enabled
+      ? selectActivationSignals({ requested: input.signals.accounts, preparation, signalReview, accounts, previous }) : null;
     const optimizationReview = input.mode === 'optimize' ? await loadOptimizationReview({ models, scope, setting, transaction, now: now(),
       campaigns: preparation.campaigns.map(row => row.campaign), loadInventory: async () => inventory }) : null;
     if (input.mode === 'optimize') {
@@ -88,12 +119,11 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       await checkOptimizationOverlap({ models, setting, authorization: optimizationReview.authorization, transaction });
     }
     await permitted();
-    const previous = setting.activation || null;
     const activatedAt = now().toISOString();
     const activation = { schema_version: 2, mode: input.mode, status: 'active', activated_at: activatedAt,
-      activated_by_user_id: actorId, account_authorizations: accounts,
+      activated_by_user_id: actorId, account_authorizations: signals?.accounts || accounts,
       signals: { enabled: input.signals.enabled, events: input.signals.enabled ? [...setting.preferences.signals.events] : [],
-        ...(input.signals.enabled ? { authorization: structuredClone(signalReview.authorization) } : {}) },
+        ...(signals ? { authorization: structuredClone(signals.authorization) } : {}) },
       ...(optimizationReview ? { optimization: createOptimizationMandate({ authorization: optimizationReview.authorization, actorId, now: now() }) } : {}),
       preparation_revision: input.preparation_revision };
     const config = record?.config || {};
@@ -118,7 +148,9 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         return grants.get(key);
       };
       // Validate the effective clinic/group intersection before committing the mandate.
-      for (const { campaign } of preparation.campaigns.filter(row => row.campaign.assigned)) {
+      const covered = new Set(signals.accounts.map(accountKey));
+      for (const { campaign } of preparation.campaigns.filter(row => row.campaign.assigned
+        && (!input.signals.accounts || covered.has(accountKey(row.campaign))))) {
         for (const eventName of activation.signals.events) {
           try {
             const route = await resolveRoute({ models, clinicId: campaign.clinicId, provider: campaign.provider,

@@ -80,7 +80,8 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     receptionReady: assigned.length > 0 && assigned.every(row => row.ready),
   };
   // Bind review screens to the settings and evidence they actually displayed, not browser flags.
-  const revision = crypto.createHash('sha256').update(JSON.stringify([body, intakeRecord || null, signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
+  const revision = crypto.createHash('sha256').update(JSON.stringify([body, intakeRecord || null,
+    signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
   return { success: true, revision, checkedAt: now.toISOString(), ...body };
 }
 

@@ -22,7 +22,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.LeadAttributionAudit.associate(models);
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
-  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset',
+  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset', 'SocialAdsEntity',
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
@@ -56,13 +56,24 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     CAMPAIGN_GOOGLE_LEAD_SYNC_ENABLED: 'false', JOBS_WORKER_ENABLED: 'false', JOBS_CRON_LEADER: 'false',
     JOBS_AUTO_START: 'false', RUNTIME_ROLE: 'backend', JOB_RUNTIME_NAMESPACE: 'qa-workspace-lifecycle' });
   const { createWorkspaceConfigurationHandlers, createWorkspaceHandler } = require('../../controllers/campaignWorkspace.controller');
+  const { loadWorkspacePreparation } = require('../../services/campaignWorkspacePreparation.service');
+  const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
+  const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
   const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
   const accessOptions = { membershipModel: models.UsuarioClinica, globalAdminCheck: () => false };
   const hasAccess = input => hasMarketingClinicScopeAccess({ ...input, ...accessOptions });
   const scheduledChecks = [];
+  let partialSignalEvidence = null;
+  const prepare = options => loadWorkspacePreparation(partialSignalEvidence
+    ? { ...options, loadEvidence: partialSignalEvidence.loadEvidence, loadSignalReview: partialSignalEvidence.loadSignalReview }
+    : options);
   const handlers = createWorkspaceConfigurationHandlers({ models, hasAccess,
+    prepare, activate: options => activateWorkspace(partialSignalEvidence
+      ? { ...options, loadPreparation: prepare, loadSignalReview: partialSignalEvidence.loadSignalReview,
+        resolveRoute: partialSignalEvidence.resolveRoute }
+      : options),
     requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
   const { ingestLead } = require('../../controllers/intake.controller');
   const { loadCampaignWorkspace } = require('../../services/campaignWorkspace.service');
@@ -303,6 +314,54 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(scheduledChecks, [jobs[0].id]);
     assert.deepEqual(unexpected, []);
     report.checks.push('concurrent setup requests lock one MySQL workspace and create one scoped destination job without exposing lead or advertising data');
+
+    const metaId = '8812345678', google = { provider: 'google_ads', account_id: groupAccount };
+    const meta = { provider: 'meta_ads', account_id: metaId };
+    await models.ClinicMetaAsset.create({ grupoClinicaId: 6, assignmentScope: 'group', metaConnectionId: 4,
+      assetType: 'ad_account', metaAssetId: 'act_' + metaId, metaAssetName: 'Meta ficticia QA', isActive: true });
+    const metaCampaign = await models.ExternalCampaignInventory.create({ provider: 'meta_ads', customer_id: metaId,
+      campaign_id: '4000', campaign_name: 'Meta de la sede ficticia', status: 'ACTIVE', last_seen_at: new Date() });
+    await models.ExternalCampaignAssignment.create({ inventory_id: metaCampaign.id, provider: 'meta_ads', customer_id: metaId,
+      campaign_id: '4000', grupo_clinica_id: 6, clinica_id: 82, status: 'active' });
+    await ok(request('PUT', '/configuration', { expected_version: groupPreparation.configuration.version,
+      accounts: [...groupSelection, { ...meta, include_future: true, campaign_ids: [] }] }, groupScope));
+    const draft = await ok(request('GET', '/configuration', undefined, groupScope));
+    await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
+      preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
+    const routeChecks = [];
+    partialSignalEvidence = {
+      loadEvidence: async ({ campaigns }) => new Map(campaigns.map(campaign => {
+        if (campaign.assigned) campaign.destination = 'native';
+        return [campaign.id, { reception: { checked: true, ready: true, detail: 'Formulario ficticio comprobado.' } }];
+      })),
+      loadSignalReview: async () => ({
+        review: { enabled: true, ready: false, accounts: [{ ...google, ready: true }, { ...meta, ready: false }] },
+        authorization: null, readyAuthorization: { schema_version: 1, clinic_ids: [81, 82],
+          destinations: [{ ...google, events: [{ event: 'lead', destination_id: '900' }] }] },
+      }),
+      resolveRoute: async ({ accountId, clinicId }) => { routeChecks.push([accountId, clinicId]); return { allowed: true }; },
+    };
+    const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(mixed.receptionReady, true);
+    const authorizeSignals = { ...activation(mixed), signals: { enabled: true, accounts: [google] } };
+    const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
+    assert.equal(wrongAccount.status, 409);
+    assert.equal(wrongAccount.body.error, 'workspace_signal_preparation_required');
+    const mixedActive = await ok(request('PUT', '/activation', authorizeSignals, groupScope));
+    assert.deepEqual(mixedActive.configuration.activation.signals.accounts, [google]);
+    assert.deepEqual(routeChecks, [[groupAccount, 81], [groupAccount, 82]]);
+    const persisted = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true });
+    assert.equal(persisted.accounts.length, 2);
+    const decision = (account, campaignId) => workspaceSignalDecision({ setting: persisted, provider: account.provider,
+      accountId: account.account_id, campaignId, eventName: 'lead' });
+    assert.equal(decision(google, '3000').allowed, true);
+    assert.equal(decision(meta, '4000').reason, 'workspace_account_not_authorized');
+    const replay = await request('PUT', '/activation', authorizeSignals, groupScope);
+    assert.equal(replay.status, 409);
+    assert.equal(replay.body.error, 'workspace_version_conflict');
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 1);
+    assert.equal(await models.JobRequest.count(), 1);
+    report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }
