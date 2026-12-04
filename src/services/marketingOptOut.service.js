@@ -1052,7 +1052,9 @@ async function getActiveOptOutSetsForScope(scope, transaction = null, { reviewRe
     raw: true,
     transaction,
   });
-  const privacyRefusals = await require('../lib/bs-privacy-commercial-preferences').commercialRefusals({ db, clinicIds, transaction });
+  const privacyRefusals = await require('../lib/bs-privacy-commercial-preferences').commercialRefusals({
+    db, clinicIds, transaction, ...(reviewRequest ? {} : { manualChannel: 'whatsapp' }),
+  });
   return {
     patientIds: new Set([...rows.map((row) => Number(row.paciente_id || 0)).filter((id) => Number.isInteger(id) && id > 0), ...privacyRefusals.patientIds]),
     phoneDigits: new Set([...rows.map((row) => cleanString(row.phone_digits)).filter(Boolean), ...privacyRefusals.phoneDigits]),
@@ -1178,6 +1180,12 @@ function withSignedChannelRestriction(restrictions, signed) {
       reason_text: 'Este paciente ha pedido no ser notificado por WhatsApp', source: 'signed_privacy_document', restricted_at: null }] };
 }
 
+function addCommercialPreference(rows, event) {
+  if (event?.metadata?.allowed !== false) return rows;
+  return [...rows, { id: 0, scope: 'marketing', source: 'patient_record_commercial_preference',
+    reason_text: 'Publicidad retirada desde la ficha del paciente', opted_out_at: event.occurred_at }];
+}
+
 async function getActiveContactRestrictionsForConversations(conversations = [], transaction = null) {
   const targets = (conversations || [])
     .map((conversation) => {
@@ -1210,7 +1218,8 @@ async function getActiveContactRestrictionsForConversations(conversations = [], 
   if (phoneDigits.length) identityWhere.push({ phone_digits: { [Op.in]: phoneDigits } });
   if (!identityWhere.length) return result;
 
-  const rows = await MarketingContactOptOut.findAll({
+  const manual = require('../lib/patient-commercial-preference');
+  const [rows, commercial] = await Promise.all([MarketingContactOptOut.findAll({
     where: {
       clinica_id: { [Op.in]: clinicIds },
       channel: 'whatsapp',
@@ -1231,7 +1240,7 @@ async function getActiveContactRestrictionsForConversations(conversations = [], 
     order: [['opted_out_at', 'DESC'], ['id', 'DESC']],
     raw: true,
     transaction,
-  });
+  }), manual.events({ db, clinicIds, patientIds, channels: ['whatsapp'], transaction }).then(manual.latest)]);
 
   // One bounded evidence read per clinic, never a query per conversation/card.
   const signedByClinic = new Map(await Promise.all(clinicIds.map(async clinicId => {
@@ -1252,7 +1261,8 @@ async function getActiveContactRestrictionsForConversations(conversations = [], 
       && (row.scope === 'whatsapp_channel' ? !!target.phoneDigits && cleanString(row.phone_digits) === target.phoneDigits
         : ((target.patientId > 0 && Number(row.paciente_id) === target.patientId)
         || (!!target.phoneDigits && cleanString(row.phone_digits) === target.phoneDigits))));
-    result.set(target.id, withSignedChannelRestriction(serializeContactRestrictions(matches),
+    const preference = commercial.get(manual.key(target.clinicId, target.patientId, 'whatsapp'));
+    result.set(target.id, withSignedChannelRestriction(serializeContactRestrictions(addCommercialPreference(matches, preference)),
       signedByClinic.get(target.clinicId)?.phoneDigits.has(target.phoneDigits)));
   }
   return result;
@@ -1268,7 +1278,8 @@ async function getActiveContactRestrictionsForPatient({ clinicIds = [], patientI
   if (phoneDigits) identityWhere.push({ phone_digits: phoneDigits });
   if (!identityWhere.length) return emptyContactRestrictions();
 
-  const rows = await MarketingContactOptOut.findAll({
+  const manual = require('../lib/patient-commercial-preference');
+  const [rows, commercial] = await Promise.all([MarketingContactOptOut.findAll({
     where: {
       clinica_id: { [Op.in]: normalizedClinicIds },
       channel: 'whatsapp',
@@ -1280,11 +1291,14 @@ async function getActiveContactRestrictionsForPatient({ clinicIds = [], patientI
     order: [['opted_out_at', 'DESC'], ['id', 'DESC']],
     raw: true,
     transaction,
-  });
+  }), manual.events({ db, clinicIds: normalizedClinicIds, patientIds: normalizedPatientId ? [normalizedPatientId] : [],
+    channels: ['whatsapp'], transaction }).then(manual.latest)]);
   const signed = phoneDigits && await require('../lib/bs-privacy-commercial-preferences').channelRefusals({ db,
     clinicIds: normalizedClinicIds, patientIds: normalizedPatientId > 0 ? [normalizedPatientId] : null, phone, transaction });
-  return withSignedChannelRestriction(serializeContactRestrictions(rows.filter(row => row.scope !== 'whatsapp_channel'
-    || !!phoneDigits && cleanString(row.phone_digits) === phoneDigits)), signed?.phoneDigits?.has(phoneDigits));
+  const matching = rows.filter(row => row.scope !== 'whatsapp_channel'
+    || !!phoneDigits && cleanString(row.phone_digits) === phoneDigits);
+  const combined = [...commercial.values()].reduce(addCommercialPreference, matching);
+  return withSignedChannelRestriction(serializeContactRestrictions(combined), signed?.phoneDigits?.has(phoneDigits));
 }
 
 async function resolveWhatsappNumberRestrictionAfterChange({ patientId, previousPhone, nextPhone, actorUserId = null } = {}) {

@@ -3,6 +3,7 @@ const db = require('../../models');
 const { assertUserCanAccessFeature, canUserAccessFeature } = require('../lib/access-policy');
 const privacy = require('../services/patientPrivacyStatus.service');
 const service = require('../services/patientCommunicationPreferences.service');
+const commercial = require('../services/patientCommercialPreferences.service');
 const fail = (code, statusCode) => Object.assign(new Error(code), { code, statusCode });
 const positive = value => typeof value !== 'object' && /^[1-9]\d*$/.test(String(value || '')) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 async function authorize(req, values, transaction, edit = false) {
@@ -26,8 +27,12 @@ exports.get = async (req, res, next) => {
     const result = await db.sequelize.transaction({ readOnly: true, isolationLevel: 'REPEATABLE READ' }, async transaction => {
       const target = await authorize(req, req.query, transaction);
       const mayReadOrigin = await canUserAccessFeature({ actorId: target.actorId, featureKey: 'leads.sensitive.view', clinicId: target.clinicId });
-      return { whatsapp: await service.view({ db, ...target, transaction }), platform_origin: mayReadOrigin
-        ? await service.platformOrigin({ db, ...target, transaction }) : { state: 'unavailable', items: [] } };
+      const options = { db, ...target, transaction };
+      const [whatsapp, publicity, platform_origin] = await Promise.all([
+        service.view(options), commercial.view(options),
+        mayReadOrigin ? service.platformOrigin(options) : { state: 'unavailable', items: [] },
+      ]);
+      return { whatsapp, commercial: publicity, platform_origin };
     });
     return res.json(result);
   } catch (error) { return reply(error, res, next); }
@@ -37,10 +42,11 @@ exports.set = async (req, res, next) => {
     const result = await db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
       const target = await authorize(req, req.body, transaction, true);
       // Recheck after the service acquires its clinic/patient locks as well.
-      return service.apply({ db, ...target, payload: req.body, transaction,
+      const preference = Object.hasOwn(req.body || {}, 'commercial') ? commercial : service;
+      return preference.apply({ db, ...target, payload: req.body, transaction,
         authorizeCurrent: async () => { await authorize(req, req.body, transaction, true); } });
     });
-    if (result.changed) {
+    if (result.changed && result.whatsapp) {
       // Cache invalidation after commit only. No message/read receipt is sent.
       try {
       const io = require('../services/socket.service').getIO();

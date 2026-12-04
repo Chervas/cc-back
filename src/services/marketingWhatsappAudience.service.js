@@ -2,6 +2,7 @@
 
 const { normalizePhoneDigits, getPhoneIdentityCandidates } = require('../lib/phone');
 const { verifiedSignedChoices } = require('../lib/bs-privacy-commercial-preferences');
+const manualPreferences = require('../lib/patient-commercial-preference');
 
 const IMPORT_SOURCE = 'cliniccloud_publicidad_legacy';
 const ATTESTATION = 'patient.commercial_channels_attested';
@@ -37,13 +38,16 @@ function groupBy(rows, getKey) {
   return groups;
 }
 
-function patientDecision(patient, { history = [], documents = [], attestations = [], importedRestrictions = [] }) {
+function patientDecision(patient, { history = [], documents = [], attestations = [], importedRestrictions = [], manual = null }) {
+  const preference = manualPreferences.effective(manual, patient, 'whatsapp');
+  if (preference === 'refused') return 'opted_out';
   const historicalNo = history.filter(row => ['NO', 'conflicto'].includes(row.flag));
   const cutOff = Math.max(0, ...[...historicalNo, ...importedRestrictions].map(row => dateValue(row.created_at)));
   const latest = documents.filter(row => row.answer).sort((a, b) => dateValue(b.date) - dateValue(a.date) || b.id - a.id)[0];
   if (latest?.answer === 'no') return 'signed_refusal';
   if (latest?.answer === 'yes' && dateValue(latest.date) > cutOff) return null;
   if (cutOff) return 'historical_refusal';
+  if (preference === 'allowed') return null;
   const attested = attestations.some(row => {
     const metadata = json(row.metadata);
     const evidence = metadata.original_evidence;
@@ -96,6 +100,7 @@ function evaluate(rows, evidence, { clinicId, externalConsent = false, now = new
         reason = patientDecision(owners[0], {
           history: evidence.history.get(listKey(clinic, id)), documents: evidence.documents.get(listKey(clinic, id)),
           attestations: evidence.attestations.get(id), importedRestrictions: restrictions,
+          manual: evidence.manual?.get(manualPreferences.key(clinic, id, 'whatsapp')),
         });
       } else if (!externalConsent) reason = 'no_evidence';
       if (!reason && chosen) reason = 'duplicate_mobile';
@@ -141,7 +146,7 @@ async function assess(db, rows, { clinicIds, clinicId, externalConsent = false, 
   const args = { raw: true, transaction };
   const patientWhere = { paciente_id: { [Op.in]: ids } };
   const clinicWhere = { clinica_id: { [Op.in]: clinics } };
-  const [history, docs, events, rejects, optOuts] = await Promise.all([
+  const [history, docs, events, rejects, optOuts, manual] = await Promise.all([
     ids.length && db.PatientCustomField ? db.PatientCustomField.findAll({ ...args, where: { ...patientWhere, ...clinicWhere,
       field_key: 'cliniccloud_publicidad_historica', source: IMPORT_SOURCE, source_column: 'PUBLICIDAD' },
     attributes: ['id','paciente_id','clinica_id','value','created_at'] }) : [],
@@ -158,6 +163,7 @@ async function assess(db, rows, { clinicIds, clinicId, externalConsent = false, 
       scope: { [Op.in]: ['marketing','whatsapp_channel','all','wrong_recipient'] },
       ...(phones.length <= 100 ? { [Op.or]: [patientWhere, { phone_digits: { [Op.in]: phones } }] } : {}) },
     attributes: ['clinica_id','paciente_id','phone_digits','scope','source','inbound_message_id','trigger_message_id','created_at'] }) : [],
+    manualPreferences.events({ db, clinicIds: clinics, patientIds: ids, channels: ['whatsapp'], transaction }),
   ]);
   const versions = new Map();
   const templates = new Map();
@@ -204,6 +210,7 @@ async function assess(db, rows, { clinicIds, clinicId, externalConsent = false, 
     attestations: groupBy(events.filter(row => row.event_type === ATTESTATION), row => Number(row.patient_id)),
     incidents: new Set([...latestIncidents].filter(([, active]) => active).map(([id]) => Number(id))),
     rejected: new Set(rejects.map(row => Number(row.paciente_id))),
+    manual: manualPreferences.latest(manual),
     channelRefusals: new Set([...channelDecisions].filter(([, decision]) => decision.answer === 'no').map(([key]) => key)),
     optOutByPhone: groupBy(restrictions.filter(row => row.phone_digits), row => listKey(row.clinica_id, mobile(row.phone_digits))),
     optOutByPatient: groupBy(restrictions.filter(row => row.paciente_id), row => listKey(row.clinica_id, row.paciente_id)),

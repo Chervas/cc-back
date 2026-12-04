@@ -19,7 +19,9 @@ test('native communication preferences enforce real auth/clinic/patient ACL, ful
   const expect = async (method, route, body, token, status) => { const result = await request(method, route, body, token); assert.equal(result.status, status, JSON.stringify(result.body)); return result.body; };
   try {
     await require('../../../migrations/20261017190000-add-patient-declared-origin-code').up(owned.sql.getQueryInterface(), S);
-    const patient = await db.Paciente.findByPk(ids.patient); await patient.update({ telefono_movil: '34000000009', como_nos_conocio: 'recomendación' });
+    const patient = await db.Paciente.findByPk(ids.patient); await patient.update({
+      telefono_movil: '34000000009', email: 'owned-commercial@example.invalid', como_nos_conocio: 'recomendación',
+    });
     const reception = await login(ids.reception), outsider = await login(ids.outsider);
     await expect('GET', path + '?clinic_id=100', undefined, undefined, 401);
     await expect('GET', path + '?clinic_id=100', undefined, outsider, 403);
@@ -28,6 +30,41 @@ test('native communication preferences enforce real auth/clinic/patient ACL, ful
     const initial = await expect('GET', path + '?clinic_id=100', undefined, reception, 200);
     assert.equal(initial.whatsapp.state, 'not_recorded'); assert.equal(initial.whatsapp.refused, false);
     assert.equal(initial.platform_origin.state, 'not_recorded'); assert.equal(await db.MarketingContactOptOut.count(), 0);
+    const commercial = require('../../lib/patient-commercial-preference');
+    const requests = require('../../lib/bs-privacy-commercial-preferences');
+    const change = (prefs, channel, allowed, reference = '') => ({ clinic_id: 100,
+      commercial: { channel, allowed, reference, version: prefs.version } });
+    assert.equal(initial.commercial.channels.whatsapp.state, 'not_recorded');
+    await expect('POST', path, change(initial.commercial, 'whatsapp', true), reception, 400);
+    await expect('POST', path, change(initial.commercial, 'whatsapp', false), outsider, 403);
+    const recorded = await expect('POST', path, change(initial.commercial, 'whatsapp', true, 'Solicitud registrada en recepción'), reception, 200);
+    assert.equal(recorded.commercial.channels.whatsapp.state, 'allowed');
+    assert.equal(recorded.commercial.history[0].actor.id, ids.reception);
+    assert.ok(recorded.commercial.history[0].at);
+    await expect('POST', path, change(initial.commercial, 'whatsapp', false), reception, 409);
+    const withdrawn = await expect('POST', path, change(recorded.commercial, 'whatsapp', false), reception, 200);
+    assert.equal(withdrawn.commercial.channels.whatsapp.state, 'refused');
+    const authorization = require('../../services/marketingOptOut.service');
+    const contact = { clinicId: 100, patientId: ids.patient, phone: '34000000009' };
+    await assert.rejects(authorization.assertAutomationCommunicationAllowed({ ...contact, scope: 'marketing' }),
+      error => error.details?.reason_code === 'patient_commercial_refused');
+    await authorization.assertAutomationCommunicationAllowed({ ...contact, scope: 'care' });
+    await assert.rejects(requests.assertCommercialAllowed({ db, clinicIds: [100], phone: contact.phone, channel: 'whatsapp' }),
+      error => error.details?.reason_code === 'patient_commercial_refused');
+    assert.equal((await authorization.getActiveContactRestrictionsForPatient({
+      clinicIds: [100], patientId: ids.patient, phone: contact.phone,
+    })).marketing_opt_out, true);
+    const restored = await expect('POST', path, change(withdrawn.commercial, 'whatsapp', true, 'Nueva autorización por escrito'), reception, 200);
+    assert.equal(restored.commercial.history.length, 3);
+    assert.deepEqual(restored.commercial.history.map(entry => entry.allowed), [true, false, true]);
+    await authorization.assertAutomationCommunicationAllowed({ ...contact, scope: 'marketing' });
+    const emailWithdrawal = await expect('POST', path, change(restored.commercial, 'email', false), reception, 200);
+    assert.equal(emailWithdrawal.commercial.channels.email.state, 'refused');
+    const emailScope = { db, clinicIds: [100], email: 'owned-commercial@example.invalid', channel: 'email' };
+    await assert.rejects(requests.assertCommercialAllowed(emailScope), { code: 'AUTOMATION_COMMUNICATIONS_RESTRICTED' });
+    await requests.assertCommercialAllowed({ ...emailScope, clinicIds: [200] });
+    assert.equal(await db.PatientOperationalEvent.count({ where: { event_type: commercial.EVENT } }), 4);
+    assert.equal((await expect('GET', path + '?clinic_id=100', undefined, reception, 200)).whatsapp.refused, false);
     const contacts = require('../../services/patientContact.service');
     const startContact = authorizationConfirmed => owned.sql.transaction(transaction => contacts.startPatientWhatsappConversation({
       patientId: ids.patient, clinicId: 100, duplicateScopeClinicIds: [100], actorUserId: ids.reception, authorizationConfirmed, transaction }));
@@ -49,6 +86,9 @@ test('native communication preferences enforce real auth/clinic/patient ACL, ful
     const unrelated = await expect('GET', path + '?clinic_id=200', undefined, reception, 200);
     assert.equal(unrelated.whatsapp.refused, false, 'Channel refusal is clinic scoped, not a patient-wide legal claim');
     const marketing = await db.MarketingContactOptOut.create({ clinica_id: 100, paciente_id: ids.patient, phone_digits: '34000000009', channel: 'whatsapp', scope: 'marketing', source: 'manual_before_this_task', status: 'active' });
+    const whileBlocked = await expect('GET', path + '?clinic_id=100', undefined, reception, 200);
+    assert.equal(whileBlocked.commercial.channels.whatsapp.source, 'whatsapp_opt_out');
+    await expect('POST', path, change(whileBlocked.commercial, 'whatsapp', true, 'No puede retirar otra restricción'), reception, 409);
     await expect('POST', path, { ...body, version: current.whatsapp.version, whatsapp_allowed: true }, reception, 200);
     assert.equal((await marketing.reload()).status, 'active', 'Allowing WhatsApp never removes commercial/import/manual restrictions');
     current = await expect('GET', path + '?clinic_id=100', undefined, reception, 200); assert.equal(current.whatsapp.state, 'allowed');

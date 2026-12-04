@@ -189,14 +189,24 @@ async function verifiedRefusals({ db, clinicIds = [], patientIds = null, phone =
   }
   return result;
 }
-const commercialRefusals = options => verifiedRefusals({ ...options, choiceKey: 'commercial' });
+async function commercialRefusals(options) {
+  const [signed, manual] = await Promise.all([
+    verifiedRefusals({ ...options, choiceKey: 'commercial' }),
+    require('./patient-commercial-preference').refusals({ ...options, channel: options.manualChannel ?? options.channel }),
+  ]);
+  return {
+    ...signed,
+    patientIds: new Set([...signed.patientIds, ...manual.patientIds]),
+    phoneDigits: new Set([...signed.phoneDigits, ...manual.phoneDigits]),
+  };
+}
 const channelRefusals = options => verifiedRefusals({ ...options, choiceKey: 'sms_whatsapp' });
 
 async function assertCommercialAllowed(options) {
   const result = await commercialRefusals(options);
   if (result.patientIds.size || result.phoneDigits.size) throw Object.assign(new Error('privacy_commercial_communications_restricted'), {
     code: 'AUTOMATION_COMMUNICATIONS_RESTRICTED', status: 409, statusCode: 409, retryable: false,
-    details: { scope: 'marketing', reason_code: 'lopd_commercial_refused' },
+    details: { scope: 'marketing', reason_code: result.documentIds.length ? 'lopd_commercial_refused' : 'patient_commercial_refused' },
   });
 }
 
