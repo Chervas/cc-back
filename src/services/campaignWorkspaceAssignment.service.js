@@ -56,23 +56,32 @@ async function assignWorkspaceCampaign({ models, scope, actorId, input, loadInve
   });
 }
 
-async function createReviewedAssignment({ models, actorId, campaign, clinicId, groupId, groupClinicIds, transaction, now = () => new Date() }) {
-    // A prior decision, including a formatted alias, is never implicitly replaced.
-    const prior = await models.ExternalCampaignAssignment.findAll({ where: { provider: campaign.provider,
-      customer_id: { [Op.in]: accountAliases(campaign.provider, campaign.account_id) }, campaign_id: campaign.campaign_id }, transaction, lock: transaction.LOCK.UPDATE });
-    if (prior.length) fail('workspace_assignment_already_reviewed');
-    const values = { provider: campaign.provider, customer_id: campaign.account_id, campaign_id: campaign.campaign_id,
-      campaign_name_snapshot: campaign.name, grupo_clinica_id: groupId || null, clinica_id: clinicId,
-      match_kind: 'manual', match_confidence: null, match_explanation: 'Clínica confirmada desde la preparación de campañas.',
-      status: 'active', version: 1, approved_by_user_id: actorId, approved_at: now() };
-    const result = await saveAssignmentWithinScope({ assignmentModel: models.ExternalCampaignAssignment, values,
-      groupId, groupClinicIds, transaction, returnMetadata: true,
-      prepareValues: (current, next) => { if (current) fail('workspace_assignment_already_reviewed'); return next; },
-    });
-    await appendAssignmentAudit({ auditModel: models.ExternalCampaignAssignmentAudit, assignmentId: result.row.id,
-      eventType: AUDIT_EVENT_TYPES.CLINIC_ASSIGNED, actorUserId: actorId, fromVersion: 0, toVersion: 1,
-      changes: buildChanges({}, values, Object.keys(values)), transaction });
-    return result.row;
+async function createReviewedAssignment({ models, actorId, campaign, clinicId, groupId, groupClinicIds, transaction,
+  previousClinicId = null, automatic = false, now = () => new Date() }) {
+  // Resolve legacy aliases before writing so that each external campaign has one routing decision.
+  const prior = await models.ExternalCampaignAssignment.findAll({ where: { provider: campaign.provider,
+    customer_id: { [Op.in]: accountAliases(campaign.provider, campaign.account_id) }, campaign_id: campaign.campaign_id }, transaction, lock: transaction.LOCK.UPDATE });
+  if (previousClinicId === null ? prior.length : prior.length !== 1 || prior[0].status !== 'active'
+    || Number(prior[0].clinica_id) !== previousClinicId) fail('workspace_assignment_already_reviewed');
+  if (prior[0]?.campaign_request_id || prior[0]?.strategy_campaign_id || prior[0]?.target_kind) fail('matching_target_clear_required');
+  const storedAccount = prior[0]?.customer_id || campaign.account_id;
+  const fromVersion = prior.length ? Math.max(1, Number(prior[0].version) || 1) : 0;
+  const values = { provider: campaign.provider, customer_id: storedAccount, campaign_id: campaign.campaign_id,
+    campaign_name_snapshot: campaign.name, grupo_clinica_id: groupId || null, clinica_id: clinicId,
+    match_kind: automatic ? 'exact' : 'manual', match_confidence: automatic ? 1 : null,
+    match_explanation: automatic ? 'Regla de asignación automática del grupo.' : 'Clínica confirmada desde la preparación de campañas.',
+    status: 'active', version: fromVersion + 1, approved_by_user_id: actorId, approved_at: now() };
+  const result = await saveAssignmentWithinScope({ assignmentModel: models.ExternalCampaignAssignment, values,
+    groupId, groupClinicIds, transaction, returnMetadata: true,
+    prepareValues: (current, next) => {
+      if (!!current !== !!prior[0] || current && Number(current.id) !== Number(prior[0].id)) fail('workspace_assignment_already_reviewed');
+      return next;
+    },
+  });
+  await appendAssignmentAudit({ auditModel: models.ExternalCampaignAssignmentAudit, assignmentId: result.row.id,
+    eventType: AUDIT_EVENT_TYPES.CLINIC_ASSIGNED, actorUserId: actorId, fromVersion, toVersion: fromVersion + 1,
+    changes: buildChanges(result.previous || {}, values, Object.keys(values)), transaction });
+  return result.row;
 }
 
 module.exports = { assignWorkspaceCampaign, assignmentClinics, createReviewedAssignment };

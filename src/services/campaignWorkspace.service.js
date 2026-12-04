@@ -184,10 +184,11 @@ async function loadWorkspaceInventory({ models, scope, transaction = null, accou
   for (const campaign of campaigns) campaign.currency = campaign.provider === 'google_ads'
     ? google.find(row => accountId(row.customerId) === campaign.account_id)?.currencyCode || null
     : meta.find(row => accountId(row.metaAssetId) === campaign.account_id)?.additionalData?.currency || null;
-  const accounts = workspaceAccounts(google, meta).map(account => ({ ...account,
-    sharedOutsideScope: !ownsCampaignAccount({ ...scope, authorizedGroupIds: authorizedGroups },
-      mappings.filter(mapping => mapping.provider === account.provider && mapping.accountId === account.id)),
-  }));
+  const accounts = workspaceAccounts(google, meta).map(account => {
+    const owners = mappings.filter(mapping => mapping.provider === account.provider && mapping.accountId === account.id);
+    return { ...account, shared: owners.some(owner => owner.groupId) || new Set(owners.map(owner => owner.clinicId)).size > 1,
+      sharedOutsideScope: !ownsCampaignAccount({ ...scope, authorizedGroupIds: authorizedGroups }, owners) };
+  });
   return { selectedClinics, groups, authorizedGroups, google, meta, campaigns, accounts };
 }
 

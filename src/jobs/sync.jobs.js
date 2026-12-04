@@ -1214,6 +1214,11 @@ class MetaSyncJobs {
         }
       }
 
+      if (options.accountIds) {
+        const requested = new Set(options.accountIds);
+        activeAdAccounts = activeAdAccounts.filter(asset => requested.has(String(asset.metaAssetId).replace(/^act_/, '')));
+      }
+
       const registry = await require('../../models').MetaMarketingBrokerBinding.findAll({
         attributes: ['mapping_id'], where: { state: 'active' }, raw: true, logging: false
       });

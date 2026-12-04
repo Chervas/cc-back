@@ -277,6 +277,8 @@ router.post('/campaign-workspace/optimization/check', campaignWorkspaceControlle
 router.post('/campaign-workspace/optimization/pause', campaignWorkspaceController.pauseOptimization);
 router.get('/campaign-workspace/optimization/history', campaignWorkspaceController.getOptimizationHistory);
 router.post('/campaign-workspace/optimization/history/:runId/resolve', campaignWorkspaceController.resolveOptimizationReview);
+router.post('/campaign-workspace/shared-account/refresh', campaignWorkspaceController.requestAccountRefresh);
+router.get('/campaign-workspace/shared-account/refresh/:jobId', campaignWorkspaceController.getAccountRefreshStatus);
 router.post('/campaign-workspace/shared-account/assignment', campaignWorkspaceController.assignSharedAccountCampaigns);
 router.post('/campaign-workspace/google-destinations/check', campaignWorkspaceController.refreshGoogleDestinations);
 router.post('/campaign-workspace/google-preparation/check', campaignWorkspaceController.checkGooglePreparation);

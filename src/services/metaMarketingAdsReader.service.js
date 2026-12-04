@@ -16,6 +16,8 @@ function validateJobFilters(options) {
     if (!Array.isArray(ids) || ids.length > 1000 || ids.some(id => !['number', 'string'].includes(typeof id)
       || !/^[1-9][0-9]{0,9}$/.test(String(id)) || Number(id) > 2147483647)) fail('invalid_request');
   }
+  if (options?.accountIds !== undefined && (!Array.isArray(options.accountIds) || !options.accountIds.length
+    || options.accountIds.length > 1000 || options.accountIds.some(id => typeof id !== 'string' || !/^[1-9]\d{0,29}$/.test(id)))) fail('invalid_request');
 }
 function safeError(error, fallback = 'meta_broker_binding_invalid') {
   const code = SAFE.has(error?.code) ? error.code : (SAFE.has(fallback) ? fallback : 'meta_broker_binding_invalid');

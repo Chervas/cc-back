@@ -1,6 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
+const { reconcileAutomaticSharedAssignments } = require('./campaignWorkspaceSharedAccount.service');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
 const google = require('./campaignWorkspaceGoogleDestination.service');
 const meta = require('./campaignWorkspaceMetaDestination.service');
@@ -122,7 +123,22 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const initialSetting = signature(setting);
     const selected = setting.accounts?.filter(row => row.provider === payload.provider && row.account_id === payload.account_id);
     if (selected?.length !== 1) fail('workspace_destination_account_not_selected');
-    const inventory = await loadInventory({ models, scope, accountReference: { provider: payload.provider, account_id: payload.account_id } });
+    const accountReference = { provider: payload.provider, account_id: payload.account_id };
+    let inventory = await loadInventory({ models, scope, accountReference });
+    if (scope.groupId && inventory.campaigns.some(row => !row.assigned && campaignIncluded(row, setting))) {
+      const group = await models.GrupoClinica.findByPk(scope.groupId, { attributes: ['ads_assignment_mode'], raw: true });
+      if (group?.ads_assignment_mode === 'automatic') {
+        try {
+          const assigned = await reconcileAutomaticSharedAssignments({ models, scope, reference: accountReference, actorId, hasAccess,
+            loadInventory, now: () => instant(deps) });
+          if (assigned) inventory = await loadInventory({ models, scope, accountReference });
+        } catch (error) {
+          // No authority to assign across owners. Keep checking the campaigns already attributed to this scope.
+          if (!['workspace_shared_account_access_required', 'workspace_assignment_account_forbidden',
+            'workspace_account_not_mapped', 'workspace_assignment_already_reviewed'].includes(error?.code)) throw error;
+        }
+      }
+    }
     const clinicSettings = scope.groupId ? await models.CampaignWorkspaceSetting.findAll({
       where: { scope_type: 'clinic', scope_id: { [Op.in]: scope.clinicIds } }, attributes: ['scope_id', 'accounts'], raw: true,
     }) : [];

@@ -34,6 +34,7 @@ const readRoutes = [
   ['/configuration', 'loadWorkspaceInventory'], ['/preparation', 'loadWorkspacePreparation'],
   ['/meta-preparation', 'metaCampaignContext'], ['/google-preparation', 'loadGooglePreparation'],
   ['/google-destinations', 'googleDestinationContext'], ['/shared-account', 'loadSharedAccountReview'],
+  ['/shared-account/refresh/8', 'loadSharedAccountRefresh'],
   ['/optimization', 'loadOptimizationPreparation'], ['/optimization/history', 'loadOptimizationHistory'],
   ['/meta-signals', 'loadMetaSignalPreparation'], ['/meta-preparation/jobs/8', 'getPageReceptionJob'],
 ];
@@ -45,6 +46,7 @@ const writeRoutes = [
   ['POST', '/optimization/pause', 'pauseWorkspaceOptimization'],
   ['POST', '/optimization/history/run-test/resolve', 'resolveOptimizationReview'],
   ['POST', '/shared-account/assignment', 'assignSharedAccountCampaigns'],
+  ['POST', '/shared-account/refresh', 'requestSharedAccountRefresh'],
   ['POST', '/google-destinations/check', 'refreshGoogleDestinations'],
   ['POST', '/google-preparation/check', 'checkGooglePreparation'],
   ['POST', '/meta-signals/check', 'checkMetaSignalPreparation'],

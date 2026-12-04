@@ -5,7 +5,8 @@ const db = require('../../models');
 const { resolveClinicScope } = require('../lib/clinicScope');
 const { getAccessibleMarketingClinicIds, hasMarketingClinicScopeAccess } = require('../lib/marketingScopeAccess');
 const { loadCampaignWorkspace, loadWorkspaceInventory } = require('../services/campaignWorkspace.service');
-const { settingScope, publicSettings, saveWorkspaceAccounts } = require('../services/campaignWorkspaceSettings.service');
+const { freshObservation } = require('../services/campaignWorkspaceReport.service');
+const { settingScope, publicSettings, saveWorkspaceAccounts, campaignIncluded } = require('../services/campaignWorkspaceSettings.service');
 const { loadWorkspacePreparation } = require('../services/campaignWorkspacePreparation.service');
 const { activateWorkspace } = require('../services/campaignWorkspaceActivation.service');
 const { assignWorkspaceCampaign } = require('../services/campaignWorkspaceAssignment.service');
@@ -17,7 +18,7 @@ const { loadGooglePreparation, checkGooglePreparation } = require('../services/c
 const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../services/campaignWorkspaceMetaSignalPreparation.service');
 const { googleCampaignReference, googleDestinationContext, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
-const { loadSharedAccountReview, assignSharedAccountCampaigns } = require('../services/campaignWorkspaceSharedAccount.service');
+const { loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
 const { loadOptimizationPreparation, checkOptimizationPreparation } = require('../services/campaignWorkspaceOptimizationPreparation.service');
 const { pauseWorkspaceOptimization } = require('../services/campaignWorkspaceOptimizationAuthorization.service');
 const { loadOptimizationHistory, resolveOptimizationReview } = require('../services/campaignWorkspaceOptimizationHistory.service');
@@ -135,7 +136,27 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       const context = await authorize(req, res, 'read');
       if (!context) return;
       try { return res.json(await sharedAccount({ models, ...context, hasAccess,
-        input: { provider: req.query.provider, account_id: req.query.account_id }, page: req.query.page, search: req.query.search })); }
+        input: { provider: req.query.provider, account_id: req.query.account_id }, page: req.query.page, search: req.query.search, view: req.query.view })); }
+      catch (error) {
+        if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
+        throw error;
+      }
+    },
+    requestAccountRefresh: async (req, res) => {
+      const context = await authorize(req, res, 'write');
+      if (!context) return;
+      try { return res.json(await requestSharedAccountRefresh({ models, ...context, hasAccess, input: req.body })); }
+      catch (error) {
+        const status = error.status || error.httpStatus;
+        if (status >= 400 && status < 500) return res.status(status).json({ success: false, error: error.code });
+        throw error;
+      }
+    },
+    accountRefreshStatus: async (req, res) => {
+      const context = await authorize(req, res, 'read');
+      if (!context) return;
+      try { return res.json(await loadSharedAccountRefresh({ models, ...context, hasAccess,
+        input: { provider: req.query.provider, account_id: req.query.account_id }, jobId: req.params.jobId })); }
       catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;
@@ -299,10 +320,18 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       if (!context) return;
       const row = await models.CampaignWorkspaceSetting.findOne({ where: settingScope(context.scope), raw: true });
       const inventory = await loadInventory({ models, scope: context.scope });
+      const pending = new Map();
+      for (const campaign of inventory.campaigns) {
+        if (campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status) || !freshObservation(campaign.lastSeenAt)
+          || !campaignIncluded(campaign, row)) continue;
+        const key = `${campaign.provider}:${campaign.account_id}`;
+        pending.set(key, (pending.get(key) || 0) + 1);
+      }
       return res.json({ success: true, configuration: publicSettings(row, context.scope),
         canWrite: await hasAccess({ userId: context.actorId, clinicIds: context.scope.clinicIds, access: 'write' }),
         scope: { clinicIds: context.scope.clinicIds, groupId: context.scope.groupId || null },
-        accounts: inventory.accounts, campaigns: inventory.campaigns });
+        accounts: inventory.accounts.map(account => ({ ...account, pendingAssignmentCount: pending.get(`${account.provider}:${account.id}`) || 0 })),
+        campaigns: inventory.campaigns });
     },
     put: async (req, res) => {
       const context = await authorize(req, res, 'write');
@@ -341,3 +370,6 @@ exports.checkGooglePreparation = asyncHandler(configurationHandlers.checkGoogle)
 exports.getMetaSignalPreparation = asyncHandler(configurationHandlers.metaSignals);
 exports.checkMetaSignalPreparation = asyncHandler(configurationHandlers.checkMetaSignals);
 exports.createWorkspaceConfigurationHandlers = createWorkspaceConfigurationHandlers;
+
+exports.requestAccountRefresh = asyncHandler(configurationHandlers.requestAccountRefresh);
+exports.getAccountRefreshStatus = asyncHandler(configurationHandlers.accountRefreshStatus);
