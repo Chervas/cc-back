@@ -2,6 +2,8 @@
 
 const authorizedBroker = require('../lib/whatsappAuthorizedBrokerClient');
 
+const manualDisconnect = require('../lib/whatsappManualDisconnect');
+
 const validId = (value) => Number.isInteger(Number(value)) && Number(value) > 0;
 
 async function read({ clinicId, phones, broker = authorizedBroker } = {}) {
@@ -29,4 +31,28 @@ async function read({ clinicId, phones, broker = authorizedBroker } = {}) {
   return statuses;
 }
 
-module.exports = { read };
+// Identify replaced registrations for display. Routing and message history use asset IDs.
+function supersededPhoneIds(phones) {
+  const newestRegistered = new Map();
+  const retired = [];
+  for (const phone of phones) {
+    const data = phone.additionalData || {};
+    const owner = phone.assignmentScope === 'clinic' ? phone.clinicaId
+      : phone.assignmentScope === 'group' ? phone.grupoClinicaId : null;
+    const digits = String(phone.metaAssetName || '').replace(/[\s().-]/g, '').replace(/^(?:\+|00)/, '');
+    if (!(Number(owner) > 0) || !/^[1-9]\d{8,14}$/.test(digits) || !phone.phoneNumberId
+        || !phone.isActive || data.whatsappArchive?.archivedAt) continue;
+    const key = `${phone.assignmentScope}:${owner}:${digits}`;
+    const stop = manualDisconnect.current(phone);
+    if (stop?.state === 'disconnected') {
+      retired.push({ key, id: Number(phone.id) });
+    }
+    if (stop?.state !== 'pending' && phone.whatsappAuthorizationId && (!data.routing_disabled || stop?.state === 'disconnected')
+        && (data.registration?.status === 'registered' || data.whatsappHealth?.last_healthy_at)) {
+      newestRegistered.set(key, Math.max(newestRegistered.get(key) || 0, Number(phone.id)));
+    }
+  }
+  return new Set(retired.filter(({ key, id }) => newestRegistered.get(key) > id).map(({ id }) => id));
+}
+
+module.exports = { read, supersededPhoneIds };

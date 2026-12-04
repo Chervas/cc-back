@@ -2346,6 +2346,7 @@ exports.listPhones = async (req, res) => {
     const authorizedBroker = require('../lib/whatsappAuthorizedBrokerClient');
     const configuredBindings = authorizedBroker.configuration()?.bindings || [];
     const configurationTestBindings = new Map();
+    const superseded = whatsappPermissionInventoryService.supersededPhoneIds(phones);
     for (const p of phones) {
       if (p.additionalData?.whatsappArchive?.archivedAt) continue;
       const managementClinicId = routingScopeClinicId || clinicIdFilter || Number(p.clinicaId)
@@ -2410,6 +2411,7 @@ exports.listPhones = async (req, res) => {
         can_disconnect: !!managementBinding && !manualDisconnect
           && require('../services/whatsappDisconnectControl.service').available(),
         disconnect_state: manualDisconnect?.state || null,
+        superseded: superseded.has(Number(p.id)),
         profile_observed_at: additionalData.authorizedProfileObservedAt || null,
         sending_enabled: p.whatsappAuthorizationId ? !!p.isActive && !!managementBinding?.sendEnabled
           && !manualDisconnect && permissionStatuses.get(Number(p.id)) !== 'disconnected' : undefined,
@@ -2664,13 +2666,14 @@ exports.listComplianceIncidents = async (req, res) => {
 exports.getComplianceAdminOverview = async (req, res) => {
   if (!assertAdmin(req, res)) return;
   try {
-    const [incidents, phones, deliveryGovernance] = await Promise.all([
+    const [incidents, phoneAssets, deliveryGovernance] = await Promise.all([
       whatsappAccountComplianceService.listIncidents({
         status: req.query.status || 'all',
         limit: req.query.limit || 200,
       }),
       ClinicMetaAsset.findAll({
         where: { isActive: true, assetType: 'whatsapp_phone_number' },
+        attributes: { exclude: ['waAccessToken', 'pageAccessToken'] },
         include: [
           {
             model: Clinica,
@@ -2692,6 +2695,8 @@ exports.getComplianceAdminOverview = async (req, res) => {
       }),
       whatsappDeliveryGovernanceService.getAdminOverview({ limit: req.query.limit || 200 }),
     ]);
+    const superseded = whatsappPermissionInventoryService.supersededPhoneIds(phoneAssets);
+    const phones = phoneAssets.filter(phone => !superseded.has(Number(phone.id)));
     const healthHistoryByAsset = await whatsappAccountHealthService.listEventsForAssets(
       phones.map((phone) => Number(phone.id)),
       { perAsset: 20 }
