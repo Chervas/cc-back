@@ -181,7 +181,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(lead.campana_id, null);
     assert.equal(await models.LeadIntake.count(), beforeLeadCount + 1);
     assert.equal(await models.FormSubmissionEvent.count({ where: { lead_intake_id: lead.id, clinic_id: clinic } }), 1);
-    assert.equal(await models.LeadAttributionAudit.count({ where: { lead_intake_id: lead.id } }), 1);
+    const { LEAD_PATIENT_CONTEXT_TYPE } = require('../../lib/lead-patient-context');
+    const leadAudits = await models.LeadAttributionAudit.findAll({ where: { lead_intake_id: lead.id }, raw: true });
+    assert.equal(leadAudits.filter(audit => audit.attribution_steps?.type === LEAD_PATIENT_CONTEXT_TYPE).length, 1);
+    assert.equal(leadAudits.filter(audit => audit.attribution_steps?.type !== LEAD_PATIENT_CONTEXT_TYPE).length, 1);
     const duplicate = await submit(); assert.equal(duplicate.status, 409, JSON.stringify(duplicate.body));
     assert.equal(duplicate.body.id, lead.id); assert.equal(await models.LeadIntake.count(), beforeLeadCount + 1);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
