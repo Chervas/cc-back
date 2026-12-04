@@ -132,6 +132,34 @@ function createMetaMarketingOAuthSecrets({ client, accountId, prefix, kmsKeyArn 
   return {
     encode: envelope,
     withApplication: (binding, work, signal) => application(binding, work, signal, true),
+    async withCapiCredential(binding, entry, work, signal) {
+      let token;
+      const wipe = () => token?.fill(0);
+      try {
+        if (!entry.secretArn.startsWith(base + 'capi/') || entry.secretArn === binding.secretArn
+          || entry.secretArn === binding.clientSecretArn || entry.appId !== K.bindingFor(binding).appId) fail('secret_unavailable');
+        return await application(binding, async appSecret => {
+          const result = await read(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+          const secret = JSON.parse(result.SecretString);
+          if (!C.exact(secret, 'version,kind,appId,subjectId,datasetId,token') || secret.version !== 1
+            || secret.kind !== 'meta-marketing-capi' || !['appId', 'subjectId', 'datasetId'].every(key => secret[key] === entry[key])
+            || !tokenText(secret.token)) fail('secret_unavailable');
+          token = Buffer.from(secret.token);
+          delete secret.token;
+          delete result.SecretString;
+          signal.addEventListener('abort', wipe, { once: true });
+          check(signal);
+          const output = await work({ token, appSecret });
+          await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+          if (JSON.stringify(output)?.includes(token.toString('utf8'))) fail('secret_unavailable');
+          return output;
+        }, signal, false);
+      } catch (error) { throw cleanError(error); }
+      finally {
+        signal.removeEventListener('abort', wipe);
+        wipe();
+      }
+    },
     async withLeadVerification(binding, reference, work, signal) {
       let body,borrowed,abort;
       try {

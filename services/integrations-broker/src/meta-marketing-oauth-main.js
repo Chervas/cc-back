@@ -22,6 +22,7 @@ const {createMetaMarketingOAuth,createMetaMarketingOAuthOperations}=require('./m
 const Instagram=require('./meta-marketing-instagram-extension-contract');
 const admissionContract=require('./meta-marketing-admission-contract');
 const {createMetaMarketingAdmission,validateAdmissionPolicy}=require('./meta-marketing-admission');
+const Capi=require('./meta-marketing-capi-destination');
 const prefix=environment=>`/clinicaclick/integrations/prod/meta-marketing/${environment}/`;
 function validateConfig(config) {
   const fields=['cohort','enabled','environment','listenAddress','policy','port','stateFile','tlsCertFile','tlsKeyFile'];
@@ -54,6 +55,10 @@ function validateConfig(config) {
   if(config&&Object.hasOwn(config,'businessCredentialHistory')){fields.push('businessCredentialHistory');if(!Array.isArray(config.businessCredentialHistory)||!config.businessCredentialHistory.length||config.credentialRenewal!==true||config.assetEnrollment!==true||config.standby===true)fail('invalid_request');}
   if(businessConfigs(config||{}).length)I.config(businessRegistry(config));
   if (config && Object.hasOwn(config,'adsRead')) {fields.push('adsRead');A.config(config.adsRead);if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');}
+  if (config && Object.hasOwn(config,'capiDestinations')) {
+    fields.push('capiDestinations');Capi.config(config.capiDestinations,config.environment,ACCOUNT);
+    if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');
+  }
   if (config && Object.hasOwn(config,'leadAds')) {fields.push('leadAds');L.config(config.leadAds);if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');}
   if (config && Object.hasOwn(config,'socialInboxAdvancedChannels')) {
     fields.push('socialInboxAdvancedChannels');
@@ -125,8 +130,17 @@ function validateConfig(config) {
     const b=C.bindingFor(bindings[0]);if(b.clinicIds.length!==1||scope!=='clinic:'+b.clinicIds[0]||!X.REQUIRED_SCOPES.every(s=>b.scopes.includes(s)))fail('invalid_request');
   }
   if ([...slots].some(arn=>apps.has(arn))) fail('invalid_request');
+  for (const entry of config.capiDestinations?.destinations || []) {
+    const binding=policy.connections.find(value=>C.bindingFor(value).scopeKey===entry.scopeKey);
+    const registered=binding ? C.bindingFor(binding) : config.admission;
+    if ((!binding && (!registered?.enabled || !registered.adsReadScopeKeys?.includes(entry.scopeKey)))
+      || registered?.appId!==entry.appId || binding && !registered.clinicIds.includes(entry.clinicId)
+      || slots.has(entry.secretArn) || apps.has(entry.secretArn) || entry.secretArn===config.leadAds?.verifyTokenRef.secretArn
+      || !policy.principals.some(p=>p.id===E.roles(config.environment).reader&&p.enabled===true)) fail('invalid_request');
+  }
   for(const settings of config.instagramExtension ? Instagram.targets(config.instagramExtension,config.environment,ACCOUNT) : []){
-    if(slots.has(settings.secretArn)||apps.has(settings.secretArn)||settings.secretArn===config.leadAds?.verifyTokenRef.secretArn)fail('invalid_request');
+    if(slots.has(settings.secretArn)||apps.has(settings.secretArn)||settings.secretArn===config.leadAds?.verifyTokenRef.secretArn
+      ||config.capiDestinations?.destinations.some(entry=>entry.secretArn===settings.secretArn))fail('invalid_request');
     const binding=policy.connections.find(value=>C.bindingFor(value).scopeKey===settings.scopeKey);
     if(binding)Instagram.derive(binding,settings);
     else if(config.admission?.enabled!==true||!config.admission.enrollmentScopeKeys?.includes(settings.scopeKey))fail('invalid_request');
@@ -138,7 +152,7 @@ function validateConfig(config) {
   }
   return config;
 }
-async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest,leadsRequest,adsNow=Date.now,adsWait}={}) {
+async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest,leadsRequest,capiRequest,adsNow=Date.now,adsWait}={}) {
   const config=validateConfig(JSON.parse(privateFile(filename))),cert=privateFile(config.tlsCertFile,65536),key=privateFile(config.tlsKeyFile,65536);
   const store=new BrokerStore(config.stateFile);let aws,oauth,enrollment,renewal,instagram,business,maintenance,server,timer,draining,adsHttp,leadsHttp,cursorKey;
   try {
@@ -162,7 +176,7 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
     }
     const agencyBootstrap=config.agencySystemUser?require('./meta-marketing-agency-bootstrap').createAgencyBootstrap({store,policy:config.policy,now:adsNow}):undefined;
     http??=createMetaMarketingOAuthHttp({pacer,agencyBootstrap,now:adsNow,...(oauthRequest?{request:oauthRequest}:{})});
-    const admission=createMetaMarketingAdmission({store,policy:config.policy,settings:config.admission,client:aws.secrets,credentialRenewal:config.credentialRenewal===true,userHealthScopeKeys:config.userCredentialHealth?.scopeKeys,
+    const admission=createMetaMarketingAdmission({store,policy:config.policy,settings:config.admission,client:aws.secrets,credentialRenewal:config.credentialRenewal===true,userHealthScopeKeys:config.userCredentialHealth?.scopeKeys,capiDestinations:config.capiDestinations,
       ...(config.enrolledAssetAccess?{enrolledAssetAccess:config.enrolledAssetAccess}:{})});
     oauth=createMetaMarketingOAuth({store,policy:config.policy,secrets,http,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,
       assertConsentAvailable: pacer && (appId => pacer.checkPause('meta-ads-app:' + appId)),assetDiscovery:config.assetDiscovery===true,onAbort:id=>enrollment?.abortFlow(id),
@@ -174,7 +188,9 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
       if(config.leadAds)leadsHttp=require('./meta-marketing-leads-http').createMetaMarketingLeadsHttp({pacer,cursor,now:adsNow,...(leadsRequest?{request:leadsRequest}:{})});
     }
     const credentialEpochs=config.credentialRenewal?createMetaMarketingCredentialEpochs({store}):null;
+    const capiCheck=config.capiDestinations&&Capi.createCheck({request:capiRequest,pacer,now:adsNow});
     if(config.assetEnrollment)enrollment=createMetaMarketingEnrollment({store,secrets,http,subscriptionPacer:pacer,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,environment:config.environment,...(businessConfigs(config).length?{businessConfig:businessRegistry(config)}:{}),...(credentialEpochs?{credentialEpochs}:{}),...(config.adsRead?{adsRead:config.adsRead}:{}),...(adsHttp?{adsHttp}:{}),...(config.leadAds?{leadAds:config.leadAds,leadsHttp}:{}),...(config.leadRecovery?{leadRecovery:config.leadRecovery}:{}),...(config.enrolledAssetAccess?{enrolledAssetAccess:config.enrolledAssetAccess}:{}),
+      ...(capiCheck?{capiDestinations:config.capiDestinations,capiCheck}:{}),
       ...(admission?{resolvePolicy:(request,principal,base)=>admission.resolve(request,principal,base),
         ...(config.admission.adsReadScopeKeys?{admissionAdsReadScopeKeys:config.admission.adsReadScopeKeys}:{})}:{})});
     if(config.credentialRenewal)renewal=createMetaMarketingCredentialRenewal({store,epochs:credentialEpochs,enrollment,oauth,secrets,http,environment:config.environment,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,

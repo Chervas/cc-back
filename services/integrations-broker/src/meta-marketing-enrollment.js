@@ -7,7 +7,9 @@ const A=require('./meta-marketing-ads-contract'),X=require('./meta-marketing-enr
 const P=require('./meta-marketing-admission-contract');
 const L=require('./meta-marketing-leads-contract'),{timingSafeEqual}=require('node:crypto');
 const V=require('./meta-marketing-enrollment-assets-contract'),R=require('./meta-marketing-credential-renewal-contract');
-function createMetaMarketingEnrollment({store,secrets,http,environment,socialInbox,socialInboxAdvancedChannels=[],subscriptionPacer,now=()=>Date.now(),adsRead,adsHttp,leadAds,leadsHttp,leadRecovery,credentialEpochs,businessConfig,enrolledAssetAccess,resolvePolicy,admissionAdsReadScopeKeys}){
+const Capi=require('./meta-marketing-capi-destination');
+const enrolledOperations=[...M.OPERATIONS,...Object.values(A.OPERATIONS),...Object.values(L.OPERATIONS),...Social.ops,Capi.OPERATION];
+function createMetaMarketingEnrollment({store,secrets,http,environment,socialInbox,socialInboxAdvancedChannels=[],subscriptionPacer,now=()=>Date.now(),adsRead,adsHttp,leadAds,leadsHttp,leadRecovery,credentialEpochs,businessConfig,enrolledAssetAccess,resolvePolicy,admissionAdsReadScopeKeys,capiDestinations,capiCheck}){
   const single=require('./meta-marketing-social-single').createSingleClinicSocial({store,channels:socialInboxAdvancedChannels,now});
   const socialConsent=(socialInbox || socialInboxAdvancedChannels.length) && credentialEpochs && require('./meta-marketing-social-consent').journal(store);
   if(resolvePolicy!==undefined&&typeof resolvePolicy!=='function')fail('invalid_request');
@@ -28,6 +30,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
   const adsOperation=operation=>Object.values(A.OPERATIONS).includes(operation);
   const leadOperation=operation=>Object.values(L.OPERATIONS).includes(operation);
   const validateRead=(operation,payload)=>Social.ops.includes(operation)?Social.checks[operation](payload):leadOperation(operation)?L.validate(operation,payload):adsOperation(operation)?A.validate(operation,payload):M.validate(operation,payload);
+  if(capiDestinations&&(typeof capiCheck!=='function'||typeof secrets.withCapiCredential!=='function'))fail('invalid_request');
   const roles=E.roles(environment),running=new Map();let closed=false,checkingProviderAuthority=false;
   // One owner and one journal with OAuth. Claims/history survive cancellation.
   store.db.exec(`CREATE TABLE IF NOT EXISTS meta_marketing_enrollments (
@@ -208,7 +211,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
     const control=request.operation===M.REVOKE&&principal.id===roles.assetControl;
     if(!control){
       const ingress=receiptIngress(request,principal);
-      if(!ingress&&(principal.id!==roles.reader||![...M.OPERATIONS,...Object.values(A.OPERATIONS),...Object.values(L.OPERATIONS),...Social.ops].includes(request.operation)))fail('scope_denied');
+      if(!ingress&&(principal.id!==roles.reader||!enrolledOperations.includes(request.operation)))fail('scope_denied');
       if([L.OPERATIONS.recoveryList,L.OPERATIONS.recoveryRead].includes(request.operation)
         &&(!leadRecovery||principal.id!==roles.reader||!leadRecovery.scopeKeys.includes(b.scopeKey)))fail('scope_denied');
       // Metrics are a distinct, explicitly reviewed cohort. Merely adding an
@@ -236,6 +239,10 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
         }
       }
       enrollmentActive(row,binding,{requireActive:true,allowExpired:ingress});
+      if(request.operation===Capi.OPERATION){
+        if(asset.kind!=='ad_account')fail('scope_denied');
+        return {row,binding,asset,control,capiEntry:Capi.select(capiDestinations,request,binding)};
+      }
       if(leadOperation(request.operation)){
         L.validate(request.operation,request.payload);
         if(!leadAds||asset.kind!=='facebook_page'||!L.REQUIRED_SCOPES.every(s=>b.scopes.includes(s)))fail('scope_denied');
@@ -248,7 +255,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
     return {row,binding,asset,control};
   }
   function resolve(request,principal,policy){
-    if(![...M.OPERATIONS,M.REVOKE,...Object.values(A.OPERATIONS),...Object.values(L.OPERATIONS),...Social.ops].includes(request.operation))return policy;
+    if(!enrolledOperations.includes(request.operation)&&request.operation!==M.REVOKE)return policy;
     assetOwner(request,principal,policy);
     return {...policy,grants:[...policy.grants,{principalId:principal.id,tenantRef:request.tenantRef,
       connectionRef:request.connectionRef,assetRef:request.assetRef,operations:[request.operation]}]};
@@ -327,21 +334,24 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
   }
   async function execute({request,principal,binding,policy}){
     if(closed)fail('connection_blocked');
-    const initialRow=E.OPERATIONS.status===request.operation||E.OPERATIONS.revoke===request.operation?rowFor(request.payload.enrollmentId):[...M.OPERATIONS,...Object.values(A.OPERATIONS),...Object.values(L.OPERATIONS),...Social.ops].includes(request.operation)?rowFor(get('SELECT enrollment FROM meta_marketing_enrollment_assets WHERE asset=?',request.assetRef)?.enrollment):null;
+    const initialRow=E.OPERATIONS.status===request.operation||E.OPERATIONS.revoke===request.operation?rowFor(request.payload.enrollmentId):enrolledOperations.includes(request.operation)?rowFor(get('SELECT enrollment FROM meta_marketing_enrollment_assets WHERE asset=?',request.assetRef)?.enrollment):null;
     if(initialRow)binding=grantBinding(initialRow,binding);
-    const name=Object.keys(E.OPERATIONS).find(k=>E.OPERATIONS[k]===request.operation),isRead=M.OPERATIONS.includes(request.operation)||adsOperation(request.operation)||leadOperation(request.operation)||Social.ops.includes(request.operation);
+    const name=Object.keys(E.OPERATIONS).find(k=>E.OPERATIONS[k]===request.operation),isRead=enrolledOperations.includes(request.operation);
+    const checkingCapi=request.operation===Capi.OPERATION;
     if(!name&&!isRead)fail('operation_denied');
-    if(name){E.validators[name](request.payload);E.authorize({request,principal,binding},environment);}else validateRead(request.operation,request.payload);
+    if(name){E.validators[name](request.payload);E.authorize({request,principal,binding},environment);}
+    else if(checkingCapi)Capi.validate(request.payload);
+    else validateRead(request.operation,request.payload);
     const authority=C.hash(JSON.stringify([principal.id,principal.keyId,principal.publicKey])),configDigest=K.fingerprint(binding);
     const commandDigest=C.hash(canonical({operation:request.operation,tenantRef:request.tenantRef,connectionRef:request.connectionRef,assetRef:request.assetRef,payload:request.payload}));
     // Preparation and confirmation may use a candidate admitted on demand.
     // Admitted Ads reads must refresh the binding as often as the control
     // plane. Admission adds no reader grant; resolve below derives it again
     // only from the already-confirmed, live per-account authority.
-    const enrollmentPolicy=()=>resolvePolicy&&(name||Social.ops.includes(request.operation)||adsOperation(request.operation)&&admittedAdsRead(binding)
+    const enrollmentPolicy=()=>resolvePolicy&&(name||checkingCapi||Social.ops.includes(request.operation)||adsOperation(request.operation)&&admittedAdsRead(binding)
       ||leadOperation(request.operation)&&admittedLeadRead(binding))
       ?resolvePolicy(request,principal,policy):policy;
-    const auditPolicy=Social.ops.includes(request.operation)||leadOperation(request.operation)&&principal.id===L.ingressPrincipal(environment)
+    const auditPolicy=checkingCapi||Social.ops.includes(request.operation)||leadOperation(request.operation)&&principal.id===L.ingressPrincipal(environment)
       ||adsOperation(request.operation)&&admittedAdsRead(binding)||leadOperation(request.operation)&&admittedLeadRead(binding)
       ?resolve(request,principal,enrollmentPolicy()):enrollmentPolicy();
     const event=(action,result,reason)=>eventFor(request,principal,auditPolicy,action,result,reason,now());
@@ -390,7 +400,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
         if(credentialEpochs&&![Social.verify,L.OPERATIONS.receiptAccept,L.OPERATIONS.challenge].includes(request.operation)){
           if(credentialEpoch!==undefined&&credentialEpoch!==active.credential.epoch)fail('secret_version_changed');credentialEpoch=active.credential.epoch;
         }
-        return {...active,assets:task.assets,asset:v.asset,account:v.account};
+        return {...active,assets:task.assets,asset:v.asset,account:v.account,capiEntry:v.capiEntry};
       }
       const flow=flowFor(flowId),metadata=flowActive(binding,flow);
       row=owned(request,rowFor(enrollmentId));
@@ -409,13 +419,21 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
     try{
       let context=check();
       if(store.backlog().pending+2>policy.maxBacklog)fail('audit_unavailable');
-      const cached=store.reserve(principal.id,request.requestId,commandDigest,event('integration.requested','accepted','meta_enrollment_'+(name||'read')+'_requested'),policy.maxBacklog,now());
+      const action=checkingCapi?'capi_destination_check':name||'read';
+      const cached=store.reserve(principal.id,request.requestId,commandDigest,event('integration.requested','accepted','meta_enrollment_'+action+'_requested'),policy.maxBacklog,now());
       if(cached){check();if(request.operation===Social.send)return {...cached,replayed:true};if(isRead)fail('outcome_unknown');return {requestId:request.requestId,data:receipt(row,binding),replayed:true};}
       reserved=true;
       // Successful prepare replay uses its immutable selection; activate and every
       // read verify the provider again. No code exchange or Secrets mutation here.
       let assets=context.assets,data;
-      if(request.operation===Social.outcome){
+      if(checkingCapi){
+        const entry=context.capiEntry;
+        const authorize=()=>{if(check().capiEntry!==entry)fail('scope_denied');};
+        data=await secrets.withCapiCredential(binding,entry,borrowed=>{
+          authorize();
+          return capiCheck({binding,entry,...borrowed,signal,authorize});
+        },signal);
+      }else if(request.operation===Social.outcome){
         const digest=C.hash(canonical({operation:Social.send,tenantRef:request.tenantRef,connectionRef:request.connectionRef,assetRef:request.assetRef,payload:request.payload}));
         const previous=get('SELECT digest,state,result FROM commands WHERE principal=? AND id=?',principal.id,request.payload.attemptId);
         if(previous && previous.digest!==digest)fail('idempotency_conflict');
@@ -471,7 +489,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
       }
       context=check();if(!isRead)exclusions(assets,enrollmentId);task.assets=assets;
       const response={requestId:request.requestId,data:isRead?data:null,replayed:false};
-      store.complete(principal.id,request.requestId,response,event('integration.completed','success','meta_enrollment_'+(name||'read')+'_completed'),{
+      store.complete(principal.id,request.requestId,response,event('integration.completed','success','meta_enrollment_'+action+'_completed'),{
         persistResult:!isRead||request.operation===Social.send,mutate:()=>{
           context=check();if(store.backlog().pending>=policy.maxBacklog)fail('audit_unavailable');
           if(isRead)return;
@@ -504,6 +522,7 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
   }
   if(socialInbox || socialInboxAdvancedChannels.length)for(const op of Social.ops)operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:Social.checks[op],persistResult:false,execute};
   if(leadAds)for(const op of Object.values(L.OPERATIONS))operations[op]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:payload=>L.validate(op,payload),persistResult:false,execute};
+  if(capiDestinations)operations[Capi.OPERATION]={provider:C.PROVIDER,control:'meta_marketing_oauth',validate:Capi.validate,persistResult:false,execute};
   operations[M.REVOKE]={provider:C.PROVIDER,control:'revoke_asset',validate:payload=>M.validate(M.REVOKE,payload),onRevoked:request=>abortAsset(request.assetRef)};
   return {operations,resolve,abortFlow,
     providerLifecycleAuthority,
