@@ -43,12 +43,14 @@ async function loadBookingRevision({ db, snapshot, clinicId, transaction }) {
   });
   if (!program || Number(program.version_number) <= Number(snapshot.program_version)) return null;
 
-  const fromVersion = db.Sequelize.fn('JSON_EXTRACT', db.Sequelize.col('snapshot'), '$.operational_booking_amendment.from_program_version');
+  // Sequelize doubles the JSON path's dollar sign in fn() arguments on MySQL.
+  // The SQL path is static. The purchased version still goes through where().
+  const fromVersion = db.Sequelize.literal("JSON_UNQUOTE(JSON_EXTRACT(snapshot, '$.operational_booking_amendment.from_program_version'))");
   const revision = await db.TreatmentProgramRevision.findOne({
     where: {
       program_id: program.id,
       version_number: { [db.Sequelize.Op.gt]: snapshot.program_version, [db.Sequelize.Op.lte]: program.version_number },
-      [db.Sequelize.Op.and]: db.Sequelize.where(fromVersion, Number(snapshot.program_version)),
+      [db.Sequelize.Op.and]: db.Sequelize.where(fromVersion, String(Number(snapshot.program_version))),
     },
     order: [['version_number', 'DESC']],
     transaction,
