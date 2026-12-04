@@ -160,6 +160,7 @@ async function main() {
     staffPivotCheck: async (userId, clinicId) => userId === 200 && clinicId === 56,
     ownerPivotCheck: async () => false,
     teamManageCheck: async (actorId, clinicId) => [901, 902].includes(actorId) && clinicId === 56,
+    auxiliaryBlockCheck: async () => false,
     adminClinicIdsLoader: async () => [],
     targetClinicIdsLoader: async () => [56],
   };

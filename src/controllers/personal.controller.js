@@ -33,6 +33,7 @@ const {
 const {
     canUserAccessFeature,
     getAccessibleClinicIdsForFeature,
+    roleCodeFromMembership,
 } = require('../lib/access-policy');
 const personalPresenceService = require('../services/personalPresence.service');
 const { withCalendarMutation, sendCalendarMutationError, assertDoctorIdentityMutable } = require('../services/appointmentCalendarMutation.service');
@@ -2524,10 +2525,26 @@ async function getAdminScopedClinicIdsForUser(userId) {
         .filter((id) => Number.isFinite(id));
 }
 
+async function canManageAuxiliaryBlocksInClinic(actorId, clinicId) {
+    const membership = await UsuarioClinica.findOne({
+        where: {
+            id_usuario: actorId,
+            id_clinica: clinicId,
+            rol_clinica: 'personaldeclinica',
+            ...ACTIVE_STAFF_INVITATION_WHERE,
+        },
+        attributes: ['rol_clinica', 'subrol_clinica'],
+        raw: true,
+    });
+    return roleCodeFromMembership(membership) === 'assistant'
+        && canUserAccessFeature({ actorId, clinicId, featureKey: 'team.view' });
+}
+
 async function canEditBloqueos(actorId, targetUserId, clinicaId, dependencies = {}) {
     const globalAdminCheck = dependencies.globalAdminCheck || isAdmin;
     const staffPivotCheck = dependencies.staffPivotCheck || hasStaffPivot;
     const teamManageCheck = dependencies.teamManageCheck || canManageTeamInClinic;
+    const auxiliaryBlockCheck = dependencies.auxiliaryBlockCheck || canManageAuxiliaryBlocksInClinic;
     const selfScheduleCheck = dependencies.selfScheduleCheck || canManageOwnScheduleInClinic;
     const adminClinicIdsLoader = dependencies.adminClinicIdsLoader || getAdminScopedClinicIdsForUser;
     const targetClinicIdsLoader = dependencies.targetClinicIdsLoader || getAccessibleClinicIdsForUser;
@@ -2564,9 +2581,9 @@ async function canEditBloqueos(actorId, targetUserId, clinicaId, dependencies = 
     const cid = Number(clinicaId);
     if (!Number.isFinite(cid)) return false;
 
-    // Blocking a local agenda is scheduling, not ownership administration.
-    // team.manage also covers a proprietor's agenda in this clinic only.
-    if (!await teamManageCheck(actorId, cid)) return false;
+    // Auxiliares y Enfermería gestionan bloqueos locales. La edición de
+    // horarios y la administración del personal conservan su propio permiso.
+    if (!await teamManageCheck(actorId, cid) && !await auxiliaryBlockCheck(Number(actorId), cid)) return false;
 
     // Evitar bloqueos huérfanos: el usuario objetivo debe pertenecer a la clínica.
     return staffPivotCheck(targetUserId, cid);
