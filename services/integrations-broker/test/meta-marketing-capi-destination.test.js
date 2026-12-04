@@ -2,7 +2,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
-const { randomUUID, createHmac } = require('node:crypto');
+const { randomUUID, createHmac, generateKeyPairSync } = require('node:crypto');
 const { EventEmitter } = require('node:events');
 const { PassThrough } = require('node:stream');
 const { Broker } = require('../src/broker');
@@ -11,6 +11,8 @@ const { createMetaMarketingEnrollment } = require('../src/meta-marketing-enrollm
 const E = require('../src/meta-marketing-enrollment-contract');
 const M = require('../src/meta-marketing-contract');
 const Cap = require('../src/meta-marketing-capi-destination');
+const CapiEvent = require('../src/meta-marketing-capi-event');
+const { signRequest } = require('../src/auth');
 const { fixture, TOKEN, APP } = require('./meta-marketing-oauth-fixture.cjs');
 
 const payload = { clinicId: 72, datasetId: '611' };
@@ -23,7 +25,7 @@ function settings(f) {
     appId: '101', subjectId: '722', secretArn, versionId: 'c'.repeat(32) }] };
 }
 
-async function ready(t, { enabled = true } = {}) {
+async function ready(t, { enabled = true, delivery = false } = {}) {
   const f = fixture(t, { enrollment: true });
   const flow = await f.begin();
   const candidate = (await f.finish(flow)).data.candidate;
@@ -34,6 +36,12 @@ async function ready(t, { enabled = true } = {}) {
     selectionDigest: prepared.selectionDigest });
   const capiDestinations = settings(f);
   const entry = capiDestinations.destinations[0];
+  const keys = generateKeyPairSync('ed25519');
+  if (delivery) {
+    entry.delivery = { policyRef: 'fictitious-eligibility-approval', events: ['Lead', 'QualifiedLead'], webOrigins: ['https://clinic.example'] };
+    f.policy.principals.push({ id: CapiEvent.principal('staging'), keyId: 'qa-capi-sender', enabled: true, maxPerMinute: 20,
+      publicKey: keys.publicKey.export({ type: 'spki', format: 'pem' }) });
+  }
   const secret = { version: 1, kind: 'meta-marketing-capi', appId: entry.appId, subjectId: entry.subjectId,
     datasetId: entry.datasetId, token: capiToken };
   const secretValue = { stages: ['AWSCURRENT'], body: JSON.stringify(secret) };
@@ -42,48 +50,58 @@ async function ready(t, { enabled = true } = {}) {
   const calls = [];
   const debug = { app_id: entry.appId, user_id: entry.subjectId, type: 'SYSTEM_USER', is_valid: true,
     scopes: ['ads_management'], expires_at: 0, data_access_expires_at: 0 };
-  const provider = { debug, dataset: { id: entry.datasetId, ignored: capiToken } };
+  const posted = [];
+  const provider = { debug, dataset: { id: entry.datasetId, ignored: capiToken },
+    receipt: { events_received: 1, messages: ['Fictitious provider warning'], ignored: capiToken } };
   const request = (options, respond) => {
     const url = new URL('https://graph.facebook.com' + options.path);
     calls.push(url.pathname);
     const inspect = url.pathname.endsWith('/debug_token');
+    const posting = url.pathname.endsWith('/events');
     assert.equal(options.hostname, 'graph.facebook.com');
-    assert.equal(options.method, 'GET');
+    assert.equal(options.method, posting ? 'POST' : 'GET');
     assert.equal(options.rejectUnauthorized, true);
     if (inspect) {
       assert.equal(url.searchParams.get('input_token'), capiToken);
       assert.equal(options.headers.authorization, 'Bearer ' + entry.appId + '|' + APP);
     } else {
-      assert.equal(url.pathname, '/v24.0/' + entry.datasetId);
-      assert.equal(url.searchParams.get('fields'), 'id');
+      assert.equal(url.pathname, '/v24.0/' + entry.datasetId + (posting ? '/events' : ''));
+      assert.equal(url.searchParams.get('fields'), posting ? null : 'id');
       assert.equal(url.searchParams.get('appsecret_proof'), createHmac('sha256', APP).update(capiToken).digest('hex'));
       assert.equal(options.headers.authorization, 'Bearer ' + capiToken);
     }
     const req = new EventEmitter();
     let destroyed = false;
     req.destroy = () => { destroyed = true; };
-    req.end = () => queueMicrotask(async () => {
+    req.end = body => queueMicrotask(async () => {
       try {
         await provider.before?.(inspect);
         if (destroyed) return;
+        if (posting) posted.push(JSON.parse(body.toString('utf8')));
         const res = new PassThrough();
         res.statusCode = 200;
         res.headers = { 'content-type': 'application/json' };
         respond(res);
-        res.end(JSON.stringify(inspect ? { data: provider.debug } : provider.dataset));
+        res.end(JSON.stringify(inspect ? { data: provider.debug } : posting ? provider.receipt : provider.dataset));
       } catch (error) { req.emit('error', error); }
     });
     return req;
   };
   const store = f.current.store;
   const enrollment = createMetaMarketingEnrollment({ store, secrets: f.secrets, http: f.http, environment: 'staging', now: f.now,
-    ...(enabled && { capiDestinations, capiCheck: Cap.createCheck({ request, now: f.now }) }) });
+    ...(enabled && { capiDestinations, capiTransport: Cap.createCapiTransport({ request, now: f.now }) }) });
   t.after(() => enrollment.close());
   const broker = new Broker({ store, secrets: f.secrets, policy: f.policy, policyResolver: enrollment,
     operations: enrollment.operations, now: f.now });
   const check = (input = payload, overrides = {}, role = 'reader') =>
     f.execute(Cap.OPERATION, input, { assetRef, ...overrides }, role, { broker });
-  return { f, store, check, calls, provider, request, entry, secret, secretValue, capiDestinations };
+  const send = (input, overrides = {}, role = 'sender') => {
+    const command = f.command(CapiEvent.SEND, input, { assetRef, requestId: CapiEvent.requestId(input), ...overrides });
+    const signed = role === 'sender' ? signRequest(command, { keyId: 'qa-capi-sender', privateKey: keys.privateKey,
+      audience: f.policy.audience, now: f.now() }) : f.signed(command, role);
+    return broker.execute(signed.raw, signed.headers);
+  };
+  return { f, store, check, send, calls, posted, provider, request, entry, secret, secretValue, capiDestinations, sender: keys.privateKey };
 }
 
 test('Owner only accepts explicit exact destinations and a separate environment-specific secret', t => {
@@ -159,8 +177,9 @@ test('version movement, a mismatched secret envelope and revoked enrollment inva
   assert.equal(r.calls.length, count);
 });
 
-test('Owner serves the operation over signed TLS only while the exact CAPI opt-in exists', async t => {
-  const { f, request, calls, capiDestinations } = await ready(t);
+test('Owner serves CAPI over signed TLS with separate keys and withdraws access when opt-in ends', async t => {
+  const r = await ready(t, { delivery: true });
+  const { f, request, calls, capiDestinations } = r;
   const fs = require('node:fs');
   const path = require('node:path');
   const net = require('node:net');
@@ -189,16 +208,111 @@ test('Owner serves the operation over signed TLS only while the exact CAPI opt-i
     const client = createIntegrationsBrokerClient({ origin: 'https://127.0.0.1:' + config.port,
       audience: f.policy.audience, keyId: 'qa-reader', privateKey: f.reader.privateKey.export({ type: 'pkcs8', format: 'pem' }),
       ca: fs.readFileSync(config.tlsCertFile) });
+    const sender = createIntegrationsBrokerClient({ origin: 'https://127.0.0.1:' + config.port,
+      audience: f.policy.audience, keyId: 'qa-capi-sender', privateKey: r.sender.export({ type: 'pkcs8', format: 'pem' }),
+      ca: fs.readFileSync(config.tlsCertFile) });
     const run = () => client.execute(f.command(Cap.OPERATION, payload, { assetRef }));
-    assert.equal((await run()).data.deliveryVerified, false);
+    const checked = (await run()).data;
+    assert.equal(checked.deliveryVerified, false);
+    const delivery = { ...payload, destinationRevision: checked.destinationRevision, event: webEvent(f) };
+    delivery.event.event_time = Math.floor(Date.now() / 1000);
+    const send = () => f.command(CapiEvent.SEND, delivery, { assetRef, requestId: CapiEvent.requestId(delivery) });
+    await assert.rejects(client.execute(send()), { code: 'scope_denied' });
+    assert.equal((await sender.execute(send())).data.eventsReceived, 1);
+    await app.close();
+    app = await main(file, options);
+    assert.equal((await sender.execute(send())).replayed, true);
     await app.close();
     delete config.capiDestinations;
+    config.policy.principals = config.policy.principals.filter(p => p.id !== CapiEvent.principal('staging'));
     write();
     app = await main(file, options);
     await assert.rejects(run(), { code: 'scope_denied' });
-    assert.equal(calls.length, 2);
+    assert.equal(calls.length, 4);
+    assert.equal(r.posted.length, 1);
   } finally {
     await app?.close();
     removePort(config.port);
   }
+});
+
+async function sample(r) {
+  const { destinationRevision } = (await r.check()).data;
+  return { ...payload, destinationRevision, event: webEvent(r.f) };
+}
+function webEvent(f) {
+  return { event_name: 'Lead', event_time: Math.floor(f.now() / 1000),
+    event_id: randomUUID(), action_source: 'website', event_source_url: 'https://clinic.example/',
+    user_data: { ph: ['a'.repeat(64)], client_user_agent: 'Fictitious browser' } };
+}
+
+test('approved sender uses an exact current destination and one durable POST per event', async t => {
+  const r = await ready(t, { delivery: true });
+  assert.doesNotThrow(() => validateConfig({ ...r.f.config, capiDestinations: r.capiDestinations }));
+  const input = await sample(r);
+  const before = r.f.state.awsCalls.length;
+  await assert.rejects(r.send(input, {}, 'reader'), { code: 'scope_denied' });
+  assert.equal(r.f.state.awsCalls.length, before);
+  const result = await r.send(input);
+  assert.deepEqual(result.data, { status: 'warning', warningCount: 1, eventsReceived: 1 });
+  assert.deepEqual(r.posted, [{ data: [input.event] }]);
+  assert.equal((await r.send(input)).replayed, true);
+  assert.equal(r.posted.length, 1);
+  await assert.rejects(r.send({ ...input, event: { ...input.event, user_data: { ...input.event.user_data, ph: ['b'.repeat(64)] } } }),
+    { code: 'idempotency_conflict' });
+  const stored = r.f.snapshot();
+  for (const sensitive of [capiToken, input.event.user_data.ph[0], input.event.event_id, r.provider.receipt.messages[0]]) {
+    assert(!stored.includes(sensitive));
+    assert(!JSON.stringify(result).includes(sensitive));
+  }
+});
+
+test('sender rejects other clinics, stale approvals, tracking paths, unapproved web origins and unsafe event data before AWS', async t => {
+  const r = await ready(t, { delivery: true });
+  const input = await sample(r);
+  const before = r.f.state.awsCalls.length;
+  const variants = [
+    [{ ...input, clinicId: 71 }, 'scope_denied'],
+    [{ ...input, destinationRevision: '0'.repeat(64) }, 'scope_denied'],
+    [{ ...input, event: { ...input.event, event_source_url: 'https://wrong.example/' } }, 'scope_denied'],
+    [{ ...input, event: { ...input.event, event_source_url: 'https://clinic.example/private' } }, 'invalid_request'],
+    [{ ...input, event: { ...input.event, user_data: { ...input.event.user_data, email: 'someone@example.invalid' } } }, 'invalid_request'],
+    [{ ...input, event: { ...input.event, custom_data: { treatment: 'fictitious' } } }, 'invalid_request'],
+    [{ ...input, test_event_code: 'TEST' }, 'invalid_request'],
+  ];
+  for (const [command, code] of variants) await assert.rejects(r.send(command), { code });
+  await assert.rejects(r.send(input, { requestId: randomUUID() }), { code: 'invalid_request' });
+  assert.equal(r.f.state.awsCalls.length, before);
+  assert.equal(r.posted.length, 0);
+});
+
+test('native CRM events accept verified Meta lead identifiers only, without clinical or matching details', async t => {
+  const r = await ready(t, { delivery: true });
+  const web = await sample(r);
+  const input = { ...web, event: { event_name: 'QualifiedLead', event_id: 'b'.repeat(64), event_time: web.event.event_time,
+    action_source: 'system_generated', user_data: { lead_id: '5000003' },
+    custom_data: { event_source: 'crm', lead_event_source: 'ClinicaClick' } } };
+  await assert.rejects(r.send({ ...input, event: { ...input.event, event_name: 'Schedule' } }), { code: 'scope_denied' });
+  await assert.rejects(r.send({ ...input, event: { ...input.event, user_data: { lead_id: '5000003', em: ['c'.repeat(64)] } } }),
+    { code: 'invalid_request' });
+  const result = await r.send(input);
+  assert.equal(result.data.eventsReceived, 1);
+  assert.deepEqual(r.posted, [{ data: [input.event] }]);
+});
+
+test('version movement blocks dispatch and an ambiguous Graph acknowledgement cannot trigger an automatic replay', async t => {
+  const r = await ready(t, { delivery: true });
+  const input = await sample(r);
+  r.provider.before = inspect => { if (inspect) r.secretValue.stages = ['AWSPREVIOUS']; };
+  await assert.rejects(r.send(input), { code: 'secret_version_changed' });
+  assert.equal(r.posted.length, 0);
+  r.secretValue.stages = ['AWSCURRENT'];
+  r.provider.before = undefined;
+  assert.equal((await r.send(input)).data.eventsReceived,1);
+  const other = await sample(r);
+  r.provider.receipt = { message: 'Ambiguous provider response' };
+  await assert.rejects(r.send(other), { code: 'provider_failed' });
+  assert.equal(r.posted.length, 2);
+  await assert.rejects(r.send(other), { code: 'outcome_unknown' });
+  assert.equal(r.posted.length, 2);
 });

@@ -149,7 +149,11 @@ function createMetaMarketingOAuthSecrets({ client, accountId, prefix, kmsKeyArn 
           delete result.SecretString;
           signal.addEventListener('abort', wipe, { once: true });
           check(signal);
-          const output = await work({ token, appSecret });
+          const assertCurrent = async () => {
+            await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+            await verifyStage(binding.clientSecretArn, K.bindingFor(binding).appVersionId, 'AWSCURRENT', signal);
+          };
+          const output = await work({ token, appSecret, assertCurrent });
           await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
           if (JSON.stringify(output)?.includes(token.toString('utf8'))) fail('secret_unavailable');
           return output;

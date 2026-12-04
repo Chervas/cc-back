@@ -192,6 +192,13 @@ class BrokerStore {
       this.db.prepare("UPDATE commands SET state='unknown' WHERE principal=? AND id=? AND state='started'").run(principal, id);
     });
   }
+  releaseUndispatched(principal, id, event) {
+    this.transaction(() => {
+      const released=this.db.prepare("DELETE FROM commands WHERE principal=? AND id=? AND state='started'").run(principal,id);
+      if(released.changes!==1)fail('outcome_unknown');
+      this.appendAudit(event);
+    });
+  }
   appendAudit(event) {
     const text = JSON.stringify(audit(event));
     const digest = createHash('sha256').update(text).digest('hex');

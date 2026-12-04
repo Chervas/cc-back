@@ -10,6 +10,7 @@ const R=require('./meta-marketing-credential-renewal-contract');
 const T=require('./meta-marketing-credential-maintenance-contract');
 const L=require('./meta-marketing-leads-contract'),X=require('./meta-marketing-enrolled-asset-access-contract');
 const Capi=require('./meta-marketing-capi-destination');
+const CapiEvent=require('./meta-marketing-capi-event');
 const enrollmentOperations=[E.OPERATIONS.prepare,E.OPERATIONS.activate,E.OPERATIONS.status,E.OPERATIONS.revoke,E.OPERATIONS.assets];
 const {authenticate}=require('./auth'),{request:validateRequest}=require('./contracts');
 const {validatePolicy}=require('./policy'),{canonical}=require('./canonical');
@@ -105,16 +106,17 @@ function createMetaMarketingAdmission({store,policy,settings,client,now=()=>Date
       checkBlocks(b.scopeKey,b.clinicIds);checkFootprint(b.scopeKey,b.clinicIds);
       return {...liveBase,connections:[...liveBase.connections,binding]};
     }
-    const capiCheck=request.operation===Capi.OPERATION;
-    if(Object.values(A.OPERATIONS).includes(request.operation)||capiCheck){
+    const capiOperation=[Capi.OPERATION,CapiEvent.SEND].includes(request.operation);
+    if(Object.values(A.OPERATIONS).includes(request.operation)||capiOperation){
       const b=C.bindingFor(binding);
       // The signed reader gets its admitted binding only. Confirmation,
       // physical claims, credential health and the per-account grant remain
       // the Enrollment resolver's authority, never an admission side effect.
-      if(principal.id!==E.roles(config.environment).reader||!config.adsReadScopeKeys?.includes(b.scopeKey)
+      const expected=request.operation===CapiEvent.SEND?CapiEvent.principal(config.environment):E.roles(config.environment).reader;
+      if(principal.id!==expected||!config.adsReadScopeKeys?.includes(b.scopeKey)
         ||request.tenantRef!=='clinic:'+b.clinicIds[0]||!/^meta-ad_account:[1-9][0-9]{0,29}$/.test(request.assetRef))fail('scope_denied');
       checkBlocks(b.scopeKey,b.clinicIds);
-      if(capiCheck){checkFootprint(b.scopeKey,b.clinicIds);Capi.select(capiDestinations,request,binding);}
+      if(capiOperation){checkFootprint(b.scopeKey,b.clinicIds);Capi.select(capiDestinations,request,binding,now());}
       return {...liveBase,connections:[...liveBase.connections,binding]};
     }
     if(enrollmentOperations.includes(request.operation))E.authorize({request,principal,binding},config.environment);

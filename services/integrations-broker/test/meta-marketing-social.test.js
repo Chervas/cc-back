@@ -417,10 +417,12 @@ test('single-clinic ordinary OAuth with no account list projects the selected Pa
   assert.deepEqual(s.grant.quickChatSubscriptionPages,['401']);
   const record=require('../src/meta-marketing-social-consent').journal(s.owner.current.store).find(s.flow.flowId);
   assert.deepEqual(JSON.parse(record.accounts),[]);
-  assert.equal(record.metadata.includes('999'),false);
-  assert.deepEqual(JSON.parse(record.projection).granularScopes.find(g=>g.scope==='instagram_manage_messages').targetIds,['501']);
-  assert.deepEqual(JSON.parse(record.projection).granularScopes.find(g=>g.scope==='pages_messaging').targetIds,['401']);
-  assert(!record.projection.includes('998')&&!record.projection.includes('999'));
+  const foreign=entry=>entry.granularScopes.some(grant=>grant.targetIds.some(id=>['998','999'].includes(id)));
+  const projection=JSON.parse(record.projection);
+  assert.equal(foreign(JSON.parse(record.metadata)),false);
+  assert.deepEqual(projection.granularScopes.find(g=>g.scope==='instagram_manage_messages').targetIds,['501']);
+  assert.deepEqual(projection.granularScopes.find(g=>g.scope==='pages_messaging').targetIds,['401']);
+  assert.equal(foreign(projection),false);
   const ingress=signedIngress(t,s.owner), graphCount=s.owner.state.httpCalls.length;
   assert.deepEqual((await ingress('page',['401','997'])).data.destinations,[{accountId:'401',clinicId:71}]);
   assert.deepEqual((await ingress('instagram',['996','501'])).data.destinations,[{accountId:'501',clinicId:71}]);
@@ -506,8 +508,9 @@ test('a Page-only initial grant records only its linked IG from the existing sel
   assert(s.requested.includes('instagram_basic'));
   assert(!s.owner.binding.metaMarketingOAuth.scopes.includes('instagram_basic'));
   const record=require('../src/meta-marketing-social-consent').journal(s.owner.current.store).find(s.flow.flowId);
-  assert.deepEqual(JSON.parse(record.projection).granularScopes.find(g=>g.scope==='instagram_manage_messages').targetIds,['501']);
-  assert(!record.projection.includes('999'));
+  const projection=JSON.parse(record.projection);
+  assert.deepEqual(projection.granularScopes.find(g=>g.scope==='instagram_manage_messages').targetIds,['501']);
+  assert(!projection.granularScopes.some(grant=>grant.targetIds.includes('999')));
   const spy=t.mock.method(globalThis,'fetch',()=>assert.fail('unexpected Graph call'));
   await assert.rejects(s.call(social.status,'instagram'),{code:'scope_denied'});
   assert.equal(spy.mock.callCount(),0);

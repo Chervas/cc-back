@@ -23,6 +23,7 @@ const Instagram=require('./meta-marketing-instagram-extension-contract');
 const admissionContract=require('./meta-marketing-admission-contract');
 const {createMetaMarketingAdmission,validateAdmissionPolicy}=require('./meta-marketing-admission');
 const Capi=require('./meta-marketing-capi-destination');
+const CapiEvent=require('./meta-marketing-capi-event');
 const prefix=environment=>`/clinicaclick/integrations/prod/meta-marketing/${environment}/`;
 function validateConfig(config) {
   const fields=['cohort','enabled','environment','listenAddress','policy','port','stateFile','tlsCertFile','tlsKeyFile'];
@@ -88,6 +89,11 @@ function validateConfig(config) {
     return config;
   }
   const expected=config.assetEnrollment?Object.values(E.roles(config.environment)):[gateway,control];
+  if(config.capiDestinations?.destinations.some(entry=>entry.delivery)){
+    const sender=CapiEvent.principal(config.environment);
+    if(!policy.principals.some(p=>p.id===sender&&p.enabled===true))fail('invalid_request');
+    expected.push(sender);
+  }
   const ingress=L.ingressPrincipal(config.environment);
   if(config.leadAds&&policy.principals.some(p=>p.id===ingress))expected.push(ingress);
   if (!policy.connections.length || policy.connections.length>64 || policy.principals.length!==expected.length
@@ -188,9 +194,9 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
       if(config.leadAds)leadsHttp=require('./meta-marketing-leads-http').createMetaMarketingLeadsHttp({pacer,cursor,now:adsNow,...(leadsRequest?{request:leadsRequest}:{})});
     }
     const credentialEpochs=config.credentialRenewal?createMetaMarketingCredentialEpochs({store}):null;
-    const capiCheck=config.capiDestinations&&Capi.createCheck({request:capiRequest,pacer,now:adsNow});
+    const capiTransport=config.capiDestinations&&Capi.createCapiTransport({request:capiRequest,pacer,now:adsNow});
     if(config.assetEnrollment)enrollment=createMetaMarketingEnrollment({store,secrets,http,subscriptionPacer:pacer,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,environment:config.environment,...(businessConfigs(config).length?{businessConfig:businessRegistry(config)}:{}),...(credentialEpochs?{credentialEpochs}:{}),...(config.adsRead?{adsRead:config.adsRead}:{}),...(adsHttp?{adsHttp}:{}),...(config.leadAds?{leadAds:config.leadAds,leadsHttp}:{}),...(config.leadRecovery?{leadRecovery:config.leadRecovery}:{}),...(config.enrolledAssetAccess?{enrolledAssetAccess:config.enrolledAssetAccess}:{}),
-      ...(capiCheck?{capiDestinations:config.capiDestinations,capiCheck}:{}),
+      ...(capiTransport?{capiDestinations:config.capiDestinations,capiTransport}:{}),
       ...(admission?{resolvePolicy:(request,principal,base)=>admission.resolve(request,principal,base),
         ...(config.admission.adsReadScopeKeys?{admissionAdsReadScopeKeys:config.admission.adsReadScopeKeys}:{})}:{})});
     if(config.credentialRenewal)renewal=createMetaMarketingCredentialRenewal({store,epochs:credentialEpochs,enrollment,oauth,secrets,http,environment:config.environment,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,
