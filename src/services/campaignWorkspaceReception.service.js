@@ -1,6 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
+const { isTrackingParameter } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 const RECEIPT_WINDOW_MS = 7 * 24 * 3600000;
 
 function destinationKey(value) {
@@ -9,7 +10,7 @@ function destinationKey(value) {
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
     url.hash = '';
     for (const key of [...url.searchParams.keys()]) {
-      if (/^(utm_.+|gclid|dclid|gbraid|wbraid|fbclid|msclkid)$/i.test(key)) url.searchParams.delete(key);
+      if (isTrackingParameter(key)) url.searchParams.delete(key);
     }
     url.searchParams.sort();
     url.hostname = url.hostname.toLowerCase().replace(/^www\./, '');

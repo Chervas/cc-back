@@ -8,8 +8,10 @@ const { Op } = require('sequelize');
 const destination = require('../../services/campaignWorkspaceMetaDestination.service');
 const { createMetaMarketingBrokerScope } = require('../../services/metaMarketingBrokerScope.service');
 const { createMetaMarketingLeadReader } = require('../../services/metaMarketingLeadReader.service');
+const { createMetaMarketingAdsReader } = require('../../services/metaMarketingAdsReader.service');
 const { loadRoute } = require('../../services/metaLeadRoutes.service');
 const L = require('../../../services/integrations-broker/src/meta-marketing-leads-contract');
+const A = require('../../../services/integrations-broker/src/meta-marketing-ads-contract');
 
 const ENROLLMENT = '11111111-1111-4111-8111-111111111111';
 const FLOW = '22222222-2222-4222-8222-222222222222';
@@ -76,7 +78,8 @@ function fixture() {
     account: await scope.assertContext(await scope.prepare(accountId)),
   });
   const usage = { usagePct: 0, nextAllowedAt: 0, pauseUntil: 0 };
-  const reader = createMetaMarketingLeadReader({ scope, enabled: () => true, transactionStates,
+  const reader = createMetaMarketingLeadReader({ scope, enabled: () => state.leadEnabled !== false,
+    adsDestinationsEnabled: () => state.adsEnabled === true, transactionStates,
     loadRoute: (page, account, transaction) => loadRoute({ models, page, account, transaction }),
     client: { execute: async command => {
       state.calls.push(structuredClone(command)); state.beforeRead?.();
@@ -93,14 +96,77 @@ function fixture() {
   reader.preparePair = async (...args) => { state.prepared.push(args.slice(0, 2)); state.beforePrepare?.(); return realPrepare(...args); };
   reader.assertPair = async (pair, options) => { const result = await realAssert(pair, options); state.asserted.push([result.page.id, result.account.id]); return result; };
   const loadInventory = async () => ({ campaigns, selectedClinics: clinics });
+  const adsReader = createMetaMarketingAdsReader({ scope, enabled: () => state.adsEnabled === true,
+    client: { execute: async command => {
+      state.calls.push(structuredClone(command));
+      state.beforeRead?.();
+      assert.equal(command.operation, A.OPERATIONS.destinations);
+      const campaign = campaigns.find(item => item.campaign_id === command.payload.campaignId);
+      assert.equal(command.assetRef, `meta-ad_account:${campaign.account_id}`);
+      return { requestId: command.requestId, data: { results: state.adsRows.map((row, index) => ({
+        id: String(900 + index), account_id: campaign.account_id, campaign_id: campaign.campaign_id,
+        effective_status: 'ACTIVE', ...row,
+      })), nextPageToken: null, usage } };
+    } },
+  });
   const context = index => destination.metaCampaignContext({ models, scope: { groupId: 29, clinicIds: [66, 72] },
     reference: campaigns[index], loadInventory, reader });
   const run = (index, overrides = {}) => destination.refreshMetaCampaignDestinations({ models, scope: { groupId: 29, clinicIds: [66, 72] },
     input: { account_id: campaigns[index].account_id, campaign_id: campaigns[index].campaign_id,
       revision: destination.revision(state.caches.get(campaigns[index].campaign_id)?.destination_detection) }, loadInventory, reader, ...overrides });
-  return { state, models, reader, campaigns, context, run };
+  return { state, models, reader, adsReader, campaigns, context, run };
 }
 
+test('a web campaign needs only the scoped Ads reader and keeps the landing path through to the cache', async () => {
+  const h = fixture();
+  h.state.routes = [];
+  h.state.leadEnabled = false;
+  h.state.adsEnabled = true;
+  h.state.adsRows = [{ destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/visit/'], known: true } }];
+  await h.run(0, { adsReader: h.adsReader });
+  const detection = h.state.caches.get('700').destination_detection;
+  assert.equal(detection.kind, 'web');
+  assert.equal(detection.complete, true);
+  assert.deepEqual(detection.urls, ['https://clinic.example/visit/']);
+  assert.deepEqual(h.state.calls.map(call => call.operation), [A.OPERATIONS.destinations]);
+  assert.deepEqual(h.state.prepared, []);
+});
+
+test('mixed campaigns read Meta form metadata only from their reviewed Page and account', async () => {
+  const h = fixture();
+  h.state.adsEnabled = true;
+  h.state.adsRows = [
+    { destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/visit/'], known: true } },
+    { destination: { page_id: ROUTES[0].pageAssetRef.split(':')[1], form_ids: ['804'], urls: [], known: true } },
+  ];
+  await h.run(0, { adsReader: h.adsReader });
+  const detection = h.state.caches.get('700').destination_detection;
+  assert.equal(detection.kind, 'mixed');
+  assert.deepEqual(detection.forms.map(row => [row.form_id, row.metadata_accessible]), [['804', true]]);
+  assert.deepEqual(h.state.calls.map(call => call.operation), [A.OPERATIONS.destinations, L.OPERATIONS.form]);
+  assert.deepEqual(h.state.prepared, [[402, 391]]);
+
+  h.state.leadEnabled = false;
+  h.state.prepared = []; h.state.calls = [];
+  await h.run(0, { adsReader: h.adsReader });
+  assert.equal(h.state.caches.get('700').destination_detection.forms[0].metadata_accessible, false);
+  assert.deepEqual(h.state.calls.map(call => call.operation), [A.OPERATIONS.destinations]);
+  assert.deepEqual(h.state.prepared, [[402, 391]]);
+});
+
+test('a mismatched account or mid-read revocation never falls back to native access or verifies the web destination', async () => {
+  for (const revoke of [true, false]) {
+    const h = fixture();
+    h.state.adsEnabled = true;
+    h.state.adsRows = [{ ...(!revoke && { account_id: '999' }),
+      destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/visit/'], known: true } }];
+    if (revoke) h.state.beforeRead = () => { h.state.denied = true; };
+    await assert.rejects(h.run(0, { adsReader: h.adsReader }));
+    assert.equal(h.state.caches.get('700').destination_detection.complete, false);
+    assert.deepEqual(h.state.calls.map(call => call.operation), [A.OPERATIONS.destinations]);
+    assert.deepEqual(h.state.prepared, []);
+  }
+});
 test('two accounts and two Pages in one enrollment refresh only their administrative pair using the real context and reader factories', async () => {
   const h = fixture();
   await h.run(0); await h.run(1);

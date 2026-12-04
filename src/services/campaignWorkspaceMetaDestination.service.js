@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { Op } = require('sequelize');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
+const { webUrl, inspectCreative, validateDestination } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 
 const graphId = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value) ? value : null;
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
@@ -12,6 +13,8 @@ const mappingScopeKey = row => row.assignmentScope === 'group' ? `group:${row.gr
 const CHECK_LEASE_MS = 120000;
 const CHECK_ERRORS = new Set(['workspace_meta_permissions_required', 'workspace_meta_rate_limited',
   'workspace_meta_unavailable', 'workspace_meta_check_timeout', 'workspace_meta_identity_mismatch']);
+const adsDestinationReaderEnabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED === 'true'
+  && env.META_MARKETING_ADS_SYNC_ENABLED === 'true';
 
 function destinationCheck(detection) {
   const status = ['checking', 'failed'].includes(detection?.check_status) ? detection.check_status : null;
@@ -27,34 +30,9 @@ function campaignReference(input, refresh = false) {
   return { provider: 'meta_ads', account_id: input.account_id, campaign_id: input.campaign_id };
 }
 
-function webUrl(value) {
-  if (typeof value !== 'string' || value.length > 2048) return null;
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password
-      || /(^|\.)(facebook\.com|instagram\.com|fb\.com|fb\.me|m\.me|wa\.me|whatsapp\.com)$/.test(url.hostname)) return null;
-    return url.href;
-  } catch { return null; }
-}
-
 function creativeDestinations(ad) {
-  const creative = ad.creative || {};
-  const spec = creative.object_story_spec || {};
-  const blocks = [spec.link_data, spec.video_data, spec.template_data].filter(Boolean);
-  const calls = [creative.call_to_action, ...blocks.flatMap(block => [block.call_to_action,
-    ...(Array.isArray(block.child_attachments) ? block.child_attachments.map(child => child.call_to_action) : [])])].filter(Boolean);
-  const forms = [...new Set(calls.map(call => graphId(call.value?.lead_gen_form_id)).filter(Boolean))];
-  const pageId = graphId(spec.page_id) || graphId(creative.actor_id);
-  // A native form's CTA can also contain a website link. That link is not another reception destination.
-  if (forms.length) return { forms: forms.map(formId => ({ form_id: formId, page_id: pageId, ad_ids: [ad.id] })), urls: [], known: true };
-  const unsupported = /^(WHATSAPP_MESSAGE|MESSAGE_PAGE|CALL|CALL_NOW|CALL_ME|AUDIO_CALL|VIDEO_CALL|INSTALL_APP|USE_APP|GET_DIRECTIONS|OPEN_INSTANT_APP)$/;
-  if (calls.some(call => unsupported.test(call.type || ''))
-    || unsupported.test(creative.call_to_action_type || '')) return { forms: [], urls: [], known: false };
-  const candidates = [creative.link_url, ...calls.map(call => call.value?.link), ...blocks.flatMap(block => [block.link,
-    ...(Array.isArray(block.child_attachments) ? block.child_attachments.map(child => child.link) : [])]),
-  ...(Array.isArray(creative.asset_feed_spec?.link_urls) ? creative.asset_feed_spec.link_urls.map(link => link.website_url) : [])].filter(Boolean);
-  const urls = [...new Set(candidates.map(webUrl).filter(Boolean))];
-  return { forms: [], urls, known: urls.length > 0 && candidates.every(value => !!webUrl(value)) };
+  const { page_id, form_ids, urls, known } = ad.destination ? validateDestination(ad.destination) : inspectCreative(ad.creative);
+  return { forms: form_ids.map(formId => ({ form_id: formId, page_id, ad_ids: [ad.id] })), urls, known };
 }
 
 function detectDestinations(ads, complete, now = new Date()) {
@@ -81,8 +59,10 @@ function providerError(error) {
   if (error.code?.startsWith('workspace_meta_')) return error;
   const code = Number(error.response?.data?.error?.code);
   return Object.assign(new Error('Meta check failed'), { status: 409,
-    code: /^META_RATE_LIMIT/.test(error.code || '') || [4, 17, 613].includes(code) ? 'workspace_meta_rate_limited'
-      : [10, 190, 200].includes(code) || [401, 403].includes(error.response?.status)
+    code: /^(META_RATE_LIMIT|rate_limited)/.test(error.code || '') || [4, 17, 613].includes(code) ? 'workspace_meta_rate_limited'
+      : ['provider_timeout', 'broker_timeout'].includes(error.code) ? 'workspace_meta_check_timeout'
+      : ['scope_denied', 'asset_revoked', 'provider_unauthorized', 'credential_revoked', 'meta_ads_sync_disabled'].includes(error.code)
+        || [10, 190, 200].includes(code) || [401, 403].includes(error.response?.status)
         ? 'workspace_meta_permissions_required' : 'workspace_meta_unavailable' });
 }
 
@@ -113,7 +93,7 @@ async function metaCampaignContext({ models, scope, reference, loadInventory, tr
       if (members.some(row => !scope.clinicIds.includes(Number(row.id_clinica)))) fail('workspace_scope_changed');
     }
   }
-  const inventory = await loadInventory({ models, scope, transaction });
+  const inventory = await loadInventory({ models, scope, transaction, accountReference: reference });
   const campaign = inventory.campaigns.find(row => row.provider === 'meta_ads'
     && row.account_id === reference.account_id && row.campaign_id === reference.campaign_id);
   const setting = await models.CampaignWorkspaceSetting.findOne({ where: owner, ...query(transaction) });
@@ -187,10 +167,30 @@ async function saveDetection({ models, context, reference, detection, transactio
     last_seen_at: context.campaign.lastSeenAt || now }, { transaction });
 }
 
-async function refreshMetaCampaignDestinations({ models, scope, input, loadInventory, now = () => new Date(), reader, authorize }) {
+async function readCampaignDestinations(reference, readPage) {
+  const rows = new Map(); const cursors = new Set();
+  let cursor = null;
+  for (let page = 0; page < 20; page++) {
+    const result = await readPage(cursor);
+    for (const row of result.results) {
+      if (!graphId(row.id) || row.account_id !== reference.account_id || row.campaign_id !== reference.campaign_id
+        || rows.has(row.id) && JSON.stringify(rows.get(row.id)) !== JSON.stringify(row)) fail('workspace_meta_identity_mismatch');
+      rows.set(row.id, row);
+    }
+    if (result.nextCursor === null) return { rows: [...rows.values()], complete: true };
+    if (typeof result.nextCursor !== 'string' || !result.nextCursor || cursors.has(result.nextCursor)) fail('workspace_meta_unavailable');
+    cursors.add(result.nextCursor);
+    cursor = result.nextCursor;
+  }
+  return { rows: [...rows.values()], complete: false };
+}
+
+async function refreshMetaCampaignDestinations({ models, scope, input, loadInventory, now = () => new Date(), reader, adsReader, authorize }) {
   const reference = campaignReference(input, true);
   const clock = typeof now === 'function' ? now : () => now;
   const runId = crypto.randomUUID();
+  const ads = adsReader || (adsDestinationReaderEnabled() ? require('./metaMarketingAdsReader.service').forModels(models) : null);
+  const readMethod = ads ? 'ads' : 'lead_forms';
   // Invalidate the old proof before I/O. A rejected token, timeout or worker crash must not retain an old green check.
   const { context, pending } = await models.sequelize.transaction(async transaction => {
     if (authorize) await authorize({ transaction });
@@ -200,38 +200,47 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
     const started = +new Date(previous?.check_started_at);
     if (destinationCheck(previous).status === 'checking' && Number.isFinite(started)
       && started <= +clock() && started + CHECK_LEASE_MS > +clock()) fail('workspace_meta_check_busy');
-    const pending = { ...(previous || detectDestinations([], false, clock())), complete: false,
+    const pending = { ...(previous || detectDestinations([], false, clock())), complete: false, read_method: readMethod,
       check_status: 'checking', check_id: runId, check_started_at: clock().toISOString(), check_error: null };
     await saveDetection({ models, context, reference, detection: pending, transaction, now: clock() });
     return { context, pending };
   });
   const deadline = Date.now() + 45000;
-  const brokerRead = (pair, operation, payload) => {
+  const budget = () => {
     const remaining = deadline - Date.now();
     if (remaining < 1000) fail('workspace_meta_check_timeout');
-    return context.reader.read(pair, operation, payload, { timeoutMs: Math.min(30000, remaining) });
+    return { timeoutMs: Math.min(30000, remaining) };
   };
+  const brokerRead = (pair, operation, payload) => context.reader.read(pair, operation, payload, budget());
   let detection; let failure;
   try {
-    const pairs = await campaignPagePairs({ models, context });
-    const list = { rows: [], complete: false }; let cursor = null; const cursors = new Set();
-    for (let page = 0; page < 20; page++) {
-      const result = await brokerRead(pairs[0].pair, 'destinations', { campaignId: reference.campaign_id, cursor });
-      list.rows.push(...result.results.map(row => ({ ...row, creative: { object_story_spec: { page_id: row.creative.page_id,
-        ...(row.creative.lead_gen_form_id ? { link_data: { call_to_action: { value: { lead_gen_form_id: row.creative.lead_gen_form_id } } } } : {}) } } })));
-      if (result.nextCursor === null) { list.complete = true; break; }
-      if (cursors.has(result.nextCursor)) fail('workspace_meta_unavailable');
-      cursors.add(result.nextCursor); cursor = result.nextCursor;
+    let pairs; let list;
+    if (ads) {
+      const account = await ads.prepare(context.accountAssetId);
+      if (revision(await ads.assert(account)) !== context.authorityFingerprint) fail('workspace_meta_permissions_required');
+      list = await readCampaignDestinations(reference, async pageToken => {
+        const page = await ads.read(account, 'destinations', { campaignId: reference.campaign_id, pageToken }, budget());
+        return { results: page.results, nextCursor: page.nextPageToken };
+      });
+    } else {
+      pairs = await campaignPagePairs({ models, context });
+      list = await readCampaignDestinations(reference, async cursor => {
+        const page = await brokerRead(pairs[0].pair, 'destinations', { campaignId: reference.campaign_id, cursor });
+        return { ...page, results: page.results.map(row => ({ ...row, destination: {
+          page_id: row.creative.page_id, form_ids: row.creative.lead_gen_form_id ? [row.creative.lead_gen_form_id] : [],
+          urls: [], known: !!row.creative.lead_gen_form_id,
+        } })) };
+      });
     }
-    if (list.rows.some(row => !graphId(row.id) || row.account_id !== reference.account_id || row.campaign_id !== reference.campaign_id)) {
-      fail('workspace_meta_identity_mismatch');
+    detection = detectDestinations(list.rows.filter(row => !/^(DELETED|ARCHIVED)$/.test(row.effective_status || '')), list.complete, clock());
+    detection.read_method = readMethod;
+    if (detection.forms.length && !pairs) {
+      try { pairs = await campaignPagePairs({ models, context }); }
+      catch (error) {
+        if (!['workspace_meta_page_connection_required', 'meta_leads_disabled'].includes(error.code)) throw error;
+        pairs = [];
+      }
     }
-    const unique = new Map();
-    for (const row of list.rows) {
-      if (unique.has(row.id) && JSON.stringify(unique.get(row.id)) !== JSON.stringify(row)) fail('workspace_meta_identity_mismatch');
-      unique.set(row.id, row);
-    }
-    detection = detectDestinations([...unique.values()].filter(row => !/^(DELETED|ARCHIVED)$/.test(row.effective_status || '')), list.complete, clock());
     // Only form metadata is inspected here; neither contact answers nor test leads are requested.
     for (const form of detection.forms) {
       try {
@@ -270,4 +279,4 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
 }
 
 module.exports = { CHECK_LEASE_MS, destinationCheck, graphId, revision, campaignReference, webUrl, creativeDestinations, detectDestinations, graphList,
-  metaCampaignContext, refreshMetaCampaignDestinations, campaignPagePairs };
+  metaCampaignContext, refreshMetaCampaignDestinations, campaignPagePairs, adsDestinationReaderEnabled };

@@ -7,8 +7,11 @@ const P=require('../src/meta-marketing-admission-contract');
 const REF='meta-ad_account:301',SCOPES=['clinic:123'];
 async function ready(t,{optin=true,activate=true,selected=[REF],epochs=false}={}){
   const state={calls:0,before:null};
-  const adsHttp={async read(input){state.calls++;assert.equal(input.asset.assetRef,REF);assert.equal(input.operation,A.OPERATIONS.campaigns);
+  const adsHttp={async read(input){state.calls++;assert.equal(input.asset.assetRef,REF);
     input.authorize();await state.before?.(input);input.authorize();
+    if(input.operation===A.OPERATIONS.destinations)return {results:[{id:'701',account_id:'301',campaign_id:input.payload.campaignId,effective_status:'ACTIVE',
+      destination:{page_id:null,form_ids:[],urls:['https://clinic.example/visit/'],known:true}}],nextPageToken:null,usage:{usagePct:0,nextAllowedAt:0,pauseUntil:0}};
+    assert.equal(input.operation,A.OPERATIONS.campaigns);
     return {results:[{id:'601',name:'Fictitious Ads-only campaign',status:'ACTIVE'}],nextPageToken:null,
       usage:{usagePct:0,nextAllowedAt:0,pauseUntil:0}};}};
   const fixture=admissionFixture(t,{discovery:true,discoveryScopeKeys:SCOPES,enrollment:true,enrollmentScopeKeys:SCOPES,
@@ -47,6 +50,14 @@ test('Ads-only admitted reader uses one confirmed account with no leadAds/static
   assert.equal(events.length,2);
   for(const event of events){assert.equal(event.connectionRef,r.prepared.connectionRef);assert.equal(event.operation,A.OPERATIONS.campaigns);
     assert.equal(event.tenantRef,r.prepared.tenantRef);assert.equal(event.resourceRef,REF);}
+});
+
+test('Ads-only admission checks destinations before any lead subscription is configured',async t=>{
+  const r=await ready(t);
+  const response=await r.send(A.OPERATIONS.destinations,{pageToken:null,campaignId:'601'},'reader',undefined,{assetRef:REF});
+  assert.equal(response.data.results[0].destination.urls[0],'https://clinic.example/visit/');
+  await assert.rejects(r.send(L.OPERATIONS.form,{adAccountAssetRef:REF,formId:'702'},'reader',undefined,{assetRef:'meta-facebook_page:401'}),{code:'scope_denied'});
+  assert.equal(r.state.calls,1);
 });
 
 test('missing opt-in or an empty list is OFF even after a confirmed enrollment',async t=>{

@@ -110,9 +110,15 @@ async function refreshScope({ models, setting, actorId = Number(setting?.updated
   return { actorId, scope: { groupId: setting.scope_type === 'group' ? Number(setting.scope_id) : null, clinicIds } };
 }
 
-function needsSetupCheck(campaign, now) {
-  if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status) return false;
+function needsAdsDestinationRead(campaign, env) {
+  return campaign.provider === 'meta_ads' && meta.adsDestinationReaderEnabled(env) && campaign.destinationReadMethod !== 'ads';
+}
+
+function needsSetupCheck(campaign, now, env = process.env) {
+  if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status === 'checking') return false;
   if (!freshObservation(campaign.lastSeenAt, now)) return false;
+  if (needsAdsDestinationRead(campaign, env)) return true;
+  if (campaign.destinationCheck?.status) return false;
   const checkedAt = new Date(campaign.destinationCheckedAt || '').getTime();
   return !Number.isFinite(checkedAt) || checkedAt > +now || +now - checkedAt >= DAY_MS;
 }
@@ -132,7 +138,7 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
     if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
     const inventory = await loadInventory({ models, scope, transaction });
     const requested = new Set(inventory.campaigns.filter(row => providerEnabled(row.provider, env)
-      && campaignIncluded(row, setting) && needsSetupCheck(row, now)).map(row => `${row.provider}:${row.account_id}`));
+      && campaignIncluded(row, setting) && needsSetupCheck(row, now, env)).map(row => `${row.provider}:${row.account_id}`));
     const selection = selectionDigest(setting);
     const cycleAt = now.toISOString();
     const results = [];
@@ -208,7 +214,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       && campaignIncluded(row, setting) && campaignIncluded(row, clinicSettings.find(local => Number(local.scope_id) === row.clinicId))
       && !/REMOVED|DELETED|ARCHIVED/i.test(row.status || ''));
     const pendingAssignment = campaigns.filter(row => !row.assigned).length;
-    const candidates = campaigns.filter(row => row.assigned && (!setup || needsSetupCheck(row, instant(deps)))
+    const candidates = campaigns.filter(row => row.assigned && (!setup || needsSetupCheck(row, instant(deps), env))
       && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
       .sort((a, b) => a.campaign_id < b.campaign_id ? -1 : a.campaign_id > b.campaign_id ? 1 : 0);
     if (!candidates.length) return { status: 'completed', checked: 0, pending_assignment: pendingAssignment };
@@ -233,10 +239,11 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const context = await contextFor({ models, scope, reference: identity, loadInventory, now: instant(deps) });
     const before = cacheOutcome(context, payload.provider);
     // A known permission rejection needs an explicit connection check, not unattended token retries.
-    if (/permissions_required$/.test(before.error || '')) fail(before.error);
+    const readerChanged = needsAdsDestinationRead(campaign, env);
+    if (!readerChanged && /permissions_required$/.test(before.error || '')) fail(before.error);
     const checkedAt = +new Date(before.detection?.checked_at);
     const expectedSource = payload.provider === 'google_ads' ? google.SOURCE : 'workspace_meta_graph';
-    const fresh = before.detection?.source === expectedSource && before.status === 'checked' && Number.isFinite(checkedAt)
+    const fresh = !readerChanged && before.detection?.source === expectedSource && before.status === 'checked' && Number.isFinite(checkedAt)
       && checkedAt >= +new Date(payload.cycle_at) && checkedAt <= +instant(deps)
       && (payload.provider !== 'google_ads' || before.detection.access_fingerprint === context.account.fingerprint);
     if (!fresh) {

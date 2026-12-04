@@ -125,6 +125,29 @@ test('setup rejects caller-supplied targets, changed workspace selections and re
   assert.equal(h.state.calls.length, 0);
 });
 
+test('switching Meta destination readers revisits an old Page failure just once', async () => {
+  const h = setupHarness('meta_ads');
+  h.state.campaigns = h.state.campaigns.slice(0, 1);
+  const [campaign] = h.state.campaigns;
+  campaign.destinationReadMethod = 'lead_forms';
+  campaign.destinationCheck = { status: 'failed', error: 'workspace_meta_permissions_required' };
+  h.state.proofs.set(campaign.campaign_id, { source: 'workspace_meta_graph', check_status: 'failed',
+    check_error: 'workspace_meta_permissions_required', read_method: 'lead_forms' });
+  assert.deepEqual(await h.request(), { success: true, pending: 0 });
+  Object.assign(h.state.env, { CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED: 'true', META_MARKETING_ADS_SYNC_ENABLED: 'true' });
+  assert.deepEqual(await h.request(), { success: true, pending: 1 });
+  const [work] = h.jobs.values();
+  assert.equal((await h.run(work.payload, work)).status, 'completed');
+  assert.deepEqual(h.state.refreshed, [campaign.campaign_id]);
+
+  campaign.destinationReadMethod = 'ads';
+  h.state.proofs.set(campaign.campaign_id, { source: 'workspace_meta_graph', check_status: 'failed',
+    check_error: 'workspace_meta_permissions_required', read_method: 'ads' });
+  assert.deepEqual(await h.request(), { success: true, pending: 0 });
+  assert.equal((await h.run()).error_message, 'workspace_meta_permissions_required');
+  assert.deepEqual(h.state.refreshed, [campaign.campaign_id]);
+});
+
 test('the dispatcher pages all settings by immutable ID and continues without tokens or provider calls', async () => {
   const settings = Array.from({ length: PAGE_SIZE * 2 + 3 }, (_, index) => ({ id: uid(index + 1), accounts: [account(), account(), account('meta_ads')] }));
   const queued = []; const queries = []; let created = 0; const continuations = [{}];

@@ -56,6 +56,7 @@ function createMetaMarketingAdsReader({ scope, client, enabled = () => process.e
       if (now() >= deadline) fail('broker_timeout');
       if (response?.requestId !== requestId) fail('broker_response_invalid');
       try { A.validatePage(operation, response.data, payload); } catch { fail('broker_response_invalid'); }
+      if (family === 'destinations' && response.data.results.some(row => row.account_id !== before.id)) fail('broker_response_invalid');
       return structuredClone(response.data);
     } catch (error) {
       if (observed && typeof scope.recordCredentialFailure === 'function') try { await scope.recordCredentialFailure(observed, error); } catch {}

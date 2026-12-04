@@ -28,11 +28,14 @@ function cooldownWait(error, type, now = Date.now()) {
 }
 function createMetaMarketingLeadReader({ scope, client, transactionStates = async () => fail('broker_configuration_invalid'),
   loadRoute = async () => ({ recipientClinicId: null, digest: 'none' }),
-  enabled = () => process.env.META_MARKETING_LEADGEN_ENABLED === 'true', now = Date.now }) {
+  enabled = () => process.env.META_MARKETING_LEADGEN_ENABLED === 'true',
+  adsDestinationsEnabled = () => require('./campaignWorkspaceMetaDestination.service').adsDestinationReaderEnabled(),
+  now = Date.now }) {
   if (typeof scope?.prepare !== 'function' || typeof scope.assertContext !== 'function'
     || typeof client?.execute !== 'function' || typeof transactionStates !== 'function') fail('broker_configuration_invalid');
   const pairs = new WeakMap();
   const accounts = new WeakMap();
+  const accountEnabled = () => enabled() || adsDestinationsEnabled();
   const digest = states => createHash('sha256').update(JSON.stringify(states)).digest('hex');
   function compatible(page, account) {
     if (page.kind !== 'facebook_page' || account.kind !== 'ad_account'
@@ -67,7 +70,7 @@ function createMetaMarketingLeadReader({ scope, client, transactionStates = asyn
     return pair;
   }
   async function prepareAccount(mappingId, { transaction = null } = {}) {
-    if (!enabled()) fail('meta_leads_disabled');
+    if (!accountEnabled()) fail('meta_leads_disabled');
     const context = Object.freeze({});
     const scopeContext = transaction ? null : await scope.prepare(mappingId);
     const state = transaction ? (await transactionStates(null, Number(mappingId), transaction)).account : await scope.assertContext(scopeContext);
@@ -76,7 +79,7 @@ function createMetaMarketingLeadReader({ scope, client, transactionStates = asyn
     return context;
   }
   async function assertAccount(context, { transaction = null } = {}) {
-    if (!enabled()) fail('meta_leads_disabled');
+    if (!accountEnabled()) fail('meta_leads_disabled');
     const expected = accounts.get(context);
     if (!expected) fail('meta_broker_binding_invalid');
     if (!transaction && !expected.scopeContext) expected.scopeContext = await scope.prepare(expected.mappingId);

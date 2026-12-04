@@ -119,6 +119,34 @@ test('Meta checks require full-scope write access; opening the dialog only reads
   assert.equal(JSON.stringify(cached.res.body).includes('private'), false);
   assert.equal(cached.res.headers['Cache-Control'], 'private, no-store');
 });
+test('Meta web reception shows the same cached evidence as preparation and checks write scope again before saving', async () => {
+  const campaign = { id: 'meta_ads:20:30', destination: 'mixed' };
+  const reception = { checked: true, ready: false, configured: false, state: 'unverified' };
+  const webReception = { checked: true, ready: true, configured: true };
+  let allowed = true;
+  const h = harness({
+    metaContext: async () => ({ campaign, revision: 'cached' }),
+    nativeEvidence: async () => assert.fail('mixed reception must use both channels'),
+    webEvidence: async input => {
+      assert.deepEqual(input.campaigns, [campaign]);
+      assert.deepEqual(input.scope.clinicIds, [1, 2]);
+      return new Map([[campaign.id, { forms: [{ id: '50' }], reception, webReception }]]);
+    },
+    hasAccess: async () => allowed,
+    refreshMeta: async ({ authorize }) => {
+      await authorize();
+      allowed = false;
+      await authorize();
+    },
+  });
+  await h.run('metaPreparation', { query: { scope: 'group:5', account_id: '20', campaign_id: '30' } });
+  assert.deepEqual(h.res.body.forms, [{ id: '50' }]);
+  assert.deepEqual(h.res.body.reception, reception);
+  assert.deepEqual(h.res.body.webReception, webReception);
+  await h.run('refreshMeta', { query: { scope: 'group:5' } });
+  assert.equal(h.res.statusCode, 403);
+  assert.equal(h.res.body.error, 'marketing_scope_forbidden');
+});
 test('ambiguous aggregates cannot become writable workspaces', async () => {
   for (const scope of ['all', '1,2', 'group:0', '1x', '']) {
     const h = harness(); await h.run('put', { query: { scope } });

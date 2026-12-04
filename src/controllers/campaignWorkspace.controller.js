@@ -4,7 +4,7 @@ const asyncHandler = require('express-async-handler');
 const db = require('../../models');
 const { resolveClinicScope } = require('../lib/clinicScope');
 const { getAccessibleMarketingClinicIds, hasMarketingClinicScopeAccess } = require('../lib/marketingScopeAccess');
-const { loadCampaignWorkspace, loadWorkspaceInventory } = require('../services/campaignWorkspace.service');
+const { loadCampaignWorkspace, loadWorkspaceInventory, loadWebEvidence } = require('../services/campaignWorkspace.service');
 const { freshObservation } = require('../services/campaignWorkspaceReport.service');
 const { settingScope, publicSettings, saveWorkspaceAccounts, campaignIncluded } = require('../services/campaignWorkspaceSettings.service');
 const { loadWorkspacePreparation } = require('../services/campaignWorkspacePreparation.service');
@@ -73,6 +73,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
   hasAccess = hasMarketingClinicScopeAccess, loadInventory = loadWorkspaceInventory, save = saveWorkspaceAccounts,
   prepare = loadWorkspacePreparation, activate = activateWorkspace, assign = assignWorkspaceCampaign,
   metaContext = metaCampaignContext, refreshMeta = refreshMetaCampaignDestinations, nativeEvidence = loadNativeFormEvidence,
+  webEvidence = loadWebEvidence,
   requestMetaPage = requestPageReception, metaPageJob = getPageReceptionJob, savePreferences = saveWorkspacePreferences,
   googlePreparation = loadGooglePreparation, checkGoogle = checkGooglePreparation,
   googleDestinations = googleDestinationContext, refreshGoogle = refreshGoogleDestinations, googleReception = loadGoogleNativeEvidence,
@@ -273,12 +274,15 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       try {
         const reference = campaignReference({ account_id: req.query.account_id, campaign_id: req.query.campaign_id });
         const result = await metaContext({ models, scope: context.scope, reference, loadInventory });
-        const inventory = await loadInventory({ models, scope: context.scope });
-        const evidence = await nativeEvidence({ models, campaigns: [result.campaign], selectedClinics: inventory.selectedClinics, scope: context.scope });
+        const inventory = await loadInventory({ models, scope: context.scope, accountReference: reference });
+        const hasWeb = ['web', 'mixed'].includes(result.campaign.destination);
+        const evidence = (await (hasWeb ? webEvidence : nativeEvidence)({ models, campaigns: [result.campaign],
+          selectedClinics: inventory.selectedClinics, groups: inventory.groups, scope: context.scope, now: new Date() })).get(result.campaign.id);
         return res.json({ success: true, revision: result.revision, campaign: result.campaign,
           canWrite: await hasAccess({ userId: context.actorId, clinicIds: context.scope.clinicIds, access: 'write' }),
-          forms: evidence.get(result.campaign.id)?.forms || [],
-          reception: evidence.get(result.campaign.id)?.reception || null });
+          forms: evidence?.forms || [],
+          reception: evidence?.reception || null,
+          webReception: evidence?.webReception || null });
       } catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;
@@ -287,7 +291,12 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     refreshMeta: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await refreshMeta({ models, ...context, input: req.body, loadInventory })); }
+      const authorizeRefresh = async () => {
+        if (!await hasAccess({ userId: context.actorId, clinicIds: context.scope.clinicIds, access: 'write' })) {
+          throw Object.assign(new Error('marketing_scope_forbidden'), { code: 'marketing_scope_forbidden', status: 403 });
+        }
+      };
+      try { return res.json(await refreshMeta({ models, ...context, input: req.body, loadInventory, authorize: authorizeRefresh })); }
       catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;

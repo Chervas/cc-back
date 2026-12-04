@@ -23,17 +23,21 @@ function createMetaMarketingAdsHttp({request=https.request,pacer,cursor,timeoutM
     if(typeof codecScope.principalId!=='string'||!codecScope.principalId||typeof codecScope.tenantRef!=='string'||!codecScope.tenantRef||typeof codecScope.policyVersion!=='string'||!codecScope.policyVersion)fail('invalid_request');
     const diagnostic=R.create({operation,assetRef:asset.assetRef});
     const withCreative=name==='ads'&&[1,2].includes(payload.creativeVersion);
+    const withDestinations=name==='destinations';
+    const cursorPin={startDate:payload.startDate??null,endDate:payload.endDate??null,
+      ...(withCreative?{creativeVersion:payload.creativeVersion}:{}),...(withDestinations?{campaignId:payload.campaignId}:{})};
     let after=null,pages=0;
     if(payload.pageToken!==null){let v;try{v=JSON.parse(cursor.open(payload.pageToken,codecScope));}catch{fail('invalid_request');}
-      if(!v||Object.keys(v).sort().join(',')!==(withCreative?'after,creativeVersion,endDate,pages,startDate':'after,endDate,pages,startDate')||withCreative&&v.creativeVersion!==payload.creativeVersion||typeof v.after!=='string'||!/^[\x21-\x7e]{1,1024}$/.test(v.after)
-        ||v.startDate!==(payload.startDate??null)||v.endDate!==(payload.endDate??null)||!Number.isInteger(v.pages)||v.pages<1||v.pages>=2000)fail('invalid_request');after=v.after;pages=v.pages;}
+      if(!v||Object.keys(v).length!==Object.keys(cursorPin).length+2||Object.entries(cursorPin).some(([key,value])=>v[key]!==value)
+        ||typeof v.after!=='string'||!/^[\x21-\x7e]{1,1024}$/.test(v.after)
+        ||!Number.isInteger(v.pages)||v.pages<1||v.pages>=2000)fail('invalid_request');after=v.after;pages=v.pages;}
     const ownToken=Buffer.from(token),ownApp=Buffer.from(appSecret),appToken=Buffer.concat([Buffer.from(metadata.appId+'|'),ownApp]);
     const wipe=()=>{ownToken.fill(0);ownApp.fill(0);appToken.fill(0);};signal.addEventListener('abort',wipe,{once:true});
     const scope='meta-ads-app:'+metadata.appId,deadline=now()+25000;let observed=0;
     const check=()=>{if(signal.aborted||now()>=deadline)fail('provider_timeout');authorize();};
     const pacedRequest=(work)=>pacer.run(scope,{signal,deadline},async()=>{check();const result=await work();check();return result;});
     const transport=(settings,callback)=>request(settings,res=>{diagnostic.status(res.statusCode);const pct=usage(res.headers);observed=Math.max(observed,pct);pacer.observe(scope,pct);callback(res);});
-    const graphVersion=metadata.graphVersion||M.GRAPH_VERSION,edge=['insights','actions'].includes(name)?'insights':name==='pixels'?'adspixels':name;
+    const graphVersion=metadata.graphVersion||M.GRAPH_VERSION,edge=['insights','actions'].includes(name)?'insights':name==='pixels'?'adspixels':withDestinations?'ads':name;
     const path=`/${graphVersion}/act_${asset.id}/${edge}`;
     const fetchGraph=(targetPath,bearer)=>{diagnostic.begin();diagnostic.credential(bearer===appToken?'application':'primary');return pacedRequest(()=>new Promise((resolve,reject)=>{
         diagnostic.stage('request');
@@ -61,12 +65,13 @@ function createMetaMarketingAdsHttp({request=https.request,pacer,cursor,timeoutM
       const verify=async(afterRead=false)=>{diagnostic.phase(afterRead?'after_credential_http':'before_credential_http');const raw=await fetchGraph(`/${metadata.graphVersion||M.GRAPH_VERSION}/debug_token?${new URLSearchParams({input_token:ownToken.toString('utf8')})}`,appToken);
         diagnostic.scopes(raw?.data?.scopes);diagnostic.phase(afterRead?'after_credential_validation':'before_credential_validation');diagnostic.credential('primary');const fresh=D.fresh(raw,binding,metadata,now());M.assertAssetCredential(fresh,asset);return fresh;};
       await verify();const proof=createHmac('sha256',ownApp).update(ownToken).digest('hex');
-      const query=new URLSearchParams({fields:withCreative?A.CREATIVE_FIELDS:A.FIELDS[name],limit:withCreative?'10':'50',appsecret_proof:proof});
+      const query=new URLSearchParams({fields:withCreative?A.CREATIVE_FIELDS:A.FIELDS[name],limit:withCreative?'10':withDestinations?'20':'50',appsecret_proof:proof});
       if(after)query.set('after',after);
+      if(withDestinations)query.set('filtering',JSON.stringify([{field:'campaign.id',operator:'EQUAL',value:payload.campaignId}]));
       if(['insights','actions'].includes(name)){query.set('level','ad');query.set('time_increment','1');query.set('time_range',JSON.stringify({since:payload.startDate,until:payload.endDate}));query.set('breakdowns','publisher_platform,platform_position');}
       diagnostic.phase('data_http');const raw=await fetchGraph(path+'?'+query,ownToken);
       diagnostic.phase('data_projection');let results;try{
-        if(withCreative&&(!Array.isArray(raw.data)||raw.data.some(ad=>ad.account_id!==asset.id)))fail('provider_failed');
+        if((withCreative||withDestinations)&&(!Array.isArray(raw.data)||raw.data.some(ad=>ad?.account_id!==asset.id)))fail('provider_failed');
         results=A.projectPage(name,raw,payload);
       }catch(error){diagnostic.adsProjection(name,raw,payload);throw error;}let nextPageToken=null;
       if(withCreative){
@@ -142,13 +147,13 @@ function createMetaMarketingAdsHttp({request=https.request,pacer,cursor,timeoutM
           cursorUrlMismatch:next.searchParams.get('after')!==cursorAfter,cursorRepeated:cursorAfter===after,emptyPage:!results.length,pageLimitReached:pages>=1999,
           credentialReflection:typeof cursorAfter==='string'&&(cursorAfter.includes(ownToken.toString('utf8'))||cursorAfter.includes(ownApp.toString('ascii')))};
         diagnostic.pagination(pagination);if(Object.values(pagination).some(Boolean))fail('provider_failed');
-        nextPageToken=cursor.seal(JSON.stringify({after:cursorAfter,startDate:payload.startDate??null,endDate:payload.endDate??null,pages:pages+1,...(withCreative?{creativeVersion:payload.creativeVersion}:{})}),codecScope);
+        nextPageToken=cursor.seal(JSON.stringify({after:cursorAfter,...cursorPin,pages:pages+1}),codecScope);
       }
       diagnostic.phase('reflection');let serialized=JSON.stringify(results);
       // Also reject URL-encoded reflections in an otherwise permitted label or
       // canonical permalink path. Query/fragment secrets were already removed.
       for(let round=0;round<3;round++){
-        if(serialized.includes(ownToken.toString('utf8'))||serialized.includes(ownApp.toString('ascii')))fail('provider_failed');
+        if(serialized.includes(ownToken.toString('utf8'))||serialized.includes(ownApp.toString('ascii'))||serialized.includes(proof))fail('provider_failed');
         let decoded;try{decoded=decodeURIComponent(serialized);}catch{break;}if(decoded===serialized)break;serialized=decoded;
       }
       await verify(true);diagnostic.phase('authorization');check();diagnostic.phase('response_validation');return A.validatePage(operation,{results,nextPageToken,usage:pacer.usage(scope,observed)},payload);

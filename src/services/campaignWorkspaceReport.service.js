@@ -100,6 +100,8 @@ function visibleCampaigns({ scope, mappings, assignments, inventory }) {
       nativeForms: identity.provider === 'meta_ads' ? nativeForms(detection) : googleNativeForms(item.destination_detection),
       destinationCheckedAt: verifiedSource ? detection.checked_at || null : null,
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
+      ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
+        ? { destinationReadMethod: detection.read_method } : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
       urls: (Array.isArray(detection?.urls) ? detection.urls : []).filter(url => {
         try { const parsed = new URL(url); return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch (_) { return false; }

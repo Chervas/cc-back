@@ -61,6 +61,12 @@ test('dynamic website URLs are all retained but credentials, internal Meta desti
     assert.equal(creativeDestinations(ad('1', { creative: { link_url } })).known, false);
   }
   assert.equal(creativeDestinations(ad('1', { creative: { call_to_action_type: 'CALL_NOW', link_url: 'https://a.example/' } })).known, false);
+  assert.equal(creativeDestinations(ad('1', { creative: { link_url: 'https://a.example/branch?form=private' } })).known, false);
+  assert.deepEqual(creativeDestinations(ad('1', { creative: { object_url: 'https://a.example/branch?cc_meta_campaign_id=1' } })).urls,
+    ['https://a.example/branch']);
+  assert.equal(creativeDestinations(ad('1', { creative: { asset_feed_spec: {
+    call_to_action_types: ['WHATSAPP_MESSAGE'], link_urls: [{ website_url: 'https://a.example/' }],
+  } } })).known, false);
 });
 test('paging uses opaque cursors on the authorized endpoint, never next URLs; repeated and missing cursors are incomplete', async () => {
   const calls = [];

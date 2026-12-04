@@ -6,13 +6,17 @@ const {cursorCodec}=require('../src/provider-cursor'),{Broker}=require('../src/b
 const {fixture,TOKEN,APP}=require('./meta-marketing-oauth-fixture.cjs');
 const {createMetaMarketingEnrollment}=require('../src/meta-marketing-enrollment'),{createMetaMarketingOAuthOperations}=require('../src/meta-marketing-oauth');
 const REF='meta-ad_account:301',config={enabled:true,cohort:A.COHORT,assetRefs:[REF]};
-const payload=name=>['insights','actions'].includes(name)?{pageToken:null,startDate:'2026-10-01',endDate:'2026-10-03'}:{pageToken:null};
-const edge=family=>['actions','insights'].includes(family)?'insights':family==='pixels'?'adspixels':family;
+const payload=name=>['insights','actions'].includes(name)?{pageToken:null,startDate:'2026-10-01',endDate:'2026-10-03'}
+  :name==='destinations'?{pageToken:null,campaignId:'601'}:{pageToken:null};
+const edge=family=>['actions','insights'].includes(family)?'insights':family==='pixels'?'adspixels':family==='destinations'?'ads':family;
+const limit=family=>family==='destinations'?'20':'50';
 function row(name,id='601'){
   if(name==='campaigns')return {id,name:'Campaña ficticia',status:'ACTIVE',effective_status:'ACTIVE',objective:'OUTCOME_LEADS',buying_type:'AUCTION',created_time:'2026-10-01T12:00:00+0000',updated_time:'2026-10-01T12:00:00+0000'};
   if(name==='adsets')return {id,name:'Conjunto ficticio',campaign_id:'601',status:'ACTIVE'};
   if(name==='ads')return {id,name:'Anuncio ficticio',campaign_id:'601',adset_id:'602',creative:{id:'604',effective_instagram_media_id:'605',effective_object_story_id:'401_606',instagram_permalink_url:'https://www.instagram.com/p/Fictitious/'}};
   if(name==='pixels')return {id,name:'Píxel ficticio'};
+  if(name==='destinations')return {id,account_id:'301',campaign_id:'601',effective_status:'ACTIVE',
+    creative:{object_story_spec:{page_id:'401',link_data:{link:'https://clinic.example/new/?utm_campaign=ficticia#form'}}}};
   const base={ad_id:id,date_start:'2026-10-01',date_stop:'2026-10-01',publisher_platform:'instagram',platform_position:'feed'};
   return name==='actions'?{...base,actions:[{action_type:'lead',value:'2'}]}:{...base,impressions:'120',reach:'100',clicks:'7',inline_link_clicks:'6',spend:'10.25',cpc:'1.464',cpm:'85.41',ctr:'5.83',frequency:'1.2'};
 }
@@ -54,7 +58,7 @@ test('typed Ads reads use fixed fields and preserve daily dimensions; no credent
     r.state.raw={data:[{...row(name),access_token:TOKEN,unknown:APP}]};const response=(await r.execute(name)).data;
     assert.deepEqual(response.results,[A.projectRow(name,row(name),payload(name))]);assert.equal(response.nextPageToken,null);A.validatePage(A.OPERATIONS[name],response,payload(name));
     assert(!JSON.stringify(response).includes(TOKEN));assert(!JSON.stringify(response).includes(APP));
-    const call=r.state.calls.at(-2);assert.equal(call.path,`/v24.0/act_301/${edge(name)}`);assert.equal(call.query.fields,A.FIELDS[name]);assert.equal(call.query.limit,'50');
+    const call=r.state.calls.at(-2);assert.equal(call.path,`/v24.0/act_301/${edge(name)}`);assert.equal(call.query.fields,A.FIELDS[name]);assert.equal(call.query.limit,limit(name));
     if(['actions','insights'].includes(name)){assert.equal(call.query.level,'ad');assert.equal(call.query.time_increment,'1');assert.equal(call.query.breakdowns,'publisher_platform,platform_position');}
   }
   for(let i=1;i<r.state.calls.length;i++)assert(r.state.calls[i].at-r.state.calls[i-1].at>=1000);
@@ -97,9 +101,36 @@ test('the observed v24 to v25 paging alias uses only an opaque cursor and keeps 
   const second=(await r.execute(family,{...payload(family),pageToken:first.nextPageToken})).data;assert.equal(second.nextPageToken,null);assert.equal(second.results.length,1);
   const dataCalls=r.state.calls.filter(v=>!v.path.endsWith('/debug_token'));
   assert.equal(dataCalls.length,2);
-  for(const call of dataCalls){assert.equal(call.path,`/v24.0/act_301/${edge(family)}`);assert.equal(call.query.fields,A.FIELDS[family]);assert.equal(call.query.limit,'50');}
+  for(const call of dataCalls){assert.equal(call.path,`/v24.0/act_301/${edge(family)}`);assert.equal(call.query.fields,A.FIELDS[family]);assert.equal(call.query.limit,limit(family));}
   assert.equal(dataCalls[1].query.after,'FICTITIOUS_UPGRADE_AFTER');assert(!Object.hasOwn(dataCalls[1].query,'access_token'));
  }
+});
+test('campaign destinations are bound to the enrolled account and cursor, with no Page grant or ad content',async t=>{
+  const r=await ready(t);
+  const web=row('destinations','801');
+  web.creative.object_story_spec.link_data.message='Fictitious ad copy';
+  web.creative.object_story_spec.link_data.link='https://clinic.example/book/?cc_meta_ad_id=801&utm_campaign=private-campaign#private';
+  const native={...row('destinations','802'),creative:{object_story_spec:{page_id:'401',video_data:{
+    call_to_action:{type:'SIGN_UP',value:{lead_gen_form_id:'702',link:'https://clinic.example/privacy'}}}}}};
+  r.state.raw=url=>url.searchParams.has('after')?{data:[native]}:{data:[web],paging:{cursors:{after:'DESTINATION_CURSOR'},
+    next:'https://graph.facebook.com/v24.0/act_301/ads?after=DESTINATION_CURSOR'}};
+  const first=(await r.execute('destinations')).data;
+  assert.deepEqual(first.results[0].destination,{page_id:'401',form_ids:[],urls:['https://clinic.example/book/'],known:true});
+  assert.doesNotMatch(JSON.stringify(first),/Fictitious ad copy|private|utm_campaign|cc_meta_ad_id/);
+  const dataCall=r.state.calls.find(call=>call.path.endsWith('/ads'));
+  assert.deepEqual(JSON.parse(dataCall.query.filtering),[{field:'campaign.id',operator:'EQUAL',value:'601'}]);
+  assert.equal(dataCall.query.limit,'20');
+  const before=r.state.calls.length;
+  await assert.rejects(r.execute('destinations',{pageToken:first.nextPageToken,campaignId:'602'}),{code:'invalid_request'});
+  assert.equal(r.state.calls.length,before);
+  const second=(await r.execute('destinations',{pageToken:first.nextPageToken,campaignId:'601'})).data;
+  assert.deepEqual(second.results[0].destination,{page_id:'401',form_ids:['702'],urls:[],known:true});
+  for(const edits of [{account_id:'999'},{campaign_id:'602'}]){
+    r.state.raw={data:[{...web,...edits}]};
+    await assert.rejects(r.execute('destinations'),{code:'provider_failed'});
+  }
+  r.state.raw={data:[{...web,creative:{object_url:`https://clinic.example/${TOKEN}`}}]};
+  await assert.rejects(r.execute('destinations'),{code:'provider_failed'});
 });
 test('revocation during Graph I/O aborts disclosure and excludes subsequent reads without another provider call',async t=>{
   const r=await ready(t);let revoked=false;r.state.before=async()=>{if(revoked)return;revoked=true;await r.f.execute(M.REVOKE,{}, {assetRef:REF},'assetControl',r.current);};

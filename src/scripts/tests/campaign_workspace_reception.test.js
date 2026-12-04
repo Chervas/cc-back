@@ -13,6 +13,8 @@ async function load(rows, campaigns = [campaign], inspect = () => {}) {
 
 test('destination matching ignores advertising parameters, not functional page parameters', () => {
   assert.equal(destinationKey('https://www.clinic.example/landing/?utm_campaign=a&gclid=b#form'), destinationKey(campaign.urls[0]));
+  assert.equal(destinationKey('https://www.clinic.example/landing/?cc_meta_campaign_id=30&cc_meta_ad_id=10&fbclid=fictitious'),
+    destinationKey(campaign.urls[0]));
   assert.notEqual(destinationKey('https://clinic.example/landing?service=1'), destinationKey('https://clinic.example/landing?service=2'));
   assert.notEqual(destinationKey('https://clinic.example/landing'), destinationKey('http://clinic.example/landing'));
   assert.equal(destinationKey('javascript:alert(1)'), null);
