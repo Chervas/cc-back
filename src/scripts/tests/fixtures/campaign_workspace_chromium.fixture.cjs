@@ -43,6 +43,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     }, { origin, token, user, role, groupName, clinics });
     await page.setRequestInterception(true);
     const updates = [];
+    let previewMeta = false;
     page.on('request', async request => {
       const url = new URL(request.url()), method = request.method();
       if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
@@ -56,7 +57,19 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
           const response = await fetch(localApi + url.pathname + url.search, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
             headers: { authorization: request.headers().authorization || '', ...(write ? { 'content-type': 'application/json' } : {}) },
             ...(write ? { body: request.postData() } : {}) });
-          const data = await response.text();
+          let data = await response.text();
+          if (previewMeta && response.ok && url.pathname === workspace + '/preparation') {
+            const preparation = JSON.parse(data);
+            const meta = preparation.signals.accounts.find(row => row.provider === 'meta_ads');
+            const affected = preparation.campaigns.find(row => row.campaign.provider === 'meta_ads');
+            const clinicId = affected.campaign.clinicId;
+            const checked = Date.now() - 1500;
+            affected.campaign.destination = 'web';
+            Object.assign(meta, { ready: true, status: 'ready', error: null, checked_at: new Date(checked).toISOString(),
+              expires_at: new Date(checked + 86400000).toISOString(), events: [{ event: 'lead', destination_id: null,
+                destination_name: null, ready: true, clinic_ids: [clinicId], partial_clinic_ids: [clinicId] }] });
+            data = JSON.stringify(preparation);
+          }
           result.requests.push({ method, path: url.pathname, scope: url.searchParams.get('scope'), status: response.status });
           if (!response.ok) result.errors.push(`${method} ${url.pathname}: ${response.status} ${JSON.parse(data).error || ''}`);
           if (write) updates.push(JSON.parse(request.postData()));
@@ -148,6 +161,17 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     }));
     await page.$eval('[data-health-block="signals"]', block => block.scrollIntoView({ block: 'center' }));
     await capture('salud');
+    previewMeta = true;
+    await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector(details + ' [data-provider="meta_ads"]');
+    await page.$eval(details, panel => { panel.closest('details').open = true; });
+    const metaPanel = details + ' [data-provider="meta_ads"]';
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('algunas campañas'), {}, metaPanel);
+    check('the Meta clinic shows explicitly that only some campaigns can send', await page.$eval(metaPanel, row => {
+      row.scrollIntoView({ block: 'center' });
+      return row.innerText.includes('Preparación parcial') && row.innerText.includes('Sede ficticia 82 (algunas campañas)');
+    }));
+    await capture('meta-parcial');
     assert.deepEqual(result.errors, []);
   } catch (error) {
     result.errors.push(error.message);
