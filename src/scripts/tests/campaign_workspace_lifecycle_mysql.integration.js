@@ -30,7 +30,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
-    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'EconomicBudget', 'CitaPaciente',
+    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'EconomicBudget', 'CitaPaciente',
     'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation',
     'AutomationFlowTemplateV2', 'FlowExecutionV2'];
   await sql.query('ALTER DATABASE campaign_optimization_qa CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
@@ -67,10 +67,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
-  const verifiedSite = (clinicId, host, formCaptureEnabled = true, phoneCaptureEnabled = false) => {
+  const verifiedSite = (clinicId, host, formCaptureEnabled = true, phoneCaptureEnabled = false, webEventsEnabled = false) => {
     const record = { clinic_id: clinicId, assignment_scope: 'clinic', domains: [host], hmac_key: randomBytes(32).toString('hex'),
       config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick',
-        form_intercept_enabled: formCaptureEnabled, tel_modal_enabled: phoneCaptureEnabled },
+        form_intercept_enabled: formCaptureEnabled, tel_modal_enabled: phoneCaptureEnabled, webevents_enabled: webEventsEnabled },
         texts: { legal_url: '/legal', cookies_url: '/cookies', privacy_url: '/privacy' } } };
     const configHash = buildVerificationConfigHash({ scopeType: 'clinic', scopeId: clinicId, domains: record.domains,
       config: record.config, hmacKey: record.hmac_key });
@@ -103,13 +103,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         resolveRoute: partialSignalEvidence.resolveRoute }
       : options),
     requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
-  const { ingestLead } = require('../../controllers/intake.controller');
+  const { ingestLead, receiveIntakeEvent } = require('../../controllers/intake.controller');
   const { loadCampaignWorkspace, loadWebEvidence } = require('../../services/campaignWorkspace.service');
   const { JOB_TYPE: WEB_SIGNAL_JOB } = require('../../services/campaignWorkspaceWebSignalJob.service');
   const express = require('express'), asyncHandler = require('express-async-handler'), jwt = require('jsonwebtoken');
   const secret = randomBytes(32), token = jwt.sign({ userId: actor }, secret, { expiresIn: 600 });
   const app = express(); app.use(express.json({ verify: (req, res, body) => { req.rawBody = body; } }));
   app.post('/api/intake/leads', ingestLead);
+  app.post('/api/intake/events', receiveIntakeEvent);
   app.use((req, res, next) => {
     try { req.userData = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret, { algorithms: ['HS256'] }); next(); }
     catch { res.status(401).json({ error: 'qa_authentication_required' }); }
@@ -132,7 +133,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const request = (method, suffix, body, { scope = String(clinic), authenticated = true, intake = false, signingKey = null } = {}) => new Promise((resolve, reject) => {
     const data = body === undefined ? null : JSON.stringify(body); report.requests++;
     const req = http.request({ host: '127.0.0.1', port: server.address().port, agent, method,
-      path: intake ? '/api/intake/leads' : `${base}${suffix}?${new URLSearchParams({ scope })}`,
+      path: intake === 'events' ? '/api/intake/events' : intake ? '/api/intake/leads' : `${base}${suffix}?${new URLSearchParams({ scope })}`,
       headers: { ...(authenticated ? { authorization: `Bearer ${token}` } : {}),
         ...(signingKey ? { 'x-cc-signature': createHmac('sha256', signingKey).update(data).digest('hex') } : {}),
         ...(data === null ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }) } }, res => {
@@ -676,6 +677,45 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await readBooking({ ...metaDestination, clinicId: 71, urls: [foreignBooking.attribution.landing_url] })).ready, false);
     assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
     report.checks.push('signed Meta appointment verifies its original ad and clinic; replay preserves one form receipt and the same contact in another clinic stays separate');
+
+    const renderedSite = verifiedSite(clinic, domain, true, true, true);
+    await site.update({ config: renderedSite.config, hmac_key: renderedSite.hmac_key });
+    const renderUrl = `https://${domain}/ads/ficha/?oferta=ficticia`;
+    const staticActions = { form: false, phone: true, whatsapp: false };
+    await observePage(clinic, renderUrl, async () => ({ status: 'verified', contact_actions: staticActions }));
+    const renderedCampaign = { ...metaDestination, urls: [renderUrl] };
+    const renderEvidence = async () => (await loadWebEvidence({ models, campaigns: [renderedCampaign],
+      selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
+      scope: { clinicIds: [clinic] }, now: new Date() })).get(renderedCampaign.id);
+    const renderedEvent = { clinic_id: clinic, domain, event_name: 'ViewContent', page_url: renderUrl,
+      first_party_only: true, consent: { analytics_storage: 'granted' }, contact_action_inventory: {
+        version: 1, page_url: renderUrl, actions: { phone: true, whatsapp: true, booking: true, form: true },
+      } };
+    const reportRendered = (body, signingKey = renderedSite.hmac_key) => request('POST', '', body,
+      { intake: 'events', authenticated: false, signingKey });
+    const acceptRendered = async body => {
+      const response = await reportRendered(body);
+      assert.equal(response.status, 200, JSON.stringify(response.body));
+    };
+    assert.equal((await reportRendered(renderedEvent, 'wrong-key')).status, 401);
+    for (const body of [
+      { ...renderedEvent, consent: { analytics_storage: 'denied' } },
+      { ...renderedEvent, contact_action_inventory: { ...renderedEvent.contact_action_inventory, page_url: renderUrl.replace('ficticia', 'otra') } },
+      { ...renderedEvent, contact_action_inventory: { ...renderedEvent.contact_action_inventory, actions: { form: true, name: 'Ficticio' } } },
+    ]) await acceptRendered(body);
+    assert.deepEqual((await renderEvidence()).webPages[0].contactActions, staticActions);
+    const configurationDate = (await site.reload()).updated_at;
+    await acceptRendered({ ...renderedEvent, page_url: `${renderUrl}&gclid=prueba-ficticia` });
+    const storedEvidence = await renderEvidence();
+    assert.deepEqual(storedEvidence.webPages, [{ url: renderUrl, status: 'verified', received: false,
+      contactActions: { form: true, phone: true, whatsapp: true, booking: 'unverified' } }]);
+    assert.equal(storedEvidence.reception.state, 'pending_confirmation');
+    assert.deepEqual((await site.reload()).updated_at, configurationDate);
+    const storageBeforeReplay = JSON.stringify(site.config.campaign_landing_checks);
+    await acceptRendered(renderedEvent);
+    assert.equal(JSON.stringify((await site.reload()).config.campaign_landing_checks), storageBeforeReplay);
+    assert.equal(await models.LeadIntake.count({ where: { page_url: renderUrl } }), 0);
+    report.checks.push('a signed consented event adds rendered actions to the exact offer without confirming reception, duplicating storage or collecting field data');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

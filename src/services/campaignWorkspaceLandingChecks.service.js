@@ -19,6 +19,7 @@ const BOOKING_TARGETS_PER_PAGE = 2;
 const BOOKING_TARGETS_PER_CAMPAIGN = 4;
 const RESULTS = new Set(['verified', 'unreachable', 'destination_changed', 'capture_missing',
   'consent_unverified', 'legal_unverified']);
+const CONTACT_ACTIONS = ['form', 'phone', 'whatsapp', 'booking'];
 
 function landingInstallation(clinic, records) {
   const scope = { assignment_scope: 'clinic', clinic_id: Number(clinic.id_clinica), group_id: Number(clinic.grupoClinicaId) || null };
@@ -49,6 +50,14 @@ function areDestinationsCurrent(campaign, now) {
     && age >= 0 && age < DAY_MS;
 }
 
+function publishedContactActions(observation) {
+  const { contact_actions: html, rendered_actions: rendered } = observation;
+  if (!rendered) return html;
+  const booking = html?.booking || (rendered.booking ? 'unverified' : undefined);
+  return { form: !!(html?.form || rendered.form), phone: !!(html?.phone || rendered.phone),
+    whatsapp: !!(html?.whatsapp || rendered.whatsapp), ...(booking ? { booking } : {}) };
+}
+
 function landingPages(campaign, installation, now) {
   const pages = new Map();
   for (const raw of campaign.urls || []) {
@@ -62,12 +71,47 @@ function landingPages(campaign, installation, now) {
       && (prior.status === 'verified' || prior.version === CHECK_VERSION);
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
-    const contactActions = covered && valid && prior.version === CHECK_VERSION ? prior.contact_actions : null;
+    const contactActions = covered && valid && prior.version === CHECK_VERSION ? publishedContactActions(prior) : null;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
       due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION) && age >= RETRY_MS) });
   }
   return [...pages.values()];
+}
+
+async function recordRenderedContactActions({ models, record, domain, eventSourceUrl, payload, now = new Date() }) {
+  if (!payload || payload.version !== 1 || typeof payload.page_url !== 'string' || payload.page_url.length > 1024
+    || !payload.actions || Object.getPrototypeOf(payload.actions) !== Object.prototype
+    || Object.keys(payload.actions).some(key => !CONTACT_ACTIONS.includes(key) || payload.actions[key] !== true)) return;
+  const page = webMeasurementUrl(publicHttpUrl(payload.page_url, { requireHttps: true }));
+  const canonicalDomain = page && canonicalizeIntakeDomain(page.hostname);
+  if (!canonicalDomain || canonicalDomain !== canonicalizeIntakeDomain(domain)
+    || !canonicalizeIntakeDomains(record?.domains).includes(canonicalDomain)
+    || destinationKey(page.href) !== destinationKey(eventSourceUrl)) return;
+  const revision = preparationRevision(record);
+  const pageId = destinationIdentifier(destinationKey(page.href));
+  const additions = value => {
+    if (value?.config?.features?.webevents_enabled !== true) return [];
+    const cache = value?.config?.campaign_landing_checks;
+    const prior = cache?.observations?.[pageId];
+    const age = +now - Date.parse(prior?.checked_at);
+    if (cache?.revision !== revision || prior?.version !== CHECK_VERSION || age < 0 || !(age < DAY_MS)
+      || !['verified', 'consent_unverified', 'legal_unverified'].includes(prior.status)) return [];
+    const known = publishedContactActions(prior);
+    return CONTACT_ACTIONS.filter(key => payload.actions[key] === true && !known?.[key]);
+  };
+  if (!additions(record).length) return;
+  await models.sequelize.transaction(async transaction => {
+    const current = await models.IntakeConfig.findByPk(record.id, { raw: true, transaction, lock: transaction.LOCK.UPDATE });
+    if (preparationRevision(current) !== revision) return;
+    const novel = additions(current);
+    if (!novel.length) return;
+    const cache = current.config.campaign_landing_checks;
+    const prior = cache.observations[pageId];
+    const rendered_actions = { ...prior.rendered_actions, ...Object.fromEntries(novel.map(key => [key, true])) };
+    await models.IntakeConfig.update({ config: { ...current.config, campaign_landing_checks: { ...cache,
+      observations: { ...cache.observations, [pageId]: { ...prior, rendered_actions } } } } }, { where: { id: record.id }, transaction, silent: true });
+  });
 }
 
 function pendingLandingChecks(campaign, installation, now) {
@@ -177,4 +221,5 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   return checked;
 }
 
-module.exports = { CHECK_VERSION, loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks, refreshLandingChecks, inspectLanding };
+module.exports = { CHECK_VERSION, loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks,
+  refreshLandingChecks, inspectLanding, recordRenderedContactActions };

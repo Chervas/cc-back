@@ -45,6 +45,7 @@ const {
 const { maybeUploadCampaignGoogleConversion: maybeUploadGoogleConversion } = require('../services/campaignWorkspaceGoogleConversion.service');
 const { prepareWebSignals, persistLeadAndWebSignals, persistWebSignalJobs } = require('../services/campaignWorkspaceWebSignalJob.service');
 const { destinationKey, destinationIdentifier, recordRepeatedPhoneReceipt } = require('../services/campaignWorkspaceReception.service');
+const { recordRenderedContactActions } = require('../services/campaignWorkspaceLandingChecks.service');
 const webEventsService = require('../services/webEvents.service');
 const { getIO } = require('../services/socket.service');
 const jobRequestsService = require('../services/jobRequests.service');
@@ -5846,7 +5847,7 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
 exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   return await googleCutoverAdmission.run('intake_events', async () => {
 
-  const body = req.body || {};
+  const { contact_action_inventory: contactActionInventory, ...body } = req.body || {};
 
   const eventName = body.event_name || body.eventName || 'ViewContent';
   let clinicIdParsed = parseInteger(coalesce(body.clinic_id, body.clinica_id, body.clinicId));
@@ -6061,7 +6062,7 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
     && (!consentModeEnabled || marketingConsent === true);
 
   try {
-    await webEventsService.recordWebEvent({
+    const observation = await webEventsService.recordWebEvent({
       req,
       body,
       cfgRecord: consentRecord,
@@ -6071,6 +6072,14 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
       eventSourceUrl,
       customData: custom_data
     });
+    const analyticsConsent = body.consent?.analytics === true || body.consent?.analytics_storage === 'granted';
+    if (observation?.stored && analyticsConsent && contactActionInventory
+      && cfg?.config?.features?.webevents_enabled === true
+      && ['viewcontent', 'formsubmit', 'tel_click', 'whatsappclick', 'callinitiated'].includes(String(eventName).toLowerCase())
+      && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source)) {
+      await recordRenderedContactActions({ models: db, record: cfg, domain, eventSourceUrl, payload: contactActionInventory })
+        .catch(() => console.warn('workspace_rendered_contact_actions_unavailable'));
+    }
   } catch (webEventErr) {
     console.warn('⚠️ WebEvent persist error:', webEventErr.message || webEventErr);
   }

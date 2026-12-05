@@ -173,7 +173,10 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
-  const revision = crypto.createHash('sha256').update(JSON.stringify([body, installation, installations,
+  const approvalBody = { ...body, campaigns: checks.map(({ webPages, ...check }) => ({ ...check,
+    ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, ...page }) => page) } : {}),
+  })) };
+  const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installations,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
   return { success: true, revision, checkedAt: now.toISOString(), ...body,
     counts: inactive ? { ...body.counts, inactive } : body.counts };
