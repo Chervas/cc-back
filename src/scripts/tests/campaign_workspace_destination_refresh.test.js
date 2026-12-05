@@ -125,6 +125,29 @@ test('setup rejects caller-supplied targets, changed workspace selections and re
   assert.equal(h.state.calls.length, 0);
 });
 
+test('within one cooldown, finishing a check reuses the setup job and a resumed campaign creates new work', async () => {
+  const h = setupHarness();
+  const [first, second, resumed] = h.state.campaigns;
+  resumed.status = 'PAUSED';
+  assert.deepEqual(await h.request(), { success: true, pending: 1 });
+  const [previous] = h.jobs.values();
+  previous.status = 'completed';
+  first.destinationCheckedAt = NOW.toISOString();
+  assert.deepEqual(await h.request({ now: new Date(+NOW + 1000) }), { success: true, pending: 0 });
+  assert.equal(h.jobs.size, 1);
+
+  second.destinationCheckedAt = NOW.toISOString();
+  resumed.status = 'ENABLED';
+  h.state.now = new Date(+NOW + 2000);
+  assert.deepEqual(await h.request(), { success: true, pending: 1 });
+  assert.deepEqual(await h.request(), { success: true, pending: 1 });
+  assert.equal(h.jobs.size, 2);
+  assert.deepEqual(h.started, [1, 2]);
+  const work = [...h.jobs.values()][1];
+  assert.equal((await h.run(work.payload, work)).status, 'completed');
+  assert.deepEqual(h.state.refreshed, [resumed.campaign_id]);
+});
+
 test('switching Meta destination readers revisits an old Page failure just once', async () => {
   const h = setupHarness('meta_ads');
   h.state.campaigns = h.state.campaigns.slice(0, 1);

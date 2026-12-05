@@ -137,18 +137,28 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
     const current = await refreshScope({ models, setting, actorId, hasAccess, transaction });
     if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
     const inventory = await loadInventory({ models, scope, transaction });
-    const requested = new Set(inventory.campaigns.filter(row => providerEnabled(row.provider, env)
-      && campaignIncluded(row, setting) && needsSetupCheck(row, now, env)).map(row => `${row.provider}:${row.account_id}`));
+    const activeByAccount = new Map();
+    for (const campaign of inventory.campaigns) {
+      if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || !providerEnabled(campaign.provider, env)
+        || !campaignIncluded(campaign, setting)) continue;
+      const key = `${campaign.provider}:${campaign.account_id}`;
+      if (!activeByAccount.has(key)) activeByAccount.set(key, []);
+      activeByAccount.get(key).push(campaign);
+    }
     const selection = selectionDigest(setting);
     const cycleAt = now.toISOString();
     const results = [];
     for (const account of setting.accounts) {
       const key = `${account.provider}:${account.account_id}`;
-      if (!requested.delete(key) || !id(account.account_id)) continue;
+      const campaigns = activeByAccount.get(key);
+      if (!campaigns?.some(row => needsSetupCheck(row, now, env)) || !id(account.account_id)) continue;
+      activeByAccount.delete(key);
+      // Completed checks keep this key. A change in the active assignments can need new work within the cooldown.
+      const activeRevision = createHash('sha256').update(JSON.stringify(campaigns.map(row => [row.campaign_id, row.clinicId]).sort())).digest('hex');
       results.push(await enqueue({ type: JOB_TYPE, origin: SETUP_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
         payload: { schema_version: 1, setting_id: setting.id, provider: account.provider,
           account_id: account.account_id, cycle_at: cycleAt, selection_revision: selection },
-        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
+        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
       { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
         activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
     }

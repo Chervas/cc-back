@@ -315,6 +315,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     await ok(request('PUT', '/configuration', { expected_version: 0, accounts: groupSelection }, groupScope));
     await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, groupScope));
     process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    const resumedCampaign = await models.ExternalCampaignInventory.findOne({
+      where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: '3001' },
+    });
+    await resumedCampaign.update({ status: 'PAUSED' });
     const groupPreparation = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(groupPreparation.automaticReceptionCheck, true);
     assert.equal(groupPreparation.receptionReady, false);
@@ -330,6 +334,16 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(scheduledChecks, [jobs[0].id]);
     assert.deepEqual(unexpected, []);
     report.checks.push('concurrent setup requests lock one MySQL workspace and create one scoped destination job without exposing lead or advertising data');
+    await models.JobRequest.update({ status: 'completed' }, { where: { id: jobs[0].id } });
+    await resumedCampaign.update({ status: 'ENABLED' });
+    const afterResume = await Promise.all([1, 2].map(() => ok(request('POST', '/preparation/reception-check', {}, groupScope))));
+    assert.deepEqual(afterResume, Array(2).fill({ success: true, pending: 1 }));
+    const newerJob = await models.JobRequest.findOne({ where: { status: 'pending', origin: SETUP_ORIGIN }, raw: true });
+    assert.ok(newerJob && newerJob.id !== jobs[0].id);
+    assert.equal(newerJob.payload.selection_revision, jobs[0].payload.selection_revision);
+    assert.equal(await models.JobRequest.count(), 2);
+    assert.deepEqual(scheduledChecks, [jobs[0].id, newerJob.id]);
+    report.checks.push('a campaign resumed within the setup cooldown produces one new durable check with the same account selection');
 
     const independentSites = [];
     for (const [index, clinicId] of [81, 82].entries()) {
@@ -458,7 +472,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 2);
-    assert.equal(await models.JobRequest.count(), 1);
+    assert.equal(await models.JobRequest.count(), 2);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
