@@ -10,7 +10,6 @@ const { scopeColumns } = require('./webProjects.service');
 const wordpress = require('./webWordpressInstallations.service');
 const { WebPublicationServiceError } = require('./webPublications.service');
 
-const PLUGIN_VERSION = '2.0.0-alpha.13';
 const PLUGIN_ARCHIVE_ROOT = 'clinicaclick-web';
 const DEFAULT_PLUGIN_ROOT = path.resolve(__dirname, '../../wordpress/clinicaclick-web');
 const MAX_SOURCE_FILE_BYTES = 512 * 1024;
@@ -166,6 +165,11 @@ async function buildProvisionedPluginPackage({ credentials, pluginRoot = null } 
   for (const [relative, archivePath] of definitions) {
     entries.push({ path: archivePath, body: await readSafeSource(root, relative) });
   }
+  const pluginSource = entries.find(entry => entry.path === `${PLUGIN_ARCHIVE_ROOT}/clinicaclick.php`).body;
+  const version = pluginSource.toString('utf8', 0, 8192).match(/^[ \t]*\*[ \t]*Version:[ \t]*([0-9][0-9A-Za-z.+-]{0,63})[ \t]*\r?$/m)?.[1];
+  if (!version) {
+    packageError('web_wordpress_plugin_source_invalid', 'El paquete mantenido de WordPress no declara una versión válida.');
+  }
   entries.push({ path: `${PLUGIN_ARCHIVE_ROOT}/config/installation.php`, body: installationConfig(credentials) });
   entries.sort((left, right) => left.path.localeCompare(right.path));
   const buffer = zipStored(entries);
@@ -175,7 +179,7 @@ async function buildProvisionedPluginPackage({ credentials, pluginRoot = null } 
     content_type: 'application/zip',
     sha256: crypto.createHash('sha256').update(buffer).digest('hex'),
     size_bytes: buffer.length,
-    plugin_version: PLUGIN_VERSION,
+    plugin_version: version,
     entries: entries.map((entry) => entry.path),
   };
 }
@@ -262,7 +266,6 @@ module.exports = {
   DEFAULT_PLUGIN_ROOT,
   MAX_PACKAGE_BYTES,
   PLUGIN_ARCHIVE_ROOT,
-  PLUGIN_VERSION,
   buildProvisionedPluginPackage,
   crc32,
   provisionWordpressPluginPackage,
