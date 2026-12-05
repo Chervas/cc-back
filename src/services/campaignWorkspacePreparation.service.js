@@ -26,7 +26,7 @@ function verifiedCampaigns(checks) {
     && typeof campaign.campaign_id === 'string').map(({ campaign }) => campaign);
 }
 
-function verifiedMeasurementPlan({ accounts, checks, events = [], authorization = null }) {
+function verifiedMeasurementPlan({ accounts, checks, events = [], authorization = null, restrictToVerified = true }) {
   const campaigns = [];
   const covered = [];
   const destinations = [];
@@ -37,11 +37,12 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
     const destination = approved.get(key);
     const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events)
       && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
-    const matched = verified.filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id)
-      && (!events.length || events.some(event => hasEvent(campaign, event))));
+    const candidates = verified.filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id));
+    const matched = candidates.filter(campaign => !events.length || events.some(event => hasEvent(campaign, event)));
     if (!matched.length) continue;
     const campaignIds = [...new Set(matched.map(row => row.campaign_id))].sort();
-    covered.push({ ...account, include_future: false, campaign_ids: campaignIds });
+    covered.push(restrictToVerified || matched.length !== candidates.length
+      ? { ...account, include_future: false, campaign_ids: campaignIds } : account);
     campaigns.push(...matched);
     if (!destination) continue;
     if (destination.transport !== CAPI) destinations.push(destination);
@@ -137,16 +138,22 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const signalReview = await loadSignalReview({ models, scope, setting, now, transaction });
   const optimizationReview = await loadOptimizationReview({ models, scope, setting, campaigns, now, transaction, loadInventory: async () => inventory });
   const receptionReady = ready.length > 0 && ready.length === checks.length;
-  let partialReception = null;
-  if (setting?.preferences?.mode === 'measurement' && !receptionReady && ready.length) {
-    const events = setting.preferences.signals.enabled ? setting.preferences.signals.events : [];
+  let signalCoverage = null;
+  const preferences = setting?.preferences;
+  const events = preferences?.mode === 'measurement' && preferences.signals?.enabled ? preferences.signals.events : [];
+  if (events.length && ready.length) {
+    const authorization = signalReview.readyAuthorization || signalReview.authorization;
     const plan = verifiedMeasurementPlan({ accounts: setting.accounts, checks, events,
-      authorization: signalReview.readyAuthorization || signalReview.authorization });
-    partialReception = { ready: ready.length, pending: checks.length - ready.length,
-      signals: events.length ? { campaignRefs: plan.campaigns.map(campaign => campaign.id),
+      authorization, restrictToVerified: !receptionReady });
+    if (!receptionReady || authorization?.destinations?.length && (plan.campaigns.length !== ready.length
+      || plan.accounts.length !== authorization.destinations.length)) {
+      signalCoverage = { campaignRefs: plan.campaigns.map(campaign => campaign.id),
         accounts: plan.accounts.map(({ provider, account_id }) => ({ provider, account_id })),
-        wouldRemoveActiveCampaigns: losesActiveCampaignCoverage(setting.activation, setting.accounts, plan.accounts) } : null };
+        wouldRemoveActiveCampaigns: losesActiveCampaignCoverage(setting.activation, setting.accounts, plan.accounts) };
+    }
   }
+  const partialReception = preferences?.mode === 'measurement' && !receptionReady && ready.length
+    ? { ready: ready.length, pending: checks.length - ready.length, signals: signalCoverage } : null;
   const body = {
     configuration: publicSettings(setting, scope),
     existing: currentMode ? { mode: currentMode, label: MODE_LABELS[currentMode] } : null,
@@ -160,6 +167,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     counts: { total: checks.length, assigned: assigned.length, ready: ready.length, unassigned: checks.length - assigned.length },
     receptionReady,
     ...(partialReception ? { partialReception } : {}),
+    ...(receptionReady && signalCoverage ? { partialSignalCoverage: signalCoverage } : {}),
   };
   // Bind review screens to the settings and evidence they actually displayed, not browser flags.
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);

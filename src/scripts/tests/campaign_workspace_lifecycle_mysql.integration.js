@@ -466,8 +466,11 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       campaign_id: '4000', campaign_name: 'Meta de la sede ficticia', status: 'ACTIVE', last_seen_at: new Date() });
     await models.ExternalCampaignAssignment.create({ inventory_id: metaCampaign.id, provider: 'meta_ads', customer_id: metaId,
       campaign_id: '4000', grupo_clinica_id: 6, clinica_id: 82, status: 'active' });
+    const fullReception = process.env.CAMPAIGN_WORKSPACE_CHROMIUM_FULL_RECEPTION === '1';
+    const googleSelection = fullReception
+      ? [{ ...groupSelection[0], include_future: false, campaign_ids: ['3000', '3001'] }] : groupSelection;
     await ok(request('PUT', '/configuration', { expected_version: activeGroup.version,
-      accounts: [...groupSelection, { ...meta, include_future: true, campaign_ids: [] }] }, groupScope));
+      accounts: [...googleSelection, { ...meta, include_future: true, campaign_ids: [] }] }, groupScope));
     const draft = await ok(request('GET', '/configuration', undefined, groupScope));
     await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
       preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
@@ -476,10 +479,12 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     partialSignalEvidence = {
       loadEvidence: async options => {
         const evidence = await loadWebEvidence(options);
-        const unverifiedGoogle = options.campaigns.find(row => row.provider === 'google_ads' && row.campaign_id === '3001');
-        assert.ok(unverifiedGoogle);
-        evidence.set(unverifiedGoogle.id, { ...evidence.get(unverifiedGoogle.id),
-          reception: { checked: true, ready: false, detail: 'Aún no consta un contacto en este destino.' } });
+        if (!fullReception) {
+          const unverifiedGoogle = options.campaigns.find(row => row.provider === 'google_ads' && row.campaign_id === '3001');
+          assert.ok(unverifiedGoogle);
+          evidence.set(unverifiedGoogle.id, { ...evidence.get(unverifiedGoogle.id),
+            reception: { checked: true, ready: false, detail: 'Aún no consta un contacto en este destino.' } });
+        }
         for (const campaign of options.campaigns.filter(row => row.provider === 'meta_ads' && row.assigned)) {
           campaign.destination = 'native';
           evidence.set(campaign.id, { reception: { checked: true, ready: true, detail: 'Formulario ficticio comprobado.' } });
@@ -506,9 +511,11 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(mixed.activationAvailable, true);
     assert.equal(mixed.optimizationAvailable, false);
-    assert.equal(mixed.receptionReady, false);
-    assert.deepEqual(mixed.partialReception.signals, { accounts: [google], wouldRemoveActiveCampaigns: false,
-      campaignRefs: [mixed.campaigns.find(row => row.campaign.campaign_id === '3000').campaign.id] });
+    assert.equal(mixed.receptionReady, fullReception);
+    const expectedCampaigns = fullReception ? ['3000', '3001'] : ['3000'];
+    const coverage = fullReception ? mixed.partialSignalCoverage : mixed.partialReception.signals;
+    assert.deepEqual(coverage, { accounts: [google], wouldRemoveActiveCampaigns: false,
+      campaignRefs: mixed.campaigns.filter(row => expectedCampaigns.includes(row.campaign.campaign_id)).map(row => row.campaign.id) });
     const authorizeSignals = { ...activation(mixed), signals: { enabled: true, accounts: [google] } };
     const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
     assert.equal(wrongAccount.status, 409);
@@ -519,7 +526,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
           { timeout: 90000, maxBuffer: 32768, env: { PATH: process.env.PATH } }, error => error ? reject(error) : resolve());
         run.stdin.on('error', () => {});
         run.stdin.end(JSON.stringify({ actor, token, apiPort: server.address().port, group: 6, clinics: [81, 82],
-          expected: authorizeSignals, width: browserWidth, artifacts: report.root,
+          expected: authorizeSignals, fullReception, width: browserWidth, artifacts: report.root,
           chromiumPort: Number(process.env.CAMPAIGN_WORKSPACE_CHROMIUM_PORT || 9228),
           origin: process.env.CAMPAIGN_WORKSPACE_CHROMIUM_ORIGIN || 'http://localhost:4203' }));
       });
@@ -527,13 +534,13 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     } else await ok(request('PUT', '/activation', authorizeSignals, groupScope));
     const mixedActive = await ok(request('GET', '/configuration', undefined, groupScope));
     assert.deepEqual(mixedActive.configuration.activation.signals.accounts, [google]);
-    assert.deepEqual(routeChecks, [[groupAccount, 81]]);
+    assert.deepEqual(routeChecks, fullReception ? [[groupAccount, 81], [groupAccount, 82]] : [[groupAccount, 81]]);
     const persisted = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true });
     assert.equal(persisted.accounts.length, 2);
     const decision = (account, campaignId) => workspaceSignalDecision({ setting: persisted, provider: account.provider,
       accountId: account.account_id, campaignId, eventName: 'lead' });
     assert.equal(decision(google, '3000').allowed, true);
-    assert.equal(decision(google, '3001').reason, 'workspace_campaign_not_authorized');
+    assert.equal(decision(google, '3001').allowed, fullReception);
     assert.equal(decision(meta, '4000').reason, 'workspace_signal_rollout_pending');
     const mixedReport = await ok(request('GET', '', undefined, groupScope));
     assert.equal(mixedReport.report.healthBlocks.length, 6);

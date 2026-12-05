@@ -132,10 +132,14 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       inventory, setting);
     const signalReview = input.signals.enabled ? await loadSignalReview({ models, scope, setting, transaction, now: now() }) : null;
     const previous = setting.activation || null;
-    const plan = partialReception ? verifiedMeasurementPlan({ accounts, checks: preparation.campaigns,
+    const scopedConversions = input.mode === 'measurement' && input.signals.enabled && preparation.partialSignalCoverage;
+    const plan = partialReception || scopedConversions ? verifiedMeasurementPlan({ accounts, checks: preparation.campaigns,
       events: input.signals.enabled ? setting.preferences.signals.events : [],
-      authorization: signalReview?.readyAuthorization || signalReview?.authorization }) : null;
+      authorization: signalReview?.readyAuthorization || signalReview?.authorization, restrictToVerified: partialReception }) : null;
     if (plan && input.signals.enabled && !input.signals.accounts) fail('workspace_signal_preparation_required');
+    const displayedCoverage = preparation.partialReception?.signals ?? preparation.partialSignalCoverage;
+    if (displayedCoverage && JSON.stringify([...displayedCoverage.campaignRefs].sort())
+      !== JSON.stringify(plan?.campaigns.map(campaign => campaign.id).sort())) fail('workspace_preparation_changed');
     const signals = input.signals.enabled
       ? selectActivationSignals({ requested: input.signals.accounts, preparation,
         signalReview: plan ? { readyAuthorization: plan.authorization } : signalReview,

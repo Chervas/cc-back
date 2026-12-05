@@ -131,6 +131,27 @@ test('a verified Meta campaign can only authorize the events for its type of rec
     { ...destinations[0].clinic_destinations[0], events: ['lead'] },
   ]);
 });
+test('complete reception still identifies the subset of campaigns that can send conversions', async () => {
+  const f = fixture();
+  const meta = { provider: 'meta_ads', account_id: '20' };
+  const selection = { ...meta, include_future: true, campaign_ids: [] };
+  const web = { ...campaign, ...meta, id: 'meta_ads:20:7' };
+  const native = { ...web, id: 'meta_ads:20:8', campaign_id: '8', clinicId: 2, destination: 'native' };
+  f.state.setting.preferences = { mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] } };
+  f.state.setting.accounts = [selection];
+  f.state.campaigns = [web, native];
+  f.state.evidence = new Map([[web.id, readyEvidence], [native.id, readyEvidence]]);
+  const authorization = { destinations: [{ ...meta, transport: 'meta_capi_broker', clinic_destinations: [
+    { clinic_id: 1, dataset_id: '30', destination_revision: 'f'.repeat(64), events: ['lead'] },
+  ] }] };
+  const result = await f.read({ loadSignalReview: async () => ({ review: { enabled: true, ready: true }, authorization }) });
+  assert.equal(result.receptionReady, true);
+  assert.equal(result.partialReception, undefined);
+  assert.deepEqual(result.partialSignalCoverage, {
+    campaignRefs: [web.id], accounts: [meta], wouldRemoveActiveCampaigns: false,
+  });
+  assert.equal(result.configuration.accounts[0].include_future, true);
+});
 test('measurement checks selected campaigns when they run and keeps inactive ones in the saved selection', async () => {
   const f = fixture();
   const inactive = { ...campaign, id: 'google_ads:123:8', campaign_id: '8', paused: true, status: 'PAUSED' };

@@ -344,6 +344,38 @@ test('partial reception cannot authorize conversions without identifying the rev
   assert.equal(f.setting.activation, null);
 });
 
+test('the same Meta account only activates verified campaigns even when all campaigns can receive leads', async () => {
+  const f = signalFixture();
+  const meta = { provider: 'meta_ads', account_id: '456' };
+  const selection = { ...meta, include_future: true, campaign_ids: [] };
+  const web = { ...meta, id: 'meta_ads:456:7', assigned: true, clinicId: 1, destination: 'web', campaign_id: '7' };
+  const native = { ...web, id: 'meta_ads:456:8', destination: 'native', campaign_id: '8' };
+  f.setting.accounts = [selection];
+  f.preparation.campaigns = [{ campaign: web, ready: true }, { campaign: native, ready: true }];
+  f.preparation.partialSignalCoverage = { accounts: [meta], campaignRefs: [web.id] };
+  f.preparation.signals.accounts = [{ ...meta, ready: true }];
+  f.options.loadInventory = async () => ({
+    google: [], meta: [{ metaAssetId: 'act_456' }], campaigns: [web, native],
+  });
+  f.authorization.destinations = [{ ...meta, transport: 'meta_capi_broker', clinic_destinations: [
+    { clinic_id: 1, dataset_id: '30', destination_revision: 'f'.repeat(64), events: ['lead'] },
+  ] }];
+  const routed = [];
+  f.options.resolveRoute = async args => { routed.push([args.campaignId, args.eventName]); return { destinationId: '30' }; };
+  await assert.rejects(f.run(), { code: 'workspace_signal_preparation_required' });
+  f.input.signals.accounts = [meta];
+  f.preparation.partialSignalCoverage.campaignRefs = [native.id];
+  await assert.rejects(f.run(), { code: 'workspace_preparation_changed' });
+  f.preparation.partialSignalCoverage.campaignRefs = [web.id];
+  await f.run();
+  assert.equal(f.setting.activation.partial_reception, undefined);
+  assert.deepEqual(f.setting.activation.account_authorizations, [{ ...selection, include_future: false, campaign_ids: ['7'] }]);
+  assert.deepEqual(routed, [['7', 'lead']]);
+  const decision = workspaceSignalDecision({ setting: f.setting, provider: meta.provider,
+    accountId: meta.account_id, campaignId: '8', eventName: 'Lead' });
+  assert.equal(decision.reason, 'workspace_campaign_not_authorized');
+});
+
 test('a native-only scope stores its mandate without creating a website', async () => {
   const f = signalFixture(); f.options.models.IntakeConfig = { findOne: async () => null,
     create: async () => assert.fail('Native reception must not create a website') };
