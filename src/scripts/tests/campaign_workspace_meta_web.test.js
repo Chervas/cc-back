@@ -132,6 +132,7 @@ test('a broker-enrolled campaign can attest a persisted web lead without a legac
   const loadBrokerScope = () => ({ prepare: async id => { assert.equal(id, h.state.assets[0].id); return {}; },
     assertContext: async () => authority });
   assert.deepEqual(await h.identify({ snapshot: inventory, loadBrokerScope }), h.identity);
+  assert.deepEqual(await h.identify({ snapshot: inventory, loadBrokerScope, attribution: { account_id: null, campaign_id: '30' } }), h.identity);
   authority.clinicIds = [2];
   assert.equal(await h.identify({ snapshot: inventory, loadBrokerScope }), null);
   inventory.assignments = h.state.assignments;
@@ -144,8 +145,12 @@ test('Meta web attribution accepts named IDs, not names, placeholders, conflicts
     { account_id: '20', campaign_id: '30' });
   assert.deepEqual(extractMetaWebAttribution({ attribution: { meta_ads_campaign_id: '30', ad_account_id: 'act_20' } }),
     { account_id: '20', campaign_id: '30' });
+  assert.deepEqual(extractMetaWebAttribution({ page_url: 'https://example.com/?cc_meta_campaign_id=30&cc_meta_campaign_id=30' }),
+    { account_id: null, campaign_id: '30' });
   for (const input of [null, {}, { utm_campaign: '30' }, { meta_ads_campaign_id: '{{campaign.id}}' },
     { meta_ads_campaign_id: '30', landing_url: 'https://example.com/?cc_meta_campaign_id=31' },
+    { page_url: 'https://example.com/?cc_meta_campaign_id=30&cc_meta_campaign_id=31' },
+    { event_source_url: 'https://example.com/?cc_meta_campaign_id=30&cc_meta_account_id=20&cc_meta_account_id=21' },
     { meta_ads_campaign_id: '30', ad_account_id: '../me' }, { advertising_identity: { campaign_id: '30' } }]) {
     assert.equal(extractMetaWebAttribution(input), null);
   }

@@ -15,8 +15,8 @@ function extractMetaWebAttribution(input = {}) {
     for (const value of [source.page_url, source.landing_url, source.event_source_url]) {
       try {
         const params = new URL(value).searchParams;
-        accounts.push(params.get('cc_meta_account_id'), params.get('meta_ads_account_id'));
-        campaigns.push(params.get('cc_meta_campaign_id'), params.get('meta_ads_campaign_id'));
+        accounts.push(...params.getAll('cc_meta_account_id'), ...params.getAll('meta_ads_account_id'));
+        campaigns.push(...params.getAll('cc_meta_campaign_id'), ...params.getAll('meta_ads_campaign_id'));
       } catch { /* Missing URLs are not attribution. */ }
     }
   }

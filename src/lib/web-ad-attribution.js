@@ -11,7 +11,7 @@ const FIELDS = {
     ad_id: ['cc_meta_ad_id', 'meta_ads_ad_id'], adgroup_id: ['cc_meta_adset_id', 'meta_ads_adset_id'] },
 };
 
-function extractWebAdAttribution(input) {
+function extractWebAdAttribution(input, { allowMissingMetaAccount = false } = {}) {
   input = object(input);
   const sources = [input, object(input.attribution)];
   const urls = sources.flatMap(source => [source.page_url, source.landing_url]).filter(Boolean).map(value => {
@@ -32,7 +32,8 @@ function extractWebAdAttribution(input) {
       result[field] = values[0] || null;
     }
     if (present) providers++;
-    if (result.account_id && result.campaign_id && result.ad_id) candidates.push(result);
+    const hasAccount = result.account_id || (provider === 'meta_ads' && allowMissingMetaAccount);
+    if (hasAccount && result.campaign_id && result.ad_id) candidates.push(result);
   }
   return providers === 1 && candidates.length === 1 ? candidates[0] : null;
 }

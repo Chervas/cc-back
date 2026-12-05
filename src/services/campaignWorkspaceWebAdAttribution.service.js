@@ -10,9 +10,17 @@ const { metaWebAdvertisingIdentity } = require('../lib/meta-web-attribution');
 // This optional enrichment never calls a provider or enables signal delivery.
 async function resolveWorkspaceWebAdIdentity({ models, body, clinicId, recordId, source, externalSource, metaIdentity = null,
   eventSourceUrl, now = new Date(), transaction = null }, dependencies = {}) {
-  const candidate = extractWebAdAttribution(body);
-  if (!candidate || !Number.isSafeInteger(clinicId) || !WEB_AD_SOURCES.includes(source)
+  if (!Number.isSafeInteger(clinicId) || !WEB_AD_SOURCES.includes(source)
     || ['google_lead_form', 'meta_leadgen'].includes(externalSource)) return null;
+  const verifiedMeta = metaWebAdvertisingIdentity(metaIdentity, clinicId);
+  const candidate = extractWebAdAttribution(body, { allowMissingMetaAccount: Boolean(verifiedMeta) });
+  if (!candidate) return null;
+  const meta = candidate.provider === 'meta_ads' ? verifiedMeta : null;
+  if (candidate.provider === 'meta_ads') {
+    if (!meta || meta.campaign_id !== candidate.campaign_id
+      || (candidate.account_id && meta.account_id !== candidate.account_id)) return null;
+    candidate.account_id = meta.account_id;
+  }
   const { accountAliases } = require('./campaignWorkspaceReport.service');
   const loadInventory = dependencies.loadInventory || require('./campaignWorkspace.service').loadWorkspaceInventory;
   const inventory = await loadInventory({ models, scope: { clinicIds: [clinicId], groupId: null }, accountReference: candidate, transaction });
@@ -20,11 +28,6 @@ async function resolveWorkspaceWebAdIdentity({ models, body, clinicId, recordId,
   const campaign = inventory.campaigns.find(row => row.assigned && row.clinicId === clinicId && row.provider === candidate.provider
     && row.account_id === candidate.account_id && row.campaign_id === candidate.campaign_id);
   if (!campaign) return null;
-  let meta = null;
-  if (candidate.provider === 'meta_ads') {
-    meta = metaWebAdvertisingIdentity(metaIdentity, clinicId);
-    if (!meta || meta.account_id !== candidate.account_id || meta.campaign_id !== candidate.campaign_id) return null;
-  }
   const web = await (dependencies.resolveWeb || resolveWorkspaceWebSignalContext)({ models, clinic, recordId, transaction });
   if (meta && (meta.intake_config_id !== Number(web.record.id) || meta.web_fingerprint !== web.fingerprint)) return null;
   let origin; try { origin = new URL(eventSourceUrl); } catch { return null; }

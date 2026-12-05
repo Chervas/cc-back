@@ -87,8 +87,11 @@ test('URL ownership, HTTPS, web readiness and ambiguous ad groups are mandatory'
   await assert.rejects(resolveWorkspaceWebAdIdentity(f.args, f.dependencies), /scope_changed/);
 });
 
-test('Meta requires existing v2 campaign identity and verifies both ad and adset ownership', async () => {
-  const f = fixture(); f.inventory.campaigns[0] = { ...campaign, provider: 'meta_ads', account_id: '123' };
+const metaRef = { provider: 'meta_ads', account_id: meta.account_id, campaign_id: meta.campaign_id };
+const metaCampaign = { ...campaign, ...metaRef, id: externalCampaignIdentityKey(metaRef) };
+function metaFixture() {
+  const f = fixture();
+  f.inventory.campaigns[0] = { ...metaCampaign };
   f.args.body = { cc_meta_account_id: '123', cc_meta_campaign_id: '456', cc_meta_ad_id: '700' };
   f.models.SocialAdsEntity = { findAll: async options => {
     f.calls.push(options); assert.ok(options.where.ad_account_id[Op.in].includes('123'));
@@ -96,6 +99,11 @@ test('Meta requires existing v2 campaign identity and verifies both ad and adset
     assert.equal(options.where.parent_id, '456'); assert.deepEqual(options.where.entity_id[Op.in], ['800']);
     return [{ entity_id: '800' }];
   } };
+  return f;
+}
+
+test('Meta requires existing v2 campaign identity and verifies both ad and adset ownership', async () => {
+  const f = metaFixture();
   assert.equal(await resolveWorkspaceWebAdIdentity(f.args, f.dependencies), null);
   assert.equal(await resolveWorkspaceWebAdIdentity({ ...f.args, metaIdentity: { ...meta, clinic_id: 2 } }, f.dependencies), null);
   assert.equal(await resolveWorkspaceWebAdIdentity({ ...f.args, metaIdentity: { ...meta, web_fingerprint: 'c'.repeat(64) } }, f.dependencies), null);
@@ -105,6 +113,42 @@ test('Meta requires existing v2 campaign identity and verifies both ad and adset
 
 const attach = async (leads, rows) => attachLeadAdvertisingIdentities({ leads, models: { LeadAttributionAudit: { findAll: async () => rows } } });
 const lead = (id = 1, extra = {}) => ({ id, clinica_id: 1, source: 'web', channel: 'paid', created_at: '2026-09-08T10:00:00Z', ...extra });
+test('Meta reporting uses the verified campaign account when the ad URL omits it', async () => {
+  const f = metaFixture();
+  const pageUrl = 'https://landing.example.test/form/?cc_meta_campaign_id=456&cc_meta_ad_id=700';
+  const args = { ...f.args, body: { page_url: pageUrl }, eventSourceUrl: pageUrl };
+  assert.equal(extractWebAdAttribution(args.body), null);
+  assert.equal(await resolveWorkspaceWebAdIdentity(args, f.dependencies), null);
+  assert.equal(f.calls.length, 0);
+
+  const identity = await resolveWorkspaceWebAdIdentity({ ...args, metaIdentity: meta }, f.dependencies);
+  assert.deepEqual(identity, { ...proof, ...metaRef });
+  const leads = await attach([lead()], [{ lead_intake_id: 1, advertising_identity: meta, web_ad_identity: identity }]);
+  const period = reportPeriod(7, now);
+  const report = aggregateReport({ campaigns: [metaCampaign], leads, period, now,
+    ads: [{ ...metaRef, id: '700', groupId: '800', status: 'ACTIVE', date: period.end, updatedAt: now, spend: 20 }] });
+  assert.equal(report.rows[0].ads[0].current.leads, 1);
+  assert.equal(report.rows[0].adAttribution.unattributed.current.leads, 0);
+});
+
+test('Missing Meta account cannot bypass conflicts, installation or assignment checks', async () => {
+  for (const patch of [
+    { cc_meta_account_id: '555' }, { cc_meta_campaign_id: '555' }, { cc_gads_ad_id: '700' },
+    { page_url: 'https://landing.example.test/?cc_meta_ad_id=700&cc_meta_ad_id=701' },
+  ]) {
+    const f = metaFixture();
+    f.dependencies.loadInventory = () => assert.fail('unexpected inventory read');
+    const body = { cc_meta_campaign_id: '456', cc_meta_ad_id: '700', ...patch };
+    assert.equal(await resolveWorkspaceWebAdIdentity({ ...f.args, body, metaIdentity: meta }, f.dependencies), null);
+  }
+  const f = metaFixture();
+  const body = { cc_meta_campaign_id: '456', cc_meta_ad_id: '700' };
+  assert.equal(await resolveWorkspaceWebAdIdentity({ ...f.args, body, metaIdentity: { ...meta, intake_config_id: 11 } }, f.dependencies), null);
+  f.inventory.campaigns[0].clinicId = 2;
+  assert.equal(await resolveWorkspaceWebAdIdentity({ ...f.args, body, metaIdentity: meta }, f.dependencies), null);
+  assert.equal(f.calls.length, 0);
+});
+
 test('persisted web attribution supplies campaign and ad results for both periods', async () => {
   const f = fixture(); const identity = await resolveWorkspaceWebAdIdentity(f.args, f.dependencies);
   const leads = await attach([lead(), lead(2, { created_at: '2026-09-01T10:00:00Z' })],
