@@ -4,6 +4,7 @@ const { createHash } = require('node:crypto');
 const { Op, json } = require('sequelize');
 const { isTrackingParameter } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 const { metaWebAdvertisingIdentity } = require('../lib/meta-web-attribution');
+const { webAdAdvertisingIdentity } = require('../lib/web-ad-attribution');
 const { attachLeadAdvertisingIdentities } = require('./leadAdvertisingIdentity.service');
 const RECEIPT_WINDOW_MS = 7 * 24 * 3600000;
 
@@ -49,6 +50,7 @@ async function recordRepeatedPhoneReceipt({ models, leadId, clinicId, eventId, r
 async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now = new Date(), transaction = null }) {
   const eligible = campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination));
   if (!eligible.length) return new Map();
+  const advertisedPages = new Set(eligible.flatMap(campaign => campaign.urls.map(url => `${campaign.clinicId}:${destinationKey(url)}`)));
   const clinicIds = [...new Set(eligible.map(campaign => campaign.clinicId))];
   const phoneClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.phone);
   const withinWindow = { [Op.between]: [new Date(now.getTime() - RECEIPT_WINDOW_MS), now] };
@@ -77,20 +79,10 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
       raw: true, transaction,
     }) : [],
   ]);
-  const metaClinics = new Set(eligible.filter(campaign => campaign.provider === 'meta_ads').map(campaign => Number(campaign.clinicId)));
-  const metaAppointments = new Map();
-  for (const row of forms) {
-    const clinicId = Number(row.clinic_id);
-    const leadId = row['leadIntake.id'];
-    if (!metaClinics.has(clinicId) || clinicId !== Number(row['leadIntake.clinica_id']) || !leadId
-      || row['leadIntake.external_source'] !== 'wordpress_appointment' || !row.event_id
-      || row.event_id !== row['leadIntake.event_id']) continue;
-    metaAppointments.set(leadId, { id: leadId, clinica_id: clinicId, source: row['leadIntake.source'],
-      external_source: row['leadIntake.external_source'] });
-  }
-  if (metaAppointments.size) await attachLeadAdvertisingIdentities({ models, leads: [...metaAppointments.values()], transaction });
   const receipts = new Map();
   const formLandingReceipts = new Map();
+  const attributedForms = [];
+  const originalLeads = new Map();
   const recordReceipt = (clinicId, destination, observedAt) => {
     const receivedAt = new Date(observedAt).getTime();
     if (typeof destination !== 'string' || !/^[0-9a-f]{64}$/.test(destination) || !Number.isFinite(receivedAt)
@@ -106,21 +98,36 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     if (captureByClinic.get(Number(row.clinic_id))?.forms || appointment) {
       recordReceipt(row.clinic_id, destinationIdentifier(url), row.created_at);
     }
-    // A validated appointment can be submitted on a different page of the advertiser's site.
-    if (!appointment) continue;
     const initialUrl = destinationKey(row['leadIntake.landing_url']);
     const observedAt = new Date(row.created_at).getTime();
-    if (!initialUrl || new URL(initialUrl).origin !== new URL(url).origin || !Number.isFinite(observedAt)
+    if (!initialUrl || !advertisedPages.has(`${row.clinic_id}:${initialUrl}`) || new URL(initialUrl).origin !== new URL(url).origin
+      || !Number.isFinite(observedAt)
       || observedAt > +now || observedAt < +now - RECEIPT_WINDOW_MS) continue;
-    // A later form can reuse the same lead without inheriting its original ad.
-    if (row.event_id && row.event_id !== row['leadIntake.event_id']) continue;
-    const metaLead = row.event_id ? metaAppointments.get(row['leadIntake.id']) : null;
-    if (metaLead?.advertising_identity_conflict) continue;
-    const meta = metaWebAdvertisingIdentity(metaLead?.advertising_identity, row.clinic_id);
-    const accountId = meta?.account_id || row['leadIntake.google_ads_customer_id'];
-    const campaignId = meta?.campaign_id || row['leadIntake.google_ads_campaign_id'];
-    if (!meta && (!/^\d{10}$/.test(accountId || '') || !/^[1-9]\d{0,31}$/.test(campaignId || ''))) continue;
-    const key = JSON.stringify([Number(row.clinic_id), meta ? 'meta_ads' : 'google_ads', accountId, campaignId, destinationIdentifier(initialUrl)]);
+    // A later form can reuse the same lead. Only the original form can prove its landing.
+    const externalSource = row['leadIntake.external_source'];
+    const original = row.event_id && row.event_id === row['leadIntake.event_id'];
+    if ((!original && !(appointment && !row.event_id))
+      || ['google_lead_form', 'meta_leadgen'].includes(externalSource)) continue;
+    const leadId = row['leadIntake.id'];
+    if (original && leadId) originalLeads.set(leadId, { id: leadId, clinica_id: Number(row.clinic_id),
+      source: row['leadIntake.source'], external_source: externalSource,
+      google_ads_customer_id: row['leadIntake.google_ads_customer_id'], google_ads_campaign_id: row['leadIntake.google_ads_campaign_id'] });
+    attributedForms.push({ row, leadId: original ? leadId : null, appointment, initialUrl, observedAt });
+  }
+  if (originalLeads.size && models.LeadAttributionAudit) {
+    await attachLeadAdvertisingIdentities({ models, leads: [...originalLeads.values()], transaction });
+  }
+  for (const { row, leadId, appointment, initialUrl, observedAt } of attributedForms) {
+    const lead = originalLeads.get(leadId);
+    if (lead?.advertising_identity_conflict) continue;
+    const ad = webAdAdvertisingIdentity(lead?.advertising_web_ad_identity, row.clinic_id);
+    const meta = metaWebAdvertisingIdentity(lead?.advertising_identity, row.clinic_id);
+    const identity = ad || meta;
+    const accountId = identity?.account_id || row['leadIntake.google_ads_customer_id'];
+    const campaignId = identity?.campaign_id || row['leadIntake.google_ads_campaign_id'];
+    // Existing signed appointments can carry the Google campaign verified by their dedicated receiver.
+    if (!identity && (!appointment || !/^\d{10}$/.test(accountId || '') || !/^[1-9]\d{0,31}$/.test(campaignId || ''))) continue;
+    const key = JSON.stringify([Number(row.clinic_id), identity?.provider || 'google_ads', accountId, campaignId, destinationIdentifier(initialUrl)]);
     formLandingReceipts.set(key, Math.max(formLandingReceipts.get(key) || 0, observedAt));
   }
   for (const row of phoneContacts) {

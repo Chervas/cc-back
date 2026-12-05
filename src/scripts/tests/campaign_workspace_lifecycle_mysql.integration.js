@@ -678,6 +678,24 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
     report.checks.push('signed Meta appointment verifies its original ad and clinic; replay preserves one form receipt and the same contact in another clinic stays separate');
 
+    const formLanding = `https://${domain}/ads/captacion/?oferta=ficticia`;
+    const formPage = `https://${domain}/contacto/`;
+    await observePage(clinic, formLanding);
+    const formDestination = { ...metaDestination, id: 'm:qa:contact-form', urls: [formLanding] };
+    const browserForm = { ...metaBooking, external_source: 'web', event_id: 'qa-cross-page-form',
+      external_id: 'qa-cross-page-form', page_url: formPage, landing_url: formLanding,
+      attribution: { ...metaBooking.attribution, landing_url: formLanding },
+      form_submission: { ...metaBooking.form_submission, page_url: formPage,
+        fields: { nombre: 'Formulario ficticio', email: 'contact-form@example.invalid' } } };
+    assert.equal((await readBooking(formDestination)).ready, false);
+    const receivedForm = await submit(browserForm, phoneSite.hmac_key);
+    assert.equal(receivedForm.status, 201, JSON.stringify(receivedForm.body));
+    assert.equal((await readBooking(formDestination)).ready, true);
+    assert.equal((await readBooking({ ...formDestination, campaign_id: '99102' })).ready, false);
+    assert.equal((await readBooking({ ...formDestination, urls: [formLanding.replace('ficticia', 'otra')] })).ready, false);
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
+    report.checks.push('an ordinary cross-page form verifies its original exact offer and assigned campaign without triggering an advertising job');
+
     const renderedSite = verifiedSite(clinic, domain, true, true, true);
     await site.update({ config: renderedSite.config, hmac_key: renderedSite.hmac_key });
     const renderUrl = `https://${domain}/ads/ficha/?oferta=ficticia`;

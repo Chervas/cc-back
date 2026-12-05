@@ -79,6 +79,39 @@ test('a booking proves the Meta landing only for the signed receipt and its veri
     assert.equal((await observe(row, proofs)).get(meta.id).ready, false);
   }
 });
+test('a contact form on another page proves only the original landing and its verified campaign', async () => {
+  const google = { ...campaign, provider: 'google_ads', account_id: '5369171649', campaign_id: '42' };
+  const meta = { ...campaign, id: 'm:30:42', provider: 'meta_ads', account_id: '30', campaign_id: '42' };
+  const otherGoogle = { ...google, id: 'g:1:3', campaign_id: '43' };
+  const form = { ...event, event_id: 'first-form', page_url: 'https://clinic.example/contacto/',
+    'leadIntake.id': 8, 'leadIntake.source': 'web', 'leadIntake.external_source': 'web',
+    'leadIntake.event_id': 'first-form', 'leadIntake.landing_url': google.urls[0],
+    'leadIntake.google_ads_customer_id': google.account_id, 'leadIntake.google_ads_campaign_id': google.campaign_id };
+  const googleAudit = { lead_intake_id: 8, web_ad_identity: { version: 1, verified_by: 'workspace_web_ad_inventory',
+    provider: 'google_ads', clinic_id: 1, account_id: google.account_id, campaign_id: google.campaign_id,
+    ad_id: '8', adgroup_id: '9', intake_config_id: 3, web_fingerprint: 'a'.repeat(64), verified_at: now.toISOString() } };
+  const metaAudit = { lead_intake_id: 8, identity: { version: 2, verified_by: 'workspace_web_inventory', provider: 'meta_ads',
+    clinic_id: 1, account_id: meta.account_id, campaign_id: meta.campaign_id, intake_config_id: 3,
+    web_fingerprint: 'a'.repeat(64), campaign_binding: 'b'.repeat(64) } };
+  const read = (rows, audits, campaigns = [google, meta, otherGoogle]) => loadWebReceiptEvidence({ models: { LeadIntake: {},
+    FormSubmissionEvent: { findAll: async () => rows },
+    LeadAttributionAudit: { findAll: async query => query.where.lead_intake_id ? audits : [] } },
+    campaigns, captureByClinic: new Map([[1, { forms: true }]]), now });
+  const result = await read([form], [googleAudit]);
+  assert.equal(result.get(google.id).ready, true);
+  assert.equal(result.get(otherGoogle.id).ready, false);
+  assert.equal(result.get(meta.id).ready, false);
+  const metaForm = { ...form, 'leadIntake.external_source': 'wordpress_elementor',
+    'leadIntake.google_ads_customer_id': null, 'leadIntake.google_ads_campaign_id': null };
+  assert.equal((await read([metaForm], [metaAudit])).get(meta.id).ready, true);
+  for (const change of [{ event_id: null }, { event_id: 'second-form' }, { page_url: 'https://other.example/contacto/' },
+    { 'leadIntake.clinica_id': 2 }, { 'leadIntake.external_source': 'meta_leadgen' },
+    { 'leadIntake.landing_url': 'https://clinic.example/otra-oferta' }]) {
+    assert.equal((await read([{ ...form, ...change }], [googleAudit])).get(google.id).ready, false);
+  }
+  assert.equal((await read([form], [])).get(google.id).ready, false);
+  assert.equal((await read([form], [googleAudit, metaAudit])).get(google.id).ready, false);
+});
 test('a WhatsApp receipt proves the exact campaign and page even when the existing lead has a different origin', async () => {
   const google = { ...campaign, provider: 'google_ads', account_id: '1', campaign_id: '2' };
   const samePageOtherCampaign = { ...google, id: 'g:1:3', campaign_id: '3' };

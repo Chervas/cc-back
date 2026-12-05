@@ -43,6 +43,7 @@ $GLOBALS['elementor_referer'] = 'https://cliente.example.test/portada/?gclid=blo
 $GLOBALS['elementor_scheduled'] = [];
 $event = wp_generate_uuid4();
 $_POST['ccw_form_context'] = addslashes(json_encode(['event_id' => $event, 'gclid' => 'blocked',
+    'landing_url' => 'https://cliente.example.test/ads/entrada/',
     'consent' => ['ad_storage' => 'denied', 'ad_user_data' => 'denied']]));
 $bridge = new CCW_Intake_Bridge();
 $bridge->capture_elementor(new ElementorTestRecord());
@@ -62,10 +63,30 @@ foreach ($GLOBALS['ccw_test_posts'] as $request) {
     $payload = json_decode($args['body'], true);
     check($payload['clinic_id'] === 72 && $payload['external_id'] === $event, 'signed installation scope and stable id');
     check($args['headers']['X-CC-Signature'] === hash_hmac('sha256', $args['body'], $secret), 'request is signed server-side');
-    check($payload['page_url'] === 'https://cliente.example.test/portada/' && !isset($payload['gclid']), 'advertising consent respected');
+    check($payload['page_url'] === 'https://cliente.example.test/portada/' && !isset($payload['gclid']) && !isset($payload['landing_url']),
+        'advertising consent respected');
     check($payload['form_submission']['fields']['field_tel'] === '600111222' && !isset($payload['form_submission']['fields']['captcha']), 'contact fields preserved without anti-spam secret');
 }
 $GLOBALS['elementor_referer'] = 'https://different.example.test/';
 $bridge->capture_elementor(new ElementorTestRecord());
 check(get_option($key) === false, 'cross-origin source rejected');
+
+$GLOBALS['elementor_referer'] = 'https://cliente.example.test/pedir-cita/?tratamiento=facial&categoria[]=a&email=ficticio%40example.test';
+$GLOBALS['ccw_test_http'][$api . '/api/intake/leads'] = ['code' => 201];
+$context = ['event_id' => $event, 'gclid' => 'ficticio', 'consent' => ['ad_storage' => 'granted', 'ad_user_data' => 'granted']];
+foreach ([
+    ['https://cliente.example.test/ads/ficha/?gclid=ficticio&oferta=especial-1#form', 'https://cliente.example.test/ads/ficha/?oferta=especial-1'],
+    ['https://another-clinic.example.test/ads/ficha/', null],
+    ['http://cliente.example.test/ads/ficha/', null],
+    ['https://cliente.example.test/ads/%2e%2e/ficha/', null],
+    ['https://cliente.example.test/ads/ficha/' . chr(92), null],
+] as [$landing, $expected]) {
+    $_POST['ccw_form_context'] = addslashes(json_encode($context + ['landing_url' => $landing]));
+    $bridge->capture_elementor(new ElementorTestRecord());
+    $bridge->retry_elementor($event);
+    $payload = json_decode(end($GLOBALS['ccw_test_posts'])['args']['body'], true);
+    check(($payload['landing_url'] ?? null) === $expected, 'only a safe same-site landing may be reported');
+    check($payload['page_url'] === 'https://cliente.example.test/pedir-cita/?tratamiento=facial'
+        && $payload['form_submission']['page_url'] === $payload['page_url'], 'the form page keeps only its functional selection');
+}
 echo "Elementor capture and retries passed.\n";

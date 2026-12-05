@@ -72,11 +72,10 @@ final class CCW_Intake_Bridge
         if (!$measurement) {
             return;
         }
-        $page_url = (string) wp_get_referer();
-        if (!$this->same_origin($page_url, home_url('/'))) {
+        $page_url = $this->elementor_page_url(wp_get_referer());
+        if ($page_url === null) {
             return;
         }
-        $page_url = preg_split('/[?#]/', $page_url, 2)[0];
         $fields = array();
         $contact = array();
         foreach (array_slice((array) $record->get('fields'), 0, self::MAX_FIELDS, true) as $id => $field) {
@@ -126,6 +125,10 @@ final class CCW_Intake_Bridge
         }
         if (($data['consent']['ad_storage'] ?? null) === 'granted'
             && ($data['consent']['ad_user_data'] ?? null) === 'granted') {
+            $landing_url = $this->elementor_page_url($context['landing_url'] ?? null);
+            if ($landing_url !== null) {
+                $data['landing_url'] = $landing_url;
+            }
             foreach (array('gclid','gbraid','wbraid','fbclid','utm_source','utm_medium','utm_campaign','utm_content','utm_term',
                 'cc_gads_customer_id','cc_gads_campaign_id','cc_gads_ad_id','cc_gads_adgroup_id',
                 'cc_meta_account_id','cc_meta_campaign_id','cc_meta_ad_id','cc_meta_adset_id') as $key) {
@@ -546,6 +549,29 @@ final class CCW_Intake_Bridge
         $a_port = isset($a['port']) ? (int) $a['port'] : 443;
         $b_port = isset($b['port']) ? (int) $b['port'] : 443;
         return strtolower((string) ($a['host'] ?? '')) === strtolower((string) ($b['host'] ?? '')) && $a_port === $b_port;
+    }
+
+    private function elementor_page_url($url)
+    {
+        if (!is_string($url) || strlen($url) > 1024 || preg_match('/[\x00-\x20\x7f\\\\]/', $url)
+            || !$this->same_origin($url, home_url('/'))) {
+            return null;
+        }
+        $parts = parse_url($url);
+        $path = $parts['path'] ?? '/';
+        if (!$this->safe_url_path($path)) {
+            return null;
+        }
+        parse_str($parts['query'] ?? '', $parameters);
+        $functional = array();
+        foreach (array('oferta', 'tratamiento', 'categoria') as $key) {
+            $value = $parameters[$key] ?? null;
+            if (is_string($value) && preg_match('/^[a-z0-9][a-z0-9-]{0,79}$/iD', $value)) {
+                $functional[$key] = $value;
+            }
+        }
+        $page = 'https://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . $path;
+        return $functional === array() ? $page : $page . '?' . http_build_query($functional, '', '&', PHP_QUERY_RFC3986);
     }
 
     private function safe_url_path($path)
