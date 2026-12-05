@@ -31,6 +31,7 @@ test('receipt query is scoped, bounded and projects no patient data', async () =
       'landing_url', 'google_ads_customer_id', 'google_ads_campaign_id']);
   });
   assert.equal(result.get(campaign.id).ready, true);
+  assert.deepEqual(result.get(campaign.id).attributedKeys, []);
   assert.equal(JSON.stringify([...result]).includes('clinic.example'), false);
 });
 test('another clinic, another page or a cross-clinic lead cannot verify this destination', async () => {
@@ -51,6 +52,7 @@ test('a booking on another page proves only the selected Google campaign and sam
     campaigns: [google, another], captureByClinic: new Map(), now });
   const result = await observe(row);
   assert.equal(result.get(google.id).ready, true);
+  assert.deepEqual(result.get(google.id).attributedKeys, []);
   assert.equal(result.get(another.id).ready, false);
   for (const changes of [{ 'leadIntake.external_source': 'wordpress_elementor' }, { 'leadIntake.landing_url': 'https://elsewhere.example/landing' },
     { 'leadIntake.clinica_id': 2 }, { 'leadIntake.google_ads_customer_id': '1358171649' }, { 'leadIntake.google_ads_campaign_id': null }]) {
@@ -99,6 +101,7 @@ test('a contact form on another page proves only the original landing and its ve
     campaigns, captureByClinic: new Map([[1, { forms: true }]]), now });
   const result = await read([form], [googleAudit]);
   assert.equal(result.get(google.id).ready, true);
+  assert.deepEqual(result.get(google.id).attributedKeys, [destinationIdentifier(destinationKey(google.urls[0]))]);
   assert.equal(result.get(otherGoogle.id).ready, false);
   assert.equal(result.get(meta.id).ready, false);
   const metaForm = { ...form, 'leadIntake.external_source': 'wordpress_elementor',
@@ -111,6 +114,18 @@ test('a contact form on another page proves only the original landing and its ve
   }
   assert.equal((await read([form], [])).get(google.id).ready, false);
   assert.equal((await read([form], [googleAudit, metaAudit])).get(google.id).ready, false);
+
+  const sharedPage = { ...form, page_url: google.urls[0], 'leadIntake.landing_url': null };
+  const shared = await read([sharedPage], [googleAudit]);
+  assert.equal(shared.get(google.id).ready, true);
+  assert.equal(shared.get(otherGoogle.id).ready, true);
+  assert.equal(shared.get(meta.id).ready, true);
+  assert.equal(shared.get(google.id).attributedKeys.length, 1);
+  assert.deepEqual(shared.get(otherGoogle.id).attributedKeys, []);
+  assert.deepEqual(shared.get(meta.id).attributedKeys, []);
+  const repeated = await read([{ ...sharedPage, event_id: 'second-form' }], [googleAudit]);
+  assert.equal(repeated.get(google.id).ready, true);
+  assert.deepEqual(repeated.get(google.id).attributedKeys, []);
 });
 test('a WhatsApp receipt proves the exact campaign and page even when the existing lead has a different origin', async () => {
   const google = { ...campaign, provider: 'google_ads', account_id: '1', campaign_id: '2' };
@@ -128,11 +143,35 @@ test('a WhatsApp receipt proves the exact campaign and page even when the existi
   for (const row of [legacy, linked]) {
     const result = await read(row);
     assert.equal(result.get(google.id).ready, true);
+    assert.equal(result.get(google.id).attributedKeys.length, 1);
     assert.equal(result.get(samePageOtherCampaign.id).ready, false);
   }
   for (const destination of [null, 'unrecognized', destinationIdentifier('https://clinic.example/old')]) {
     assert.equal((await read({ ...linked, destination })).get(google.id).ready, false);
   }
+});
+
+test('only the original phone contact can use the campaign identity of its lead', async () => {
+  const meta = { ...campaign, provider: 'meta_ads', account_id: '30', campaign_id: '42' };
+  const other = { ...meta, id: 'm:30:43', campaign_id: '43' };
+  const eventId = 'original-phone-contact';
+  const destination = destinationIdentifier(destinationKey(meta.urls[0]));
+  const row = { 'leadIntake.clinica_id': 1, 'leadIntake.id': 8, 'leadIntake.page_url': meta.urls[0],
+    'leadIntake.event_id': eventId, 'leadIntake.source': 'web', 'leadIntake.source_detail': 'tel_modal', created_at: now,
+    destination, receipt_event: destinationIdentifier(eventId) };
+  const proof = { lead_intake_id: 8, identity: { version: 2, verified_by: 'workspace_web_inventory', provider: 'meta_ads',
+    clinic_id: 1, account_id: '30', campaign_id: '42', intake_config_id: 9, web_fingerprint: 'a'.repeat(64), campaign_binding: 'b'.repeat(64) } };
+  const read = receipt => loadWebReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async () => [] },
+    LeadAttributionAudit: { findAll: async query => query.where.lead_intake_id ? [proof]
+      : query.where['attribution_steps.web_contact_receipt'] === 'tel_modal' ? [receipt] : [] } },
+    campaigns: [meta, other], captureByClinic: new Map([[1, { phone: true }]]), now });
+  const result = await read(row);
+  assert.deepEqual(result.get(meta.id).attributedKeys, [destination]);
+  assert.equal(result.get(other.id).ready, true);
+  assert.deepEqual(result.get(other.id).attributedKeys, []);
+  const repeated = await read({ ...row, receipt_event: destinationIdentifier('later-phone-contact') });
+  assert.equal(repeated.get(meta.id).ready, true);
+  assert.deepEqual(repeated.get(meta.id).attributedKeys, []);
 });
 test('phone reception accepts the repeat receipt and still reads older audits for original phone leads', async () => {
   const row = { 'leadIntake.clinica_id': 1, 'leadIntake.page_url': 'https://clinic.example/other',

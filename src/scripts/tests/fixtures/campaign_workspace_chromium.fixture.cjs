@@ -138,9 +138,10 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       await page.$$eval('.landing-contact-actions', (rows, fullReception) => {
         const hasStatus = (label, status) => rows.some(row => row.textContent.trim() === label
           && row.closest('li').textContent.includes(status));
-        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto recibido')
-          && hasStatus('Teléfono · WhatsApp · Enlace de cita pendiente de comprobar',
-            fullReception ? 'Contacto recibido' : 'Esperando un contacto');
+        const otherPage = 'Teléfono · WhatsApp · Enlace de cita pendiente de comprobar';
+        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto atribuido a esta campaña')
+          && (fullReception ? hasStatus(otherPage, 'Contacto recibido en la web') && hasStatus(otherPage, 'Atribución por comprobar')
+            : hasStatus(otherPage, 'Esperando un contacto'));
       }, fullReception));
     await page.$$eval('.landing-contact-actions', rows => {
       for (const row of rows) row.closest('details').open = true;

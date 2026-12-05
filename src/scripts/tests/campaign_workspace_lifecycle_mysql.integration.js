@@ -415,6 +415,18 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.equal(withReceipt.counts.ready, index + 1);
       assert.equal(withReceipt.receptionReady, false);
       if (index === 0) {
+        const campaignPage = result => result.campaigns.find(check => check.campaign.campaign_id === campaignId).webPages[0];
+        assert.equal(campaignPage(withReceipt).received, true);
+        assert.equal(campaignPage(withReceipt).attributed, false);
+        await models.LeadAttributionAudit.create({ lead_intake_id: receipt.body.id, attribution_steps: {
+          web_ad_identity: { version: 1, verified_by: 'workspace_web_ad_inventory', provider: 'google_ads',
+            clinic_id: clinicId, account_id: groupAccount, campaign_id: campaignId, ad_id: '31', adgroup_id: '32',
+            intake_config_id: Number(installation.id), web_fingerprint: 'a'.repeat(64), verified_at: new Date().toISOString() },
+        } });
+        const withAudit = await ok(request('GET', '/preparation', undefined, groupScope));
+        assert.equal(campaignPage(withAudit).attributed, true);
+        assert.equal(withAudit.revision, withReceipt.revision);
+        report.checks.push('a signed form on an exact advertised page confirms reception; an audited identity confirms attribution while preserving the confirmation revision');
         const early = await request('PUT', '/activation', activation(withReceipt), groupScope);
         assert.equal(early.status, 200);
         assert.equal(early.body.configuration.activation.partial_reception, true);
@@ -578,13 +590,15 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
 
     const phonePage = `https://${domain}/call-only?option=1`;
     const callCampaign = { id: 'g:fixture:phone', provider: 'google_ads', account_id: account, clinicId: clinic,
-      assigned: true, destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(), urls: [phonePage] };
+      campaign_id: campaign.campaign_id, assigned: true, destination: 'web', destinationComplete: true,
+      destinationCheckedAt: new Date().toISOString(), urls: [phonePage] };
     const phoneSite = verifiedSite(clinic, domain, false, true);
     await site.update({ config: phoneSite.config, hmac_key: phoneSite.hmac_key });
     await observePage(clinic, phonePage);
-    const reception = async (campaign = callCampaign) => (await loadWebEvidence({ models, campaigns: [campaign],
+    const phoneEvidence = async (campaign = callCampaign) => (await loadWebEvidence({ models, campaigns: [campaign],
       selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
-      scope: { clinicIds: [clinic] }, now: new Date() })).get(campaign.id).webReception;
+      scope: { clinicIds: [clinic] }, now: new Date() })).get(campaign.id);
+    const reception = async campaign => (await phoneEvidence(campaign)).webReception;
     const phoneContact = { clinic_id: clinic, page_url: phonePage + '&gclid=fictional',
       source: 'web', source_detail: 'tel_modal', event_name: 'Contact', event_id: 'qa-phone-contact',
       lead_data: { nombre: 'Contacto de prueba', telefono: '34600000004' }, consent: { contact: true, ad_user_data: 'denied' } };
@@ -600,6 +614,13 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const received = await submit(phoneContact, phoneSite.hmac_key);
     assert.equal(received.status, 201, JSON.stringify(received.body));
     assert.equal((await reception()).state, 'verified');
+    assert.equal((await phoneEvidence()).webPages[0].attributed, false);
+    await models.LeadAttributionAudit.create({ lead_intake_id: received.body.id, attribution_steps: {
+      web_ad_identity: { version: 1, verified_by: 'workspace_web_ad_inventory', provider: 'google_ads',
+        clinic_id: clinic, account_id: account, campaign_id: callCampaign.campaign_id, ad_id: '31', adgroup_id: '32',
+        intake_config_id: Number(site.id), web_fingerprint: 'a'.repeat(64), verified_at: new Date().toISOString() },
+    } });
+    assert.equal((await phoneEvidence()).webPages[0].attributed, true);
     assert.equal((await reception({ ...callCampaign, urls: [phonePage.replace('option=1', 'option=2')] })).ready, false);
     assert.equal(await models.FormSubmissionEvent.count({ where: { lead_intake_id: received.body.id } }), 0);
     assert.equal((await submit(phoneContact, phoneSite.hmac_key)).status, 409);
@@ -621,6 +642,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.equal(result.body.id, received.body.id);
     }
     assert.equal((await reception(repeatCampaign)).state, 'verified');
+    assert.equal((await phoneEvidence(repeatCampaign)).webPages[0].attributed, false);
+    report.checks.push('the SQL audit ties attribution to the original phone contact while a later submission only verifies reception');
     assert.equal(await models.LeadIntake.count(), leadCount);
     assert.equal(await models.LeadAttributionAudit.count({ where: receiptWhere }), 2);
     assert.equal((await models.LeadIntake.findByPk(received.body.id)).page_url, phoneContact.page_url);
@@ -662,7 +685,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
       scope: { clinicIds: [clinic] }, now: new Date() })).get(metaDestination.id);
     assert.equal(metaEvidence.reception.state, 'verified');
-    assert.deepEqual(metaEvidence.webPages, [{ received: true, status: 'verified', url: landing }]);
+    assert.deepEqual(metaEvidence.webPages, [{ received: true, attributed: true, status: 'verified', url: landing }]);
     for (const replay of await Promise.all([submit(metaBooking, phoneSite.hmac_key), submit(metaBooking, phoneSite.hmac_key)])) {
       assert.equal(replay.status, 409); assert.equal(replay.body.id, result.body.id);
     }
@@ -726,7 +749,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const configurationDate = (await site.reload()).updated_at;
     await acceptRendered({ ...renderedEvent, page_url: `${renderUrl}&gclid=prueba-ficticia` });
     const storedEvidence = await renderEvidence();
-    assert.deepEqual(storedEvidence.webPages, [{ url: renderUrl, status: 'verified', received: false,
+    assert.deepEqual(storedEvidence.webPages, [{ url: renderUrl, status: 'verified', received: false, attributed: false,
       contactActions: { form: true, phone: true, whatsapp: true, booking: 'unverified' } }]);
     assert.equal(storedEvidence.reception.state, 'pending_confirmation');
     assert.deepEqual((await site.reload()).updated_at, configurationDate);
