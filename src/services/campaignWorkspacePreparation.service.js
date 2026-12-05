@@ -47,8 +47,11 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const intakeRecord = await models.IntakeConfig.findOne({ where: { assignment_scope: where.scope_type,
     [where.scope_type === 'group' ? 'group_id' : 'clinic_id']: where.scope_id }, raw: true, transaction });
   const inventory = await loadInventory({ models, scope, transaction });
-  const campaigns = inventory.campaigns.filter(campaign => campaignIncluded(campaign, setting))
+  const selected = inventory.campaigns.filter(campaign => campaignIncluded(campaign, setting));
+  // Paused and archived campaigns remain selected for reports. Their historical destinations do not block measurement setup.
+  const campaigns = (setting?.preferences?.mode === 'measurement' ? selected.filter(campaign => !campaign.paused) : selected)
     .sort((a, b) => a.id.localeCompare(b.id));
+  const inactive = selected.length - campaigns.length;
   const evidence = await loadEvidence({ models, campaigns, selectedClinics: inventory.selectedClinics, groups: inventory.groups, scope, now, transaction });
   const legacyScope = { assignment_scope: where.scope_type, clinic_id: where.scope_type === 'clinic' ? where.scope_id : null,
     group_id: scope.groupId || inventory.selectedClinics[0]?.grupoClinicaId || null, clinic_ids: scope.clinicIds };
@@ -83,7 +86,8 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
   const revision = crypto.createHash('sha256').update(JSON.stringify([body, intakeRecord || null, installations,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
-  return { success: true, revision, checkedAt: now.toISOString(), ...body };
+  return { success: true, revision, checkedAt: now.toISOString(), ...body,
+    counts: inactive ? { ...body.counts, inactive } : body.counts };
 }
 
 module.exports = { assessCampaignPreparation, loadWorkspacePreparation };

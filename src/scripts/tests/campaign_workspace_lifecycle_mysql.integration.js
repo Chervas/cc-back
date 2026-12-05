@@ -230,10 +230,20 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.JobRequest.count(), 0);
     report.checks.push('SQL receipt join changes the review revision; fresh review activates measurement without signals/jobs, preserves web settings and restores the real report with six health blocks');
 
-    await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account, campaign_id: '201',
+    const laterCampaign = await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account, campaign_id: '201',
       campaign_name: 'Nueva campana ficticia', status: 'ENABLED', last_seen_at: new Date() });
     const expanded = await ok(request('GET', '/preparation'));
     assert.equal(expanded.counts.total, 2); assert.equal(expanded.counts.ready, 1); assert.equal(expanded.receptionReady, false);
+    await laterCampaign.update({ status: 'PAUSED' });
+    const withInactive = await ok(request('GET', '/preparation'));
+    assert.equal(withInactive.counts.inactive, 1); assert.equal(withInactive.receptionReady, true);
+    assert.equal(withInactive.configuration.accounts[0].include_future, true);
+    const historical = await ok(request('GET', ''));
+    assert.ok(historical.report.rows.some(row => row.campaign.campaign_id === '201' && row.campaign.paused));
+    await laterCampaign.update({ status: 'ENABLED' });
+    const resumed = await ok(request('GET', '/preparation'));
+    assert.equal(resumed.receptionReady, false); assert.notEqual(resumed.revision, withInactive.revision);
+    report.checks.push('a paused campaign remains in the SQL report and returns to the readiness review after resuming');
     await ok(request('PUT', '/configuration', { expected_version: 3,
       accounts: [{ ...accounts[0], include_future: false, campaign_ids: ['200'] }] }));
     const narrowed = await ok(request('GET', '/preparation'));

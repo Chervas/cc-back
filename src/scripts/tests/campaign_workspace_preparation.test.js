@@ -98,6 +98,36 @@ test('unassigned campaigns remain explicit exceptions and cannot count as prepar
   assert.deepEqual(result.counts, { total: 2, assigned: 1, ready: 1, unassigned: 1 });
   assert.equal(result.campaigns[1].ready, false);
 });
+test('measurement checks selected campaigns when they run and keeps inactive ones in the saved selection', async () => {
+  const f = fixture();
+  const inactive = { ...campaign, id: 'google_ads:123:8', campaign_id: '8', paused: true, status: 'PAUSED' };
+  f.state.setting.preferences = { mode: 'measurement', signals: { enabled: false, events: [] }, optimization: null };
+  f.state.campaigns.push(inactive);
+  const prepared = await f.read();
+  assert.deepEqual(prepared.counts, { total: 1, assigned: 1, ready: 1, unassigned: 0, inactive: 1 });
+  assert.equal(prepared.receptionReady, true);
+  assert.equal(prepared.configuration.accounts[0].include_future, true);
+  assert.equal(f.state.campaigns.length, 2);
+  f.state.campaigns.push({ ...inactive, id: 'google_ads:123:9', campaign_id: '9' });
+  const withOlderHistory = await f.read();
+  assert.equal(withOlderHistory.counts.inactive, 2);
+  assert.equal(withOlderHistory.revision, prepared.revision);
+
+  inactive.paused = false; inactive.status = 'ENABLED';
+  const resumed = await f.read();
+  assert.notEqual(resumed.revision, prepared.revision);
+  assert.equal(resumed.counts.total, 2);
+  assert.equal(resumed.receptionReady, false);
+
+  inactive.paused = true; inactive.status = 'PAUSED';
+  f.state.campaigns = [inactive];
+  const withoutActive = await f.read();
+  assert.equal(withoutActive.counts.inactive, 1);
+  assert.equal(withoutActive.counts.total, 0);
+  assert.equal(withoutActive.receptionReady, false);
+  f.state.setting.preferences.mode = 'optimize';
+  assert.equal((await f.read()).counts.total, 1);
+});
 test('a mapped account is not itself confirmation of the campaign selection', async () => {
   const f = fixture(); f.state.setting = null;
   assert.equal((await f.read()).selectionConfirmed, false);
