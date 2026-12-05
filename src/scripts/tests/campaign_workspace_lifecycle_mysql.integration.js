@@ -105,6 +105,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
   const { ingestLead } = require('../../controllers/intake.controller');
   const { loadCampaignWorkspace, loadWebEvidence } = require('../../services/campaignWorkspace.service');
+  const { JOB_TYPE: WEB_SIGNAL_JOB } = require('../../services/campaignWorkspaceWebSignalJob.service');
   const express = require('express'), asyncHandler = require('express-async-handler'), jwt = require('jsonwebtoken');
   const secret = randomBytes(32), token = jwt.sign({ userId: actor }, secret, { expiresIn: 600 });
   const app = express(); app.use(express.json({ verify: (req, res, body) => { req.rawBody = body; } }));
@@ -584,6 +585,35 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await submit(phoneContact, phoneSite.hmac_key)).status, 409);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
     report.checks.push('a signed, saved phone modal contact verifies its destination with only phone capture on; invalid signature, missing phone, a call click and a different page cannot verify it');
+
+    const secondPage = phonePage.replace('option=1', 'option=2');
+    await observePage(clinic, secondPage);
+    const repeat = { ...phoneContact, event_id: 'qa-phone-contact-return', page_url: secondPage };
+    const repeatCampaign = { ...callCampaign, urls: [secondPage] };
+    const leadCount = await models.LeadIntake.count();
+    const receiptWhere = { lead_intake_id: received.body.id, 'attribution_steps.web_contact_receipt': 'tel_modal' };
+    assert.equal((await reception(repeatCampaign)).ready, false);
+    assert.equal((await submit({ ...repeat, domain, page_url: 'https://foreign.example.invalid/landing' }, phoneSite.hmac_key)).status, 409);
+    assert.equal(await models.LeadAttributionAudit.count({ where: receiptWhere }), 1);
+    const repeated = await Promise.all([submit(repeat, phoneSite.hmac_key), submit(repeat, phoneSite.hmac_key)]);
+    for (const result of repeated) {
+      assert.equal(result.status, 409);
+      assert.equal(result.body.id, received.body.id);
+    }
+    assert.equal((await reception(repeatCampaign)).state, 'verified');
+    assert.equal(await models.LeadIntake.count(), leadCount);
+    assert.equal(await models.LeadAttributionAudit.count({ where: receiptWhere }), 2);
+    assert.equal((await models.LeadIntake.findByPk(received.body.id)).page_url, phoneContact.page_url);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
+
+    const foreignHost = 'second-clinic.example.invalid';
+    const foreignPhoneSite = await models.IntakeConfig.create(verifiedSite(71, foreignHost, false, true));
+    const foreignContact = await submit({ ...phoneContact, clinic_id: 71, page_url: `https://${foreignHost}/landing` }, foreignPhoneSite.hmac_key);
+    assert.equal(foreignContact.status, 201);
+    assert.notEqual(foreignContact.body.id, received.body.id);
+    assert.equal((await models.LeadIntake.findByPk(foreignContact.body.id)).clinica_id, 71);
+    report.checks.push('repeat phone contacts verify their own page once in the existing clinic lead; another clinic never reuses that lead or its origin');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

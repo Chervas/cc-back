@@ -62,6 +62,20 @@ test('a WhatsApp receipt proves the exact campaign and page even when the existi
     assert.equal((await read({ ...linked, destination })).get(google.id).ready, false);
   }
 });
+test('phone reception accepts the repeat receipt and still reads older audits for original phone leads', async () => {
+  const row = { 'leadIntake.clinica_id': 1, 'leadIntake.page_url': 'https://clinic.example/other',
+    'leadIntake.source': 'web', 'leadIntake.source_detail': 'web_form', created_at: now,
+    destination: destinationIdentifier(destinationKey(campaign.urls[0])) };
+  const loadPhone = async row => (await loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query =>
+    query.where['attribution_steps.web_contact_receipt'] === 'tel_modal' ? [row] : [] } },
+    campaigns: [campaign], captureByClinic: new Map([[1, { phone: true }]]), now })).get(campaign.id);
+  assert.equal((await loadPhone(row)).ready, true);
+  assert.equal((await loadPhone({ ...row, destination: null })).ready, false);
+  const legacy = { ...row, destination: null, 'leadIntake.page_url': campaign.urls[0],
+    'leadIntake.source_detail': 'tel_modal', 'leadIntake.created_at': now };
+  assert.equal((await loadPhone(legacy)).ready, true);
+  assert.equal((await loadPhone({ ...legacy, 'leadIntake.created_at': '2026-09-01T10:00:00Z' })).ready, false);
+});
 test('old and future events are not current evidence; freshness uses server receipt time', async () => {
   for (const date of ['2026-08-01', '2026-09-11', 'invalid']) {
     assert.equal((await load([{ ...event, created_at: date }])).get(campaign.id).ready, false);

@@ -30,6 +30,20 @@ function destinationIdentifier(key) {
   return createHash('sha256').update(key).digest('hex');
 }
 
+async function recordRepeatedPhoneReceipt({ models, leadId, clinicId, eventId, receipt }) {
+  if (!receipt?.web_phone_event) return;
+  await models.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
+    const lead = await models.LeadIntake.findByPk(leadId, { attributes: ['id', 'clinica_id', 'event_id', 'archived_at'],
+      transaction, lock: transaction.LOCK.UPDATE });
+    if (!lead || Number(lead.clinica_id) !== clinicId || lead.archived_at || lead.event_id === eventId) return;
+    const previous = await models.LeadAttributionAudit.findOne({
+      where: { lead_intake_id: leadId, 'attribution_steps.web_phone_event': receipt.web_phone_event },
+      attributes: ['id'], transaction,
+    });
+    if (!previous) await models.LeadAttributionAudit.create({ lead_intake_id: leadId, attribution_steps: receipt }, { transaction });
+  });
+}
+
 async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now = new Date(), transaction = null }) {
   const eligible = campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination));
   if (!eligible.length) return new Map();
@@ -47,9 +61,9 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     }) : [],
     phoneClinicIds.length ? models.LeadAttributionAudit.findAll({
       where: { 'attribution_steps.web_contact_receipt': 'tel_modal', created_at: withinWindow },
-      attributes: ['created_at'],
-      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url'],
-        where: { clinica_id: { [Op.in]: phoneClinicIds }, created_at: withinWindow, source: 'web', source_detail: 'tel_modal' } }],
+      attributes: ['created_at', [json('attribution_steps.web_phone_destination'), 'destination']],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url', 'source', 'source_detail', 'created_at'],
+        where: { clinica_id: { [Op.in]: phoneClinicIds }, archived_at: null } }],
       raw: true, transaction,
     }) : [],
     models.LeadAttributionAudit && clinicIds.length ? models.LeadAttributionAudit.findAll({
@@ -61,17 +75,28 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
       raw: true, transaction,
     }) : [],
   ]);
-  const rows = [
-    ...forms.filter(row => Number(row.clinic_id) === Number(row['leadIntake.clinica_id'])),
-    ...phoneContacts.map(row => ({ clinic_id: row['leadIntake.clinica_id'], page_url: row['leadIntake.page_url'], created_at: row.created_at })),
-  ];
   const receipts = new Map();
-  for (const row of rows) {
-    const url = destinationKey(row.page_url);
-    const receivedAt = new Date(row.created_at).getTime();
-    if (!url || !Number.isFinite(receivedAt) || receivedAt > now.getTime() || receivedAt < now.getTime() - RECEIPT_WINDOW_MS) continue;
-    const key = `${Number(row.clinic_id)}:${url}`;
+  const recordReceipt = (clinicId, destination, observedAt) => {
+    const receivedAt = new Date(observedAt).getTime();
+    if (typeof destination !== 'string' || !/^[0-9a-f]{64}$/.test(destination) || !Number.isFinite(receivedAt)
+      || receivedAt > now.getTime() || receivedAt < now.getTime() - RECEIPT_WINDOW_MS) return;
+    const key = `${Number(clinicId)}:${destination}`;
     receipts.set(key, Math.max(receipts.get(key) || 0, receivedAt));
+  };
+  for (const row of forms) {
+    const url = destinationKey(row.page_url);
+    if (url && Number(row.clinic_id) === Number(row['leadIntake.clinica_id'])) recordReceipt(row.clinic_id, destinationIdentifier(url), row.created_at);
+  }
+  for (const row of phoneContacts) {
+    let destination = row.destination;
+    // Older audits used the original phone lead's page and timestamp.
+    const leadCreatedAt = new Date(row['leadIntake.created_at']).getTime();
+    if (destination == null && row['leadIntake.source'] === 'web' && row['leadIntake.source_detail'] === 'tel_modal'
+      && leadCreatedAt >= now.getTime() - RECEIPT_WINDOW_MS && leadCreatedAt <= now.getTime()) {
+      const url = destinationKey(row['leadIntake.page_url']);
+      if (url) destination = destinationIdentifier(url);
+    }
+    recordReceipt(row['leadIntake.clinica_id'], destination, row.created_at);
   }
   const whatsappReceipts = new Map();
   for (const row of whatsappContacts) {
@@ -94,8 +119,8 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
   return new Map(eligible.map(campaign => {
     const destinations = [...new Set(campaign.urls.map(destinationKey))];
     const identifiers = destinations.map(url => url && destinationIdentifier(url));
-    const dates = destinations.map((url, index) => url ? Math.max(receipts.get(`${campaign.clinicId}:${url}`) || 0,
-      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, identifiers[index]])) || 0) : null);
+    const dates = identifiers.map(identifier => identifier ? Math.max(receipts.get(`${campaign.clinicId}:${identifier}`) || 0,
+      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, identifier])) || 0) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
       receivedKeys: identifiers.filter((_id, index) => !!dates[index]),
@@ -118,4 +143,4 @@ function combineReceptionEvidence(parts) {
   };
 }
 
-module.exports = { webMeasurementUrl, destinationKey, destinationIdentifier, loadWebReceiptEvidence, combineReceptionEvidence };
+module.exports = { webMeasurementUrl, destinationKey, destinationIdentifier, recordRepeatedPhoneReceipt, loadWebReceiptEvidence, combineReceptionEvidence };

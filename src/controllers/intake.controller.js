@@ -44,6 +44,7 @@ const {
 } = require('../services/googleAdsConversionUpload.service');
 const { maybeUploadCampaignGoogleConversion: maybeUploadGoogleConversion } = require('../services/campaignWorkspaceGoogleConversion.service');
 const { prepareWebSignals, persistLeadAndWebSignals, persistWebSignalJobs } = require('../services/campaignWorkspaceWebSignalJob.service');
+const { destinationKey, destinationIdentifier, recordRepeatedPhoneReceipt } = require('../services/campaignWorkspaceReception.service');
 const webEventsService = require('../services/webEvents.service');
 const { getIO } = require('../services/socket.service');
 const jobRequestsService = require('../services/jobRequests.service');
@@ -2956,7 +2957,7 @@ async function dedupeAndCreateLead(leadPayload, rawPayload = {}, attributionStep
     phone_hash: normalizedPhone ? hashValue(normalizedPhone) : null
   };
 
-  const deliveryScope = payload.external_source === 'wordpress_elementor' && payload.clinica_id
+  const deliveryScope = (payload.external_source === 'wordpress_elementor' || options.phoneClinicScoped) && payload.clinica_id
     ? { clinica_id: payload.clinica_id } : {};
 
   const createLead = async (transaction = null) => {
@@ -3617,14 +3618,25 @@ exports.ingestLead = asyncHandler(async (req, res) => {
   let dedupeConflict = null;
   let shouldEmitLeadCreated = false;
   const requestedEventName = String(coalesce(body.event_name, body.eventName) || '').trim().toLowerCase();
-  const receivedPhoneContact = !isQuickChatOutboxLead && !formSubmission && normalizedSource === 'web'
+  const phonePage = !isQuickChatOutboxLead && !formSubmission && normalizedSource === 'web'
     && leadPayload.source_detail === 'tel_modal' && requestedEventName === 'contact'
     && Boolean(clinicaIdParsed && pageUrlValue && /^\d{9,15}$/.test(normalizePhone(leadTelefono) || ''))
-    && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source);
+    && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source)
+    ? destinationKey(pageUrlValue) : null;
+  const phoneScopeMatches = phonePage && (cfg.assignment_scope === 'group'
+    ? Number(cfg.group_id) === grupoClinicaIdParsed && !!await Clinica.findOne({
+      where: { id_clinica: clinicaIdParsed, grupoClinicaId: grupoClinicaIdParsed, estado_clinica: true },
+      attributes: ['id_clinica'], raw: true,
+    })
+    : Number(cfg.clinic_id) === clinicaIdParsed);
+  const phoneReceipt = phoneScopeMatches && stripWww(getHostnameFromUrl(phonePage)) === stripWww(domain)
+    ? { web_contact_receipt: 'tel_modal', web_phone_destination: destinationIdentifier(phonePage),
+      ...(typeof eventId === 'string' && eventId ? { web_phone_event: destinationIdentifier(eventId) } : {}) }
+    : null;
   const leadAttributionSteps = buildWebLandingAttributionSteps(webLandingAttribution, {
     ...(metaWebIdentity ? { advertising_identity: metaWebIdentity } : {}),
     ...(webAdIdentity ? { web_ad_identity: webAdIdentity } : {}),
-    ...(receivedPhoneContact ? { web_contact_receipt: 'tel_modal' } : {}),
+    ...phoneReceipt,
     clinic_match_source: clinicMatchSource || null,
     clinic_match_value: clinicMatchValue || null,
     resolved_clinic_id: clinicaIdParsed,
@@ -3642,6 +3654,7 @@ exports.ingestLead = asyncHandler(async (req, res) => {
     lead = await dedupeAndCreateLead(leadPayload, req.body || {}, leadAttributionSteps, {
       quickChatOutbox: isQuickChatOutboxLead,
       webSignals: webSignalPlan,
+      phoneClinicScoped: phoneScopeMatches,
       onQuickChatOutboxCreated: ({ job }) => {
         quickChatOutboxJob = job || null;
       },
@@ -3660,6 +3673,13 @@ exports.ingestLead = asyncHandler(async (req, res) => {
       dedupeConflict = err;
       lead = err.existingId ? await LeadIntake.findByPk(err.existingId) : null;
       if (lead) {
+        if (phoneReceipt) {
+          try {
+            await recordRepeatedPhoneReceipt({ models: db, leadId: lead.id, clinicId: clinicaIdParsed, eventId, receipt: phoneReceipt });
+          } catch {
+            console.warn('workspace_phone_receipt_unavailable');
+          }
+        }
         const leadUpdates = {};
         if (!lead.clinica_id && clinicaIdParsed !== null) {
           leadUpdates.clinica_id = clinicaIdParsed;
