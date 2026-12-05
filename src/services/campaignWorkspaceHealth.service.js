@@ -50,7 +50,7 @@ function savedSignalConfiguration(campaign, clinic, settings) {
         || !Array.isArray(signals.authorization.destinations)) return false;
       const accounts = accountsByOwner[index];
       if (accounts.length !== 1) return false;
-      const target = signalTarget(accounts[0], campaign.clinicId, eventName, signals.events);
+      const target = signalTarget(accounts[0], campaign.clinicId, eventName, signals.events, campaign.campaign_id);
       if (!target) return false;
       firstTarget ||= target;
       return firstTarget.destinationId === target.destinationId && firstTarget.capiRevision === target.capiRevision;

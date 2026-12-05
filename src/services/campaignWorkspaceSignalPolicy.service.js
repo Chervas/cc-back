@@ -77,7 +77,7 @@ async function resolveWorkspaceSignalPolicy({ records = [], provider, accountId,
     if (setting.activation.schema_version === 2) {
       try {
         await verifyDestination({ models: models || require('../../models'), setting, provider,
-          accountId: String(accountId || '').replace(/^act_/i, '').replace(/-/g, ''), clinicId, eventName,
+          accountId: String(accountId || '').replace(/^act_/i, '').replace(/-/g, ''), campaignId, clinicId, eventName,
           destinationId, connectionId, loginCustomerId, now, transaction });
       } catch (error) {
         return denied(/^workspace_[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_signal_authorization_unavailable', setting.version);

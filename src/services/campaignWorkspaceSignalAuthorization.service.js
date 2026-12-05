@@ -86,8 +86,11 @@ function preparedCapiAccount(context, account, events, now, targets) {
     expires_at: proof?.checked_at ? new Date(Date.parse(proof.checked_at) + TTL_MS).toISOString() : null,
     error: ready ? null : 'workspace_meta_capi_pending',
     events: events.map(event => {
-      const clinicIds = destinations.filter(row => row.events.includes(event)).map(row => row.clinic_id);
-      return { event, destination_id: null, destination_name: null, ready: clinicIds.length > 0, clinic_ids: clinicIds };
+      const matching = destinations.filter(row => row.events.includes(event));
+      const partialClinics = capi.capiEventOrigin(event) === 'web'
+        ? matching.filter(row => row.web_campaign_ids).map(row => row.clinic_id) : [];
+      return { event, destination_id: null, destination_name: null, ready: matching.length > 0,
+        clinic_ids: matching.map(row => row.clinic_id), ...(partialClinics.length ? { partial_clinic_ids: partialClinics } : {}) };
     }) };
   return { review, destination: ready ? {
     provider: account.provider, account_id: account.account_id, grant_fingerprint: context.grantFingerprint,
@@ -136,14 +139,18 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
   return { review: { enabled: true, ready, accounts }, authorization: ready ? readyAuthorization : null, readyAuthorization };
 }
 
-function signalTarget(account, clinicId, eventName, events) {
+function signalTarget(account, clinicId, eventName, events, campaignId) {
   if (account?.transport === CAPI) {
     if (account.provider !== 'meta_ads' || !Array.isArray(account.clinic_destinations)) return null;
     const matches = account.clinic_destinations.filter(row => row?.clinic_id === clinicId);
     const target = matches.length === 1 ? matches[0] : null;
     if (!id(target?.dataset_id) || !hash(target.destination_revision) || !uniqueEvents(target.events)
-      || target.events.some(event => !events?.includes(event))
-      || !target.events.some(event => eventKey(event) === eventKey(eventName))) return null;
+      || target.events.some(event => !events?.includes(event))) return null;
+    const event = target.events.find(event => eventKey(event) === eventKey(eventName));
+    if (!event) return null;
+    const webCampaigns = target.web_campaign_ids;
+    if (capi.capiEventOrigin(event) === 'web' && webCampaigns !== undefined
+      && (!Array.isArray(webCampaigns) || !webCampaigns.every(id) || !webCampaigns.includes(campaignId))) return null;
     return { destinationId: target.dataset_id, capiRevision: target.destination_revision };
   }
   if (account?.transport !== undefined || !Array.isArray(account?.events)) return null;
@@ -151,7 +158,7 @@ function signalTarget(account, clinicId, eventName, events) {
   return id(event?.destination_id) ? { destinationId: event.destination_id } : null;
 }
 
-async function verifySignalDestination({ models, setting, provider, accountId, clinicId, eventName, destinationId,
+async function verifySignalDestination({ models, setting, provider, accountId, clinicId, eventName, destinationId, campaignId,
   connectionId, loginCustomerId, now = new Date(), transaction = null, resolveGrant = currentGrant, includeGrant = false }) {
   if (!['google_ads', 'meta_ads'].includes(provider) || !id(accountId)) fail('workspace_signal_account_invalid');
   const authorization = setting.activation?.signals?.authorization;
@@ -167,7 +174,7 @@ async function verifySignalDestination({ models, setting, provider, accountId, c
   if (!destination || !hash(destination.grant_fingerprint) || !positive(destination.connection_id)
     || destination.transport !== CAPI && (!Array.isArray(destination.events)
       || !sameEvents(destination.events.map(row => row?.event), events))) fail('workspace_signal_authorization_invalid');
-  const selected = signalTarget(destination, clinicId, eventName, events);
+  const selected = signalTarget(destination, clinicId, eventName, events, campaignId);
   const target = provider === 'google_ads'
     ? new RegExp(`^customers/${accountId}/conversionActions/([0-9]{1,64})$`).exec(destinationId || '')?.[1] : destinationId;
   if (!selected || target !== selected.destinationId) fail('workspace_signal_destination_not_authorized');

@@ -71,7 +71,8 @@ async function loadMetaSignalEvidence({ models, campaigns, selectedClinics, now 
     return routeScopes.get(input.clinicId);
   };
   const verifyRoute = input => {
-    const key = JSON.stringify([input.clinicId, input.provider, input.accountId, input.setting.id, input.setting.version, input.eventName, input.destinationId]);
+    const key = JSON.stringify([input.clinicId, input.provider, input.accountId, input.setting.id, input.setting.version,
+      input.eventName, input.destinationId, input.campaignId]);
     if (!routeGrants.has(key)) routeGrants.set(key, require('./campaignWorkspaceSignalAuthorization.service').verifySignalDestination(input));
     return routeGrants.get(key);
   };

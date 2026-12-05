@@ -88,7 +88,7 @@ function capturedAuthorization(scope, provider, clinicId, eventName, { accountId
         || !authorization.clinic_ids.includes(clinicId)) break;
       const destinations = authorization.destinations.filter(item => item?.provider === provider && item.account_id === id);
       if (destinations.length !== 1) break;
-      const target = signalTarget(destinations[0], clinicId, eventName, activation.signals.events);
+      const target = signalTarget(destinations[0], clinicId, eventName, activation.signals.events, campaignId);
       if (!target || !positive(destinations[0].connection_id) || !checkedHash(destinations[0].grant_fingerprint)) break;
       bindings.push([setting.id, setting.version, setting.scope_type, setting.scope_id, target.destinationId,
         target.capiRevision || null, destinations[0].connection_id, destinations[0].grant_fingerprint,

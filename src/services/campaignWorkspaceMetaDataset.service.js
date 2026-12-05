@@ -67,7 +67,7 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
     const compatible = (!meta.connection_id || meta.connection_id === connectionId)
       && (!configuredAccount || configuredAccount === accountId);
     const target = { clinicId, datasetId: meta.pixel_id, clinicName: clinic.nombre_clinica,
-      webOrigins: new Set(), hasVerifiedWeb: false, hasNative };
+      webCampaigns: [], hasVerifiedWeb: false, hasNative };
     if (!meta.enabled || (hasWeb && !webRecord && !partial)
       || (allowAutomatic ? !compatible || (meta.pixel_id !== null && !graphId(meta.pixel_id))
         : !explicitMatches || !graphId(meta.pixel_id))) {
@@ -91,18 +91,21 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
     const domains = verifiedCampaignDomains(campaign, now);
     const target = byClinic.get(campaign.clinicId);
     if (target.blockedReason || !target.domains) continue;
-    if (!domains.length || domains.some(domain => !target.domains.has(domain))) {
+    if (!graphId(campaign.campaign_id) || !domains.length || domains.some(domain => !target.domains.has(domain))) {
       if (!partial) return [];
       target.webPending = true;
       continue;
     }
     target.hasVerifiedWeb = true;
-    if (includeSources) for (const url of campaign.urls) target.webOrigins.add(new URL(url).origin);
+    if (includeSources) {
+      const origins = [...new Set(campaign.urls.map(url => new URL(url).origin))].sort();
+      target.webCampaigns.push({ id: campaign.campaign_id, origins });
+    }
   }
-  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins, clinicName, hasVerifiedWeb, hasNative, webPending, blockedReason }) => {
+  return [...byClinic.values()].map(({ clinicId, datasetId, webCampaigns, clinicName, hasVerifiedWeb, hasNative, webPending, blockedReason }) => {
     const reason = blockedReason || (webPending && !hasNative && !hasVerifiedWeb ? 'website_required' : null);
     return { clinicId, datasetId: reason ? null : datasetId,
-      ...(includeSources ? { webOrigins: [...webOrigins].sort(), hasNative } : {}),
+      ...(includeSources ? { webCampaigns: webCampaigns.sort((a, b) => a.id.localeCompare(b.id)), hasNative } : {}),
       ...(includeLabels && typeof clinicName === 'string' && clinicName.trim() ? { clinicName: clinicName.trim().slice(0, 255) } : {}),
       ...(reason ? { blockedReason: reason } : webPending ? { webPending: true } : {}),
     };
@@ -138,7 +141,7 @@ async function loadRecommendedMetaDataset(input) {
 async function loadRecommendedMetaDestinations(input) {
   return selectConfiguredDestinations({ ...await loadMetaDatasetInputs({ ...input, allowNative: true }), allowNative: true,
     allowAutomatic: true, includeSources: true, includeLabels: input.includeLabels }).map(target => ({ ...target,
-    sourceKey: revision([target.webOrigins, target.hasNative, target.webPending || false, target.blockedReason || null]),
+    sourceKey: revision([target.webCampaigns, target.hasNative, target.webPending || false, target.blockedReason || null]),
   }));
 }
 

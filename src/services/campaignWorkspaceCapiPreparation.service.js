@@ -60,11 +60,15 @@ function deliveryProof(context, targets, events, now) {
       const row = proof.targets.find(item => item.clinicId === target.clinicId);
       if (!checkedFor(row, now) || row.checked.credentialVerified !== true || row.checked.deliveryVerified !== false
         || !hasEligibility(row.checked) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
-      const webAllowed = target.webOrigins?.length > 0 && target.webOrigins.every(origin => row.checked.eligibleWebOrigins.includes(origin));
+      const webCampaigns = target.webCampaigns.filter(campaign =>
+        campaign.origins.length && campaign.origins.every(origin => row.checked.eligibleWebOrigins.includes(origin)));
       const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
-        && (capiEventOrigin(event) === 'web' ? webAllowed : target.hasNative));
+        && (capiEventOrigin(event) === 'web' ? webCampaigns.length > 0 : target.hasNative));
+      const restrictedWeb = allowedEvents.some(event => capiEventOrigin(event) === 'web')
+        && (target.webPending || webCampaigns.length < target.webCampaigns.length);
       if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: row.checked.datasetId,
-        destination_revision: row.checked.destinationRevision, events: allowedEvents });
+        destination_revision: row.checked.destinationRevision, events: allowedEvents,
+        ...(restrictedWeb ? { web_campaign_ids: webCampaigns.map(campaign => campaign.id) } : {}) });
     }
   }
   return { proof, destinations };

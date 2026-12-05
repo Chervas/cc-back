@@ -29,14 +29,15 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   const scope = { clinicIds: [1, 2, 3], groupId: 8 };
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const events = ['lead', 'schedule'];
-  const destinations = [{ clinicId: 1, datasetId: '51', webOrigins: ['https://one.example'], hasNative: true },
-    { clinicId: 2, datasetId: null, webOrigins: ['https://two.example'], hasNative: false },
-    { clinicId: 3, datasetId: '53', webOrigins: [], hasNative: true }];
+  const destinations = [{ clinicId: 1, datasetId: '51', hasNative: true, webCampaigns: [
+    { id: '30', origins: ['https://one.example'] }, { id: '31', origins: ['https://one.example', 'https://other.example'] },
+  ] }, { clinicId: 2, datasetId: null, webCampaigns: [{ id: '30', origins: ['https://two.example'] }], hasNative: false },
+  { clinicId: 3, datasetId: '53', webCampaigns: [], hasNative: true }];
   const checkedAt = date.toISOString();
   const targets = destinations.map(({ clinicId, datasetId }, index) => ({ clinicId, datasetId, checked_at: checkedAt,
     checked: { clinicId, datasetId: datasetId || '52', credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
       destinationRevision: String(index + 1).repeat(64), ...(index !== 2 ? {
-        eligibleEvents: ['Lead', 'Schedule'], eligibleWebOrigins: destinations[index].webOrigins,
+        eligibleEvents: ['Lead', 'Schedule'], eligibleWebOrigins: destinations[index].webCampaigns[0].origins.slice(0, 1),
       } : {}) } }));
   const setting = { id: 'group', scope_type: 'group', scope_id: 8, version: 3, accounts: [account],
     preferences: { signals: { enabled: true, events } }, signal_preparation: { meta_capi: { '20': {
@@ -50,22 +51,27 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   const loadMetaTargets = async () => destinations;
   const result = await loadSignalAuthorizationReview({ models, scope, setting, now: date, resolveGrant, loadMetaTargets });
   assert.deepEqual(result.review.accounts[0].events.map(event => [event.event, event.clinic_ids]), [['lead', [1, 2]], ['schedule', [1]]]);
-  assert.doesNotMatch(JSON.stringify(result.review), /destination_revision|binding/);
+  assert.deepEqual(result.review.accounts[0].events[0].partial_clinic_ids, [1]);
+  assert.deepEqual(result.authorization.destinations[0].clinic_destinations[0].web_campaign_ids, ['30']);
+  assert.doesNotMatch(JSON.stringify(result.review), /destination_revision|binding|other\.example|web_campaign_ids/);
   setting.activation = { schema_version: 2, mode: 'measurement', status: 'active', account_authorizations: [account],
     signals: { enabled: true, events, authorization: result.authorization } };
   const loadScope = async ({ clinicId }) => ({ clinic: await models.Clinica.findByPk(clinicId),
     owners: [{ scope_type: 'group', scope_id: 8 }], settings: [setting] });
-  const route = (clinicId, eventName) => resolveWorkspaceSignalRoute({ models, clinicId, eventName, provider: 'meta_ads', campaignId: '30',
+  const route = (clinicId, eventName, campaignId = '30') => resolveWorkspaceSignalRoute({ models, clinicId, eventName, provider: 'meta_ads', campaignId,
     accountId: '20', now: date, loadScope, verify: input => verifySignalDestination({ ...input, resolveGrant }),
     ...(eventName === 'schedule' ? { crmEventSource: require('../../services/campaignWorkspaceSignalPolicy.service').CRM_MILESTONE_SOURCE } : {}) });
   assert.equal((await route(1, 'lead')).destinationId, '51');
   assert.equal((await route(2, 'lead')).destinationId, '52');
   assert.equal((await route(1, 'schedule')).metaCapi.context, context.brokerContext);
+  assert.equal((await route(1, 'schedule', '31')).destinationId, '51');
+  await assert.rejects(route(1, 'lead', '31'), { code: 'workspace_signal_destination_not_authorized' });
+  await assert.rejects(route(1, 'lead', null), { code: 'workspace_signal_destination_not_authorized' });
   await assert.rejects(route(2, 'schedule'), { code: 'workspace_signal_destination_not_authorized' });
   await assert.rejects(route(3, 'lead'), { code: 'workspace_signal_destination_not_authorized' });
   targets[2].checked.eligibleEvents = ['Lead', 'Schedule'];
   targets[2].checked.eligibleWebOrigins = ['https://three.example'];
-  destinations[1].webOrigins = ['https://www.two.example'];
+  destinations[1].webCampaigns[0].origins = ['https://www.two.example'];
   const nativeOnly = await loadSignalAuthorizationReview({ models, scope, setting, now: date, resolveGrant, loadMetaTargets });
   assert.deepEqual(nativeOnly.review.accounts[0].events.map(event => [event.event, event.clinic_ids]),
     [['lead', [1]], ['schedule', [1, 3]]]);

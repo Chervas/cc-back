@@ -35,7 +35,7 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
   for (const account of accounts || []) {
     const key = accountKey(account);
     const destination = approved.get(key);
-    const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events)
+    const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events, campaign.campaign_id)
       && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
     const candidates = verified.filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id));
     const matched = candidates.filter(campaign => !events.length || events.some(event => hasEvent(campaign, event)));

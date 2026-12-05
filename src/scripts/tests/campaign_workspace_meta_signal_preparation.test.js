@@ -359,8 +359,8 @@ test('recommendation needs a matching verified website for every selected web ca
   webPending.inventory.campaigns[1].urls = ['https://unverified.example'];
   const capi = { ...webPending, allowAutomatic: true, allowNative: true, includeSources: true };
   assert.deepEqual(selectConfiguredDestinations(capi), [
-    { clinicId: 1, datasetId: '30', webOrigins: ['https://www.clinic-1.example'], hasNative: true },
-    { clinicId: 2, datasetId: '30', webOrigins: [], hasNative: true, webPending: true },
+    { clinicId: 1, datasetId: '30', webCampaigns: [{ id: '31', origins: ['https://www.clinic-1.example'] }], hasNative: true },
+    { clinicId: 2, datasetId: '30', webCampaigns: [], hasNative: true, webPending: true },
   ]);
   const pendingCampaigns = [
     { ...capi.inventory.campaigns[0], campaign_id: '98', destinationCheckedAt: null },
@@ -369,24 +369,24 @@ test('recommendation needs a matching verified website for every selected web ca
   ];
   capi.inventory.campaigns.unshift(...pendingCampaigns);
   assert.deepEqual(selectConfiguredDestinations(capi)[0], {
-    clinicId: 1, datasetId: '30', webOrigins: ['https://www.clinic-1.example'], hasNative: true, webPending: true,
+    clinicId: 1, datasetId: '30', webCampaigns: [{ id: '31', origins: ['https://www.clinic-1.example'] }], hasNative: true, webPending: true,
   });
   capi.inventory.campaigns.splice(0, pendingCampaigns.length);
   capi.inventory.campaigns[1].destination = 'web';
   assert.deepEqual(selectConfiguredDestinations(capi)[1], {
-    clinicId: 2, datasetId: null, webOrigins: [], hasNative: false, blockedReason: 'website_required',
+    clinicId: 2, datasetId: null, webCampaigns: [], hasNative: false, blockedReason: 'website_required',
   });
   capi.records[1].config.meta_ads.enabled = false;
   assert.equal(selectConfiguredDestinations(capi)[1].blockedReason, 'measurement_disabled');
   const nativeOnly = fixture();
   nativeOnly.inventory.campaigns = nativeOnly.inventory.campaigns.slice(2);
   const options = { ...nativeOnly, allowNative: true, includeSources: true };
-  assert.deepEqual(selectConfiguredDestinations(options), [{ clinicId: 1, datasetId: '30', webOrigins: [], hasNative: true }]);
+  assert.deepEqual(selectConfiguredDestinations(options), [{ clinicId: 1, datasetId: '30', webCampaigns: [], hasNative: true }]);
   // A group fallback, or a pixel attached to a different account, never supplies a native clinic destination.
   Object.assign(nativeOnly.records[0], { assignment_scope: 'group', group_id: 8, clinic_id: null });
   assert.deepEqual(selectConfiguredDestinations(options), []);
   assert.deepEqual(selectConfiguredDestinations({ ...options, records: [], allowAutomatic: true }),
-    [{ clinicId: 1, datasetId: null, webOrigins: [], hasNative: true }]);
+    [{ clinicId: 1, datasetId: null, webCampaigns: [], hasNative: true }]);
   Object.assign(nativeOnly.records[0], { assignment_scope: 'clinic', group_id: null, clinic_id: 1 });
   nativeOnly.records[0].config.meta_ads.ad_account_id = 'act_21';
   assert.deepEqual(selectConfiguredDestinations(options), []);

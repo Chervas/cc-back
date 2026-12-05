@@ -37,9 +37,9 @@ async function resolveWorkspaceSignalRoute({ models, provider, accountId, campai
     if (setting.activation.schema_version !== 2 || !Number.isSafeInteger(setting.version) || setting.version < 1) fail('workspace_activation_invalid');
     const destinations = setting.activation.signals.authorization?.destinations;
     const account = Array.isArray(destinations) ? destinations.find(row => row?.provider === provider && row.account_id === accountId) : null;
-    const target = signalTarget(account, clinicId, eventName, setting.activation.signals.events);
+    const target = signalTarget(account, clinicId, eventName, setting.activation.signals.events, campaignId);
     if (!target) fail('workspace_signal_destination_not_authorized');
-    const verified = await verify({ models, setting, provider, accountId, clinicId, eventName, now, transaction,
+    const verified = await verify({ models, setting, provider, accountId, campaignId, clinicId, eventName, now, transaction,
       destinationId: provider === 'google_ads' ? `customers/${accountId}/conversionActions/${target.destinationId}` : target.destinationId,
       includeGrant: true });
     const current = verified.grant;

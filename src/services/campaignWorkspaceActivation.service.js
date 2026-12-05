@@ -182,7 +182,8 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         return scopes.get(args.clinicId);
       };
       const verify = args => {
-        const key = JSON.stringify([args.clinicId, args.provider, args.accountId, args.setting.id, args.setting.version, args.eventName, args.destinationId]);
+        const key = JSON.stringify([args.clinicId, args.provider, args.accountId, args.setting.id, args.setting.version,
+          args.eventName, args.destinationId, args.provider === 'meta_ads' ? args.campaignId : null]);
         if (!grants.has(key)) grants.set(key, verifySignalDestination(args));
         return grants.get(key);
       };
@@ -194,7 +195,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         const account = signals.authorization.destinations.find(row => accountKey(row) === accountKey(campaign));
         for (const eventName of activation.signals.events) {
           if (account?.transport === CAPI && (!campaignSupportsCapiEvent(campaign, eventName)
-            || !signalTarget(account, campaign.clinicId, eventName, activation.signals.events))) continue;
+            || !signalTarget(account, campaign.clinicId, eventName, activation.signals.events, campaign.campaign_id))) continue;
           try {
             const route = await resolveRoute({ models, clinicId: campaign.clinicId, provider: campaign.provider,
               accountId: campaign.account_id, campaignId: campaign.campaign_id, eventName,
