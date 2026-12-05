@@ -304,14 +304,19 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const destinationsVerified = areDestinationsCurrent(campaign, now);
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
-    const configured = ready && (capture?.forms || capture?.phone || receipt?.receivedKeys?.length);
+    const allPagesHaveCapture = pages.every(page => page.serverForm || receipt?.receivedKeys?.includes(page.id));
+    const configured = ready && (capture?.forms || capture?.phone || allPagesHaveCapture);
+    const detectedForm = pages.some(page => page.contactActions?.form || page.contactActions?.booking === 'form_detected');
+    const privacyDetail = detectedForm
+      ? 'El formulario está detectado. Revisa el aviso de privacidad de las páginas señaladas.'
+      : 'Revisa el aviso de privacidad de las páginas señaladas.';
     const key = record ? `intake:${record.id}` : campaign.id;
     const detail = pages.some(page => page.status === 'installation_missing')
       ? 'Hay páginas de tus anuncios que todavía no tienen una web conectada en esta clínica.'
       : pages.some(page => page.status === 'capture_missing')
         ? 'Falta el seguimiento de ClinicaClick en alguna página de tus anuncios.'
         : pages.some(page => ['consent_unverified', 'legal_unverified'].includes(page.status))
-          ? 'Revisa el aviso de privacidad de las páginas señaladas.'
+          ? privacyDetail
           : 'Falta comprobar algunas páginas de tus anuncios.';
     const webReception = !configured
       ? { checked: true, ready: false, configured: false, state: !destinationsVerified ? 'unverified' : 'action_required',

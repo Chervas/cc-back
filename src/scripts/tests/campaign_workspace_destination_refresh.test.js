@@ -436,7 +436,8 @@ test('the inventory lists public contact actions and follows the same-site booki
     <template><form><input type="email"></form></template><a hidden href="tel:+34966000000">Hidden</a>
     <a href="tel:+34966000001">Llama</a><a href="https://wa.me/34600000000">WhatsApp</a>
     <a href="/pedir-cita/?tratamiento=facial&amp;utm_source=google">Pide tu cita</a>`;
-  const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true };
+  const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true,
+    security_transport: 'same_origin_server_bridge' };
   const landingRecord = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');
   const revision = preparationRevision(landingRecord);
@@ -446,7 +447,8 @@ test('the inventory lists public contact actions and follows the same-site booki
     assert.equal(restrictHost, true);
     if (url === booking) assert.deepEqual(policy, { sameOrigin: site });
     seen.push(url);
-    return { html: url === booking ? '<form data-cc-server-intake="true" data-cc-ignore="true"><input type="tel"></form>' : html, finalUrl: url };
+    return { html: url === booking ? '<form method="post" action="/pedir-cita/#solicitud" data-cc-server-intake="true" data-cc-ignore="true"><input type="tel"></form>' : html,
+      finalUrl: url };
   }, evaluateSnippetHtml: async () => verified, verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
   let publishedConfig;
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
@@ -462,11 +464,39 @@ test('the inventory lists public contact actions and follows the same-site booki
   const cache = publishedConfig.campaign_landing_checks.observations;
   for (const page of landingPages(campaign, { ...installation, observations: cache }, NOW)) {
     assert.deepEqual(page.contactActions, actions);
+    assert.equal(page.serverForm, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);
     assert.equal(page.due, false);
   }
   assert.ok(!JSON.stringify(cache).includes('34600000000'));
   assert.ok(!JSON.stringify(cache).includes('/pedir-cita/'));
+});
+
+test('only a same-origin signed form can prepare reception without browser interception', async () => {
+  const { inspectLanding, landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const site = 'https://example.test';
+  const url = site + '/ads/oferta/';
+  const page = landingPages({ urls: [url] }, { domains: ['example.test'], observations: {} }, NOW)[0];
+  const valid = '<form method="post" action="/_clinicaclick/intake" data-cc-native-intake="true"><input type="email"></form>';
+  for (const [html, flags, expected] of [
+    [valid, {}, true],
+    [valid.replace('post', 'get'), {}, undefined],
+    [valid.replace('/_clinicaclick/intake', 'https://otro.example.test/_clinicaclick/intake'), {}, undefined],
+    [valid.replace('/_clinicaclick/intake', '/_clinicaclick/intake?operation=other'), {}, undefined],
+    [valid, { security_transport: 'legacy_browser_hmac' }, undefined],
+    ['<a href="/pedir-cita/">Pide cita</a>', { consent_mode_detected: false }, undefined],
+  ]) {
+    const outcome = await inspectLanding(page, { config: {} }, { createInspection: () => ({
+      fetchFirstHtml: async ([target]) => ({ finalUrl: target, html: target === url ? html
+        : '<form method="post" action="/pedir-cita/" data-cc-server-intake="true"><input type="tel"></form>' }),
+      evaluateSnippetHtml: async (_html, target) => ({ installed: true, runtime_compatible: true,
+        security_transport: 'same_origin_server_bridge', consent_mode_detected: true, google_consent_mode_detected: true,
+        ...(html === valid || target !== url ? flags : {}) }),
+      verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }),
+    }) });
+    assert.equal(outcome.server_form, expected);
+    assert.equal(outcome.status, 'verified');
+  }
 });
 
 test('an unchecked, redirected or throttled booking link never removes the landing check', async () => {
@@ -550,8 +580,9 @@ test('a later HTML check retains fresh JavaScript controls without renewing or t
   const revision = preparationRevision(record);
   const pageId = landingPages({ urls: [url] }, { domains: [domain], observations: {} }, NOW)[0].id;
   const cache = () => record.config.campaign_landing_checks;
+  assert.equal(CHECK_VERSION, 5);
   record.config.campaign_landing_checks = { revision, observations: {
-    [pageId]: { status: 'consent_unverified', version: CHECK_VERSION,
+    [pageId]: { status: 'consent_unverified', version: 4, server_form: true,
       contact_actions: htmlActions, checked_at: NOW.toISOString(), rendered_actions: { whatsapp: true } },
   } };
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
@@ -569,6 +600,7 @@ test('a later HTML check retains fresh JavaScript controls without renewing or t
   const report = (date, page_url = url) => recordRenderedContactActions({ models, record, domain, eventSourceUrl: url, now: date,
     payload: { version: 1, page_url, actions: { form: true, booking: true } } });
 
+  assert.equal(landingPages({ urls: [url] }, installation(), NOW)[0].serverForm, undefined);
   await report(later(20), url.replace('first', 'another'));
   assert.equal(writes, 0);
   await report(later(20));

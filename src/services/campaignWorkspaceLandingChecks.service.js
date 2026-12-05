@@ -8,11 +8,12 @@ const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/
 const { publicHttpUrl } = require('../lib/safeHttpTarget');
 const { resolveWebMeasurementMarketingState } = require('./campaignMeasurementReadiness.service');
 const { webMeasurementUrl, destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
-const { scanContactActions, hasBookingForm } = require('../lib/campaign-contact-actions');
+const { scanContactActions, bookingForm } = require('../lib/campaign-contact-actions');
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const CHECK_VERSION = 4;
+const CHECK_VERSION = 5;
+const LEGACY_CONTACT_VERSION = 4;
 const HTML_REQUEST_INTERVAL_MS = 850;
 const BATCH_SIZE = 30;
 const BOOKING_TARGETS_PER_PAGE = 2;
@@ -51,9 +52,13 @@ function areDestinationsCurrent(campaign, now) {
     && age >= 0 && age < DAY_MS;
 }
 
+function readableContactObservation(observation) {
+  return observation?.version === CHECK_VERSION || observation?.version === LEGACY_CONTACT_VERSION;
+}
+
 function currentRenderedActions(observation, now) {
   const recent = {};
-  if (observation?.version !== CHECK_VERSION || !RESULTS_WITH_RUNTIME.has(observation.status)) return recent;
+  if (!readableContactObservation(observation) || !RESULTS_WITH_RUNTIME.has(observation.status)) return recent;
   for (const action of CONTACT_ACTIONS) {
     const stored = observation.rendered_actions?.[action];
     // Older browser observations used a boolean in the last HTML observation.
@@ -83,12 +88,14 @@ function landingPages(campaign, installation, now) {
     const prior = id && installation?.observations[id];
     const age = prior ? +now - Date.parse(prior.checked_at) : NaN;
     const valid = RESULTS.has(prior?.status) && age >= 0 && age < DAY_MS
-      && (prior.status === 'verified' || prior.version === CHECK_VERSION);
+      && (prior.status === 'verified' || readableContactObservation(prior));
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
-    const contactActions = covered && valid && prior.version === CHECK_VERSION ? publishedContactActions(prior, now) : null;
+    const contactActions = covered && valid && readableContactObservation(prior) ? publishedContactActions(prior, now) : null;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
+      ...(covered && valid && prior.version === CHECK_VERSION && prior.server_form === true
+        && RESULTS_WITH_RUNTIME.has(prior.status) ? { serverForm: true } : {}),
       due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION) && age >= RETRY_MS) });
   }
   return [...pages.values()];
@@ -110,7 +117,7 @@ async function recordRenderedContactActions({ models, record, domain, eventSourc
     const cache = value?.config?.campaign_landing_checks;
     const prior = cache?.observations?.[pageId];
     const age = +now - Date.parse(prior?.checked_at);
-    if (cache?.revision !== revision || prior?.version !== CHECK_VERSION || age < 0 || !(age < DAY_MS)
+    if (cache?.revision !== revision || !readableContactObservation(prior) || age < 0 || !(age < DAY_MS)
       || !RESULTS_WITH_RUNTIME.has(prior.status)) return [];
     const known = publishedContactActions(prior, now);
     return CONTACT_ACTIONS.filter(key => payload.actions[key] === true && !known?.[key]);
@@ -138,30 +145,48 @@ function hostingRateLimit() {
   return Object.assign(new Error('workspace_destination_site_rate_limited'), { code: 'workspace_destination_site_rate_limited' });
 }
 
-async function inspectContactActions(fetched, inspect, bookingChecks) {
-  const { form, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets } = scanContactActions(fetched.html, fetched.finalUrl);
+async function inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal) {
+  const { form, serverForm, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets } = scanContactActions(fetched.html, fetched.finalUrl);
   const actions = { form, phone, whatsapp };
-  if (!booking) return actions;
+  let hasServerForm = serverForm && evidence.security_transport === 'same_origin_server_bridge';
 
   let verified = inlineBooking || bookingTargets.length > 0;
   for (const target of bookingTargets.slice(0, BOOKING_TARGETS_PER_PAGE)) {
     const key = destinationKey(target);
     if (!bookingChecks.targets.has(key) && !bookingChecks.throttled && bookingChecks.targets.size < BOOKING_TARGETS_PER_CAMPAIGN) {
-      bookingChecks.targets.set(key, await inspectBookingTarget(target, inspect, bookingChecks).catch(() => false));
+      bookingChecks.targets.set(key, await inspectBookingTarget(target, inspect, bookingChecks, checkLegal).catch(() => null));
     }
-    if (bookingChecks.targets.get(key) !== true) verified = false;
+    const checked = bookingChecks.targets.get(key);
+    if (!checked) verified = false;
+    if (checked?.serverForm) hasServerForm = true;
   }
-  return { ...actions, booking: verified && !uncheckedBooking && bookingTargets.length <= BOOKING_TARGETS_PER_PAGE
-    ? 'form_detected' : 'unverified' };
+  if (booking) actions.booking = verified && !uncheckedBooking && bookingTargets.length <= BOOKING_TARGETS_PER_PAGE
+    ? 'form_detected' : 'unverified';
+  return { contact_actions: actions, ...(hasServerForm ? { server_form: true } : {}) };
 }
 
-async function inspectBookingTarget(target, inspect, bookingChecks) {
+async function inspectBookingTarget(target, inspect, bookingChecks, checkLegal) {
   const sameOrigin = new URL(target).origin;
   const page = await inspect.fetchFirstHtml([target], false, true, { sameOrigin });
   if (page.lastError?.response?.status === 429) bookingChecks.throttled = true;
-  if (!page.html || destinationKey(page.finalUrl) !== destinationKey(target) || !hasBookingForm(page.html)) return false;
+  if (!page.html || destinationKey(page.finalUrl) !== destinationKey(target)) return null;
+  const { form, serverForm } = bookingForm(page.html, page.finalUrl);
+  if (!form) return null;
   const evidence = await inspect.evaluateSnippetHtml(page.html, page.finalUrl);
-  return evidence.installed === true && evidence.runtime_compatible === true;
+  if (evidence.installed !== true || evidence.runtime_compatible !== true) return null;
+  if (!serverForm || evidence.security_transport !== 'same_origin_server_bridge'
+    || !evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return { serverForm: false };
+  return { serverForm: (await checkLegal(page.finalUrl)).legal_urls_detected === true };
+}
+
+async function checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks }) {
+  // Path-relative legacy links can resolve to different pages within the same site.
+  const key = legalUrls.every(url => typeof url === 'string' && /^(?:https?:\/\/|\/(?!\/))/i.test(url.trim()))
+    ? new URL(checkedUrl).origin : checkedUrl;
+  const legal = legalChecks?.get(key) || await inspect.verifyConfiguredLegalPages(checkedUrl);
+  if (Object.values(legal.legal_pages || {}).some(result => result.reason === 'rate_limited')) throw hostingRateLimit();
+  legalChecks?.set(key, legal);
+  return legal;
 }
 
 async function inspectLanding(page, record, { createInspection = createIntakeSiteInspection, beforeHtmlFetch, legalChecks,
@@ -179,17 +204,13 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   // A different offer, route or protocol needs its own observation. www and trailing slash are equivalent.
   if (destinationKey(fetched.finalUrl) !== page.key) return { status: 'destination_changed' };
   const evidence = await inspect.evaluateSnippetHtml(fetched.html, fetched.finalUrl);
-  const observation = async status => ({ status, contact_actions: await inspectContactActions(fetched, inspect, bookingChecks).catch(() => undefined) });
-  if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
-  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
   const texts = recordConfig.texts || {};
   const legalUrls = [texts.legal_url || texts.terms_url, texts.cookies_url, texts.privacy_url];
-  // Path-relative legacy links can resolve to different pages within the same site.
-  const key = legalUrls.every(url => typeof url === 'string' && /^(?:https?:\/\/|\/(?!\/))/i.test(url.trim()))
-    ? new URL(fetched.finalUrl).origin : fetched.finalUrl;
-  const legal = legalChecks?.get(key) || await inspect.verifyConfiguredLegalPages(fetched.finalUrl);
-  if (Object.values(legal.legal_pages || {}).some(result => result.reason === 'rate_limited')) throw hostingRateLimit();
-  legalChecks?.set(key, legal);
+  const checkLegal = checkedUrl => checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks });
+  const observation = async status => ({ status, ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal).catch(() => null) });
+  if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
+  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
+  const legal = await checkLegal(fetched.finalUrl);
   return observation(legal.legal_urls_detected ? 'verified' : 'legal_unverified');
 }
 
@@ -211,9 +232,10 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     const batch = pages.slice(batchStart, batchStart + BATCH_SIZE);
     const observed = {};
     for (const page of batch) {
-      const { status, contact_actions } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
+      const { status, contact_actions, server_form } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
       if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
-      observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
+      observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
+        ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
     }
     const saved = await models.sequelize.transaction(async transaction => {
       await authorize({ transaction });

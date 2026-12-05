@@ -23,20 +23,33 @@ function htmlElements(root) {
   return found;
 }
 
-function hasContactForm(elements) {
-  return elements.some(form => {
-    if (form.name !== 'form') return false;
-    const { attribs } = form;
-    const managed = attribs['data-cc-server-intake'] === 'true' || attribs['data-cc-native-intake'] === 'true';
-    if (attribs['data-cc-internal'] || (!managed && attribs['data-cc-ignore'] === 'true')) return false;
-    const fields = htmlElements(form).filter(node => node.name === 'input');
-    return !fields.some(node => node.attribs.type?.toLowerCase() === 'password') && fields.some(node => {
-      const { name, type, autocomplete } = node.attribs;
-      const kind = type?.toLowerCase();
-      return ['tel', 'email'].includes(kind) || (!kind || kind === 'text')
-        && (['tel', 'email'].includes(autocomplete) || contactFieldName.test(name || ''));
-    });
+function isContactForm(form) {
+  if (form.name !== 'form') return false;
+  const { attribs } = form;
+  const managed = attribs['data-cc-server-intake'] === 'true' || attribs['data-cc-native-intake'] === 'true';
+  if (attribs['data-cc-internal'] || (!managed && attribs['data-cc-ignore'] === 'true')) return false;
+  const fields = htmlElements(form).filter(node => node.name === 'input');
+  return !fields.some(node => node.attribs.type?.toLowerCase() === 'password') && fields.some(node => {
+    const { name, type, autocomplete } = node.attribs;
+    const kind = type?.toLowerCase();
+    return ['tel', 'email'].includes(kind) || (!kind || kind === 'text')
+      && (['tel', 'email'].includes(autocomplete) || contactFieldName.test(name || ''));
   });
+}
+
+function isServerForm({ attribs }, page) {
+  if (attribs.method?.toLowerCase() !== 'post' || !attribs.action
+    || !['data-cc-native-intake', 'data-cc-server-intake'].some(name => attribs[name] === 'true')) return false;
+  let action;
+  try { action = new URL(attribs.action, page); } catch { return false; }
+  if (action.origin !== page.origin || action.username || action.password || action.search) return false;
+  if (attribs['data-cc-native-intake'] === 'true') return action.pathname === '/_clinicaclick/intake';
+  return action.pathname.replace(/\/+$/, '') === page.pathname.replace(/\/+$/, '');
+}
+
+function contactForms(elements, page) {
+  const forms = elements.filter(isContactForm);
+  return { form: forms.length > 0, serverForm: forms.some(node => isServerForm(node, page)) };
 }
 
 function linkLabel(node) {
@@ -55,7 +68,7 @@ function linkLabel(node) {
 function scanContactActions(html, checkedUrl) {
   const current = new URL(checkedUrl);
   const elements = htmlElements(parseDocument(html));
-  const form = hasContactForm(elements);
+  const { form, serverForm } = contactForms(elements, current);
   const bookingTargets = new Set();
   let booking = false;
   let inlineBooking = false;
@@ -83,7 +96,7 @@ function scanContactActions(html, checkedUrl) {
       uncheckedBooking = true;
     } else if (destinationKey(url.href) === destinationKey(current.href)) {
       const fragmentTarget = url.hash && elements.find(node => node.attribs.id === url.hash.slice(1));
-      const inlineForm = fragmentTarget ? hasContactForm([fragmentTarget, ...htmlElements(fragmentTarget)]) : !url.hash && form;
+      const inlineForm = fragmentTarget ? [fragmentTarget, ...htmlElements(fragmentTarget)].some(isContactForm) : !url.hash && form;
       if (inlineForm) inlineBooking = true;
       else uncheckedBooking = true;
     } else {
@@ -98,11 +111,11 @@ function scanContactActions(html, checkedUrl) {
       else uncheckedBooking = true;
     }
   }
-  return { form, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets: [...bookingTargets] };
+  return { form, serverForm, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets: [...bookingTargets] };
 }
 
-function hasBookingForm(html) {
-  return hasContactForm(htmlElements(parseDocument(html)));
+function bookingForm(html, pageUrl) {
+  return contactForms(htmlElements(parseDocument(html)), new URL(pageUrl));
 }
 
-module.exports = { scanContactActions, hasBookingForm };
+module.exports = { scanContactActions, bookingForm };

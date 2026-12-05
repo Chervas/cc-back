@@ -179,7 +179,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count(), 2);
     let preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.campaigns[0].reason, 'destination_unverified');
-    const record = verifiedSite(clinic, domain);
+    const record = verifiedSite(clinic, domain, false);
     const site = await models.IntakeConfig.create(verifiedSite(clinic, domain, false));
     await campaign.update({ destination_detection: { workspace_google: { version: 1, source: 'workspace_google_ads',
       status: 'checked', complete: true, checked_at: new Date().toISOString(), kind: 'web', urls: [url], forms: [] } } });
@@ -198,15 +198,16 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(preparation.campaigns[0].webPages[0].contactActions,
       { form: false, phone: true, whatsapp: true, booking: 'form_detected' });
     assert.equal(preparation.campaigns[0].webPages[0].received, false);
-    report.checks.push('a home-page check leaves the ad URL pending; its own check exposes disabled capture and changing the configuration invalidates the observations');
+    report.checks.push('a home-page check leaves the ad URL pending; its own check exposes disabled capture and a new site signature invalidates the observations');
     await site.update({ config: record.config, hmac_key: record.hmac_key });
     assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');
-    await observePage(clinic, url);
+    await observePage(clinic, url, async () => ({ status: 'verified', server_form: true,
+      contact_actions: { form: false, phone: false, whatsapp: false, booking: 'form_detected' } }));
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.receptionReady, false); assert.equal(preparation.campaigns[0].reason, 'web_reception_unverified');
     const premature = await request('PUT', '/activation', activation(preparation));
     assert.equal(premature.status, 409); assert.equal(premature.body.error, 'workspace_reception_pending');
-    report.checks.push('a verified web configuration and destination do not fabricate receipt evidence or permit premature activation');
+    report.checks.push('a verified server-side booking path with both browser switches off is prepared; actual receipt is required before activation');
 
     await models.FormSubmissionEvent.create({ clinic_id: clinic, page_url: url, submitted_at: new Date(), form_id: 'orphan-fixture' });
     const foreignLead = await models.LeadIntake.create({ clinica_id: 71, source: 'web', nombre: 'Contacto ficticio ajeno' });
@@ -260,7 +261,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(active.configuration.version, 3);
     const restored = await ok(request('GET', '/preparation'));
     assert.equal(restored.existing.mode, 'connect_only'); assert.equal(restored.receptionReady, true);
-    assert.equal((await models.IntakeConfig.findOne()).config.features.form_intercept_enabled, true);
+    assert.equal((await models.IntakeConfig.findOne()).config.features.form_intercept_enabled, false);
     assert.deepEqual((await models.CampaignWorkspaceEvent.findAll({ order: [['version', 'ASC']] })).map(row => row.event_type),
       ['accounts_selected', 'preferences_saved', 'measurement_activated']);
     const summary = await ok(request('GET', ''));
