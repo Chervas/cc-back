@@ -65,15 +65,17 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
     if (hasWeb) {
       const readiness = assess(state.marketingState);
       if (!readiness.ready) return [];
-      byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id, domains: new Set(readiness.domains) });
-    } else byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id });
+      byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id, domains: new Set(readiness.domains), webOrigins: new Set() });
+    } else byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id, webOrigins: new Set() });
   }
   for (const campaign of web) {
     const domains = verifiedCampaignDomains(campaign, now);
-    if (!domains.length || domains.some(domain => !byClinic.get(campaign.clinicId).domains.has(domain))) return [];
+    const target = byClinic.get(campaign.clinicId);
+    if (!domains.length || domains.some(domain => !target.domains.has(domain))) return [];
+    if (includeSources) for (const url of campaign.urls) target.webOrigins.add(new URL(url).origin);
   }
-  return [...byClinic.values()].map(({ clinicId, datasetId }) => ({ clinicId, datasetId,
-    ...(includeSources ? { hasWeb: webClinics.has(clinicId), hasNative: nativeClinics.has(clinicId) } : {}),
+  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins }) => ({ clinicId, datasetId,
+    ...(includeSources ? { webOrigins: [...webOrigins].sort(), hasNative: nativeClinics.has(clinicId) } : {}),
   })).sort((a, b) => a.clinicId - b.clinicId);
 }
 

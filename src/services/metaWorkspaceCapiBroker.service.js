@@ -15,6 +15,8 @@ const deliveryEnabled = () => process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED 
     && process.env.META_MARKETING_CAPI_BROKER_KEY_FILE !== process.env.META_MARKETING_BROKER_KEY_FILE);
 const validEvents = events => Array.isArray(events) && new Set(events).size === events.length
   && events.every(event => Event.EVENTS.includes(event));
+const validWebOrigins = origins => Array.isArray(origins) && origins.length <= 16
+  && new Set(origins).size === origins.length && origins.every(Event.origin);
 
 function createMetaWorkspaceCapiBroker({ scope, reader, sender, now = Date.now, canDeliver = deliveryEnabled,
   enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true' } = {}) {
@@ -39,7 +41,9 @@ function createMetaWorkspaceCapiBroker({ scope, reader, sender, now = Date.now, 
     const keys = 'clinicId,credentialVerified,datasetId,datasetReadVerified,deliveryVerified,destinationRevision';
     const legacy = exact(result, keys + ',verifiedAt');
     if (response?.requestId !== requestId
-      || !legacy && !(exact(result, keys + ',eligibleEvents,verifiedAt') && validEvents(result.eligibleEvents))
+      || !legacy && !(exact(result, keys + ',eligibleEvents,eligibleWebOrigins,verifiedAt')
+        && validEvents(result.eligibleEvents) && validWebOrigins(result.eligibleWebOrigins)
+        && result.eligibleEvents.some(event => ['Lead', 'Contact'].includes(event)) === (result.eligibleWebOrigins.length > 0))
       || result.clinicId !== clinicId || result.datasetId !== datasetId || result.credentialVerified !== true
       || result.datasetReadVerified !== true || result.deliveryVerified !== false
       || typeof result.destinationRevision !== 'string' || !/^[a-f0-9]{64}$/.test(result.destinationRevision)
@@ -73,4 +77,4 @@ function forModels(models) {
   return clients.get(models);
 }
 
-module.exports = { createMetaWorkspaceCapiBroker, forModels, deliveryEnabled, validEvents };
+module.exports = { createMetaWorkspaceCapiBroker, forModels, deliveryEnabled, validEvents, validWebOrigins };

@@ -88,4 +88,4 @@ function receipt(body, datasetId) {
   };
 }
 
-module.exports = { SEND, EVENTS, principal, deliveryConfig, validate, requestId, authorize, receipt };
+module.exports = { SEND, EVENTS, origin, principal, deliveryConfig, validate, requestId, authorize, receipt };

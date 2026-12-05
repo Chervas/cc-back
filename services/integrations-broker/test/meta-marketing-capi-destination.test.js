@@ -119,7 +119,7 @@ test('signed read checks the dedicated system credential and exact dataset, pers
   const r = await ready(t);
   const result = await r.check();
   assert.deepEqual(result.data, { ...payload, credentialVerified: true, datasetReadVerified: true,
-    deliveryVerified: false, eligibleEvents: [], verifiedAt: r.f.now(), destinationRevision: result.data.destinationRevision });
+    deliveryVerified: false, eligibleEvents: [], eligibleWebOrigins: [], verifiedAt: r.f.now(), destinationRevision: result.data.destinationRevision });
   assert.match(result.data.destinationRevision, /^[a-f0-9]{64}$/);
   assert.deepEqual(r.calls, ['/v24.0/debug_token', '/v24.0/611']);
   const state = r.f.snapshot();
@@ -237,9 +237,10 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
 });
 
 async function sample(r) {
-  const { destinationRevision, deliveryVerified, eligibleEvents } = (await r.check()).data;
+  const { destinationRevision, deliveryVerified, eligibleEvents, eligibleWebOrigins } = (await r.check()).data;
   assert.equal(deliveryVerified, false);
   assert.deepEqual(eligibleEvents, [...(r.entry.delivery?.events || [])].sort());
+  assert.deepEqual(eligibleWebOrigins, [...(r.entry.delivery?.webOrigins || [])].sort());
   return { ...payload, destinationRevision, event: webEvent(r.f) };
 }
 function webEvent(f) {

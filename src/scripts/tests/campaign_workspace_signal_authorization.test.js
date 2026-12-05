@@ -26,12 +26,15 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   const scope = { clinicIds: [1, 2, 3], groupId: 8 };
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const events = ['lead', 'schedule'];
-  const destinations = [{ clinicId: 1, datasetId: '51', hasWeb: true, hasNative: true },
-    { clinicId: 2, datasetId: '52', hasWeb: true, hasNative: false }, { clinicId: 3, datasetId: '53', hasWeb: false, hasNative: true }];
+  const destinations = [{ clinicId: 1, datasetId: '51', webOrigins: ['https://one.example'], hasNative: true },
+    { clinicId: 2, datasetId: '52', webOrigins: ['https://two.example'], hasNative: false },
+    { clinicId: 3, datasetId: '53', webOrigins: [], hasNative: true }];
   const checkedAt = date.toISOString();
   const targets = destinations.map(({ clinicId, datasetId }, index) => ({ clinicId, datasetId, checked_at: checkedAt,
     checked: { clinicId, datasetId, credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
-      destinationRevision: String(index + 1).repeat(64), ...(index !== 2 ? { eligibleEvents: ['Lead', 'Schedule'] } : {}) } }));
+      destinationRevision: String(index + 1).repeat(64), ...(index !== 2 ? {
+        eligibleEvents: ['Lead', 'Schedule'], eligibleWebOrigins: destinations[index].webOrigins,
+      } : {}) } }));
   const setting = { id: 'group', scope_type: 'group', scope_id: 8, version: 3, accounts: [account],
     preferences: { signals: { enabled: true, events } }, signal_preparation: { meta_capi: { '20': {
       schema_version: 1, status: 'checked', run_id: '91d2535a-2485-4e06-9d8c-a7e37c6fa13e', checked_at: checkedAt,
@@ -58,9 +61,11 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   await assert.rejects(route(2, 'schedule'), { code: 'workspace_signal_destination_not_authorized' });
   await assert.rejects(route(3, 'lead'), { code: 'workspace_signal_destination_not_authorized' });
   targets[2].checked.eligibleEvents = ['Lead', 'Schedule'];
+  targets[2].checked.eligibleWebOrigins = ['https://three.example'];
+  destinations[1].webOrigins = ['https://www.two.example'];
   const nativeOnly = await loadSignalAuthorizationReview({ models, scope, setting, now: date, resolveGrant, loadMetaTargets });
   assert.deepEqual(nativeOnly.review.accounts[0].events.map(event => [event.event, event.clinic_ids]),
-    [['lead', [1, 2]], ['schedule', [1, 3]]]);
+    [['lead', [1]], ['schedule', [1, 3]]]);
   const stale = await loadSignalAuthorizationReview({ models, scope, setting, now: new Date(+date + 86400000), resolveGrant, loadMetaTargets });
   assert.equal(stale.authorization, null);
   context.grantFingerprint = 'b'.repeat(64);

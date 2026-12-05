@@ -9,11 +9,12 @@ const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); 
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
 const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'QualifiedLead', schedule: 'Schedule' };
-const { deliveryEnabled, validEvents } = require('./metaWorkspaceCapiBroker.service');
+const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
 const fields = targets => targets.map(row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId }));
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
   && row.checked.datasetId === row.datasetId && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
-const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || validEvents(row.checked.eligibleEvents));
+const hasEligibility = checked => validEvents(checked.eligibleEvents) && validWebOrigins(checked.eligibleWebOrigins);
+const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || hasEligibility(row.checked));
 
 function currentProof(context, targets, now) {
   const record = context.setting.signal_preparation?.meta_capi?.[context.accountId];
@@ -43,9 +44,10 @@ function deliveryProof(context, targets, events, now) {
     for (const target of targets) {
       const row = proof.targets.find(item => item.clinicId === target.clinicId);
       if (!checkedFor(row, now) || row.checked.credentialVerified !== true || row.checked.deliveryVerified !== false
-        || !validEvents(row.checked.eligibleEvents) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
+        || !hasEligibility(row.checked) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
+      const webAllowed = target.webOrigins?.length > 0 && target.webOrigins.every(origin => row.checked.eligibleWebOrigins.includes(origin));
       const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
-        && (['lead', 'contact'].includes(event) ? target.hasWeb : target.hasNative));
+        && (['lead', 'contact'].includes(event) ? webAllowed : target.hasNative));
       if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: target.datasetId,
         destination_revision: row.checked.destinationRevision, events: allowedEvents });
     }

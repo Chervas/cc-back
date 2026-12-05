@@ -185,11 +185,14 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   await assert.rejects(client.check(context, 3, '31'), { code: 'scope_denied' });
   assert.equal(calls.length, 1);
   for (const patch of [{ clinicId: 1 }, { datasetId: '30' }, { deliveryVerified: true }, { verifiedAt: now - 60001 }, { token: 'fictitious' },
-    { eligibleEvents: ['Lead', 'Lead'] }, { eligibleEvents: ['Purchase'] }]) {
+    { eligibleEvents: ['Lead', 'Lead'], eligibleWebOrigins: ['https://clinic.example'] },
+    { eligibleEvents: ['Purchase'], eligibleWebOrigins: [] },
+    { eligibleEvents: ['Lead'], eligibleWebOrigins: ['https://clinic.example/private'] },
+    { eligibleEvents: ['Lead'], eligibleWebOrigins: [] }]) {
     data = { ...safe, ...patch };
     await assert.rejects(client.check(context, 2, '31'), { code: 'broker_response_invalid' });
   }
-  data = { ...safe, eligibleEvents: ['Lead'] };
+  data = { ...safe, eligibleEvents: ['Lead'], eligibleWebOrigins: ['https://clinic.example'] };
   assert.deepEqual(await client.check(context, 2, '31'), data);
   gate = false;
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
@@ -278,7 +281,7 @@ test('recommendation needs a matching verified website for every selected web ca
   const nativeOnly = fixture();
   nativeOnly.inventory.campaigns = nativeOnly.inventory.campaigns.slice(2);
   const options = { ...nativeOnly, allowNative: true, includeSources: true };
-  assert.deepEqual(selectConfiguredDestinations(options), [{ clinicId: 1, datasetId: '30', hasWeb: false, hasNative: true }]);
+  assert.deepEqual(selectConfiguredDestinations(options), [{ clinicId: 1, datasetId: '30', webOrigins: [], hasNative: true }]);
   // A group fallback, or a pixel attached to a different account, never supplies a native clinic destination.
   Object.assign(nativeOnly.records[0], { assignment_scope: 'group', group_id: 8, clinic_id: null });
   assert.deepEqual(selectConfiguredDestinations(options), []);
