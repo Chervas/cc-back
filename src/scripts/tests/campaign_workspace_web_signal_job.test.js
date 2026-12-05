@@ -117,6 +117,27 @@ test('scoped rollout confines web signal staging and queued delivery to one owne
   }
 });
 
+test('click measurement opts a web contact into only Google and stays revocable after queueing', async () => {
+  const h = harness();
+  h.lead.consentimiento_canal = { version: 'consent_mode_v2', consent_provider: 'clinicaclick', marketing: true,
+    ad_storage: 'granted', ad_user_data: 'denied', google_ads_user_data: 'denied', google_ads_click_measurement: 'granted' };
+  h.available.lead = structuredClone(h.lead);
+  await h.persist(await h.prepare());
+  assert.deepEqual(h.stages, ['lead', 'audit', 'google_ads']);
+  const result = await h.run(h.jobs[0], { sendGoogle: async input => {
+    assert.equal(input.consent.google_ads_click_measurement, 'granted');
+    assert.equal(input.consent.ad_user_data, 'denied');
+    await input.dependencies.validateSource();
+    return { accepted: true, audit_id: 12 };
+  } });
+  assert.equal(result.status, 'completed');
+  h.available.lead.consentimiento_canal.marketing = false;
+  const stopped = await h.run(h.jobs[0], { sendGoogle: () => assert.fail('Revoked consent') });
+  assert.equal(stopped.error_message, 'workspace_web_signal_source_changed');
+  h.lead.gclid = null;
+  assert.deepEqual((await h.prepare()).requests, []);
+});
+
 test('qualified Google web leads and appointments use the durable worker with the milestone date', async () => {
   const h = harness();
   const clinic = { id_clinica: 1, grupoClinicaId: 7 };

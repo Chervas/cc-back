@@ -119,6 +119,13 @@ function normalizeExplicitAdUserDataConsent(...values) {
   return null;
 }
 
+function googleClickMeasurementGranted(consent) {
+  return consent?.version === 'consent_mode_v2' && consent.consent_provider === 'clinicaclick'
+    && consent.marketing === true && consent.ad_storage === 'granted'
+    && consent.google_ads_click_measurement === 'granted' && consent.google_ads_user_data === 'denied'
+    && normalizeExplicitAdUserDataConsent(consent) === 'DENIED';
+}
+
 function normalizeExplicitAdPersonalizationConsent(...values) {
   const explicitStatuses = [];
   const marketingFallbacks = [];
@@ -890,6 +897,10 @@ async function uploadGoogleConversionDestination({
   const verifiedNativeConsent = nativeConsent?.source === 'google_ads_native_crm';
   const consentInputs = verifiedNativeConsent ? [nativeConsent.consent] : [customData.consent, consent];
   const consentSourceReady = verifiedNativeConsent || configuredConsentModeEnabled && consentModeEnabled !== false;
+  const consentSources = consentInputs.filter(value => value != null);
+  const clickMeasurementOnly = consentSourceReady && !verifiedNativeConsent && !!clickId
+    && !!extractGoogleLeadIdentity(customData).customerId && !!extractGoogleLeadIdentity(customData).campaignId
+    && consentSources.length > 0 && consentSources.every(googleClickMeasurementGranted);
   // Advertising conversions always require an explicit, per-visitor grant.
   // For web sources, a disabled/missing Consent Mode configuration is a blocker, never a
   // legacy permission or an invitation to infer consent from analytics/contact.
@@ -897,21 +908,24 @@ async function uploadGoogleConversionDestination({
   const requestConsentStatus = mergeExplicitGoogleAdvertisingConsent(...consentInputs);
   const requestedAdUserDataConsentStatus = normalizeExplicitAdUserDataConsent(...consentInputs);
   const requestedAdPersonalizationConsentStatus = normalizeExplicitAdPersonalizationConsent(...consentInputs);
-  const consentStatus = consentSourceReady
+  const consentStatus = clickMeasurementOnly ? 'GRANTED' : consentSourceReady
     ? requestConsentStatus
     : (requestConsentStatus === 'DENIED' ? 'DENIED' : null);
-  const adUserDataConsentStatus = consentSourceReady
+  const adUserDataConsentStatus = clickMeasurementOnly ? 'GRANTED' : consentSourceReady
     ? requestedAdUserDataConsentStatus
     : (requestedAdUserDataConsentStatus === 'DENIED' ? 'DENIED' : null);
-  const adPersonalizationConsentStatus = consentSourceReady
+  const adPersonalizationConsentStatus = clickMeasurementOnly ? 'DENIED' : consentSourceReady
     ? requestedAdPersonalizationConsentStatus
     : (requestedAdPersonalizationConsentStatus === 'DENIED' ? 'DENIED' : null);
   const authorizationCheckNow = typeof dependencies.now === 'function'
     ? dependencies.now()
     : (dependencies.now || new Date());
+  const enhancedConsent = {
+    adUserDataConsentStatus: clickMeasurementOnly ? 'DENIED' : adUserDataConsentStatus,
+    adPersonalizationConsentStatus
+  };
   const userDataPolicy = resolveUserDataPolicy(googleConfig, eventConfig, {
-    adUserDataConsentStatus,
-    adPersonalizationConsentStatus,
+    ...enhancedConsent,
     now: authorizationCheckNow
   });
   const userIdentifiers = userDataPolicy.enabled
@@ -1012,6 +1026,8 @@ async function uploadGoogleConversionDestination({
       visitor_ad_personalization_consent_status: adPersonalizationConsentStatus || 'UNSPECIFIED',
       consent_mode_configured: configuredConsentModeEnabled,
       ...(verifiedNativeConsent ? { consent_source: 'google_ads_native_crm' } : {}),
+      ...(clickMeasurementOnly ? { consent_source: 'clinicaclick_google_click_measurement',
+        enhanced_personal_identifiers_consent_status: 'DENIED' } : {}),
       explicit_advertising_consent_required: requiresExplicitAdvertisingConsent,
       explicit_ad_user_data_consent_status: adUserDataConsentStatus || 'UNSPECIFIED'
     }
@@ -1051,8 +1067,9 @@ async function uploadGoogleConversionDestination({
     campaignId: extractGoogleLeadIdentity(customData).campaignId, eventName: eventConfig.event_name,
     crmEventSource, clinicId: scope.clinicId, destinationId: conversionAction,
   });
-  if (verifiedNativeConsent && (!workspacePolicy.allowed || workspacePolicy.authorizationSchema !== 2)) {
-    return skip(!workspacePolicy.allowed ? workspacePolicy.reason : 'workspace_google_native_mandate_required');
+  if ((verifiedNativeConsent || clickMeasurementOnly) && (!workspacePolicy.allowed || workspacePolicy.authorizationSchema !== 2)) {
+    return skip(!workspacePolicy.allowed ? workspacePolicy.reason
+      : verifiedNativeConsent ? 'workspace_google_native_mandate_required' : 'workspace_google_click_mandate_required');
   }
   if (workspacePolicy.applicable) {
     auditBase.requestMetadata.workspace_policy_version = workspacePolicy.version;
@@ -1089,6 +1106,7 @@ async function uploadGoogleConversionDestination({
     if (existingAudit) return destinationResult({ sent: false, reason: String(error.code || 'scoped_connection_unavailable').toLowerCase(), audit_id: existingAudit.id });
     return skip(String(error.code || 'scoped_connection_unavailable').toLowerCase());
   }
+  if (clickMeasurementOnly && runtime.deliveryMode !== 'broker') return skip('workspace_google_click_transport_required');
 
   const values = {
     ...auditBase,
@@ -1120,12 +1138,13 @@ async function uploadGoogleConversionDestination({
       if (!cfgRecord && (!verifiedNativeConsent || fresh.authorizationSchema !== 2)) return false;
       const latestNative = verifiedNativeConsent ? await dependencies.resolveNativeConsent() : null;
       const inputs = verifiedNativeConsent ? [latestNative?.consent] : consentInputs;
-      if (verifiedNativeConsent && latestNative?.source !== 'google_ads_native_crm'
-        || mergeExplicitGoogleAdvertisingConsent(...inputs) !== consentStatus
+      if (verifiedNativeConsent && latestNative?.source !== 'google_ads_native_crm') return false;
+      if (clickMeasurementOnly) {
+        if (!consentSources.every(googleClickMeasurementGranted)) return false;
+      } else if (mergeExplicitGoogleAdvertisingConsent(...inputs) !== consentStatus
         || normalizeExplicitAdUserDataConsent(...inputs) !== adUserDataConsentStatus
         || normalizeExplicitAdPersonalizationConsent(...inputs) !== adPersonalizationConsentStatus) return false;
-      const policy = resolveUserDataPolicy(googleConfig, eventConfig, {
-        adUserDataConsentStatus, adPersonalizationConsentStatus, now: clock() });
+      const policy = resolveUserDataPolicy(googleConfig, eventConfig, { ...enhancedConsent, now: clock() });
       return policy.enabled === userDataPolicy.enabled
         && (policy.authorization?.digest || null) === (userDataPolicy.authorization?.digest || null);
     };
@@ -1395,6 +1414,7 @@ module.exports = {
   buildConversionUploadDedupeKey,
   getGoogleAdsEventConfig,
   getGoogleAdsEventConfigs,
+  googleClickMeasurementGranted,
   hasRequestedActionOverride,
   hasRequestedTargetOverride,
   maybeUploadGoogleConversion,

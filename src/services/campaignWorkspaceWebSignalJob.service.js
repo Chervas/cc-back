@@ -9,7 +9,8 @@ const { extractGoogleLeadIdentity } = require('../lib/google-lead-routing');
 const { metaWebDestinationKey, resolveMetaWebSignalContext } = require('./campaignWorkspaceMetaWeb.service');
 const { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey,
   maybeUploadCampaignGoogleConversion } = require('./campaignWorkspaceGoogleConversion.service');
-const { normalizeGoogleConsent, normalizeExplicitAdUserDataConsent, normalizeExplicitAdPersonalizationConsent } = require('./googleAdsConversionUpload.service');
+const { googleClickMeasurementGranted, selectClickId, normalizeGoogleConsent,
+  normalizeExplicitAdUserDataConsent, normalizeExplicitAdPersonalizationConsent } = require('./googleAdsConversionUpload.service');
 const { resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.service');
 const { isPatientCareRequest } = require('../lib/lead-request-purpose');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
@@ -41,6 +42,14 @@ function isGoogleWebLead(lead) {
   return Boolean(lead.source === 'google_ads' || data.gclid || data.gbraid || data.wbraid || data.customer_id && data.campaign_id);
 }
 
+function googleLeadConsentGranted(lead) {
+  const consent = lead.consentimiento_canal;
+  if (normalizeGoogleConsent(consent) === 'GRANTED') return true;
+  const attribution = googleAttribution(lead);
+  return googleClickMeasurementGranted(consent) && !!selectClickId(attribution)
+    && Boolean(attribution.customer_id && attribution.campaign_id);
+}
+
 function webOrigin(lead) {
   try {
     const url = new URL(lead.page_url || lead.landing_url);
@@ -54,7 +63,8 @@ function sourceKey(lead, provider) {
   return hash([lead.event_id ? String(lead.event_id) : null, Math.floor(+new Date(lead.created_at) / 1000),
     lead.source || null, lead.external_source || null, lead.email || null, lead.telefono || null,
     normalizeGoogleConsent(consent), normalizeExplicitAdUserDataConsent(consent), normalizeExplicitAdPersonalizationConsent(consent),
-    provider === 'meta_ads' ? [webOrigin(lead), lead.user_agent || null] : googleAttribution(lead)]);
+    provider === 'meta_ads' ? [webOrigin(lead), lead.user_agent || null] : googleAttribution(lead),
+    ...(provider === 'google_ads' && googleClickMeasurementGranted(consent) ? ['google-click-measurement'] : [])]);
 }
 
 function metaAuthorizationKey(route, identity) {
@@ -103,17 +113,16 @@ async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventNa
   catch { return { requests: [], reviewFailed: true }; }
   if (!scope.settings.some(row => row.activation && row.activation.schema_version !== 1)) return null;
   const plan = { requests: [], reviewFailed: false };
-  if (!EVENTS.includes(eventName) || !positive(Number(recordId)) || NATIVE_SOURCES.includes(lead.external_source)
-    || normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED') return plan;
+  if (!EVENTS.includes(eventName) || !positive(Number(recordId)) || NATIVE_SOURCES.includes(lead.external_source)) return plan;
   // The receiving process reads the saved mandate. Provider credentials and live grant checks belong to the worker.
   const bind = (provider, identity) => {
     const key = capturedAuthorization(scope, provider, clinicId, eventName, identity);
     if (key) plan.requests.push({ provider, eventName, clinicId, recordId: Number(recordId), authorizationKey: key });
   };
-  if (metaIdentity && webOrigin(lead)) {
+  if (metaIdentity && webOrigin(lead) && normalizeGoogleConsent(lead.consentimiento_canal) === 'GRANTED') {
     bind('meta_ads', { accountId: metaIdentity.account_id, campaignId: metaIdentity.campaign_id });
   }
-  if (isGoogleWebLead(lead)) {
+  if (isGoogleWebLead(lead) && googleLeadConsentGranted(lead)) {
     const identity = extractGoogleLeadIdentity(googleAttribution(lead));
     bind('google_ads', { accountId: identity.customerId, campaignId: identity.campaignId });
   }
@@ -133,7 +142,7 @@ async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt,
     }, date);
     const scope = await (dependencies.loadScope || loadSignalRoutingScope)({ models, clinicId, transaction });
     if (!scope.settings.some(row => row.activation && row.activation.schema_version !== 1)) return null;
-    if (normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED') fail('workspace_google_crm_consent_required');
+    if (!googleLeadConsentGranted(lead)) fail('workspace_google_crm_consent_required');
     const identity = extractGoogleLeadIdentity(googleAttribution(lead));
     const authorizationKey = capturedAuthorization(scope, 'google_ads', clinicId, eventName,
       { accountId: identity.customerId, campaignId: identity.campaignId }, crmEventSource);
@@ -218,7 +227,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
     const lead = await models.LeadIntake.findByPk(payload.lead_id, { attributes: FIELDS, raw: true });
     if (!lead || Number(lead.id) !== payload.lead_id || Number(lead.clinica_id) !== payload.clinic_id
       || lead.archived_at || lead.status_lead === 'descartado' || NATIVE_SOURCES.includes(lead.external_source)
-      || normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED'
+      || (payload.provider === 'google_ads' ? !googleLeadConsentGranted(lead) : normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED')
       || await isPatientCareRequest(lead, { models })) fail('workspace_web_signal_source_changed');
     const occurred = +new Date(lead.created_at);
     if (!Number.isFinite(occurred) || occurred > +now() || !crm && occurred < +now() - MAX_AGE_MS) fail('workspace_web_signal_expired');

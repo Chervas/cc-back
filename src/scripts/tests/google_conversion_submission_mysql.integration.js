@@ -339,6 +339,35 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     assert.equal(providerWrites, writesBeforeWeb + 1);
     report.checks.push('real business upload plus actual scoped resolver, SQL and signed broker emits once under concurrent clinic events with group grants; explicit DENIED signals and audit scope are preserved');
 
+    const clickWeb = web(randomUUID());
+    clickWeb.consent = { version: 'consent_mode_v2', consent_provider: 'clinicaclick', marketing: true,
+      ad_storage: 'granted', ad_user_data: 'denied', google_ads_user_data: 'denied', google_ads_click_measurement: 'granted',
+      ad_personalization: 'granted' };
+    clickWeb.customData = { ...clickWeb.customData, customer_id: mapping.customerId, campaign_id: '789' };
+    clickWeb.userData = { email: 'ficticio@example.invalid', phone: '+34600123456' };
+    assert.equal((await legacy.maybeUploadGoogleConversion(clickWeb)).reason, 'workspace_google_click_mandate_required');
+    const pilot = { ...clickWeb, eventId: randomUUID(), dependencies: { ...clickWeb.dependencies,
+      resolveWorkspaceSignalPolicy: async () => ({ allowed: true, applicable: true, authorizationSchema: 2, version: 3,
+        reason: 'workspace_signal_authorized',
+        policyRefs: [{ setting_id: 'test-setting', scope_type: 'clinic', scope_id: 71, version: 3 }] }) } };
+    const beforeClick = providerWrites;
+    const imported = await legacy.maybeUploadGoogleConversion(pilot);
+    assert.equal(imported.sent, true);
+    assert.equal(providerWrites, beforeClick + 1);
+    const clickPayload = remoteCalls.filter(call => call.operation === C.OPERATIONS.ingest).at(-1).payload.event;
+    assert.equal(clickPayload.adUserData, 'GRANTED');
+    assert.equal(clickPayload.adPersonalization, 'DENIED');
+    assert.deepEqual(clickPayload.userIdentifiers, []);
+    assert.deepEqual(clickPayload.clickId, { type: 'gclid', value: 'FICTITIOUS-CLICK' });
+    const clickAudit = await attempt(imported.audit_id);
+    assert.equal(clickAudit.requestMetadata.consent_source, 'clinicaclick_google_click_measurement');
+    assert.equal(clickAudit.requestMetadata.enhanced_personal_identifiers_consent_status, 'DENIED');
+    assert.equal((await legacy.maybeUploadGoogleConversion(pilot)).accepted, true);
+    assert.equal((await legacy.maybeUploadGoogleConversion({ ...pilot, eventId: randomUUID(),
+      consent: { ...pilot.consent, marketing: false } })).reason, 'consent_not_granted');
+    assert.equal(providerWrites, beforeClick + 1);
+    report.checks.push('click-only consent delivers one signed event with no personal identifiers and no personalization; no mandate and withdrawal stop it');
+
     const webLost = web(randomUUID()); afterRemote = command => { if (command.operation === C.OPERATIONS.ingest) { afterRemote = null; fail('broker_timeout'); } };
     await assert.rejects(legacy.maybeUploadGoogleConversion(webLost), { code: 'broker_timeout' });
     const webLostWrites = providerWrites, repeatLost = await legacy.maybeUploadGoogleConversion(webLost);
