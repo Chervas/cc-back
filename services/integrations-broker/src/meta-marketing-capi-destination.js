@@ -40,7 +40,8 @@ function config(value, environment, account) {
 
 function validate(payload) {
   if (!exact(payload, 'clinicId,datasetId') || !Number.isSafeInteger(payload.clinicId)
-    || payload.clinicId < 1 || payload.clinicId > 2147483647 || !graphId(payload.datasetId)) fail('invalid_request');
+    || payload.clinicId < 1 || payload.clinicId > 2147483647
+    || (payload.datasetId !== null && !graphId(payload.datasetId))) fail('invalid_request');
 }
 
 function select(settings, request, binding, now = Date.now()) {
@@ -49,10 +50,13 @@ function select(settings, request, binding, now = Date.now()) {
   else validate(request.payload);
   const identity = bindingFor(binding);
   const { clinicId, datasetId } = request.payload;
-  const entry = settings?.destinations.find(value => value.scopeKey === identity.scopeKey
-    && value.assetRef === request.assetRef && value.clinicId === clinicId && value.datasetId === datasetId
-    && value.appId === identity.appId);
-  if (!entry || !identity.clinicIds.includes(clinicId)) fail('scope_denied');
+  if (!identity.clinicIds.includes(clinicId)) fail('scope_denied');
+  const entries = settings?.destinations.filter(value => value.scopeKey === identity.scopeKey
+    && value.assetRef === request.assetRef && value.clinicId === clinicId && (datasetId === null || value.datasetId === datasetId)
+    && value.appId === identity.appId) || [];
+  // An automatic check is still a read of one explicitly authorized destination.
+  if (entries.length !== 1) fail('scope_denied');
+  const [entry] = entries;
   if (isSend) {
     if (request.payload.destinationRevision !== revision(entry)) fail('scope_denied');
     Event.authorize(entry, request, now);

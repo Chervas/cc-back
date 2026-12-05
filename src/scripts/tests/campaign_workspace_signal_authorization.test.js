@@ -27,11 +27,11 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const events = ['lead', 'schedule'];
   const destinations = [{ clinicId: 1, datasetId: '51', webOrigins: ['https://one.example'], hasNative: true },
-    { clinicId: 2, datasetId: '52', webOrigins: ['https://two.example'], hasNative: false },
+    { clinicId: 2, datasetId: null, webOrigins: ['https://two.example'], hasNative: false },
     { clinicId: 3, datasetId: '53', webOrigins: [], hasNative: true }];
   const checkedAt = date.toISOString();
   const targets = destinations.map(({ clinicId, datasetId }, index) => ({ clinicId, datasetId, checked_at: checkedAt,
-    checked: { clinicId, datasetId, credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
+    checked: { clinicId, datasetId: datasetId || '52', credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
       destinationRevision: String(index + 1).repeat(64), ...(index !== 2 ? {
         eligibleEvents: ['Lead', 'Schedule'], eligibleWebOrigins: destinations[index].webOrigins,
       } : {}) } }));

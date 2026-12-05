@@ -12,7 +12,8 @@ const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'Qua
 const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
 const fields = targets => targets.map(row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId }));
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
-  && row.checked.datasetId === row.datasetId && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
+  && graphId(row.checked.datasetId) && (row.datasetId === null || row.checked.datasetId === row.datasetId)
+  && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
 const hasEligibility = checked => validEvents(checked.eligibleEvents) && validWebOrigins(checked.eligibleWebOrigins);
 const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || hasEligibility(row.checked));
 
@@ -30,10 +31,12 @@ function currentProof(context, targets, now) {
 function projection(record, targets, now) {
   return {
     status: record?.status || 'unchecked',
-    targets: targets.map(({ clinicId, datasetId }) => ({
-      clinic_id: clinicId, dataset_id: datasetId,
-      verified: record?.status === 'checked' && record.targets.some(row => row?.clinicId === clinicId && reusable(row, now)),
-    })),
+    targets: targets.map(({ clinicId, datasetId, clinicName }) => {
+      const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
+      const verified = reusable(row, now);
+      return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
+        ...(clinicName ? { clinic_name: clinicName } : {}) };
+    }),
   };
 }
 
@@ -48,7 +51,7 @@ function deliveryProof(context, targets, events, now) {
       const webAllowed = target.webOrigins?.length > 0 && target.webOrigins.every(origin => row.checked.eligibleWebOrigins.includes(origin));
       const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
         && (['lead', 'contact'].includes(event) ? webAllowed : target.hasNative));
-      if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: target.datasetId,
+      if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: row.checked.datasetId,
         destination_revision: row.checked.destinationRevision, events: allowedEvents });
     }
   }
@@ -77,7 +80,8 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     if (!context.catalogueOnly || !assureEnabled()) fail('workspace_meta_capi_pending');
     if (Number(context.setting.version) !== input.expected_version) fail('workspace_version_conflict');
     const targets = await loadTargets(context, transaction);
-    if (!targets.length || targets.some(row => !scope.clinicIds.includes(row.clinicId) || !graphId(row.datasetId))) {
+    if (!targets.length || targets.some(row => !scope.clinicIds.includes(row.clinicId)
+      || (row.datasetId !== null && !graphId(row.datasetId)))) {
       fail('workspace_meta_automatic_destination_unavailable');
     }
     const prior = currentProof(context, targets, now());
@@ -107,7 +111,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         if (error.code === 'meta_broker_scope_changed' || error.code === 'asset_revoked') fail('workspace_meta_check_conflict');
       }
     }
-    checked.push({ ...target, checked: result, checked_at: result ? now().toISOString() : null });
+    checked.push({ clinicId: target.clinicId, datasetId: target.datasetId, checked: result, checked_at: result ? now().toISOString() : null });
   }
   return models.sequelize.transaction(async transaction => {
     await permitted();

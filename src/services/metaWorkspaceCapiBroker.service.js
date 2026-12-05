@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const Capi = require('../../services/integrations-broker/src/meta-marketing-capi-destination');
 const Event = require('../../services/integrations-broker/src/meta-marketing-capi-event');
+const { graphId } = require('../../services/integrations-broker/src/meta-marketing-contract');
 const { createConfiguredMetaMarketingClient, forModels: scopeForModels } = require('./metaMarketingBrokerReader.service');
 
 const fail = code => { throw Object.assign(Error(code), { code }); };
@@ -44,7 +45,8 @@ function createMetaWorkspaceCapiBroker({ scope, reader, sender, now = Date.now, 
       || !legacy && !(exact(result, keys + ',eligibleEvents,eligibleWebOrigins,verifiedAt')
         && validEvents(result.eligibleEvents) && validWebOrigins(result.eligibleWebOrigins)
         && result.eligibleEvents.some(event => ['Lead', 'Contact'].includes(event)) === (result.eligibleWebOrigins.length > 0))
-      || result.clinicId !== clinicId || result.datasetId !== datasetId || result.credentialVerified !== true
+      || result.clinicId !== clinicId || !graphId(result.datasetId) || (datasetId !== null && result.datasetId !== datasetId)
+      || result.credentialVerified !== true
       || result.datasetReadVerified !== true || result.deliveryVerified !== false
       || typeof result.destinationRevision !== 'string' || !/^[a-f0-9]{64}$/.test(result.destinationRevision)
       || !Number.isSafeInteger(result.verifiedAt) || Math.abs(result.verifiedAt - now()) > 60000) fail('broker_response_invalid');

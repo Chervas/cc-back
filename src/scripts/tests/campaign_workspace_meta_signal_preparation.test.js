@@ -194,8 +194,48 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   }
   data = { ...safe, eligibleEvents: ['Lead'], eligibleWebOrigins: ['https://clinic.example'] };
   assert.deepEqual(await client.check(context, 2, '31'), data);
+  assert.deepEqual(await client.check(context, 2, null), data);
+  assert.deepEqual(calls.at(-1).payload, { clinicId: 2, datasetId: null });
+  data = { ...data, datasetId: 'invalid' };
+  await assert.rejects(client.check(context, 2, null), { code: 'broker_response_invalid' });
   gate = false;
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
+});
+
+test('an authorized existing pixel can be prepared without a configured ID or the Ads pixel catalogue', async () => {
+  const h = harness();
+  h.models.MetaConnection.findByPk = async id => ({ id, credentials_external: true, broker_app_id: '42' });
+  const brokerContext = {};
+  const targets = [{ clinicId: 1, datasetId: null, clinicName: 'Centro' }];
+  const checks = [];
+  const options = {
+    capiEnabled: () => true,
+    recommendDestinations: async ({ includeLabels }) => { assert.equal(includeLabels, true); return targets; },
+    adsReader: {
+      prepare: async () => brokerContext, assert: async () => ({ id: '20', clinicIds: [1] }),
+      read: async () => assert.fail('CAPI destination proof must not depend on the catalogue'),
+    },
+    capiBroker: { check: async (context, clinicId, datasetId) => {
+      assert.equal(context, brokerContext);
+      checks.push([clinicId, datasetId]);
+      return { clinicId, datasetId: datasetId || '30', datasetReadVerified: true, deliveryVerified: false };
+    } },
+  };
+  const initial = await h.load(options);
+  assert.deepEqual(initial.datasets, []);
+  assert.deepEqual(initial.capi_access.targets, [{ clinic_id: 1, dataset_id: null, clinic_name: 'Centro', verified: false }]);
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  const result = await run();
+  assert.deepEqual(result.capi_access.targets, [{ clinic_id: 1, dataset_id: '30', clinic_name: 'Centro', verified: true }]);
+  assert.equal(result.preparation.state, null);
+  assert.equal(h.state.setting.activation, null);
+  assert.deepEqual((await h.load(options)).capi_access, result.capi_access);
+  await run();
+  assert.deepEqual(checks, [[1, null]]);
+  targets[0].datasetId = '31';
+  assert.equal((await h.load(options)).capi_access.status, 'unchecked');
+  assert.equal((await run()).capi_access.targets[0].dataset_id, '31');
+  assert.deepEqual(checks, [[1, null], [1, '31']]);
 });
 
 test('only the separate sender executes a permitted conversion with a stable broker request identity', async () => {
@@ -278,6 +318,10 @@ test('recommendation needs a matching verified website for every selected web ca
   shared.records[1].config.meta_ads.pixel_id = '31';
   assert.deepEqual(selectConfiguredDestinations(shared), [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: '31' }]);
   assert.equal(selectConfiguredDataset(shared), null);
+  const discovered = fixture();
+  delete discovered.records[1].config.meta_ads.pixel_id;
+  assert.deepEqual(selectConfiguredDestinations({ ...discovered, allowAutomatic: true }),
+    [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: null }]);
   const nativeOnly = fixture();
   nativeOnly.inventory.campaigns = nativeOnly.inventory.campaigns.slice(2);
   const options = { ...nativeOnly, allowNative: true, includeSources: true };
@@ -285,6 +329,8 @@ test('recommendation needs a matching verified website for every selected web ca
   // A group fallback, or a pixel attached to a different account, never supplies a native clinic destination.
   Object.assign(nativeOnly.records[0], { assignment_scope: 'group', group_id: 8, clinic_id: null });
   assert.deepEqual(selectConfiguredDestinations(options), []);
+  assert.deepEqual(selectConfiguredDestinations({ ...options, records: [], allowAutomatic: true }),
+    [{ clinicId: 1, datasetId: null, webOrigins: [], hasNative: true }]);
   Object.assign(nativeOnly.records[0], { assignment_scope: 'clinic', group_id: null, clinic_id: 1 });
   nativeOnly.records[0].config.meta_ads.ad_account_id = 'act_21';
   assert.deepEqual(selectConfiguredDestinations(options), []);

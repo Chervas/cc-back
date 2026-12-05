@@ -142,6 +142,24 @@ test('wrong clinic, asset, signer or extra inputs fail before Secrets Manager an
   assert.equal(r.calls.length, 0);
 });
 
+test('automatic read selects only an unambiguous owner destination for that exact clinic and account', async t => {
+  const r = await ready(t);
+  const auto = { clinicId: payload.clinicId, datasetId: null };
+  r.capiDestinations.destinations.push({ ...r.entry, clinicId: 71, datasetId: '613', secretArn: r.entry.secretArn + '-other-clinic' });
+  const verified = await r.check(auto);
+  assert.equal(verified.data.datasetId, '611');
+  assert.equal(verified.data.deliveryVerified, false);
+  assert.deepEqual(r.calls, ['/v24.0/debug_token', '/v24.0/611']);
+  const before = r.f.state.awsCalls.length;
+  r.capiDestinations.destinations.push({ ...r.entry, datasetId: '612', secretArn: r.entry.secretArn + '-alternate' });
+  await assert.rejects(r.check(auto), { code: 'scope_denied' });
+  await assert.rejects(r.check({ ...auto, clinicId: 999 }), { code: 'scope_denied' });
+  assert.equal(r.f.state.awsCalls.length, before);
+  assert.equal(r.calls.length, 2);
+  assert.equal((await r.check()).data.datasetId, '611');
+  assert.equal(r.posted.length, 0);
+});
+
 test('an active enrollment without CAPI opt-in cannot check a destination', async t => {
   const r = await ready(t, { enabled: false });
   await assert.rejects(r.check(), { code: 'scope_denied' });

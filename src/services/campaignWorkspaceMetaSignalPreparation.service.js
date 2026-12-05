@@ -186,10 +186,13 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   };
   const loadContext = () => metaSignalPreparationContext({ models, scope, accountId, now: now(), catalogueOnly: true, adsReader });
   await authorize();
-  let context, current, datasets;
+  let context, current, datasets, targets;
   try {
     context = await loadContext();
-    datasets = context.catalogueOnly ? await listBrokerDatasets(context, authorize) : await listAccountDatasets(context, read);
+    targets = context.catalogueOnly && capiEnabled() ? await recommendDestinations({ models, scope, accountId,
+      connectionId: context.connectionId, setting: context.setting, now: now(), includeLabels: true }) : [];
+    // The clinic's dedicated CAPI proof does not need the Ads catalogue grant.
+    datasets = targets.length ? [] : context.catalogueOnly ? await listBrokerDatasets(context, authorize) : await listAccountDatasets(context, read);
     current = await loadContext();
   } catch (error) {
     if (error.code === 'marketing_scope_forbidden' || error.code?.startsWith('workspace_') || error.code === 'scope_not_found') throw error;
@@ -201,10 +204,7 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   if (preparation.state === 'access_verified' && !datasets.some(row => row.id === preparation.dataset_id)) preparation = { ...preparation, status: 'stale', state: null };
   const suggested = datasets.length ? await recommend({ models, scope, accountId, connectionId: current.connectionId,
     setting: current.setting, now: now() }) : null;
-  const targets = current.catalogueOnly && capiEnabled() && datasets.length ? await recommendDestinations({ models, scope,
-    accountId, connectionId: current.connectionId, setting: current.setting, now: now() }) : [];
-  const capiAccess = targets.length && targets.every(target => datasets.some(row => row.id === target.datasetId))
-    ? capi.projection(capi.currentProof(current, targets, now()), targets, now()) : null;
+  const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, now()), targets, now()) : null;
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
@@ -243,7 +243,7 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
     if (context.catalogueOnly) {
       const { context: result, proof } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext,
         loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
-          connectionId: current.connectionId, setting: current.setting, now: now(), transaction }),
+          connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }),
         assureEnabled: capiEnabled, broker: capiBroker, now });
       return { success: true, configuration: publicSettings(result.setting, scope),
         preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof };
