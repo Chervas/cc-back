@@ -378,7 +378,7 @@ test('setup checks the exact advertised page from fresh cached inventory without
       },
       evaluateSnippetHtml: () => assert.fail('the other offer cannot verify the selected destination'),
     });
-    assert.equal(await inspectLanding(page, options.installation.record, { createInspection }), 'destination_changed');
+    assert.deepEqual(await inspectLanding(page, options.installation.record, { createInspection }), { status: 'destination_changed' });
     return 1;
   };
   const [queued] = h.jobs.values();
@@ -418,10 +418,76 @@ test('landings share one legal check per origin and keep prior verified observat
     ['pending', true], ['verified', false], ['unreachable', false],
   ]);
   for (const page of pages.slice(0, 2)) {
-    assert.equal(await inspectLanding(page, record, { createInspection, legalChecks }), 'verified');
+    assert.deepEqual(await inspectLanding(page, record, { createInspection, legalChecks }), {
+      status: 'verified', contact_actions: { form: false, phone: false, whatsapp: false },
+    });
   }
   assert.deepEqual(fetched, [first, second]);
   assert.equal(legalRequests, 1);
+});
+
+test('the inventory lists public contact actions and follows the same-site booking form once', async () => {
+  const { CHECK_VERSION, landingPages, inspectLanding, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const site = 'https://example.test';
+  const booking = `${site}/pedir-cita/?tratamiento=facial`;
+  const campaign = { destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
+    urls: [`${site}/ads/labios/`, `${site}/ads/ficha/?oferta=17`] };
+  const html = `<form><input type="email" autocomplete="username"><input type="password"></form>
+    <template><form><input type="email"></form></template><a hidden href="tel:+34966000000">Hidden</a>
+    <a href="tel:+34966000001">Llama</a><a href="https://wa.me/34600000000">WhatsApp</a>
+    <a href="/pedir-cita/?tratamiento=facial&amp;utm_source=google">Pide tu cita</a>`;
+  const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true };
+  const landingRecord = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
+  const { preparationRevision } = require('../../lib/intake-campaign-preparation');
+  const revision = preparationRevision(landingRecord);
+  const installation = { record: landingRecord, domains: ['example.test'], observations: {}, revision };
+  const seen = [];
+  const createInspection = () => ({ fetchFirstHtml: async ([url], _bypass, restrictHost, policy) => {
+    assert.equal(restrictHost, true);
+    if (url === booking) assert.deepEqual(policy, { sameOrigin: site });
+    seen.push(url);
+    return { html: url === booking ? '<form data-cc-server-intake="true" data-cc-ignore="true"><input type="tel"></form>' : html, finalUrl: url };
+  }, evaluateSnippetHtml: async () => verified, verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
+  let publishedConfig;
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+  const models = { sequelize: { transaction: run => run(transaction) }, IntakeConfig: {
+    findByPk: async () => landingRecord, update: async ({ config }) => { publishedConfig = config; },
+  } };
+  assert.equal(await refreshLandingChecks({ models, campaign, installation, now: () => NOW,
+    authorize: async () => true,
+    inspect: (page, record, options) => inspectLanding(page, record, { ...options, createInspection }),
+  }), 2);
+  assert.deepEqual(seen, [campaign.urls[0], booking, campaign.urls[1]]);
+  const actions = { form: false, phone: true, whatsapp: true, booking: 'form_detected' };
+  const cache = publishedConfig.campaign_landing_checks.observations;
+  for (const page of landingPages(campaign, { ...installation, observations: cache }, NOW)) {
+    assert.deepEqual(page.contactActions, actions);
+    assert.equal(cache[page.id].version, CHECK_VERSION);
+    assert.equal(page.due, false);
+  }
+  assert.ok(!JSON.stringify(cache).includes('34600000000'));
+  assert.ok(!JSON.stringify(cache).includes('/pedir-cita/'));
+});
+
+test('an unchecked, redirected or throttled booking link never removes the landing check', async () => {
+  const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const site = 'https://example.test';
+  const page = { url: `${site}/ad/`, domain: 'example.test', key: `${site}/ad` };
+  const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true };
+  for (const option of ['foreign', 'action_parameter', 'redirected', 'no_form', 'no_capture', 'limited']) {
+    const observed = [];
+    const createInspection = () => ({ fetchFirstHtml: async ([url]) => {
+      observed.push(url);
+      if (url === page.url) return { html: `<a href="${option === 'foreign' ? 'https://otro.example.test' : ''}/pedir-cita/${option === 'action_parameter' ? '?action=discard' : ''}">Pedir cita</a>`, finalUrl: url };
+      if (option === 'limited') return { lastError: { response: { status: 429 } } };
+      return { html: option === 'no_form' ? '<p>Contacto</p>' : '<form><input name="tel" type="text"></form>',
+        finalUrl: option === 'redirected' ? `${site}/otra-pagina/` : url };
+    }, evaluateSnippetHtml: async (_html, url) => url !== page.url && option === 'no_capture' ? { installed: false } : verified,
+    verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
+    const outcome = await inspectLanding(page, { config: {} }, { createInspection });
+    assert.deepEqual(outcome, { status: 'verified', contact_actions: { form: false, phone: false, whatsapp: false, booking: 'unverified' } });
+    assert.deepEqual(observed, ['foreign', 'action_parameter'].includes(option) ? [page.url] : [page.url, `${site}/pedir-cita/`]);
+  }
 });
 
 test('hosting throttling cannot be saved as an inaccessible page or a broken legal link', async () => {

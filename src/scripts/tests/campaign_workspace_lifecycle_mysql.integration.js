@@ -83,7 +83,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     return record;
   };
   const { loadLandingInstallations, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
-  async function observePage(clinicId, pageUrl, inspect = async () => 'verified') {
+  async function observePage(clinicId, pageUrl, inspect = async () => ({ status: 'verified' })) {
     const installations = await loadLandingInstallations({ models, selectedClinics: [{ id_clinica: clinicId }], groups: [] });
     const checked = await refreshLandingChecks({ models, installation: installations.get(clinicId),
       campaign: { destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(), urls: [pageUrl] },
@@ -190,10 +190,13 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');
     await observePage(clinic, url, async page => {
       assert.equal(page.url, url);
-      return 'verified';
+      return { status: 'verified', contact_actions: { form: false, phone: true, whatsapp: true, booking: 'form_detected' } };
     });
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.campaigns[0].reason, 'web_capture_required');
+    assert.deepEqual(preparation.campaigns[0].webPages[0].contactActions,
+      { form: false, phone: true, whatsapp: true, booking: 'form_detected' });
+    assert.equal(preparation.campaigns[0].webPages[0].received, false);
     report.checks.push('a home-page check leaves the ad URL pending; its own check exposes disabled capture and changing the configuration invalidates the observations');
     await site.update({ config: record.config, hmac_key: record.hmac_key });
     assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');

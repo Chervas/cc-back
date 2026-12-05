@@ -61,9 +61,10 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
   const configuredConsentProvider = String(recordFeatures.consent_provider || '').trim().toLowerCase();
   const configuredExternalCmpProvider = String(recordFeatures.external_cmp_provider || '').trim().toLowerCase();
 
-  const fetchSafeHtml = async (initialUrl, bypassCache = false, restrictHost = false) => {
+  const fetchSafeHtml = async (initialUrl, bypassCache = false, restrictHost = false, sameOrigin = null) => {
     let currentUrl = initialUrl;
     for (let redirectCount = 0; redirectCount <= 5; redirectCount += 1) {
+      if (sameOrigin && new URL(currentUrl).origin !== sameOrigin) throw new Error('La redirección salió del origen de la página');
       const safeTarget = await resolveSafeHttpTarget(currentUrl);
       const host = normalizeDomain(safeTarget.hostname);
       if (!isDomainAllowed(allowlist, host) || (restrictHost && stripWww(host) !== stripWww(domain))) {
@@ -112,12 +113,12 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
     throw new Error('La web superó el límite de redirecciones');
   };
 
-  const fetchFirstHtml = async (urls, bypassCache = false, restrictHost = false) => {
+  const fetchFirstHtml = async (urls, bypassCache = false, restrictHost = false, { sameOrigin = null } = {}) => {
     let lastError = null;
 
     for (const url of urls) {
       try {
-        return await fetchSafeHtml(url, bypassCache, restrictHost);
+        return await fetchSafeHtml(url, bypassCache, restrictHost, sameOrigin);
       } catch (e) {
         lastError = e;
       }

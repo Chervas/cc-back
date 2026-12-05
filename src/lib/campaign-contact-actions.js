@@ -1,0 +1,100 @@
+'use strict';
+
+const { parseDocument } = require('htmlparser2');
+const { publicHttpUrl } = require('./safeHttpTarget');
+const { webMeasurementUrl, destinationKey } = require('../services/campaignWorkspaceReception.service');
+
+const BOOKING_PATH = /(?:^|\/)(?:pedir-cita|pide-cita|solicitar-cita|reservar-cita|pedir-hora|reservar-hora|cita-online|book-appointment|booking)(?:\/|$)/i;
+const BOOKING_LABEL = /\b(?:(?:pide|pedir|solicita|solicitar|reserva|reservar|agenda|agendar|concertar)\s+(?:(?:tu|mi|una)\s+)?(?:cita|hora)|book\s+(?:(?:an|your)\s+)?appointment)\b/i;
+const WHATSAPP = /^(?:www\.)?(?:wa\.me|(?:api|web)\.whatsapp\.com)$/i;
+const IGNORE = new Set(['script', 'style', 'noscript', 'template', 'svg']);
+const BOOKING_QUERY = new Set(['tratamiento', 'oferta', 'categoria']);
+const contactFieldName = /(?:^|[^a-z])(?:phone|tel(?:e[fph]on(?:e|o))?|m[oó]vil|mobile|e-?mail|correo)(?:$|[^a-z])/i;
+
+function htmlElements(root) {
+  const found = [];
+  const stack = [...(root.children || [])].reverse();
+  while (stack.length) {
+    const node = stack.pop();
+    if (node.type !== 'tag' || IGNORE.has(node.name) || Object.hasOwn(node.attribs, 'hidden')) continue;
+    found.push(node);
+    for (let index = node.children.length - 1; index >= 0; index--) stack.push(node.children[index]);
+  }
+  return found;
+}
+
+function hasContactForm(elements) {
+  return elements.some(form => {
+    if (form.name !== 'form') return false;
+    const { attribs } = form;
+    const managed = attribs['data-cc-server-intake'] === 'true' || attribs['data-cc-native-intake'] === 'true';
+    if (attribs['data-cc-internal'] || (!managed && attribs['data-cc-ignore'] === 'true')) return false;
+    const fields = htmlElements(form).filter(node => node.name === 'input');
+    return !fields.some(node => node.attribs.type?.toLowerCase() === 'password') && fields.some(node => {
+      const { name, type, autocomplete } = node.attribs;
+      const kind = type?.toLowerCase();
+      return ['tel', 'email'].includes(kind) || (!kind || kind === 'text')
+        && (['tel', 'email'].includes(autocomplete) || contactFieldName.test(name || ''));
+    });
+  });
+}
+
+function linkLabel(node) {
+  const pieces = [node.attribs['aria-label'], node.attribs.title];
+  const stack = [...node.children].reverse();
+  while (stack.length && pieces.length < 24) {
+    const child = stack.pop();
+    if (child.type === 'text') pieces.push(child.data);
+    else if (child.type === 'tag' && !IGNORE.has(child.name) && !Object.hasOwn(child.attribs, 'hidden')) {
+      for (let index = child.children.length - 1; index >= 0; index--) stack.push(child.children[index]);
+    }
+  }
+  return pieces.filter(Boolean).join(' ').replace(/\s+/g, ' ');
+}
+
+function scanContactActions(html, checkedUrl) {
+  const current = new URL(checkedUrl);
+  const elements = htmlElements(parseDocument(html));
+  const form = hasContactForm(elements);
+  const bookingTargets = new Set();
+  let booking = false;
+  let inlineBooking = false;
+  let uncheckedBooking = false;
+  let phone = false;
+  let whatsapp = false;
+  for (const { attribs, name, children } of elements) {
+    const href = name === 'a' ? attribs.href : null;
+    const tel = attribs['data-cc-tel'] || (href && /^tel:/i.test(href.trim()) ? href.trim().slice(4) : '');
+    if (typeof tel === 'string' && tel.replace(/\D/g, '').length >= 7) phone = true;
+    if (!href || href.length > 2048) continue;
+    let url;
+    try { url = new URL(href, current); } catch { continue; }
+    if (url.protocol === 'whatsapp:' || ['https:', 'http:'].includes(url.protocol) && WHATSAPP.test(url.hostname)) {
+      whatsapp = true;
+      continue;
+    }
+    if (!['https:', 'http:'].includes(url.protocol) || (!BOOKING_PATH.test(url.pathname)
+      && attribs['data-cc-contact-action'] !== 'booking' && !BOOKING_LABEL.test(linkLabel({ attribs, children })))) continue;
+    booking = true;
+    if (url.origin !== current.origin || !publicHttpUrl(url.href, { requireHttps: true })) {
+      uncheckedBooking = true;
+    } else if (destinationKey(url.href) === destinationKey(current.href)) {
+      const fragmentTarget = url.hash && elements.find(node => node.attribs.id === url.hash.slice(1));
+      const inlineForm = fragmentTarget ? hasContactForm([fragmentTarget, ...htmlElements(fragmentTarget)]) : !url.hash && form;
+      if (inlineForm) inlineBooking = true;
+      else uncheckedBooking = true;
+    } else {
+      const target = webMeasurementUrl(url.href);
+      const safeQuery = [...target.searchParams].every(([key, value]) => BOOKING_QUERY.has(key) && /^[a-z0-9][a-z0-9-]{0,79}$/i.test(value));
+      if (safeQuery && BOOKING_PATH.test(target.pathname)) bookingTargets.add(target.href);
+      else uncheckedBooking = true;
+    }
+  }
+  return { form, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets: [...bookingTargets] };
+}
+
+function hasBookingForm(html) {
+  return hasContactForm(htmlElements(parseDocument(html)));
+}
+
+module.exports = { scanContactActions, hasBookingForm };

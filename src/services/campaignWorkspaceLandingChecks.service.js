@@ -8,12 +8,15 @@ const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/
 const { publicHttpUrl } = require('../lib/safeHttpTarget');
 const { resolveWebMeasurementMarketingState } = require('./campaignMeasurementReadiness.service');
 const { webMeasurementUrl, destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
+const { scanContactActions, hasBookingForm } = require('../lib/campaign-contact-actions');
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const CHECK_VERSION = 2;
+const CHECK_VERSION = 3;
 const HTML_REQUEST_INTERVAL_MS = 850;
 const BATCH_SIZE = 30;
+const BOOKING_TARGETS_PER_PAGE = 2;
+const BOOKING_TARGETS_PER_CAMPAIGN = 4;
 const RESULTS = new Set(['verified', 'unreachable', 'destination_changed', 'capture_missing',
   'consent_unverified', 'legal_unverified']);
 
@@ -59,8 +62,10 @@ function landingPages(campaign, installation, now) {
       && (prior.status === 'verified' || prior.version === CHECK_VERSION);
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
+    const contactActions = covered && valid && prior.version === CHECK_VERSION ? prior.contact_actions : null;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
-      due: covered && (!valid || status !== 'verified' && age >= RETRY_MS) });
+      ...(contactActions ? { contactActions } : {}),
+      due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION) && age >= RETRY_MS) });
   }
   return [...pages.values()];
 }
@@ -74,7 +79,34 @@ function hostingRateLimit() {
   return Object.assign(new Error('workspace_destination_site_rate_limited'), { code: 'workspace_destination_site_rate_limited' });
 }
 
-async function inspectLanding(page, record, { createInspection = createIntakeSiteInspection, beforeHtmlFetch, legalChecks } = {}) {
+async function inspectContactActions(fetched, inspect, bookingChecks) {
+  const { form, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets } = scanContactActions(fetched.html, fetched.finalUrl);
+  const actions = { form, phone, whatsapp };
+  if (!booking) return actions;
+
+  let verified = inlineBooking || bookingTargets.length > 0;
+  for (const target of bookingTargets.slice(0, BOOKING_TARGETS_PER_PAGE)) {
+    const key = destinationKey(target);
+    if (!bookingChecks.targets.has(key) && !bookingChecks.throttled && bookingChecks.targets.size < BOOKING_TARGETS_PER_CAMPAIGN) {
+      bookingChecks.targets.set(key, await inspectBookingTarget(target, inspect, bookingChecks).catch(() => false));
+    }
+    if (bookingChecks.targets.get(key) !== true) verified = false;
+  }
+  return { ...actions, booking: verified && !uncheckedBooking && bookingTargets.length <= BOOKING_TARGETS_PER_PAGE
+    ? 'form_detected' : 'unverified' };
+}
+
+async function inspectBookingTarget(target, inspect, bookingChecks) {
+  const sameOrigin = new URL(target).origin;
+  const page = await inspect.fetchFirstHtml([target], false, true, { sameOrigin });
+  if (page.lastError?.response?.status === 429) bookingChecks.throttled = true;
+  if (!page.html || destinationKey(page.finalUrl) !== destinationKey(target) || !hasBookingForm(page.html)) return false;
+  const evidence = await inspect.evaluateSnippetHtml(page.html, page.finalUrl);
+  return evidence.installed === true && evidence.runtime_compatible === true;
+}
+
+async function inspectLanding(page, record, { createInspection = createIntakeSiteInspection, beforeHtmlFetch, legalChecks,
+  bookingChecks = { targets: new Map(), throttled: false } } = {}) {
   const recordConfig = record.config || {};
   const group = record.assignment_scope === 'group';
   const inspect = createInspection({
@@ -84,12 +116,13 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   });
   const fetched = await inspect.fetchFirstHtml([page.url], false, true);
   if (fetched.lastError?.response?.status === 429) throw hostingRateLimit();
-  if (!fetched.html) return 'unreachable';
+  if (!fetched.html) return { status: 'unreachable' };
   // A different offer, route or protocol needs its own observation. www and trailing slash are equivalent.
-  if (destinationKey(fetched.finalUrl) !== page.key) return 'destination_changed';
+  if (destinationKey(fetched.finalUrl) !== page.key) return { status: 'destination_changed' };
   const evidence = await inspect.evaluateSnippetHtml(fetched.html, fetched.finalUrl);
-  if (!evidence.installed || !evidence.runtime_compatible) return 'capture_missing';
-  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return 'consent_unverified';
+  const observation = async status => ({ status, contact_actions: await inspectContactActions(fetched, inspect, bookingChecks).catch(() => undefined) });
+  if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
+  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
   const texts = recordConfig.texts || {};
   const legalUrls = [texts.legal_url || texts.terms_url, texts.cookies_url, texts.privacy_url];
   // Path-relative legacy links can resolve to different pages within the same site.
@@ -98,7 +131,7 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   const legal = legalChecks?.get(key) || await inspect.verifyConfiguredLegalPages(fetched.finalUrl);
   if (Object.values(legal.legal_pages || {}).some(result => result.reason === 'rate_limited')) throw hostingRateLimit();
   legalChecks?.set(key, legal);
-  return legal.legal_urls_detected ? 'verified' : 'legal_unverified';
+  return observation(legal.legal_urls_detected ? 'verified' : 'legal_unverified');
 }
 
 async function refreshLandingChecks({ models, campaign, installation, authorize, now = () => new Date(), inspect = inspectLanding }) {
@@ -106,6 +139,7 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   const { record, revision } = installation;
   const pages = landingPages(campaign, installation, now()).filter(page => page.due);
   const legalChecks = new Map();
+  const bookingChecks = { targets: new Map(), throttled: false };
   let lastHtmlRequest = 0;
   const beforeHtmlFetch = async () => {
     const wait = lastHtmlRequest + HTML_REQUEST_INTERVAL_MS - Date.now();
@@ -118,9 +152,9 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     const batch = pages.slice(batchStart, batchStart + BATCH_SIZE);
     const observed = {};
     for (const page of batch) {
-      const status = await inspect(page, record, { beforeHtmlFetch, legalChecks });
+      const { status, contact_actions } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
       if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
-      observed[page.id] = { status, checked_at: now().toISOString(), version: CHECK_VERSION };
+      observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
     }
     const saved = await models.sequelize.transaction(async transaction => {
       await authorize({ transaction });

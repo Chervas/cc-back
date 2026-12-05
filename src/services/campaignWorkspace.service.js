@@ -326,8 +326,8 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       configurationScope: record ? { scope_type: record.assignment_scope, scope_id: Number(record.assignment_scope === 'group' ? record.group_id : record.clinic_id) } : null,
       installationRevision: record ? [Number(record.id), revision] : null,
       webCheckPending: pendingLandingChecks(campaign, installation, now),
-      webPages: pages.map(({ url, id, status }) => ({
-        url, status, received: receipt?.receivedKeys?.includes(id) === true,
+      webPages: pages.map(({ url, id, status, contactActions }) => ({
+        url, status, ...(contactActions ? { contactActions } : {}), received: receipt?.receivedKeys?.includes(id) === true,
       })),
       privacy: { checked: true, ready, detail, key },
       // Setup and a received lead are separate evidence; mixed campaigns need both channels.
