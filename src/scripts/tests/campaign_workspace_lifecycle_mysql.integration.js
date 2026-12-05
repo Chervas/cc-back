@@ -7,7 +7,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
-const { randomBytes, createHmac } = require('node:crypto');
+const { randomBytes, randomUUID, createHash, createHmac } = require('node:crypto');
 const { DataTypes } = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
 
@@ -59,9 +59,24 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { loadWorkspacePreparation } = require('../../services/campaignWorkspacePreparation.service');
   const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
   const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
+  const { resolveWorkspaceSignalRoute } = require('../../services/campaignWorkspaceSignalRouting.service');
   const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
+  const verifiedSite = (clinicId, host) => {
+    const record = { clinic_id: clinicId, assignment_scope: 'clinic', domains: [host], hmac_key: randomBytes(32).toString('hex'),
+      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick', form_intercept_enabled: true },
+        texts: { legal_url: '/legal', cookies_url: '/cookies', privacy_url: '/privacy' } } };
+    const configHash = buildVerificationConfigHash({ scopeType: 'clinic', scopeId: clinicId, domains: record.domains,
+      config: record.config, hmacKey: record.hmac_key });
+    const issued = issueVerificationAttestation({ scopeType: 'clinic', scopeId: clinicId, domain: host, configHash,
+      signals: { installed: true, runtime_compatible: true, runtime_version: '3.3.2', consent_mode_detected: true,
+        google_consent_mode_detected: true, legal_urls_detected: true,
+        legal_pages: Object.fromEntries(['legal', 'cookies', 'privacy'].map(key => [key, { configured: true, reachable: true }])) } });
+    assert.ok(issued.token);
+    record.config.snippet_verification = { attestations_by_domain: { [host]: issued.token } };
+    return record;
+  };
   const accessOptions = { membershipModel: models.UsuarioClinica, globalAdminCheck: () => false };
   const hasAccess = input => hasMarketingClinicScopeAccess({ ...input, ...accessOptions });
   const scheduledChecks = [];
@@ -76,7 +91,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       : options),
     requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
   const { ingestLead } = require('../../controllers/intake.controller');
-  const { loadCampaignWorkspace } = require('../../services/campaignWorkspace.service');
+  const { loadCampaignWorkspace, loadWebEvidence } = require('../../services/campaignWorkspace.service');
   const express = require('express'), asyncHandler = require('express-async-handler'), jwt = require('jsonwebtoken');
   const secret = randomBytes(32), token = jwt.sign({ userId: actor }, secret, { expiresIn: 600 });
   const app = express(); app.use(express.json({ verify: (req, res, body) => { req.rawBody = body; } }));
@@ -149,17 +164,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count(), 2);
     let preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.campaigns[0].reason, 'destination_unverified');
-    const record = { clinic_id: clinic, assignment_scope: 'clinic', domains: [domain], hmac_key: 'fictitious-snippet-only',
-      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick', form_intercept_enabled: true },
-        texts: { legal_url: '/legal', cookies_url: '/cookies', privacy_url: '/privacy' } } };
-    const issued = issueVerificationAttestation({ scopeType: 'clinic', scopeId: clinic, domain,
-      configHash: buildVerificationConfigHash({ scopeType: 'clinic', scopeId: clinic, domains: record.domains,
-        config: record.config, hmacKey: record.hmac_key }),
-      signals: { installed: true, runtime_compatible: true, runtime_version: '3.3.2', consent_mode_detected: true,
-        google_consent_mode_detected: true, legal_urls_detected: true,
-        legal_pages: Object.fromEntries(['legal', 'cookies', 'privacy'].map(key => [key, { configured: true, reachable: true }])) } });
-    assert.ok(issued.token);
-    record.config.snippet_verification = { attestations_by_domain: { [domain]: issued.token } };
+    const record = verifiedSite(clinic, domain);
     await models.IntakeConfig.create(record);
     await campaign.update({ destination_detection: { workspace_google: { version: 1, source: 'workspace_google_ads',
       status: 'checked', complete: true, checked_at: new Date().toISOString(), kind: 'web', urls: [url], forms: [] } } });
@@ -220,7 +225,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const summary = await ok(request('GET', ''));
     assert.equal(summary.report.rows.length, 1); assert.equal(summary.report.healthBlocks.length, 6);
     assert.equal(summary.report.current.leads, 1);
-    assert.doesNotMatch(JSON.stringify(summary), /fictitious-snippet-only|Contacto ficticio QA|attestations_by_domain/);
+    assert.doesNotMatch(JSON.stringify(summary), /Contacto ficticio QA|attestations_by_domain/);
+    assert.equal(JSON.stringify(summary).includes(record.hmac_key), false);
     assert.equal(await models.JobRequest.count(), 0);
     report.checks.push('SQL receipt join changes the review revision; fresh review activates measurement without signals/jobs, preserves web settings and restores the real report with six health blocks');
 
@@ -315,6 +321,79 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(unexpected, []);
     report.checks.push('concurrent setup requests lock one MySQL workspace and create one scoped destination job without exposing lead or advertising data');
 
+    const independentSites = [];
+    for (const [index, clinicId] of [81, 82].entries()) {
+      const campaignId = '300' + index;
+      const host = `sede-${clinicId}.example.invalid`;
+      const pageUrl = `https://${host}/contacto`;
+      const installation = await models.IntakeConfig.create(verifiedSite(clinicId, host));
+      independentSites.push(installation);
+      await models.ExternalCampaignInventory.update({ destination_detection: { workspace_google: { version: 1,
+        source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: new Date().toISOString(),
+        kind: 'web', urls: [pageUrl], forms: [] } } }, { where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: campaignId } });
+      const receipt = await request('POST', '', { clinic_id: clinicId, source: 'web', channel: 'paid',
+        event_id: `qa-grupo-web-${clinicId}`, google_ads_customer_id: groupAccount, google_ads_campaign_id: campaignId,
+        page_url: pageUrl, consent: false, form_submission: { form_id: 'fixture-group-form',
+          page_url: pageUrl, fields: { nombre: 'Interesado ficticio del grupo', email: `sede-${clinicId}@example.invalid` } } }, {
+        intake: true, authenticated: false, signingKey: installation.hmac_key,
+      });
+      assert.equal(receipt.status, 201, JSON.stringify(receipt.body));
+      assert.equal(Number((await models.LeadIntake.findByPk(receipt.body.id)).clinica_id), clinicId);
+      const withReceipt = await ok(request('GET', '/preparation', undefined, groupScope));
+      assert.equal(withReceipt.counts.ready, index + 1);
+      assert.equal(withReceipt.receptionReady, index === 1);
+      if (index === 0) {
+        const early = await request('PUT', '/activation', activation(withReceipt), groupScope);
+        assert.equal(early.status, 409);
+        assert.equal(early.body.error, 'workspace_reception_pending');
+      }
+    }
+    report.checks.push('two signed forms reach their separate clinic sites; only the second received form completes the group review');
+
+    const reviewed = await ok(request('GET', '/preparation', undefined, groupScope));
+    const secondSite = independentSites[1];
+    await secondSite.update(verifiedSite(secondSite.clinic_id, secondSite.domains[0]));
+    const renewed = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(renewed.configuration.version, reviewed.configuration.version);
+    assert.deepEqual(renewed.campaigns, reviewed.campaigns);
+    assert.notEqual(renewed.revision, reviewed.revision);
+    assert.equal(JSON.stringify(renewed).includes(secondSite.hmac_key), false);
+    const staleGroup = await request('PUT', '/activation', activation(reviewed), groupScope);
+    assert.equal(staleGroup.status, 409);
+    assert.equal(staleGroup.body.error, 'workspace_preparation_changed');
+    report.checks.push('renewing one verified web installation invalidates the group confirmation while its reception and selection stay unchanged');
+
+    const localSetting = await models.CampaignWorkspaceSetting.create({ id: randomUUID(), updated_by_user_id: actor,
+      scope_type: 'clinic', scope_id: 82, version: 4,
+      accounts: groupSelection, preferences, activation: { schema_version: 2, mode: 'measurement', status: 'active', signals: { enabled: false } } });
+    const confirmGroup = activation(renewed);
+    const ownMeasurement = await request('PUT', '/activation', confirmGroup, groupScope);
+    assert.equal(ownMeasurement.status, 409);
+    assert.equal(ownMeasurement.body.error, 'workspace_group_clinic_measurement_exists');
+    assert.equal((await localSetting.reload()).version, 4);
+    await localSetting.destroy();
+    const groupSettingBefore = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true });
+    const snapshotSite = async site => createHash('sha256').update(JSON.stringify((await site.reload()).get({ plain: true }))).digest('hex');
+    const sitesBeforeActivation = await Promise.all(independentSites.map(snapshotSite));
+    models.CampaignWorkspaceEvent.addHook('beforeCreate', 'qa-group-audit-failure', () => { throw Error('fictitious_group_audit_failure'); });
+    try {
+      const rolledBack = await request('PUT', '/activation', confirmGroup, groupScope);
+      assert.equal(rolledBack.status, 500);
+      assert.deepEqual(unexpected.splice(0), ['fictitious_group_audit_failure']);
+    } finally { models.CampaignWorkspaceEvent.removeHook('beforeCreate', 'qa-group-audit-failure'); }
+    assert.deepEqual(await models.CampaignWorkspaceSetting.findByPk(groupSettingBefore.id, { raw: true }), groupSettingBefore);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 0);
+    const competingConfirmations = await Promise.all([1, 2].map(() => request('PUT', '/activation', confirmGroup, groupScope)));
+    assert.deepEqual(competingConfirmations.map(result => result.status).sort(), [200, 409]);
+    assert.equal(competingConfirmations.find(result => result.status === 409).body.error, 'workspace_version_conflict');
+    const activeGroup = competingConfirmations.find(result => result.status === 200).body.configuration;
+    assert.equal(activeGroup.activation.status, 'active');
+    assert.equal(activeGroup.activation.signals.enabled, false);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 1);
+    assert.equal(await models.IntakeConfig.count({ where: { assignment_scope: 'group', group_id: 6 } }), 0);
+    assert.deepEqual(await Promise.all(independentSites.map(snapshotSite)), sitesBeforeActivation);
+    report.checks.push('an existing clinic mandate is protected; a failed audit rolls back and concurrent confirmations save one group mandate without changing either website');
+
     const metaId = '8812345678', google = { provider: 'google_ads', account_id: groupAccount };
     const meta = { provider: 'meta_ads', account_id: metaId };
     await models.ClinicMetaAsset.create({ grupoClinicaId: 6, assignmentScope: 'group', metaConnectionId: 4,
@@ -323,23 +402,32 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       campaign_id: '4000', campaign_name: 'Meta de la sede ficticia', status: 'ACTIVE', last_seen_at: new Date() });
     await models.ExternalCampaignAssignment.create({ inventory_id: metaCampaign.id, provider: 'meta_ads', customer_id: metaId,
       campaign_id: '4000', grupo_clinica_id: 6, clinica_id: 82, status: 'active' });
-    await ok(request('PUT', '/configuration', { expected_version: groupPreparation.configuration.version,
+    await ok(request('PUT', '/configuration', { expected_version: activeGroup.version,
       accounts: [...groupSelection, { ...meta, include_future: true, campaign_ids: [] }] }, groupScope));
     const draft = await ok(request('GET', '/configuration', undefined, groupScope));
     await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
       preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
     const routeChecks = [];
     partialSignalEvidence = {
-      loadEvidence: async ({ campaigns }) => new Map(campaigns.map(campaign => {
-        if (campaign.assigned) campaign.destination = 'native';
-        return [campaign.id, { reception: { checked: true, ready: true, detail: 'Formulario ficticio comprobado.' } }];
-      })),
+      loadEvidence: async options => {
+        const evidence = await loadWebEvidence(options);
+        for (const campaign of options.campaigns.filter(row => row.provider === 'meta_ads' && row.assigned)) {
+          campaign.destination = 'native';
+          evidence.set(campaign.id, { reception: { checked: true, ready: true, detail: 'Formulario ficticio comprobado.' } });
+        }
+        return evidence;
+      },
       loadSignalReview: async () => ({
         review: { enabled: true, ready: false, accounts: [{ ...google, ready: true }, { ...meta, ready: false }] },
         authorization: null, readyAuthorization: { schema_version: 1, clinic_ids: [81, 82],
           destinations: [{ ...google, events: [{ event: 'lead', destination_id: '900' }] }] },
       }),
-      resolveRoute: async ({ accountId, clinicId }) => { routeChecks.push([accountId, clinicId]); return { allowed: true }; },
+      resolveRoute: options => resolveWorkspaceSignalRoute({ ...options, verify: async ({ clinicId, accountId, setting }) => {
+        assert.equal(setting.scope_type, 'group');
+        assert.equal(Number(setting.scope_id), 6);
+        routeChecks.push([accountId, clinicId]);
+        return { destinationId: '900', grant: { connection: { id: 2, accessToken: 'offline-fixture' }, grantFingerprint: 'fixture-grant' } };
+      } }),
     };
     const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(mixed.receptionReady, true);
@@ -359,7 +447,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const replay = await request('PUT', '/activation', authorizeSignals, groupScope);
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
-    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 1);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 2);
     assert.equal(await models.JobRequest.count(), 1);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
   } finally {
