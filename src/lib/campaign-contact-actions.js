@@ -5,7 +5,7 @@ const { publicHttpUrl } = require('./safeHttpTarget');
 const { webMeasurementUrl, destinationKey } = require('../services/campaignWorkspaceReception.service');
 
 const BOOKING_PATH = /(?:^|\/)(?:pedir-cita|pide-cita|solicitar-cita|reservar-cita|pedir-hora|reservar-hora|cita-online|book-appointment|booking)(?:\/|$)/i;
-const BOOKING_LABEL = /\b(?:(?:pide|pedir|solicita|solicitar|reserva|reservar|agenda|agendar|concertar)\s+(?:(?:tu|mi|una)\s+)?(?:cita|hora)|book\s+(?:(?:an|your)\s+)?appointment)\b/i;
+const BOOKING_LABEL = /\b(?:(?:pide|pedir|solicita|solicitar|reserva|reservar|agenda|agendar|concertar)\s+(?:(?:tu|mi|una)\s+)?(?:cita|hora|valoraci[oó]n|primera visita)|formulario\s+de\s+valoraci[oó]n|book\s+(?:(?:an|your)\s+)?appointment)\b/i;
 const WHATSAPP = /^(?:www\.)?(?:wa\.me|(?:api|web)\.whatsapp\.com)$/i;
 const IGNORE = new Set(['script', 'style', 'noscript', 'template', 'svg']);
 const BOOKING_QUERY = new Set(['tratamiento', 'oferta', 'categoria']);
@@ -65,7 +65,10 @@ function scanContactActions(html, checkedUrl) {
   for (const { attribs, name, children } of elements) {
     const href = name === 'a' ? attribs.href : null;
     const tel = attribs['data-cc-tel'] || (href && /^tel:/i.test(href.trim()) ? href.trim().slice(4) : '');
-    if (typeof tel === 'string' && tel.replace(/\D/g, '').length >= 7) phone = true;
+    if (typeof tel === 'string' && tel.replace(/\D/g, '').length >= 7) {
+      phone = true;
+      if (href && /^tel:/i.test(href.trim())) continue;
+    }
     if (!href || href.length > 2048) continue;
     let url;
     try { url = new URL(href, current); } catch { continue; }
@@ -85,8 +88,13 @@ function scanContactActions(html, checkedUrl) {
       else uncheckedBooking = true;
     } else {
       const target = webMeasurementUrl(url.href);
-      const safeQuery = [...target.searchParams].every(([key, value]) => BOOKING_QUERY.has(key) && /^[a-z0-9][a-z0-9-]{0,79}$/i.test(value));
-      if (safeQuery && BOOKING_PATH.test(target.pathname)) bookingTargets.add(target.href);
+      // Some websites show the contact form through a read-only variant of the same page.
+      const currentPath = current.pathname.replace(/\/+$/, '');
+      const samePageContactForm = target.pathname.replace(/\/+$/, '') === currentPath
+        && target.searchParams.getAll('contactar').length === 1 && target.searchParams.get('contactar') === '1';
+      const safeQuery = [...target.searchParams].every(([key, value]) => key === 'contactar' ? samePageContactForm
+        : BOOKING_QUERY.has(key) && /^[a-z0-9][a-z0-9-]{0,79}$/i.test(value));
+      if (safeQuery && (BOOKING_PATH.test(target.pathname) || samePageContactForm)) bookingTargets.add(target.href);
       else uncheckedBooking = true;
     }
   }

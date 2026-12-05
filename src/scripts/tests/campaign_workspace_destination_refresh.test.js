@@ -490,6 +490,36 @@ test('an unchecked, redirected or throttled booking link never removes the landi
   }
 });
 
+test('a same-page valuation link can reveal a form without treating a telephone or an arbitrary query as booking', async () => {
+  const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const page = { url: 'https://example.test/medicina-estetica/cyclone/', domain: 'example.test',
+    key: 'https://example.test/medicina-estetica/cyclone' };
+  const phone = '<a href="tel:+34966000000">Pedir cita de valoración</a>';
+  for (const [href, booking, extraRequest] of [
+    ['', undefined, false],
+    ['?contactar=1#formulario-valoracion', 'form_detected', true],
+    ['?contactar=1&action=delete#formulario-valoracion', 'unverified', false],
+    ['?contactar=0#formulario-valoracion', 'unverified', false],
+    ['/otra/?contactar=1#formulario-valoracion', 'unverified', false],
+    ['?contactar=1&contactar=1#formulario-valoracion', 'unverified', false],
+  ]) {
+    const observed = [];
+    const createInspection = () => ({ fetchFirstHtml: async ([url], _bypass, restrictHost, target) => {
+      observed.push(url);
+      assert.equal(restrictHost, true);
+      if (url !== page.url) assert.deepEqual(target, { sameOrigin: 'https://example.test' });
+      return { html: url === page.url ? phone + (href ? `<a href="${href.replaceAll('&', '&amp;')}">Formulario de valoración</a>` : '')
+        : '<form class="elementor-form"><input type="email"></form>', finalUrl: url };
+    }, evaluateSnippetHtml: async () => ({ installed: true, runtime_compatible: true,
+      consent_mode_detected: true, google_consent_mode_detected: true }),
+    verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
+    const result = await inspectLanding(page, { config: {} }, { createInspection });
+    assert.deepEqual(result, { status: 'verified', contact_actions: { form: false, phone: true, whatsapp: false,
+      ...(booking ? { booking } : {}) } });
+    assert.deepEqual(observed, extraRequest ? [page.url, page.url + '?contactar=1'] : [page.url]);
+  }
+});
+
 test('hosting throttling cannot be saved as an inaccessible page or a broken legal link', async () => {
   const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
   const page = { url: 'https://example.test/ad/', domain: 'example.test', key: 'https://example.test/ad' };

@@ -12,7 +12,7 @@ const { scanContactActions, hasBookingForm } = require('../lib/campaign-contact-
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const CHECK_VERSION = 3;
+const CHECK_VERSION = 4;
 const HTML_REQUEST_INTERVAL_MS = 850;
 const BATCH_SIZE = 30;
 const BOOKING_TARGETS_PER_PAGE = 2;

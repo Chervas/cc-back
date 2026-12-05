@@ -123,17 +123,28 @@ final class CCW_Intake_Bridge
                 $data['consent'][$key] = ($consent[$key] ?? null) === 'granted' ? 'granted' : 'denied';
             }
         }
-        if (($data['consent']['ad_storage'] ?? null) === 'granted'
-            && ($data['consent']['ad_user_data'] ?? null) === 'granted') {
+        $ad_storage_granted = ($data['consent']['ad_storage'] ?? null) === 'granted';
+        $ad_user_data_granted = ($data['consent']['ad_user_data'] ?? null) === 'granted';
+        $first_party_marketing = is_array($consent) && ($consent['version'] ?? '') === 'consent_mode_v2'
+            && ($consent['consent_provider'] ?? '') === 'clinicaclick' && ($consent['marketing'] ?? false) === true;
+        if ($ad_storage_granted && ($ad_user_data_granted || $first_party_marketing)) {
             $landing_url = $this->elementor_page_url($context['landing_url'] ?? null);
             if ($landing_url !== null) {
                 $data['landing_url'] = $landing_url;
             }
-            foreach (array('gclid','gbraid','wbraid','fbclid','utm_source','utm_medium','utm_campaign','utm_content','utm_term',
-                'cc_gads_customer_id','cc_gads_campaign_id','cc_gads_ad_id','cc_gads_adgroup_id',
-                'cc_meta_account_id','cc_meta_campaign_id','cc_meta_ad_id','cc_meta_adset_id') as $key) {
-                if (isset($context[$key]) && is_string($context[$key])) {
-                    $data[$key] = substr(sanitize_text_field($context[$key]), 0, 240);
+            $attribution_fields = array('cc_gads_customer_id','cc_gads_campaign_id','cc_gads_ad_id','cc_gads_adgroup_id',
+                'cc_meta_account_id','cc_meta_campaign_id','cc_meta_ad_id','cc_meta_adset_id');
+            foreach ($attribution_fields as $key) {
+                $value = $context[$key] ?? null;
+                if (is_string($value) && preg_match('/^[0-9]{1,32}$/D', $value)) {
+                    $data[$key] = $value;
+                }
+            }
+            if ($ad_user_data_granted) {
+                foreach (array('gclid','gbraid','wbraid','fbclid','utm_source','utm_medium','utm_campaign','utm_content','utm_term') as $key) {
+                    if (isset($context[$key]) && is_string($context[$key])) {
+                        $data[$key] = substr(sanitize_text_field($context[$key]), 0, 240);
+                    }
                 }
             }
             $data['channel'] = !empty($data['gclid']) || !empty($data['gbraid']) || !empty($data['wbraid'])
@@ -569,6 +580,9 @@ final class CCW_Intake_Bridge
             if (is_string($value) && preg_match('/^[a-z0-9][a-z0-9-]{0,79}$/iD', $value)) {
                 $functional[$key] = $value;
             }
+        }
+        if (($parameters['contactar'] ?? null) === '1') {
+            $functional['contactar'] = '1';
         }
         $page = 'https://' . $parts['host'] . (isset($parts['port']) ? ':' . $parts['port'] : '') . $path;
         return $functional === array() ? $page : $page . '?' . http_build_query($functional, '', '&', PHP_QUERY_RFC3986);

@@ -71,7 +71,7 @@ $GLOBALS['elementor_referer'] = 'https://different.example.test/';
 $bridge->capture_elementor(new ElementorTestRecord());
 check(get_option($key) === false, 'cross-origin source rejected');
 
-$GLOBALS['elementor_referer'] = 'https://cliente.example.test/pedir-cita/?tratamiento=facial&categoria[]=a&email=ficticio%40example.test';
+$GLOBALS['elementor_referer'] = 'https://cliente.example.test/pedir-cita/?tratamiento=facial&categoria[]=a&email=ficticio%40example.test&contactar=1';
 $GLOBALS['ccw_test_http'][$api . '/api/intake/leads'] = ['code' => 201];
 $context = ['event_id' => $event, 'gclid' => 'ficticio', 'consent' => ['ad_storage' => 'granted', 'ad_user_data' => 'granted']];
 foreach ([
@@ -86,7 +86,28 @@ foreach ([
     $bridge->retry_elementor($event);
     $payload = json_decode(end($GLOBALS['ccw_test_posts'])['args']['body'], true);
     check(($payload['landing_url'] ?? null) === $expected, 'only a safe same-site landing may be reported');
-    check($payload['page_url'] === 'https://cliente.example.test/pedir-cita/?tratamiento=facial'
+    check($payload['page_url'] === 'https://cliente.example.test/pedir-cita/?tratamiento=facial&contactar=1'
         && $payload['form_submission']['page_url'] === $payload['page_url'], 'the form page keeps only its functional selection');
+}
+$local = ['event_id' => $event, 'landing_url' => 'https://cliente.example.test/ads/ficha/?oferta=especial-1',
+    'cc_gads_customer_id' => '1234567890', 'cc_gads_campaign_id' => '12345678', 'cc_gads_ad_id' => 'malformed-ad-id',
+    'cc_meta_campaign_id' => '998877', 'gclid' => 'ficticio', 'fbclid' => 'facebook-ficticio', 'utm_content' => 'free-text',
+    'consent' => ['version' => 'consent_mode_v2', 'consent_provider' => 'clinicaclick', 'marketing' => true,
+        'ad_storage' => 'granted', 'ad_user_data' => 'denied']];
+foreach ([true, false] as $allowed) {
+    $local['consent']['marketing'] = $allowed;
+    $_POST['ccw_form_context'] = addslashes(json_encode($local));
+    $bridge->capture_elementor(new ElementorTestRecord());
+    $bridge->retry_elementor($event);
+    $payload = json_decode(end($GLOBALS['ccw_test_posts'])['args']['body'], true);
+    check(($payload['cc_gads_campaign_id'] ?? null) === ($allowed ? '12345678' : null)
+        && ($payload['cc_meta_campaign_id'] ?? null) === ($allowed ? '998877' : null)
+        && ($payload['landing_url'] ?? null) === ($allowed ? $local['landing_url'] : null),
+        'local campaign attribution needs the granted first-party marketing choice');
+    foreach (['gclid', 'fbclid', 'utm_content', 'cc_gads_ad_id'] as $field) {
+        check(!isset($payload[$field]), 'only valid campaign identifiers may be recorded without ad user data consent');
+    }
+    check(($payload['consent']['ad_user_data'] ?? null) === 'denied'
+        && !array_key_exists('google_ads_click_measurement', $payload['consent']), 'first-party attribution grants no sharing');
 }
 echo "Elementor capture and retries passed.\n";
