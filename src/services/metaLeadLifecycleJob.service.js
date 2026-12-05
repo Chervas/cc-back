@@ -11,6 +11,7 @@ const { resolveLeadIntakeConfig } = require('./googleLeadLifecycleConversion.ser
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
 const { sendWorkspaceMetaSignal } = require('./metaWorkspaceSignalDelivery.service');
 const { resolveWorkspaceSignalRoute } = require('./campaignWorkspaceSignalRouting.service');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const JOB_TYPE = 'campaign_meta_crm_signal';
 const ORIGIN = 'campaign_crm_milestone';
@@ -19,7 +20,7 @@ const positiveId = value => ['string', 'number'].includes(typeof value) && /^[1-
   && Number.isSafeInteger(Number(value)) ? Number(value) : null;
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
-const enabled = dependencies => (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true';
+const enabled = dependencies => workspaceSignalWorkerEnabled('meta_ads', dependencies.env);
 const reason = error => /^(workspace_|meta_lead_|meta_crm_)[a-z0-9_]{1,90}$/.test(error?.code || '')
   ? error.code : 'meta_crm_unavailable';
 

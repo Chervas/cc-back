@@ -5,11 +5,12 @@ const Capi = require('../../services/integrations-broker/src/meta-marketing-capi
 const Event = require('../../services/integrations-broker/src/meta-marketing-capi-event');
 const { graphId } = require('../../services/integrations-broker/src/meta-marketing-contract');
 const { createConfiguredMetaMarketingClient, forModels: scopeForModels } = require('./metaMarketingBrokerReader.service');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const fail = code => { throw Object.assign(Error(code), { code }); };
 const exact = (object, keys) => object && Object.getPrototypeOf(object) === Object.prototype
   && Object.keys(object).sort().join(',') === keys;
-const deliveryEnabled = () => process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true'
+const deliveryEnabled = () => workspaceSignalWorkerEnabled('meta_ads')
   && process.env.CAMPAIGN_WORKSPACE_META_CAPI_DELIVERY_ENABLED === 'true'
   && Boolean(process.env.META_MARKETING_CAPI_BROKER_KEY_ID && process.env.META_MARKETING_CAPI_BROKER_KEY_FILE
     && process.env.META_MARKETING_CAPI_BROKER_KEY_ID !== process.env.META_MARKETING_BROKER_KEY_ID

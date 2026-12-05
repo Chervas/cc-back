@@ -13,6 +13,7 @@ const { createAppointmentWithPatientLanguage } = require('../../lib/patient-lang
 async function main() {
   assert.equal(process.env.CC_QA_MYSQL_ATOMIC, 'true', 'Explicit temporary-table QA flag required');
   assert.notEqual(process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED, 'true', 'Customer activation must remain closed');
+  assert.ok(!process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES?.trim(), 'Scoped activation must remain closed');
   const source = db.sequelize;
   const sequelize = new Sequelize(source.config.database, source.config.username, source.config.password,
     { ...source.options, logging: false, pool: { min: 1, max: 1, idle: 600000 }, retry: { max: 0 } });

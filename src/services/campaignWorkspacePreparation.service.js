@@ -9,6 +9,7 @@ const { assignmentClinics } = require('./campaignWorkspaceAssignment.service');
 const { CAPI, signalTarget, loadSignalAuthorizationReview } = require('./campaignWorkspaceSignalAuthorization.service');
 const { accountIncludes } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview } = require('./campaignWorkspaceOptimizationAuthorization.service');
+const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const MODE_LABELS = {
   connect_only: 'Medición de interesados (leads)',
@@ -145,8 +146,8 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     configuration: publicSettings(setting, scope),
     existing: currentMode ? { mode: currentMode, label: MODE_LABELS[currentMode] } : null,
     selectionConfirmed: !!setting?.accounts?.length,
-    activationAvailable: process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true',
-    optimizationAvailable: process.env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true',
+    activationAvailable: workspaceActivationAvailable(where),
+    optimizationAvailable: workspaceOptimizationEnabled(),
     optimization: optimizationReview.review,
     signals: signalReview.review,
     assignmentClinics: scope.groupId ? assignmentClinics(inventory.selectedClinics) : [],

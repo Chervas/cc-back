@@ -1,5 +1,7 @@
 'use strict';
 
+const { workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
+
 const CRM_EVENTS = new Set(['lead', 'contact', 'qualifiedlead', 'schedule', 'purchase']);
 const VERIFIED_MILESTONES = new Set(['qualifiedlead', 'schedule', 'purchase']);
 // A JSON request cannot mint the in-process capability used by CRM lifecycle handlers.
@@ -31,6 +33,7 @@ function workspaceSignalDecision({ setting, provider, accountId, campaignId = nu
   }
   const cleanAccountId = String(accountId || '').replace(/^act_/i, '').replace(/-/g, '');
   if (!['google_ads', 'meta_ads'].includes(provider) || !/^\d+$/.test(cleanAccountId)) return denied('workspace_account_required', setting.version);
+  if (!workspaceSignalAvailable(setting, provider, cleanAccountId)) return denied('workspace_signal_rollout_pending', setting.version);
   const matches = account => account.provider === provider && account.account_id === cleanAccountId;
   const selected = Array.isArray(setting.accounts) ? setting.accounts.filter(matches) : [];
   const authorized = Array.isArray(activation.account_authorizations) ? activation.account_authorizations.filter(matches) : [];

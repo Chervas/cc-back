@@ -4,11 +4,12 @@ const crypto = require('node:crypto');
 const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { nativeLifecycleContext, maybeUploadNativeGoogleLifecycleConversion } = require('./campaignWorkspaceGoogleNative.service');
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const JOB_TYPE = 'campaign_google_crm_signal';
 const ORIGIN = 'campaign_crm_milestone';
 const MAX_AGE_MS = 7 * 86400000;
-const enabled = dependencies => (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true';
+const enabled = dependencies => workspaceSignalWorkerEnabled('google_ads', dependencies.env);
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const safeReason = error => /^(workspace_|google_lead_|google_crm_)[a-z0-9_]{1,90}$/.test(error?.code || '')
   ? error.code : 'google_crm_unavailable';

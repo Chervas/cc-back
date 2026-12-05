@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
 const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { normalizeCampaignConfig } = require('../../services/campaignMode.service');
+const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../../lib/campaignWorkspaceRollout');
 
 function fixture() {
   const calls = []; const transaction = { LOCK: { UPDATE: 'UPDATE' } };
@@ -64,6 +65,25 @@ test('independent website provider settings survive a CRM-only authorization cha
 test('deployment compatibility is required before touching a client configuration', async () => {
   const f = fixture(); await assert.rejects(f.run({ deploymentReady: false }), /workspace_activation_deployment_pending/);
   assert.deepEqual(f.calls, []);
+});
+test('a scoped rollout opens only the selected owner and cannot open optimization', async t => {
+  const key = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const env = { CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED: 'true', CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED: 'true',
+    [key]: 'clinic:2:google_ads:123,invalid' };
+  assert.equal(workspaceActivationAvailable({ scope_type: 'clinic', scope_id: 2 }, env), false);
+  assert.equal(workspaceOptimizationEnabled({ ...env, [key]: 'clinic:2:google_ads:123' }), false);
+  process.env[key] = 'group:1:google_ads:123,clinic:2:google_ads:123';
+  const denied = fixture();
+  await assert.rejects(denied.run({ deploymentReady: undefined }), /workspace_activation_deployment_pending/);
+  assert.deepEqual(denied.calls, []);
+  process.env[key] = 'clinic:1:google_ads:123';
+  const allowed = fixture();
+  assert.equal((await allowed.run({ deploymentReady: undefined })).configuration.activation.mode, 'measurement');
 });
 test('an authorized account selection never substitutes for explicit activation confirmation', async () => {
   for (const patch of [{ confirmed: false }, { mode: 'unknown' }, { mutate_budget: true }, { expected_version: 0 }]) {

@@ -11,11 +11,12 @@ const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.servic
 const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.service');
 const { googleWorkspaceNativeDeliveryContext } = require('./googleWorkspaceDeliveryContext.service');
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const reason = error => /^(workspace_|google_lead_)[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_google_native_unavailable';
-const enabled = dependencies => (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true';
+const enabled = dependencies => workspaceSignalWorkerEnabled('google_ads', dependencies.env);
 const positive = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const supportedEvent = value => ['qualified_lead', 'schedule'].includes(value);
 

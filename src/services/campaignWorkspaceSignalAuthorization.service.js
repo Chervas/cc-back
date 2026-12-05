@@ -7,6 +7,7 @@ const { settingScope } = require('./campaignWorkspaceSettings.service');
 const { loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
 const { deliveryEnabled } = require('./metaWorkspaceCapiBroker.service');
+const { workspaceActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
 
 const TTL_MS = 86400000;
 const id = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value);
@@ -105,7 +106,14 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
     return { review: { enabled: true, ready: false, accounts: [], error: 'workspace_signal_preferences_required' }, authorization: null };
   }
   const accounts = []; const destinations = [];
+  const owner = settingScope(scope);
+  const activationAvailable = workspaceActivationAvailable(owner);
   for (const account of setting.accounts) {
+    if (activationAvailable && !workspaceSignalAvailable(owner, account.provider, account.account_id)) {
+      accounts.push({ provider: account.provider, account_id: account.account_id, ready: false, status: 'pending',
+        checked_at: null, expires_at: null, error: 'workspace_signal_rollout_pending', events: [] });
+      continue;
+    }
     try {
       const context = await resolveGrant({ models, scope, account, events: signals.events, now, transaction });
       // A review may span several accounts. Reject a configuration changed during the read.

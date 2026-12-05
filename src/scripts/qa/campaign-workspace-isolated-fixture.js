@@ -22,6 +22,7 @@ const CLOSED = ['JOBS_WORKER_ENABLED', 'JOBS_CRON_LEADER', 'JOBS_AUTO_START', 'C
   'CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED', 'CAMPAIGN_GOOGLE_LEAD_SYNC_ENABLED', 'CAMPAIGN_OPTIMIZATION_ENABLED',
   'CAMPAIGN_PUBLISH_ENABLED', 'CAMPAIGN_AUTOPILOT_ENABLED', 'GOOGLE_ADS_OPTIMIZATION_BROKER_ENABLED'];
 const REQUIRED_FALSE = ['JOBS_WORKER_ENABLED', 'JOBS_CRON_LEADER'];
+const SCOPED_ROLLOUT = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
 const stable = value => Array.isArray(value) ? value.map(stable) : value && typeof value === 'object'
   ? Object.fromEntries(Object.keys(value).sort().map(key => [key, stable(value[key])])) : value;
 const digest = row => createHash('sha256').update(JSON.stringify(stable(row))).digest('hex');
@@ -29,6 +30,7 @@ const sqlTime = date => date.toISOString().slice(0, 19).replace('T', ' ');
 
 function assertClosed(env) {
   for (const key of CLOSED) assert.ok(env[key] === undefined || ['false', '0'].includes(env[key]), 'BUSINESS_GATE_NOT_CLOSED:' + key);
+  assert.ok(!env[SCOPED_ROLLOUT]?.trim(), 'BUSINESS_GATE_NOT_CLOSED:' + SCOPED_ROLLOUT);
   for (const key of REQUIRED_FALSE) assert.equal(env[key], 'false', 'BUSINESS_WORKER_NOT_EXPLICITLY_STOPPED:' + key);
 }
 
@@ -36,7 +38,7 @@ function runtimeSafety() {
   const pid = execFileSync('systemctl', ['show', 'clinicaclick-back-dev.service', '--property=MainPID', '--value'], { encoding: 'utf8' }).trim();
   assert.match(pid, /^[1-9][0-9]*$/, 'ISOLATED_DEV_SERVICE_REQUIRED');
   // Return only gate booleans, never the rest of the protected process environment.
-  const script = `const fs=require('fs'); const env=Object.fromEntries(fs.readFileSync('/proc/${pid}/environ','utf8').split('\\0').filter(Boolean).map(v=>{const i=v.indexOf('=');return [v.slice(0,i),v.slice(i+1)]})); const keys=${JSON.stringify(CLOSED)}; console.log(JSON.stringify(Object.fromEntries(keys.filter(k=>env[k]!==undefined).map(k=>[k,env[k]]))))`;
+  const script = `const fs=require('fs'); const env=Object.fromEntries(fs.readFileSync('/proc/${pid}/environ','utf8').split('\\0').filter(Boolean).map(v=>{const i=v.indexOf('=');return [v.slice(0,i),v.slice(i+1)]})); const keys=${JSON.stringify([...CLOSED, SCOPED_ROLLOUT])}; console.log(JSON.stringify(Object.fromEntries(keys.filter(k=>env[k]!==undefined).map(k=>[k,env[k]]))))`;
   assertClosed(JSON.parse(execFileSync('sudo', ['-n', '/usr/bin/node', '-e', script], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })));
 }
 

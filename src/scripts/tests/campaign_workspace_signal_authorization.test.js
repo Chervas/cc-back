@@ -222,6 +222,27 @@ test('a pending Meta proof leaves only the checked Google account available for 
   assert.equal(result.review.accounts.find(row => row.provider === 'meta_ads').ready, false);
   assert.doesNotMatch(JSON.stringify(result.review), /grant_fingerprint|connection_id|proof_run_id/);
 });
+test('scoped rollout omits an otherwise ready destination from its activation review', async t => {
+  const h = harness();
+  await h.prepare();
+  assert.equal((await h.review()).review.ready, true);
+  const key = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  process.env[key] = 'clinic:2:google_ads:10';
+  assert.equal((await h.review()).review.ready, true, 'Other owners can still prepare their destinations');
+  process.env[key] = 'clinic:1:google_ads:10';
+  const { review, authorization, readyAuthorization } = await h.review();
+  assert.equal(authorization, null);
+  assert.deepEqual(readyAuthorization.destinations.map(row => row.provider), ['google_ads']);
+  const meta = review.accounts.find(row => row.provider === 'meta_ads');
+  assert.equal(meta.status, 'pending');
+  assert.equal(meta.error, 'workspace_signal_rollout_pending');
+  assert.deepEqual(meta.events, []);
+});
 test('configuration responses keep the destination mandate private without altering the saved authorization', async () => {
   const h = harness(); await h.prepare(); await h.authorize();
   const original = structuredClone(h.state.setting.activation);

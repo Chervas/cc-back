@@ -11,6 +11,7 @@ const { CAPI, signalTarget, loadSignalAuthorizationReview, verifySignalDestinati
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
 const { accountIncludes, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
+const { workspaceActivationAvailable, workspaceSignalAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const validate = new Ajv({ allErrors: true }).compile({
   type: 'object', additionalProperties: false,
@@ -58,14 +59,13 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
   loadSignalReview = loadSignalAuthorizationReview, resolveRoute = resolveWorkspaceSignalRoute, hasAccess,
   resolveMemberMode = resolveActiveModeForScope,
   loadOptimizationReview = loadOptimizationAuthorizationReview, checkOptimizationOverlap = assertNoOptimizationOverlap,
-  optimizationDeploymentReady = process.env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true',
-  deploymentReady = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true' }) {
+  optimizationDeploymentReady = workspaceOptimizationEnabled(),
+  deploymentReady }) {
   if (!Number.isSafeInteger(actorId) || actorId <= 0) fail('unauthenticated', 401);
   if (!validate(input) || input.signals.accounts && (input.mode !== 'measurement' || !input.signals.enabled)) fail('invalid_workspace_activation', 400);
-  // DEV and workers can share a database. Do not migrate a scope until every sender understands its policy.
-  if (!deploymentReady) fail('workspace_activation_deployment_pending');
-  if (input.mode === 'optimize' && !optimizationDeploymentReady) fail('workspace_optimization_deployment_pending');
   const where = settingScope(scope);
+  if (!(deploymentReady ?? workspaceActivationAvailable(where))) fail('workspace_activation_deployment_pending');
+  if (input.mode === 'optimize' && !optimizationDeploymentReady) fail('workspace_optimization_deployment_pending');
   const permitted = async () => {
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'write' })) fail('marketing_scope_forbidden', 403);
   };
@@ -139,6 +139,9 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       ? selectActivationSignals({ requested: input.signals.accounts, preparation,
         signalReview: plan ? { readyAuthorization: plan.authorization } : signalReview,
         accounts: plan?.accounts || accounts, previous }) : null;
+    if (signals?.accounts.some(account => !workspaceSignalAvailable(where, account.provider, account.account_id))) {
+      fail('workspace_signal_rollout_pending');
+    }
     if (plan && !plan.accounts.length) fail('workspace_reception_pending');
     if (plan && signals && losesActiveCampaignCoverage(previous, accounts, signals.accounts)) fail('workspace_existing_campaigns_required');
     const optimizationReview = input.mode === 'optimize' ? await loadOptimizationReview({ models, scope, setting, transaction, now: now(),

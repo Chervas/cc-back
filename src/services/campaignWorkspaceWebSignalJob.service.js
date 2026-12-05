@@ -12,6 +12,7 @@ const { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey,
 const { normalizeGoogleConsent, normalizeExplicitAdUserDataConsent, normalizeExplicitAdPersonalizationConsent } = require('./googleAdsConversionUpload.service');
 const { resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.service');
 const { isPatientCareRequest } = require('../lib/lead-request-purpose');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const JOB_TYPE = 'campaign_web_signal';
 const ORIGIN = 'campaign_web_intake';
@@ -120,7 +121,7 @@ async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventNa
 }
 
 async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt, crmEventSource }, dependencies = {}) {
-  if (!isGoogleWebLead(lead) || (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED !== 'true') return null;
+  if (!isGoogleWebLead(lead) || !workspaceSignalWorkerEnabled('google_ads', dependencies.env)) return null;
   const models = dependencies.models || require('../../models');
   const { transaction = null } = dependencies;
   try {
@@ -197,7 +198,7 @@ async function assertCurrentCrmMilestone(models, lead, milestone) {
 
 async function runWebSignalJob(payload, job, dependencies = {}) {
   const stopped = (error_message, retryable = false) => ({ status: 'failed', error_message, retryable });
-  if ((dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED !== 'true') return stopped('workspace_activation_disabled');
+  if (!workspaceSignalWorkerEnabled(payload?.provider, dependencies.env)) return stopped('workspace_activation_disabled');
   if (job?.type !== JOB_TYPE || job.origin !== ORIGIN || job.requested_by != null) return stopped('workspace_web_signal_internal_only');
   const crm = payload?.schema_version === 2 && payload.provider === 'google_ads';
   if (!(crm || payload?.schema_version === 1 && EVENTS.includes(payload.event_name)) || !PROVIDERS.includes(payload.provider)

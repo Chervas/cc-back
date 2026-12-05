@@ -5,12 +5,18 @@ const { enqueueMetaLeadLifecycleSignal } = require('./metaLeadLifecycleJob.servi
 const { rememberCommittedMetaSignals, rememberCommittedGoogleSignals } = require('./leadLifecycleConversion.service');
 const { WEB_LEAD_SOURCES } = require('../lib/meta-web-attribution');
 const { isGoogleWebLead, enqueueGoogleWebMilestone } = require('./campaignWorkspaceWebSignalJob.service');
+const { workspaceActivationAvailable } = require('../lib/campaignWorkspaceRollout');
 
 const ACTIVE_APPOINTMENTS = new Set(['pendiente', 'info_enviada', 'info_confirmada',
   'recordatorio_enviado', 'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada']);
 const nativeGoogle = lead => lead?.source === 'google_ads' && lead.external_source === 'google_lead_form';
-const enabled = (lead, dependencies) => (WEB_LEAD_SOURCES.includes(lead?.source) || nativeGoogle(lead) || isGoogleWebLead(lead))
-  && (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true';
+function enabled(lead, { env }) {
+  if (!lead) return false;
+  const available = provider => workspaceActivationAvailable({ scope_type: 'clinic', scope_id: lead.clinica_id }, env, provider)
+    || lead.grupo_clinica_id && workspaceActivationAvailable({ scope_type: 'group', scope_id: lead.grupo_clinica_id }, env, provider);
+  return Boolean((nativeGoogle(lead) || isGoogleWebLead(lead)) && available('google_ads')
+    || WEB_LEAD_SOURCES.includes(lead.source) && available('meta_ads'));
+}
 const scopeChanged = () => { throw Object.assign(new Error('La cita o el interesado han cambiado. Actualiza la vista.'),
   { status: 409, code: 'meta_crm_scope_changed' }); };
 

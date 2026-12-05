@@ -42,6 +42,7 @@
 const axios = require('./metaQuarantineHttp');
 const { ApiUsageCounter } = require('../../models');
 const { recordApiUsage } = require('../services/apiUsageTelemetry.service');
+const { workspaceOptimizationEnabled } = require('./campaignWorkspaceRollout');
 
 let nextAllowedAt = 0; // epoch ms
 let lastUsagePct = 0; // last observed usage percentage across headers
@@ -260,7 +261,7 @@ const metaSendConversion = (datasetId, payload, options = {}) => {
   return metaRequest('post', `${datasetId}/events`, { ...options, maxRetries: 0, body: payload, sensitivePayload: true });
 };
 const metaUpdateAdvertisingResource = (resourceId, patch, options = {}) => {
-  if (process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED !== 'true' || process.env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED !== 'true') {
+  if (!workspaceOptimizationEnabled()) {
     throw Object.assign(new Error('workspace_optimization_disabled'), { code: 'workspace_optimization_disabled' });
   }
   const fields = patch && typeof patch === 'object' && !Array.isArray(patch) ? Object.keys(patch) : [];

@@ -483,7 +483,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         review: { enabled: true, ready: false, accounts: [{ ...google, ready: true, status: 'ready', error: null,
           checked_at: new Date(checkedAt).toISOString(), expires_at: new Date(checkedAt + 86400000).toISOString(),
           events: [{ event: 'lead', ready: true, destination_id: '900', destination_name: 'Interesados de prueba' }] },
-        { ...meta, ready: false, status: 'failed', error: 'workspace_meta_capi_pending', events: [] }] },
+        { ...meta, ready: false, status: 'pending', error: 'workspace_signal_rollout_pending', events: [] }] },
         authorization: null, readyAuthorization: { schema_version: 1, clinic_ids: [81, 82],
           destinations: [{ ...google, events: [{ event: 'lead', destination_id: '900' }] }] },
       }),
@@ -494,7 +494,11 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         return { destinationId: '900', grant: { connection: { id: 2, accessToken: 'offline-fixture' }, grantFingerprint: 'fixture-grant' } };
       } }),
     };
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'false';
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = `group:6:google_ads:${groupAccount}`;
     const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(mixed.activationAvailable, true);
+    assert.equal(mixed.optimizationAvailable, false);
     assert.equal(mixed.receptionReady, false);
     assert.deepEqual(mixed.partialReception.signals, { accounts: [google], wouldRemoveActiveCampaigns: false,
       campaignRefs: [mixed.campaigns.find(row => row.campaign.campaign_id === '3000').campaign.id] });
@@ -523,7 +527,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       accountId: account.account_id, campaignId, eventName: 'lead' });
     assert.equal(decision(google, '3000').allowed, true);
     assert.equal(decision(google, '3001').reason, 'workspace_campaign_not_authorized');
-    assert.equal(decision(meta, '4000').reason, 'workspace_account_not_authorized');
+    assert.equal(decision(meta, '4000').reason, 'workspace_signal_rollout_pending');
     const mixedReport = await ok(request('GET', '', undefined, groupScope));
     assert.equal(mixedReport.report.healthBlocks.length, 6);
     assert.ok(mixedReport.report.rows.some(row => row.campaign.provider === 'meta_ads' && row.campaign.campaign_id === '4000'));
@@ -534,6 +538,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
     assert.equal(await models.JobRequest.count(), 2);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
+    delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';
 
     const phonePage = `https://${domain}/call-only?option=1`;
     const callCampaign = { id: 'g:fixture:phone', provider: 'google_ads', account_id: account, clinicId: clinic,

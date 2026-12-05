@@ -114,6 +114,10 @@ async function run({ actor, token, apiPort, group, clinics, expected, width, art
     check('the review names the change to the already active measurement', await page.$eval('.activation-review', card =>
       card.querySelector('h2').innerText.trim() === 'Activa el envío de conversiones'
       && card.querySelector('button.mat-primary').innerText.trim() === 'Activar conversiones'));
+    const details = '.activation-review details.activation-accounts campaign-signal-review';
+    await page.$eval(details, panel => { panel.closest('details').open = true; });
+    check('the Meta account shows deployment status without offering an unavailable action', await page.$eval(
+      details + ' [data-provider="meta_ads"]', row => row.innerText.includes('Envío pendiente de habilitar') && !row.querySelector('button')));
     await capture('revision');
     await page.click('.activation-review mat-checkbox label');
     await page.waitForFunction(selector => !document.querySelector(selector)?.disabled, {}, activate);

@@ -4,12 +4,12 @@ const crypto = require('node:crypto');
 const { optimizationReference, digest, inspectGoogleOptimization, inspectMetaOptimization } = require('./campaignWorkspaceOptimizationCapabilities.service');
 const { scopedTarget, LIMITS } = require('./campaignWorkspaceOptimizationAuthorization.service');
 const { googleAdsSearchRows } = require('../lib/googleAdsSearchRows');
+const { workspaceOptimizationEnabled: enabled } = require('../lib/campaignWorkspaceRollout');
 
 const fail = code => { throw Object.assign(new Error(code), { code, status: 409 }); };
 const keys = ['action', 'entity', 'id', 'group_id', 'resource', 'field', 'unit', 'strategy', 'match_type'];
 const camel = value => value.replace(/_([a-z])/g, (_, letter) => letter.toUpperCase());
 const keywordKey = value => value.normalize('NFKC').toLowerCase();
-const enabled = env => env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true' && env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true';
 
 function decimal(value, ratio = false) {
   if (typeof value !== 'string' || !(ratio ? /^(?:0|[1-9][0-9]*)(?:\.[0-9]{1,6})?$/ : /^[1-9][0-9]*$/).test(value)

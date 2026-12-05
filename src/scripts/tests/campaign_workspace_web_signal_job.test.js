@@ -90,6 +90,33 @@ test('a configured web lead writes two independent local jobs atomically with th
   assert.equal(h.jobs.length, 0);
 });
 
+test('scoped rollout confines web signal staging and queued delivery to one owner, provider and account', async t => {
+  const key = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const previous = process.env[key];
+  t.after(() => {
+    if (previous === undefined) delete process.env[key];
+    else process.env[key] = previous;
+  });
+  const h = harness();
+  await h.persist(await h.prepare());
+  const [metaJob, googleJob] = h.jobs;
+  process.env[key] = 'clinic:1:google_ads:40';
+  const allowed = await h.prepare();
+  assert.deepEqual(allowed.requests.map(row => row.provider), ['google_ads']);
+  const denied = () => assert.fail('Out-of-scope job reached the transport');
+  const run = (job, sendGoogle = denied) => h.run(job, { env: { [key]: process.env[key] }, sendGoogle, sendMeta: denied });
+  assert.equal((await run(metaJob)).error_message, 'workspace_activation_disabled');
+  assert.equal((await run(googleJob, async input => {
+    await input.dependencies.validateSource();
+    return { accepted: true, audit_id: 12 };
+  })).status, 'completed');
+  for (const scope of ['group:1:google_ads:40', 'clinic:2:google_ads:40', 'clinic:1:google_ads:41']) {
+    process.env[key] = scope;
+    assert.deepEqual((await h.prepare()).requests, []);
+    assert.equal((await run(googleJob)).error_message, 'workspace_web_signal_authorization_changed');
+  }
+});
+
 test('qualified Google web leads and appointments use the durable worker with the milestone date', async () => {
   const h = harness();
   const clinic = { id_clinica: 1, grupoClinicaId: 7 };
