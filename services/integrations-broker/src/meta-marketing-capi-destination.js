@@ -20,7 +20,11 @@ function config(value, environment, account) {
     || !value.destinations.length || value.destinations.length > 64) fail('invalid_request');
   const seen = new Set();
   for (const entry of value.destinations) {
-    const fields = 'scopeKey,assetRef,clinicId,datasetId,appId,subjectId,secretArn,versionId';
+    let fields = 'scopeKey,assetRef,clinicId,datasetId,appId,subjectId,secretArn,versionId';
+    if (entry && Object.hasOwn(entry, 'appScopedSubjectId')) {
+      fields += ',appScopedSubjectId';
+      if (!graphId(entry.appScopedSubjectId)) fail('invalid_request');
+    }
     const withDelivery = entry && Object.hasOwn(entry, 'delivery');
     if (!exact(entry, withDelivery ? fields + ',delivery' : fields)
       || !scopeKey(entry.scopeKey) || typeof entry.assetRef !== 'string' || !/^meta-ad_account:[1-9][0-9]{0,29}$/.test(entry.assetRef)
@@ -71,7 +75,7 @@ function createCapiTransport({ request, pacer, now = Date.now } = {}) {
     const appToken = Buffer.concat([Buffer.from(entry.appId + '|'), appSecret]);
     try {
       const debug = await graph({ action: 'inspect', id: entry.appId, token: appToken, candidate: token, signal });
-      const credential = inspectCredential(debug, { appId: entry.appId, subjectId: entry.subjectId,
+      const credential = inspectCredential(debug, { appId: entry.appId, subjectId: entry.appScopedSubjectId ?? entry.subjectId,
         scopes: ['ads_management'] }, now(), ['ads_management']);
       if (credential.tokenType !== 'SYSTEM_USER') fail('oauth_identity_mismatch');
       const proof = createHmac('sha256', appSecret).update(token).digest('hex');

@@ -25,7 +25,7 @@ function settings(f) {
     appId: '101', subjectId: '722', secretArn, versionId: 'c'.repeat(32) }] };
 }
 
-async function ready(t, { enabled = true, delivery = false } = {}) {
+async function ready(t, { enabled = true, delivery = false, appScopedSubjectId } = {}) {
   const f = fixture(t, { enrollment: true });
   const flow = await f.begin();
   const candidate = (await f.finish(flow)).data.candidate;
@@ -36,6 +36,7 @@ async function ready(t, { enabled = true, delivery = false } = {}) {
     selectionDigest: prepared.selectionDigest });
   const capiDestinations = settings(f);
   const entry = capiDestinations.destinations[0];
+  if (appScopedSubjectId !== undefined) entry.appScopedSubjectId = appScopedSubjectId;
   const keys = generateKeyPairSync('ed25519');
   if (delivery) {
     entry.delivery = { policyRef: 'fictitious-eligibility-approval', events: ['Lead', 'QualifiedLead'], webOrigins: ['https://clinic.example'] };
@@ -48,7 +49,7 @@ async function ready(t, { enabled = true, delivery = false } = {}) {
   f.records.set(entry.secretArn, new Map([[entry.versionId, secretValue]]));
 
   const calls = [];
-  const debug = { app_id: entry.appId, user_id: entry.subjectId, type: 'SYSTEM_USER', is_valid: true,
+  const debug = { app_id: entry.appId, user_id: appScopedSubjectId ?? entry.subjectId, type: 'SYSTEM_USER', is_valid: true,
     scopes: ['ads_management'], expires_at: 0, data_access_expires_at: 0 };
   const posted = [];
   const provider = { debug, dataset: { id: entry.datasetId, ignored: capiToken },
@@ -109,10 +110,23 @@ test('Owner only accepts explicit exact destinations and a separate environment-
   const base = settings(f);
   assert.doesNotThrow(() => validateConfig({ ...f.config, capiDestinations: base }));
   for (const fields of [{ appId: '999' }, { clinicId: 999 }, { secretArn: f.binding.clientSecretArn },
-    { secretArn: base.destinations[0].secretArn.replace('staging/', 'dev/') }, { versionId: 'current' }]) {
+    { secretArn: base.destinations[0].secretArn.replace('staging/', 'dev/') }, { versionId: 'current' }, { appScopedSubjectId: null }]) {
     assert.throws(() => validateConfig({ ...f.config, capiDestinations: { ...base, destinations: [{ ...base.destinations[0], ...fields }] } }),
       { code: 'invalid_request' });
   }
+});
+
+test('Owner can pin the Meta app-specific system user ID while keeping the canonical identity in the secret', async t => {
+  const r = await ready(t, { appScopedSubjectId: '819' });
+  assert.doesNotThrow(() => validateConfig({ ...r.f.config, capiDestinations: r.capiDestinations }));
+  assert.equal((await r.check()).data.credentialVerified, true);
+  assert.equal(r.secret.subjectId, r.entry.subjectId);
+  r.provider.debug.user_id = r.entry.subjectId;
+  await assert.rejects(r.check(), { code: 'oauth_identity_mismatch' });
+  r.provider.debug.user_id = r.entry.appScopedSubjectId;
+  r.provider.debug.type = 'USER';
+  await assert.rejects(r.check(), { code: 'oauth_identity_mismatch' });
+  assert.deepEqual(r.calls, ['/v24.0/debug_token', '/v24.0/611', '/v24.0/debug_token', '/v24.0/debug_token']);
 });
 
 test('signed read checks the dedicated system credential and exact dataset, persists only safe command and audit', async t => {
