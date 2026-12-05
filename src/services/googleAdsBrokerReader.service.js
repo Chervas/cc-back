@@ -64,7 +64,7 @@ function createGoogleAdsBrokerReader({ client, assertContext, now = Date.now }) 
           || !data.results.length || contract.singleResult(family) || tokens.has(next))) fail('broker_response_invalid');
         let projected;
         try {
-          projected = contract.projectPage(family, { results: data.results }, payload, identity).results;
+          projected = contract.projectPage(family, { results: data.results }, payload, identity, { projected: true }).results;
           if (settings) {
             const configuration = contract.dataManagerConfiguration(data.dataManagerConfiguration);
             projected = projected.map(row => ({ ...row, dataManagerConfiguration: configuration }));

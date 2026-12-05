@@ -54,6 +54,34 @@ function safeUrl(value) {
   } catch { return null; }
 }
 
+function trackingCoverage({ customer, campaign, groups, ads, assetGroups, accountId, campaignId, projected }) {
+  const suffix = resource => projected ? resource?.attributionSuffix
+    : destinationContract.attributionSuffix(resource?.finalUrlSuffix, accountId, campaignId);
+  const groupSuffixes = new Map(groups.map(row => [String(row.adGroup.id), suffix(row.adGroup)]));
+  const accountLevels = [suffix(campaign), suffix(customer)];
+  const read = (resource, levels) => {
+    const urls = [...(resource.finalUrls || []), ...(resource.finalMobileUrls || [])];
+    if (!urls.length) return [];
+    const selected = levels.findIndex(state => state !== 'inherited');
+    const state = selected < 0 ? 'inherited' : levels[selected];
+    if (state === undefined) return ['unknown'];
+    const direct = urls.map(value => destinationContract.attributionSuffix(new URL(value).search, accountId, campaignId));
+    // A final URL and its suffix can both supply the same parameter. Treat duplicated or conflicting values as pending.
+    if (state === 'conflicting' || direct.includes('conflicting') || state === 'clinicaclick' && direct.includes('clinicaclick')) return ['conflicting'];
+    if (state === 'clinicaclick' || direct.every(value => value === 'clinicaclick')) return ['configured'];
+    if (direct.includes('clinicaclick')) return ['conflicting'];
+    if (selected === levels.length - 1) return ['inherited'];
+    return [selected >= 0 && selected < levels.length - accountLevels.length ? 'specific' : 'campaign'];
+  };
+  const results = [...ads.flatMap(row => read(row.adGroupAd.ad,
+    [suffix(row.adGroupAd.ad), groupSuffixes.get(String(row.adGroup.id)), ...accountLevels])),
+  ...assetGroups.flatMap(row => read(row.assetGroup, accountLevels))];
+  if (!results.length || results.includes('unknown')) return null;
+  const counts = { configured: 0, campaign: 0, specific: 0, inherited: 0, conflicting: 0 };
+  for (const result of results) counts[result]++;
+  return counts;
+}
+
 async function saveObservedGoogleDestination({ models, reference, detection, beforeWrite }) {
   const { account_id: customerId, campaign_id: campaignId } = googleCampaignReference(reference);
   // Both the nightly writer and the interactive check lock the current row before merging JSON.
@@ -178,9 +206,12 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   if (campaign.advertisingChannelType === 'PERFORMANCE_MAX' && !googleUrlExpansionOptedOut(campaign)) reasons.add('dynamic_web_destinations');
   if (!ads.length && !assetGroups.length) reasons.add('no_ads');
   if (!forms.size && !urls.size) reasons.add('no_destinations');
+  const tracking = !reasons.size && urls.size ? trackingCoverage({ customer: campaignRows[0].customer, campaign,
+    groups, ads, assetGroups, accountId, campaignId, projected: !!readSection }) : null;
   return { version: 1, source: SOURCE, status: 'checked', checked_at: now.toISOString(), account_id: accountId,
     campaign_id: campaignId, kind: forms.size && urls.size ? 'mixed' : forms.size ? 'lead_form' : urls.size ? 'web' : 'unknown',
-    complete: reasons.size === 0, unknown_reasons: [...reasons], forms: [...forms.values()], urls: [...urls], ad_count: ads.length };
+    complete: reasons.size === 0, unknown_reasons: [...reasons], forms: [...forms.values()], urls: [...urls], ad_count: ads.length,
+    ...(tracking ? { tracking_suffix: tracking } : {}) };
 }
 
 async function refreshGoogleDestinations({ models, scope, actorId, input, hasAccess, loadInventory,

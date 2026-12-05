@@ -165,7 +165,7 @@ function rowKey(result) {
   return JSON.stringify([result.customer.id, result.campaign?.id, result.adGroup?.id, result.adGroupAd?.ad?.id,
     result.landingPageView?.unexpandedFinalUrl, result.segments?.date, result.segments?.adNetworkType, result.segments?.device]);
 }
-function projectPage(name, raw, payload, account) {
+function projectPage(name, raw, payload, account, options) {
   if (!FAMILIES.includes(name) || !plain(raw) || raw.error || raw.errors || raw.partialFailureError || raw.partial_failure_error
     || raw.results !== undefined && !Array.isArray(raw.results)) fail('provider_failed');
   const rows = raw.results || [];
@@ -173,7 +173,7 @@ function projectPage(name, raw, payload, account) {
   if (rows.length > PROVIDER_PAGE_SIZE || singleResult(name) && rows.length !== 1) fail('provider_failed');
   const results = rows.map(row => {
     if (!plain(row) || !plain(row.customer) || row.customer.id !== account.customerId) fail('provider_failed');
-    if (name === 'campaign_destinations') return destinations.project(row, payload, account);
+    if (name === 'campaign_destinations') return destinations.project(row, payload, account, options);
     if (name === 'optimization') return optimization.project(row, payload, account);
     if (name === 'optimization_targets') return optimizationTargets.project(row, payload, account);
     if (name === 'campaign_quality') return campaignQuality.project(row, payload, account);

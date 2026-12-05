@@ -11,6 +11,25 @@ test('fixed destination queries preserve canonical customer IDs that start with 
   assert.match(contract.query('campaign_destinations', payload('asset_groups'), { customerId: '0123456789' }), /customers\/0123456789\/campaigns\/30/);
 });
 
+test('tracking suffixes are classified and revalidated without disclosing their contents', async t => {
+  const f = adsFixture(t);
+  const campaign = destinationRows().campaign[0];
+  campaign.customer.finalUrlSuffix = 'secretParameter=FICTITIOUS_NON_TRACKING_VALUE';
+  campaign.campaign.finalUrlSuffix = `secretParameter=FICTITIOUS_NON_TRACKING_VALUE&cc_gads_customer_id=${CUSTOMER}&cc_gads_campaign_id={campaignid}`;
+  f.state.response = { results: [campaign] };
+  const page = (await f.execute('campaign_destinations', payload('campaign'))).data;
+  assert.equal(page.results[0].customer.attributionSuffix, 'other');
+  assert.equal(page.results[0].campaign.attributionSuffix, 'clinicaclick');
+  assert.doesNotMatch(JSON.stringify(page), /FICTITIOUS_NON_TRACKING_VALUE|finalUrlSuffix/);
+  assert.deepEqual(contract.projectPage('campaign_destinations', page, payload('campaign'), { customerId: CUSTOMER },
+    { projected: true }).results, page.results);
+  assert.equal(destinations.attributionSuffix(`${campaign.campaign.finalUrlSuffix}&cc_gads_campaign_id=99`, CUSTOMER, '30'), 'conflicting');
+  assert.equal(destinations.attributionSuffix(`cc_gads_customer_id=9999999999&cc_gads_campaign_id={campaignid}`, CUSTOMER, '30'), 'conflicting');
+  assert.equal(destinations.attributionSuffix(undefined, CUSTOMER, '30'), 'inherited');
+  page.results[0].campaign.attributionSuffix = 'FICTITIOUS_NON_TRACKING_VALUE';
+  assert.throws(() => contract.projectPage('campaign_destinations', page, payload('campaign'), { customerId: CUSTOMER }, { projected: true }), /provider_failed/);
+});
+
 test('all destination sections use fixed read-only queries and project only metadata', async t => {
   const f = adsFixture(t); const data = destinationRows();
   for (const section of destinations.SECTIONS) {

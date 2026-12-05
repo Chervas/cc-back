@@ -6,6 +6,25 @@ const SECTIONS = Object.freeze(['campaign', 'ad_groups', 'campaign_forms', 'acco
   'ad_group_forms', 'asset_groups', 'asset_group_forms', 'ads']);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
+const SUFFIX_STATES = ['inherited', 'clinicaclick', 'other', 'conflicting'];
+
+function attributionSuffix(value, customerId, campaignId) {
+  if (value === undefined || value === null || value === '') return 'inherited';
+  const suffix = text(value, 4096);
+  const parameters = new URLSearchParams(suffix);
+  const customers = parameters.getAll('cc_gads_customer_id');
+  const campaigns = parameters.getAll('cc_gads_campaign_id');
+  if (!customers.length && !campaigns.length) return 'other';
+  return customers.length === 1 && customers[0] === customerId && campaigns.length === 1
+    && (campaigns[0] === '{campaignid}' || campaigns[0] === campaignId) ? 'clinicaclick' : 'conflicting';
+}
+
+function suffixProjection(row, customerId, campaignId, projected) {
+  if (!projected) return { attributionSuffix: attributionSuffix(row.finalUrlSuffix, customerId, campaignId) };
+  if (row.attributionSuffix === undefined) return {}; // Broker versions before the suffix check.
+  if (!SUFFIX_STATES.includes(row.attributionSuffix)) fail('provider_failed');
+  return { attributionSuffix: row.attributionSuffix };
+}
 
 // The caller chooses a bounded metadata section, never GAQL, a URL or a credential.
 function query({ section, campaignId }, { customerId } = {}) {
@@ -15,14 +34,14 @@ function query({ section, campaignId }, { customerId } = {}) {
   const campaign = `campaign.id = ${campaignId}`;
   const assetGroup = `asset_group.campaign = 'customers/${customerId}/campaigns/${campaignId}'`;
   const queries = {
-    campaign: `SELECT customer.id, campaign.id, campaign.advertising_channel_type, campaign.asset_automation_settings FROM campaign WHERE ${campaign} AND campaign.status != 'REMOVED'`,
-    ad_groups: `SELECT customer.id, campaign.id, ad_group.id FROM ad_group WHERE ${campaign} AND ad_group.status != 'REMOVED'`,
+    campaign: `SELECT customer.id, customer.final_url_suffix, campaign.id, campaign.final_url_suffix, campaign.advertising_channel_type, campaign.asset_automation_settings FROM campaign WHERE ${campaign} AND campaign.status != 'REMOVED'`,
+    ad_groups: `SELECT customer.id, campaign.id, ad_group.id, ad_group.final_url_suffix FROM ad_group WHERE ${campaign} AND ad_group.status != 'REMOVED'`,
     campaign_forms: `SELECT customer.id, campaign.id, campaign_asset.status, ${formFields} FROM campaign_asset WHERE ${campaign} AND campaign_asset.field_type = 'LEAD_FORM' AND campaign_asset.status = 'ENABLED'`,
     account_forms: `SELECT customer.id, customer_asset.status, ${formFields} FROM customer_asset WHERE customer_asset.field_type = 'LEAD_FORM' AND customer_asset.status = 'ENABLED'`,
     ad_group_forms: `SELECT customer.id, campaign.id, ad_group.id, ad_group_asset.status, ${formFields} FROM ad_group_asset WHERE ${campaign} AND ad_group_asset.field_type = 'LEAD_FORM' AND ad_group_asset.status = 'ENABLED'`,
     asset_groups: `SELECT customer.id, asset_group.id, asset_group.campaign, asset_group.final_urls, asset_group.final_mobile_urls FROM asset_group WHERE ${assetGroup} AND asset_group.status != 'REMOVED'`,
     asset_group_forms: `SELECT customer.id, asset_group.id, asset_group.campaign, asset_group_asset.status, ${formFields} FROM asset_group_asset WHERE ${assetGroup} AND asset_group_asset.field_type = 'LEAD_FORM' AND asset_group_asset.status = 'ENABLED'`,
-    ads: `SELECT customer.id, campaign.id, ad_group.id, ad_group_ad.ad.id, ad_group_ad.ad.type, ad_group_ad.ad.final_urls, ad_group_ad.ad.final_mobile_urls FROM ad_group_ad WHERE ${campaign} AND ad_group_ad.status != 'REMOVED' AND ad_group.status != 'REMOVED'`,
+    ads: `SELECT customer.id, campaign.id, ad_group.id, ad_group_ad.ad.id, ad_group_ad.ad.type, ad_group_ad.ad.final_urls, ad_group_ad.ad.final_mobile_urls, ad_group_ad.ad.final_url_suffix FROM ad_group_ad WHERE ${campaign} AND ad_group_ad.status != 'REMOVED' AND ad_group.status != 'REMOVED'`,
   };
   return `${queries[section]} LIMIT ${MAX_ROWS + 1}`;
 }
@@ -49,7 +68,7 @@ function urls(value) {
     return value;
   });
 }
-function project(row, { section, campaignId }, { customerId }) {
+function project(row, { section, campaignId }, { customerId }, { projected = false } = {}) {
   if (!SECTIONS.includes(section) || !plain(row) || row.customer?.id !== customerId) fail('provider_failed');
   const result = { customer: { id: customerId } };
   const assetGroupSection = ['asset_groups', 'asset_group_forms'].includes(section);
@@ -58,6 +77,8 @@ function project(row, { section, campaignId }, { customerId }) {
     result.campaign = { id: campaignId };
   }
   if (section === 'campaign') {
+    Object.assign(result.customer, suffixProjection(row.customer, customerId, campaignId, projected));
+    Object.assign(result.campaign, suffixProjection(row.campaign, customerId, campaignId, projected));
     result.campaign.advertisingChannelType = enumText(row.campaign.advertisingChannelType);
     result.campaign.assetAutomationSettings = list(row.campaign.assetAutomationSettings, 30, item => {
       if (!plain(item)) fail('provider_failed');
@@ -67,6 +88,7 @@ function project(row, { section, campaignId }, { customerId }) {
   if (['ad_groups', 'ad_group_forms', 'ads'].includes(section)) {
     if (!id(row.adGroup?.id)) fail('provider_failed');
     result.adGroup = { id: row.adGroup.id };
+    if (section === 'ad_groups') Object.assign(result.adGroup, suffixProjection(row.adGroup, customerId, campaignId, projected));
   }
   if (assetGroupSection) {
     const group = row.assetGroup;
@@ -83,9 +105,10 @@ function project(row, { section, campaignId }, { customerId }) {
   if (section === 'ads') {
     const ad = row.adGroupAd?.ad;
     if (!id(ad?.id)) fail('provider_failed');
-    result.adGroupAd = { ad: { id: ad.id, type: enumText(ad.type), finalUrls: urls(ad.finalUrls), finalMobileUrls: urls(ad.finalMobileUrls) } };
+    result.adGroupAd = { ad: { id: ad.id, type: enumText(ad.type), finalUrls: urls(ad.finalUrls), finalMobileUrls: urls(ad.finalMobileUrls),
+      ...suffixProjection(ad, customerId, campaignId, projected) } };
   }
   return result;
 }
 
-module.exports = { MAX_ROWS, SECTIONS, query, project };
+module.exports = { MAX_ROWS, SECTIONS, query, project, attributionSuffix };

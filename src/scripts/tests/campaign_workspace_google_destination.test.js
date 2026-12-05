@@ -34,6 +34,23 @@ test('Google configuration discovery includes web and native paths without readi
   assert.ok(!JSON.stringify(h.calls.map(call => call.query)).match(/submission|webhook|delivery_method|phone|email/));
   assert.ok(!JSON.stringify(result).includes('private'));
 });
+test('the fresh destination check separates native forms from the URL suffix hierarchy', async () => {
+  const h = discovery();
+  const tagged = 'cc_gads_customer_id=20&cc_gads_campaign_id={campaignid}';
+  assert.deepEqual((await h.run()).tracking_suffix, { configured: 0, campaign: 1, specific: 0, inherited: 0, conflicting: 0 });
+  h.data.campaign[0].customer.finalUrlSuffix = 'utm_source=google';
+  assert.deepEqual((await h.run()).tracking_suffix, { configured: 0, campaign: 0, specific: 0, inherited: 1, conflicting: 0 });
+  h.data.campaign[0].campaign.finalUrlSuffix = tagged;
+  assert.deepEqual((await h.run()).tracking_suffix, { configured: 1, campaign: 0, specific: 0, inherited: 0, conflicting: 0 });
+  h.data.ad_group[0].adGroup.finalUrlSuffix = 'utm_source=custom';
+  const result = await h.run();
+  assert.deepEqual(result.tracking_suffix, { configured: 0, campaign: 0, specific: 1, inherited: 0, conflicting: 0 });
+  assert.equal(result.complete, true); assert.doesNotMatch(JSON.stringify(result), /utm_source/);
+  h.data.ad_group_ad[0].adGroupAd.ad.finalUrlSuffix = tagged;
+  assert.deepEqual((await h.run()).tracking_suffix, { configured: 1, campaign: 0, specific: 0, inherited: 0, conflicting: 0 });
+  h.data.ad_group_ad[0].adGroupAd.ad.finalUrls = ['https://clinic.example/new?' + tagged];
+  assert.deepEqual((await h.run()).tracking_suffix, { configured: 0, campaign: 0, specific: 0, inherited: 0, conflicting: 1 });
+});
 test('specific form links override inherited ones while other groups retain their inherited coverage', async () => {
   const h = discovery(); h.data.customer_asset = [form('49')];
   h.data.ad_group_asset = [row({ ...form('51'), adGroup: { id: '40' } })];

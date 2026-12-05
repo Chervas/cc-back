@@ -31,6 +31,22 @@ test('a known missing campaign suffix provides only an observation for an assign
   assert.equal(withObservation({}, { scope: { clinicIds: [1, 2], groupId: 55 }, mappings: [groupOwner] }).googleTrackingCheckedAt, undefined);
 });
 
+test('newer typed tracking observations can clear a warning or identify the level that needs review', () => {
+  const date = now.toISOString();
+  const campaignWith = tracking => visible({ inventory: [{ ...inventory[0], destination_detection: {
+    checked_at: '2026-09-10T09:00:00.000Z', source: 'landing_page_view', channel_type: 'SEARCH',
+    clinicaclick_attribution_suffix: false,
+    workspace_google: { version: 1, source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: date,
+      tracking_suffix: { configured: 0, campaign: 0, inherited: 0, specific: 0, conflicting: 0, ...tracking } },
+  } }] })[0];
+  assert.equal(campaignWith({ configured: 1 }).googleTrackingCheckedAt, undefined);
+  assert.equal(campaignWith({ campaign: 1 }).googleTrackingLevel, 'campaign');
+  assert.equal(campaignWith({ inherited: 1 }).googleTrackingLevel, 'inherited');
+  assert.equal(campaignWith({ specific: 1, campaign: 1 }).googleTrackingLevel, 'specific');
+  assert.equal(campaignWith({ conflicting: 1, inherited: 1 }).googleTrackingLevel, 'conflicting');
+  assert.equal(campaignWith({ specific: 1 }).googleTrackingCheckedAt, date);
+});
+
 test('newer Google metric observations correct stale campaign status without granting reception or changing identity', () => {
   const original = { ...campaign(), status: 'PAUSED', paused: true, lastSeenAt: '2026-08-12T03:20:00Z', destinationComplete: false };
   const metric = { customerId: original.account_id, campaignId: original.campaign_id, campaignStatus: 'ENABLED', updated_at: now };
