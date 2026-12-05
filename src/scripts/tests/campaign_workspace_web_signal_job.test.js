@@ -253,7 +253,15 @@ test('removing the Google workspace grant after queueing cannot invoke the legac
   assert.deepEqual(result, { sent: false, reason: 'workspace_web_signal_authorization_changed' });
 });
 
-test('the executor routes conversion jobs to the independent background integration lane', () => {
+test('the executor routes conversion jobs to the independent background integration lane', (t) => {
+  const queuePath = require.resolve('../../services/queue.service');
+  const originalQueue = require.cache[queuePath];
+  require.cache[queuePath] = { id: queuePath, filename: queuePath, loaded: true,
+    exports: { queues: {}, createWorker: () => assert.fail('This test must not start a worker') } };
+  t.after(() => {
+    if (originalQueue) require.cache[queuePath] = originalQueue;
+    else delete require.cache[queuePath];
+  });
   const { JOB_HANDLERS } = require('../../services/jobExecutor.service');
   const { BACKGROUND_INTEGRATION_JOB_TYPES } = require('../../config/scheduledJobCatalog');
   assert.equal(typeof JOB_HANDLERS[JOB_TYPE], 'function');
