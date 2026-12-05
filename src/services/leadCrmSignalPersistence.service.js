@@ -4,11 +4,12 @@ const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.servic
 const { enqueueMetaLeadLifecycleSignal } = require('./metaLeadLifecycleJob.service');
 const { rememberCommittedMetaSignals, rememberCommittedGoogleSignals } = require('./leadLifecycleConversion.service');
 const { WEB_LEAD_SOURCES } = require('../lib/meta-web-attribution');
+const { isGoogleWebLead, enqueueGoogleWebMilestone } = require('./campaignWorkspaceWebSignalJob.service');
 
 const ACTIVE_APPOINTMENTS = new Set(['pendiente', 'info_enviada', 'info_confirmada',
   'recordatorio_enviado', 'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada']);
 const nativeGoogle = lead => lead?.source === 'google_ads' && lead.external_source === 'google_lead_form';
-const enabled = (lead, dependencies) => (WEB_LEAD_SOURCES.includes(lead?.source) || nativeGoogle(lead))
+const enabled = (lead, dependencies) => (WEB_LEAD_SOURCES.includes(lead?.source) || nativeGoogle(lead) || isGoogleWebLead(lead))
   && (dependencies.env || process.env).CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true';
 const scopeChanged = () => { throw Object.assign(new Error('La cita o el interesado han cambiado. Actualiza la vista.'),
   { status: 409, code: 'meta_crm_scope_changed' }); };
@@ -19,19 +20,29 @@ async function enqueueMilestones({ lead, appointment, qualified, transaction, de
     ? dependencies.enqueueGoogle || require('./googleLeadLifecycleJob.service').enqueueGoogleLeadLifecycleSignal
     : dependencies.enqueue || enqueueMetaLeadLifecycleSignal;
   const results = [];
+  const googleWebResults = [];
   const occurredAt = appointment?.created_at || lead.updated_at || (dependencies.now || (() => new Date()))();
   const events = [
     ...(qualified ? [{ eventName: 'qualified_lead', eventId: `lead-${lead.id}-qualified` }] : []),
     ...(appointment ? [{ eventName: 'schedule', eventId: `appointment-${appointment.id_cita}` }] : []),
   ];
   for (const event of events) {
-    const result = await enqueue({ leadId: Number(lead.id), clinicId: Number(lead.clinica_id),
-      ...event, occurredAt, crmEventSource: CRM_MILESTONE_SOURCE }, { ...dependencies, transaction });
-    results.push({ eventId: event.eventId, result });
+    const milestone = { ...event, occurredAt, crmEventSource: CRM_MILESTONE_SOURCE };
+    if (google || WEB_LEAD_SOURCES.includes(lead.source)) {
+      const result = await enqueue({ leadId: Number(lead.id), clinicId: Number(lead.clinica_id), ...milestone }, { ...dependencies, transaction });
+      results.push({ eventId: event.eventId, result });
+    }
+    if (!google && isGoogleWebLead(lead)) {
+      const result = await (dependencies.enqueueGoogleWeb || enqueueGoogleWebMilestone)({ lead, ...milestone }, { ...dependencies, transaction });
+      googleWebResults.push({ eventId: event.eventId, result });
+    }
   }
   // Post-commit hooks reuse the durable result without another enqueue or provider call.
-  transaction.afterCommit(() => (google ? rememberCommittedGoogleSignals : rememberCommittedMetaSignals)(lead, results));
-  return results;
+  transaction.afterCommit(() => {
+    (google ? rememberCommittedGoogleSignals : rememberCommittedMetaSignals)(lead, results);
+    rememberCommittedGoogleSignals(lead, googleWebResults);
+  });
+  return [...results, ...googleWebResults];
 }
 
 async function persistLeadWithCrmSignals({ lead, changes, appointment = null, dependencies = {} }) {

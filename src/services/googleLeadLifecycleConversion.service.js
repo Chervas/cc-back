@@ -174,6 +174,7 @@ async function maybeUploadLeadLifecycleConversion({
     assignmentScope: resolved.config.assignment_scope === 'group' ? 'group' : 'clinic',
     allowUpload,
     consentModeEnabled,
+    ...(dependencies.workspaceLegacyFallback ? { dependencies: { legacyCapture: true } } : {}),
   });
 }
 

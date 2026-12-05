@@ -19,6 +19,8 @@ const { maybeUploadLeadLifecycleConversion } = require('../../services/googleLea
 const { reconcileGoogleDataManagerDiagnostics } = require('../../services/googleDataManagerDiagnostics.service');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
 const { revision } = require('../../services/campaignWorkspaceMetaDestination.service');
+const { CRM_MILESTONE_SOURCE } = require('../../services/campaignWorkspaceSignalPolicy.service');
+const { enqueueGoogleWebMilestone, runWebSignalJob } = require('../../services/campaignWorkspaceWebSignalJob.service');
 
 mock.method(require('../../../models').sequelize, 'query', async () => assert.fail('This suite must not access the real database'));
 
@@ -466,6 +468,33 @@ test('the existing CRM lifecycle reaches the prepared Google destination without
     lead, eventName: 'Schedule', eventId: 'appointment-3', occurredAt: h.state.date, dependencies,
   }), { sent: false, reason: 'patient_care_request' });
   assert.equal(h.state.uploads.length, 1);
+});
+
+test('a queued Google web appointment uses the prepared action once, independently of the patched website', async () => {
+  const h = harness(); await h.prepare(); await h.authorize(); delete h.record.config.google_ads;
+  const lead = { id: 1, clinica_id: 1, source: 'google_ads', status_lead: 'citado', created_at: new Date('2026-07-01'),
+    google_ads_customer_id: '10', google_ads_campaign_id: '40', gclid: 'fictitious-click',
+    consentimiento_canal: { ad_user_data: 'granted', ad_personalization: 'denied' } };
+  h.models.LeadIntake = { findByPk: async () => structuredClone(lead) };
+  h.models.CitaPaciente = { findAll: async () => [{ id_cita: 9 }] };
+  h.models.LeadAttributionAudit = { findAll: async () => [] };
+  h.models.Clinica.findOne = async () => h.state.clinic;
+  let request;
+  const dependencies = { models: h.models, env: { CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED: 'true' }, now: () => h.state.date,
+    enqueueWebJob: async input => { request = input; return { created: true, job: { id: 8 } }; },
+    sendGoogle: input => maybeUploadCampaignGoogleConversion({ ...input, dependencies: { ...h.workspaceDependencies, ...input.dependencies } }),
+  };
+  const event = { lead, eventName: 'schedule', eventId: 'appointment-9', occurredAt: h.state.date, crmEventSource: CRM_MILESTONE_SOURCE };
+  assert.equal((await enqueueGoogleWebMilestone(event, dependencies)).queued, true);
+  assert.equal(h.state.uploads.length, 0);
+  const run = () => runWebSignalJob(request.payload, request, dependencies);
+  assert.equal((await run()).status, 'completed');
+  assert.equal((await run()).status, 'completed');
+  assert.equal(h.state.uploads.length, 1);
+  assert.equal(h.state.uploads[0].conversionAction, 'customers/10/conversionActions/102');
+  assert.equal((await h.googleHealth()).get('google_ads:10:40').processing, 1);
+  h.state.setting.activation.signals.enabled = false;
+  assert.equal((await run()).error_message, 'workspace_web_signal_authorization_changed');
 });
 
 test('Google report checks v2 receipts against current web and campaign permission, not a credential refresh', async () => {

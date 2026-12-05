@@ -9,11 +9,11 @@ const { maybeUploadLeadLifecycleConversion } = require('../../services/leadLifec
 const { CRM_MILESTONE_SOURCE } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { createAppointmentWithPatientLanguage } = require('../../lib/patient-language');
 
-function harness({ googleNative = false } = {}) {
+function harness({ googleNative = false, googleWeb = false } = {}) {
   const now = new Date('2026-09-10T21:00:00Z');
   const state = { transactions: 0, reloads: [], queueCalls: [], external: [], rollback: false,
     committed: {
-      lead: { id: 1, clinica_id: 2, source: googleNative ? 'google_ads' : 'meta_ads',
+      lead: { id: 1, clinica_id: 2, source: googleNative || googleWeb ? 'google_ads' : 'meta_ads',
         ...(googleNative ? { external_source: 'google_lead_form' } : {}), status_lead: 'contactado', updated_at: now, campana_id: 42 },
       appointment: { id_cita: 3, clinica_id: 2, lead_intake_id: null, estado: 'pendiente', campana_id: null, created_at: now },
       jobs: [], patient: { idioma_preferido: 'es' },
@@ -60,11 +60,18 @@ function harness({ googleNative = false } = {}) {
     dependencies.enqueueGoogle = dependencies.enqueue;
     dependencies.enqueue = () => assert.fail('Google must not queue Meta');
   }
+  if (googleWeb) {
+    dependencies.enqueueGoogleWeb = ({ lead: webLead, ...input }, options) => {
+      assert.equal(webLead.id, 1);
+      return dependencies.enqueue({ ...input, leadId: webLead.id, clinicId: webLead.clinica_id }, options);
+    };
+  }
   const run = changes => persistLeadWithCrmSignals({ lead, changes: changes || { status_lead: 'cualificado' }, dependencies });
   const link = () => persistLeadWithCrmSignals({ lead, appointment, changes: { status_lead: 'citado', call_outcome_appointment_id: 3 }, dependencies });
   const googleHook = eventId => maybeUploadLeadLifecycleConversion({ lead, eventId,
     eventName: eventId.startsWith('appointment') ? 'schedule' : 'qualified_lead', occurredAt: now,
     dependencies: { enqueueGoogle: async () => { state.external.push('unexpected Google enqueue'); return { queued: false }; },
+      enqueueGoogleWeb: async () => { state.external.push('unexpected Google web enqueue'); return { queued: false }; },
       enqueueMeta: async () => { state.external.push('unexpected enqueue'); return { queued: false }; },
       google: async () => { state.external.push('google'); return { sent: true }; } } });
   return { state, lead, appointment, dependencies, sequelize, run, link, googleHook, now };
@@ -89,6 +96,25 @@ test('Google native qualification and appointment jobs use the same atomic CRM p
     if (method === 'link') assert.equal((await h.googleHook('appointment-3')).queued, true);
     assert.equal(h.state.external.length, 0);
   }
+});
+
+test('Google web CRM milestones only queue inside the appointment transaction and reuse it after commit', async () => {
+  const h = harness({ googleWeb: true });
+  await h.link();
+  assert.equal(h.state.committed.appointment.lead_intake_id, 1);
+  assert.deepEqual(h.state.committed.jobs.map(row => row.eventId), ['lead-1-qualified', 'appointment-3']);
+  for (const id of ['lead-1-qualified', 'appointment-3']) {
+    const result = await h.googleHook(id);
+    assert.equal(result.queued, true);
+    assert.equal(result.sent, false);
+  }
+  // Meta remains independent. Google never uses the synchronous sender here.
+  assert.deepEqual(h.state.external, ['unexpected enqueue', 'unexpected enqueue']);
+  const failed = harness({ googleWeb: true });
+  failed.state.failEvent = 'schedule';
+  await assert.rejects(failed.link(), /queue unavailable/);
+  assert.equal(failed.state.committed.appointment.lead_intake_id, null);
+  assert.equal(failed.state.committed.jobs.length, 0);
 });
 
 test('Google native queue or commit failures roll back the CRM state and do not remember jobs', async () => {
@@ -192,7 +218,7 @@ test('consent/policy denial saves the CRM normally, and the post-commit hook doe
 test('closed gate and other lead sources retain the existing persistence path without new transactions', async () => {
   for (const otherSource of [false, true]) {
     const h = harness();
-    if (otherSource) h.lead.source = 'google_ads'; else h.dependencies.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'false';
+    if (otherSource) h.lead.source = 'whatsapp'; else h.dependencies.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'false';
     await h.link(); assert.equal(h.state.committed.lead.status_lead, 'citado');
     assert.equal(h.state.transactions, 0); assert.equal(h.state.reloads.length, 0); assert.equal(h.state.queueCalls.length, 0);
   }
@@ -278,9 +304,9 @@ test('controllers use atomic persistence before post-commit conversion hooks in 
   const appointments = source('controllers/citas.controller.js');
   assert.match(
     appointments,
-    /afterPersist: async \(appointment, transaction\) => \{[\s\S]*?await enqueueCreatedAppointmentCrmSignals\(\{ lead, appointment, transaction \}\);[\s\S]*?\}/,
+    /afterPersist: async \(appointment, transaction(?:, created = true)?\) => \{[\s\S]*?await enqueueCreatedAppointmentCrmSignals\(\{ lead, appointment, transaction \}\);[\s\S]*?\}/,
   );
-  assert.match(appointments, /await createOptions\.afterPersist\(created, transaction\)/);
+  assert.match(appointments, /await createOptions\.afterPersist\(created, transaction(?:, false)?\)/);
   assert.match(source('lib/patient-language.js'), /await afterPersist\(appointment, transaction\)/);
   assert.doesNotMatch(source('services/leadCrmSignalPersistence.service.js'), /sendMeta|maybeUploadGoogle|axios|fetch\(/);
 });

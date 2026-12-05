@@ -2,8 +2,10 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { Op } = require('sequelize');
 const { JOB_TYPE, ORIGIN, prepareWebSignals, persistLeadAndWebSignals, persistWebSignalJobs,
-  runWebSignalJob } = require('../../services/campaignWorkspaceWebSignalJob.service');
+  runWebSignalJob, enqueueGoogleWebMilestone } = require('../../services/campaignWorkspaceWebSignalJob.service');
+const { CRM_MILESTONE_SOURCE } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { metaWebDestinationKey } = require('../../services/campaignWorkspaceMetaWeb.service');
 const { googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion } = require('../../services/campaignWorkspaceGoogleConversion.service');
 
@@ -86,6 +88,65 @@ test('a configured web lead writes two independent local jobs atomically with th
   await assert.rejects(h.persist(plan, async () => { throw Error('fake database failure'); }), /fake database failure/);
   assert.deepEqual(h.stages, []);
   assert.equal(h.jobs.length, 0);
+});
+
+test('qualified Google web leads and appointments use the durable worker with the milestone date', async () => {
+  const h = harness();
+  const clinic = { id_clinica: 1, grupoClinicaId: 7 };
+  const crmSettings = structuredClone(settings);
+  crmSettings[0].activation.signals.events = ['qualified_lead', 'schedule'];
+  crmSettings[0].activation.signals.authorization.destinations[1].events = [
+    { event: 'qualified_lead', destination_id: '53' }, { event: 'schedule', destination_id: '54' },
+  ];
+  const scope = async () => ({ settings: crmSettings, clinic });
+  h.models.IntakeConfig = { findOne: async ({ where, transaction }) => {
+    assert.equal(transaction, h.transaction);
+    return where.clinic_id === 1 ? { id: 9 } : null;
+  } };
+  const appointment = { id_cita: 19, lead_intake_id: 8, clinica_id: 1, estado: 'pendiente', es_provisional: false };
+  h.models.CitaPaciente = { findAll: async ({ where }) => {
+    assert.equal(where.lead_intake_id, 8);
+    assert.equal(where.clinica_id, 1);
+    assert.deepEqual(where[Op.or], [{ es_provisional: false }, { es_provisional: null }]);
+    return (where.id_cita == null || where.id_cita === appointment.id_cita)
+      && where.estado[Op.in].includes(appointment.estado) && !appointment.es_provisional ? [appointment] : [];
+  } };
+  h.lead.created_at = new Date('2026-10-10T09:00:00Z');
+  h.available.lead = structuredClone(h.lead);
+  const enqueue = input => enqueueGoogleWebMilestone({ lead: h.lead, occurredAt: now, crmEventSource: CRM_MILESTONE_SOURCE, ...input }, {
+    models: h.models, transaction: h.transaction, env: { CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED: 'true' }, now: () => now, loadScope: scope,
+    enqueueWebJob: async (job, options) => {
+      const created = !h.jobs.some(item => item.dedupeScope === job.dedupeScope);
+      await h.enqueue(job, options);
+      return { created, job: { id: h.jobs.length } };
+    },
+  });
+  assert.equal((await enqueue({ eventName: 'qualified_lead', eventId: 'lead-8-qualified' })).created, true);
+  assert.equal((await enqueue({ eventName: 'schedule', eventId: 'appointment-19' })).created, true);
+  assert.equal((await enqueue({ eventName: 'schedule', eventId: 'appointment-19' })).created, false);
+  assert.doesNotMatch(JSON.stringify(h.jobs), /ficticio|600123456|click-id-fixture/);
+  const sent = [];
+  const run = (job, sendGoogle) => h.run(job, { loadScope: scope, sendGoogle: sendGoogle || (async input => {
+    assert.equal(input.crmEventSource, CRM_MILESTONE_SOURCE);
+    assert.equal(+input.customData.conversion_time, +now);
+    await input.dependencies.validateSource(); sent.push(input.eventId);
+    return { accepted: true, audit_id: 12 };
+  }) });
+  assert.equal((await run(h.jobs[0])).status, 'completed');
+  assert.equal((await run(h.jobs[1])).status, 'completed');
+  assert.deepEqual(sent, ['lead-8-qualified', 'appointment-19']);
+  appointment.es_provisional = true;
+  assert.equal((await run(h.jobs[1], () => assert.fail('Provisional appointment'))).error_message, 'workspace_google_crm_milestone_not_current');
+  appointment.es_provisional = false;
+  const changed = await run(h.jobs[1], async input => {
+    appointment.estado = 'cancelada';
+    await input.dependencies.validateSource();
+    assert.fail('Cancelled appointment must not pass revalidation');
+  });
+  assert.equal(changed.error_message, 'workspace_google_crm_milestone_not_current');
+  h.available.lead.consentimiento_canal.ad_user_data = 'denied';
+  assert.equal((await run(h.jobs[1], () => assert.fail('Revoked consent'))).error_message, 'workspace_web_signal_source_changed');
+  assert.doesNotMatch(JSON.stringify(changed), /ficticio|600123456|click-id-fixture/);
 });
 
 test('completed chatbot intake stages advertising jobs inside its existing receipt transaction', async () => {
