@@ -304,7 +304,7 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const destinationsVerified = areDestinationsCurrent(campaign, now);
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
-    const configured = ready && (capture?.forms || capture?.phone);
+    const configured = ready && (capture?.forms || capture?.phone || receipt?.receivedKeys?.length);
     const key = record ? `intake:${record.id}` : campaign.id;
     const detail = pages.some(page => page.status === 'installation_missing')
       ? 'Hay páginas de tus anuncios que todavía no tienen una web conectada en esta clínica.'

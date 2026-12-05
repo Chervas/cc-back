@@ -1,0 +1,74 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+require('./fixtures/campaign_offline_runtime.cjs');
+const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception } = require('../../services/campaignWorkspaceWhatsappReception.service');
+
+const page = 'https://clinic.example/ads/ficha?oferta=primera';
+const actualRef = 'abcdef123456';
+const at = new Date('2026-12-05T16:00:00Z').getTime();
+const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+
+function fixture(provider = 'google_ads') {
+  const isGoogle = provider === 'google_ads';
+  const message = { id: 8, direction: 'inbound', content: `Hola\n[cc_ref:${actualRef}]`, metadata: { provider_type: 'text' } };
+  const clinic = { id_clinica: 72, grupoClinicaId: 29, estado_clinica: true };
+  const origin = { id: 1, ref: actualRef, clinic_id: 72, group_id: 29, page_url: page,
+    createdAt: new Date(at - 10_000), expires_at: new Date(at + 10_000),
+    ...(isGoogle ? { google_ads_customer_id: '5369171649', google_ads_campaign_id: '100', gclid: 'fictitious' } : {}),
+    metadata: { campaign_web_origin: { version: 1, record_id: 3, meta: isGoogle ? null : { account_id: '22', campaign_id: '100' } } } };
+  const campaign = { provider, account_id: isGoogle ? '5369171649' : '22', campaign_id: '100', clinicId: 72,
+    assigned: true, paused: false, destinationComplete: true, urls: [page + '&utm_source=example'] };
+  const models = { WhatsAppWebOrigin: { findOne: async options => {
+    assert.deepEqual(options.where, { ref: actualRef, clinic_id: 72 });
+    assert.equal(options.lock, 'UPDATE');
+    return origin;
+  } }, Clinica: { findByPk: async () => clinic } };
+  const run = () => resolveWebWhatsappReception({ models, clinicId: 72, message, occurredAt: at, transaction,
+    loadInventory: async () => ({ campaigns: [campaign] }), resolveWeb: async ({ recordId }) => {
+      assert.equal(recordId, 3);
+      return { record: { domains: ['clinic.example'] }, records: {} };
+    }, resolveMeta: async ({ attribution }) => ({ provider, ...attribution }) });
+  return { message, origin, campaign, run };
+}
+
+test('only the scoped server signature can record the installation and Meta identifiers', () => {
+  const body = { metadata: { campaign_web_origin: { record_id: 99 }, mode: 'widget' }, cc_meta_campaign_id: '16', cc_meta_account_id: '17' };
+  assert.deepEqual(workspaceWhatsappOriginMetadata({ body, config: { id: 3 }, authentication: 'server_hmac', pageUrl: page }), { mode: 'widget' });
+  assert.deepEqual(workspaceWhatsappOriginMetadata({ body, config: { id: 3 }, authentication: 'intake_config_hmac', pageUrl: page }), {
+    mode: 'widget', campaign_web_origin: { version: 1, record_id: 3, meta: { account_id: '17', campaign_id: '16' } },
+  });
+});
+
+test('a fresh provider text from the announced page can certify a Google or Meta acquisition', async () => {
+  const google = await fixture().run();
+  assert.equal(google.fields.page_url, page);
+  assert.equal(google.fields.google_ads_customer_id, '5369171649');
+  assert.equal(google.fields.google_ads_campaign_id, '100');
+  assert.equal(google.fields.consentimiento_canal, undefined);
+  const meta = await fixture('meta_ads').run();
+  assert.equal(meta.fields.source, 'meta_ads');
+  assert.equal(meta.identity.account_id, '22');
+  assert.equal(meta.campaign.campaign_id, '100');
+});
+
+test('an expired or conflicting reference cannot label a lead or move it to another clinic', async () => {
+  for (const change of [
+    f => { f.origin.expires_at = new Date(at); },
+    f => { f.origin.createdAt = new Date(at + 2000); },
+    f => { f.origin.used_message_id = 9; },
+    f => { f.origin.metadata.campaign_web_origin = undefined; },
+    f => { f.origin.metadata.campaign_web_origin.meta = { account_id: '22', campaign_id: '23' }; },
+    f => { f.origin.group_id = 8; },
+    f => { f.campaign.clinicId = 66; },
+    f => { f.campaign.paused = true; },
+    f => { f.campaign.urls = [page.replace('primera', 'segunda')]; },
+    f => { f.message.content += ' [cc_ref:deadbeef1234]'; },
+    f => { f.message.direction = 'outbound'; },
+  ]) {
+    const f = fixture();
+    change(f);
+    assert.equal(await f.run(), null, change.toString());
+  }
+});

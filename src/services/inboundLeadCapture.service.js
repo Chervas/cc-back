@@ -16,6 +16,7 @@ const {
 const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
 const formResponses = require('./leadFormWhatsappChoice.service');
 const reactivation = require('./inboundLeadReactivation.service');
+const webWhatsapp = require('./campaignWorkspaceWhatsappReception.service');
 
 function whatsappEntry(claim, message, thread) {
   const meta = message.metadata || {};
@@ -62,7 +63,7 @@ function whatsappEntry(claim, message, thread) {
     at,
     eventId: meta.wamid,
     messageId: message.id,
-    text: message.content,
+    text: message.content.replace(/\[cc_ref:[a-f0-9]{8,64}\]/gi, '').trim(),
     quickReply,
   };
 }
@@ -84,6 +85,7 @@ function create({
   notifyConversation,
   resolveDirectOwner,
   resolveRoute = routes.resolveRoute,
+  resolveWebReceipt = webWhatsapp.resolveWebWhatsappReception,
 }) {
   async function verified(claim, message, thread, transaction) {
     if (
@@ -334,7 +336,11 @@ function create({
       if (prior?.key === key) return prior;
       const whatsapp = entry.channel === 'whatsapp';
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
-      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId
+      const webReceipt = whatsapp && !entry.ad && !entry.quickReply && !thread.lead_id && decision.kind === 'interest'
+        && webWhatsapp.webReference(message)
+        ? await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
+          occurredAt: entry.at, transaction }) : null;
+      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
         : null);
       if (campaign?.commercial && !campaign.excluded && decisions.eligibleChoice(decision, entry.text, campaign.offerText)
@@ -402,6 +408,7 @@ function create({
               nombre: (entry.alias || thread.social_alias)?.slice(0, 128) || null,
               telefono: directPhone,
               phone_hash: directPhone ? createHash('sha256').update(directPhone).digest('hex') : null,
+              ...webReceipt?.fields,
             },
             transaction,
           });
@@ -415,6 +422,8 @@ function create({
                 lead_intake_id: lead.id,
                 raw_payload: { message_id: message.id },
                 attribution_steps: {
+                  ...(webReceipt ? { web_contact_receipt: webWhatsapp.RECEIPT, web_whatsapp_campaign: webReceipt.campaign,
+                    ...(webReceipt.identity ? { advertising_identity: webReceipt.identity } : {}) } : {}),
                   inbound_capture: {
                     channel: entry.channel,
                     kind: entry.type,
@@ -426,6 +435,9 @@ function create({
               },
               { transaction },
             );
+            if (webReceipt) await db.WhatsAppWebOrigin.update({ used_at: new Date(entry.at),
+              used_message_id: message.id, used_conversation_id: thread.id },
+            { where: { id: webReceipt.originId, clinic_id: clinicId, used_at: null }, transaction });
           }
         }
         if (whatsapp && lead?.status_lead === 'descartado') {

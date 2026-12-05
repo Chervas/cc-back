@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { Op } = require('sequelize');
+const { Op, json } = require('sequelize');
 const { isTrackingParameter } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 const RECEIPT_WINDOW_MS = 7 * 24 * 3600000;
 
@@ -37,8 +37,8 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
   const formClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.forms);
   const phoneClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.phone);
   const withinWindow = { [Op.between]: [new Date(now.getTime() - RECEIPT_WINDOW_MS), now] };
-  // Read only delivery evidence. The phone marker is written by the signed lead receiver.
-  const [forms, phoneContacts] = await Promise.all([
+  // Read only delivery evidence written by the signed lead receiver or the verified WhatsApp capture.
+  const [forms, phoneContacts, whatsappContacts] = await Promise.all([
     formClinicIds.length ? models.FormSubmissionEvent.findAll({
       where: { clinic_id: { [Op.in]: formClinicIds }, created_at: withinWindow },
       attributes: ['clinic_id', 'page_url', 'created_at'],
@@ -50,6 +50,13 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
       attributes: ['created_at'],
       include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url'],
         where: { clinica_id: { [Op.in]: phoneClinicIds }, created_at: withinWindow, source: 'web', source_detail: 'tel_modal' } }],
+      raw: true, transaction,
+    }) : [],
+    models.LeadAttributionAudit && clinicIds.length ? models.LeadAttributionAudit.findAll({
+      where: { 'attribution_steps.web_contact_receipt': 'whatsapp_web', created_at: withinWindow },
+      attributes: ['created_at', [json('attribution_steps.web_whatsapp_campaign'), 'campaign']],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url'],
+        where: { clinica_id: { [Op.in]: clinicIds }, source: { [Op.in]: ['google_ads', 'meta_ads'] }, source_detail: 'whatsapp_dm' } }],
       raw: true, transaction,
     }) : [],
   ]);
@@ -65,9 +72,22 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     const key = `${Number(row.clinic_id)}:${url}`;
     receipts.set(key, Math.max(receipts.get(key) || 0, receivedAt));
   }
+  const whatsappReceipts = new Map();
+  for (const row of whatsappContacts) {
+    let attribution = row.campaign;
+    if (typeof attribution === 'string') {
+      try { attribution = JSON.parse(attribution); } catch { continue; }
+    }
+    const url = destinationKey(row['leadIntake.page_url']);
+    const at = new Date(row.created_at).getTime();
+    if (!attribution || !url || !Number.isFinite(at) || at > +now || at < +now - RECEIPT_WINDOW_MS) continue;
+    const key = JSON.stringify([Number(row['leadIntake.clinica_id']), attribution.provider, attribution.account_id, attribution.campaign_id, url]);
+    whatsappReceipts.set(key, Math.max(whatsappReceipts.get(key) || 0, at));
+  }
   return new Map(eligible.map(campaign => {
     const destinations = [...new Set(campaign.urls.map(destinationKey))];
-    const dates = destinations.map(url => url ? receipts.get(`${campaign.clinicId}:${url}`) : null);
+    const dates = destinations.map(url => url ? Math.max(receipts.get(`${campaign.clinicId}:${url}`) || 0,
+      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, url])) || 0) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
       receivedKeys: destinations.filter((_url, index) => !!dates[index]).map(destinationIdentifier),

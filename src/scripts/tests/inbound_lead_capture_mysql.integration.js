@@ -50,6 +50,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     'Message',
     'AutomationInboundMessageClaim',
     'SocialInboxReceipt',
+    'WhatsAppWebOrigin',
   ]) {
     db[name] = require('../../../models/' + name.toLowerCase())(sql, D.DataTypes);
     await db[name].sync();
@@ -57,6 +58,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   db.PatientDirectionAssignment = require('../../../models/PatientDirectionAssignment')(sql, D.DataTypes);
   await db.PatientDirectionAssignment.sync();
   db.FlowExecutionV2.associate(db);
+  db.LeadAttributionAudit.associate(db);
   db.MarketingCompetitionHeatmapCache = require('../../../models/marketingcompetitionheatmapcache')(
     sql,
     D.DataTypes,
@@ -118,6 +120,9 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     jobs = new Set(),
     published = [], reactivated = [];
   let classified = 0;
+  const announcedPage = 'https://clinic.example/ads/ficha?oferta=primera';
+  const webCampaign = { provider: 'google_ads', account_id: '5369171649', campaign_id: '100', id: 'google_ads:5369171649:100',
+    assigned: true, clinicId: 41, destination: 'web', destinationComplete: true, urls: [announcedPage] };
   const capture = create({
     db,
     readSocial: async (key) => socialEntries.get(key),
@@ -128,6 +133,10 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       return queue.enqueueUniqueJobRequest(input);
     },
     resolveDirectOwner: async () => 44,
+    resolveWebReceipt: args => require('../../services/campaignWorkspaceWhatsappReception.service').resolveWebWhatsappReception({
+      ...args, loadInventory: async () => ({ campaigns: [webCampaign] }),
+      resolveWeb: async () => ({ record: { domains: ['clinic.example'] } }),
+    }),
     publishLead: async (e) => published.push(e.lead.id),
     notifyReactivatedLead: lead => reactivated.push(lead.id),
     restrictions: async () => ({}),
@@ -619,6 +628,27 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     assert.equal((await protectedLink.thread.reload()).lead_id, protectedLink.previous.id);
   }
   report.checks.push('A verified campaign reply replaces a closed chat link while preserving both attributions and protected requests.');
+
+  const origin = await db.WhatsAppWebOrigin.create({ ref: 'a0b1c2d3e4f5', clinic_id: 41, page_url: announcedPage,
+    google_ads_customer_id: webCampaign.account_id, google_ads_campaign_id: webCampaign.campaign_id,
+    createdAt: new Date(timestamp - 20000), expires_at: new Date(timestamp + 30000),
+    metadata: { campaign_web_origin: { version: 1, record_id: 7, meta: null } } });
+  const webChat = await contact('whatsapp', '+34600000829');
+  const webReply = await inbound(webChat, 'INFO\n\n[cc_ref:a0b1c2d3e4f5]', { passive_recovery: true, fresh_inbound_authorization_id: 'fixture' });
+  const { result: received, execution: webExecution } = await engine(webReply);
+  const linked = await db.LeadIntake.findByPk(received.leadId);
+  assert.equal(linked.source, 'google_ads');
+  assert.equal(linked.source_detail, 'whatsapp_dm');
+  assert.equal(linked.google_ads_campaign_id, '100');
+  assert.equal(linked.page_url, announcedPage);
+  assert.equal(linked.consentimiento_canal, null);
+  assert.equal((await origin.reload()).used_message_id, webReply.message.id);
+  await capture.run(webExecution);
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: linked.id, 'attribution_steps.web_contact_receipt': 'whatsapp_web' } }), 1);
+  const workspace = await require('../../services/campaignWorkspaceReception.service').loadWebReceiptEvidence({ models: db,
+    campaigns: [webCampaign], captureByClinic: new Map() });
+  assert.equal(workspace.get(webCampaign.id).ready, true);
+  report.checks.push('An authorized fresh WhatsApp message with a web reference creates one campaign lead and proves reception for its exact page.');
 }).catch((e) => {
   console.error(e);
   process.exitCode = 1;

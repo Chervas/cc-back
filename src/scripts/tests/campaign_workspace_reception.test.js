@@ -40,6 +40,18 @@ test('all advertised destinations need their own receipt; no event is not a prov
   assert.equal(result.get(campaign.id).checked, false);
   assert.equal((await load([])).get(campaign.id).checked, false);
 });
+test('a WhatsApp lead can prove its announced page only for the verified advertising campaign', async () => {
+  const google = { ...campaign, provider: 'google_ads', account_id: '1', campaign_id: '2' };
+  const samePageOtherCampaign = { ...google, id: 'g:1:3', campaign_id: '3' };
+  const result = await loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query => {
+    assert.equal(query.where['attribution_steps.web_contact_receipt'], 'whatsapp_web');
+    assert.deepEqual(query.include[0].where.clinica_id[Op.in], [1]);
+    return [{ 'leadIntake.clinica_id': 1, 'leadIntake.page_url': campaign.urls[0], created_at: now,
+      campaign: JSON.stringify({ provider: 'google_ads', account_id: '1', campaign_id: '2' }) }];
+  } } }, campaigns: [google, samePageOtherCampaign], now, captureByClinic: new Map() });
+  assert.equal(result.get(google.id).ready, true);
+  assert.equal(result.get(samePageOtherCampaign.id).ready, false);
+});
 test('old and future events are not current evidence; freshness uses server receipt time', async () => {
   for (const date of ['2026-08-01', '2026-09-11', 'invalid']) {
     assert.equal((await load([{ ...event, created_at: date }])).get(campaign.id).ready, false);

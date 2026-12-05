@@ -5776,6 +5776,7 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
 
   const ttlDays = Math.max(1, parseInteger(process.env.WHATSAPP_WEB_ORIGIN_TTL_DAYS) || 7);
   const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
+  const { workspaceWhatsappOriginMetadata } = require('../services/campaignWorkspaceWhatsappReception.service');
   const payload = {
     ref,
     clinic_id: clinicIdParsed,
@@ -5798,19 +5799,14 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
     ttclid: truncateString(body.ttclid, 128),
     event_id: truncateString(req.headers[EVENT_ID_HEADER] || body.event_id || body.eventId, 128),
     expires_at: expiresAt,
-    metadata: body.metadata && typeof body.metadata === 'object' && !Array.isArray(body.metadata)
-      ? body.metadata
-      : null,
+    metadata: workspaceWhatsappOriginMetadata({ body, config: cfg, authentication: intakeAuthentication.source, pageUrl }),
   };
 
-  const existing = await WhatsAppWebOrigin.findOne({ where: { ref } });
-  let record = existing;
-  let created = false;
-  if (existing) {
-    await existing.update(payload);
-  } else {
-    record = await WhatsAppWebOrigin.create(payload);
-    created = true;
+  // A retry can recover the same reference. It cannot change its destination or extend its original lifetime.
+  const [record, created] = await WhatsAppWebOrigin.findOrCreate({ where: { ref }, defaults: payload });
+  if (!created && (Number(record.clinic_id) !== Number(clinicIdParsed) || Number(record.group_id) !== Number(groupIdParsed)
+    || record.page_url !== pageUrl)) {
+    return res.status(409).json({ success: false, code: 'whatsapp_web_reference_conflict' });
   }
 
   return res.json({
@@ -5818,7 +5814,7 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
     ref,
     id: record.id,
     created,
-    expires_at: expiresAt.toISOString(),
+    expires_at: new Date(record.expires_at).toISOString(),
   });
 });
 
