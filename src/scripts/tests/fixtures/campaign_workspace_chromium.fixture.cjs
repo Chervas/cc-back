@@ -1,0 +1,138 @@
+'use strict';
+
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const puppeteer = require('puppeteer-core');
+
+const route = '/marketing/objetivos/captar-nuevos-pacientes/campanas';
+const workspace = '/api/marketing/campaign-workspace';
+
+async function run({ actor, token, apiPort, group, clinics, expected, width, artifacts, origin }) {
+  assert.ok(['http://localhost:4203', 'http://localhost:4217'].includes(origin));
+  assert.ok(Number.isInteger(apiPort) && apiPort > 1024 && apiPort < 65536 && ![4203, 4217].includes(apiPort));
+  assert.match(artifacts, /^\/tmp\/cc-campaign-opt-mysql-[A-Za-z0-9]+$/);
+  const localApi = `http://127.0.0.1:${apiPort}`;
+  const groupName = 'Grupo agregado ficticio';
+  const role = 'agencia';
+  const user = { id_usuario: actor, nombre: 'Editor ficticio', email_usuario: 'editor@example.invalid' };
+  const memberships = clinics.map(id => ({ id, name: `Sede ficticia ${id}`, userRole: role,
+    grupoClinica: { id_grupo: group, nombre_grupo: groupName } }));
+  const result = { width, checks: [], requests: [], errors: [], screenshots: [] };
+  const check = (name, value) => { result.checks.push(name); assert.ok(value, name); };
+  const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9228', defaultViewport: null });
+  let context, page;
+  try {
+    context = await browser.createBrowserContext();
+    page = await context.newPage();
+    await page.bringToFront();
+    await page.setViewport({ width, height: width < 400 ? (width === 320 ? 667 : 844) : 1000 });
+    await page.setBypassServiceWorker(true);
+    await page.mouse.move(width - 18, 74);
+    page.on('pageerror', error => result.errors.push(error.message));
+    await page.evaluateOnNewDocument(({ origin, token, user, role, groupName, clinics }) => {
+      if (location.origin !== origin) return;
+      localStorage.setItem('accessToken', token);
+      localStorage.setItem('userInfo', JSON.stringify({ id: String(user.id_usuario), name: user.nombre, email: user.email_usuario }));
+      localStorage.setItem('currentUser', JSON.stringify(user));
+      localStorage.setItem('currentRole', role);
+      localStorage.setItem('selectedClinicId', clinics.join(','));
+      localStorage.setItem('selectedGroupName', groupName);
+      localStorage.setItem('cc_last_activity_at', String(Date.now()));
+    }, { origin, token, user, role, groupName, clinics });
+    await page.setRequestInterception(true);
+    const updates = [];
+    page.on('request', async request => {
+      const url = new URL(request.url()), method = request.method();
+      if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
+      if (url.origin !== origin || /^\/(?:oauth|socket\.io)(?:\/|$)/.test(url.pathname)) return request.abort('blockedbyclient');
+      if (!url.pathname.startsWith('/api/')) return method === 'GET' ? request.continue() : request.abort('blockedbyclient');
+      const respond = body => request.respond({ status: 200, contentType: 'application/json', body: JSON.stringify(body) });
+      const read = method === 'GET' && [workspace, workspace + '/configuration', workspace + '/preparation'].includes(url.pathname);
+      const write = method === 'PUT' && url.pathname === workspace + '/activation';
+      try {
+        if (read || write) {
+          const response = await fetch(localApi + url.pathname + url.search, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
+            headers: { authorization: request.headers().authorization || '', ...(write ? { 'content-type': 'application/json' } : {}) },
+            ...(write ? { body: request.postData() } : {}) });
+          const data = await response.text();
+          result.requests.push({ method, path: url.pathname, scope: url.searchParams.get('scope'), status: response.status });
+          if (!response.ok) result.errors.push(`${method} ${url.pathname}: ${response.status} ${JSON.parse(data).error || ''}`);
+          if (write) updates.push(JSON.parse(request.postData()));
+          return await request.respond({ status: response.status, contentType: 'application/json',
+            headers: { 'cache-control': response.headers.get('cache-control') || 'no-store' }, body: data });
+        }
+        if (url.pathname.startsWith(workspace)) {
+          result.errors.push(`Unexpected workspace route ${method} ${url.pathname}`);
+          return await request.abort('blockedbyclient');
+        }
+        if (method !== 'GET') return await request.abort('blockedbyclient');
+        if (url.pathname === '/api/auth/me' || /^\/api\/users\/\d+$/.test(url.pathname)) return await respond({ success: true, user, ...user });
+        if (url.pathname === '/api/userclinicas/list') return await respond({ success: true, clinicas: memberships, userRole: role, user });
+        if (url.pathname === '/api/gruposclinicas') return await respond([{ id_grupo: group, nombre_grupo: groupName }]);
+        if (url.pathname === '/api/common/notifications') return await respond([]);
+        if (url.pathname === '/api/common/navigation') return await respond({ default: [], compact: [], futuristic: [], horizontal: [] });
+        return await respond({ success: true, data: [], notifications: [], permissions: [] });
+      } catch (error) {
+        result.errors.push(error.message);
+        if (!request.isInterceptResolutionHandled()) await request.abort('failed');
+      }
+    });
+    const capture = async name => {
+      check(`no horizontal overflow in ${name}`, await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1));
+      await page.screenshot({ path: path.join(artifacts, `${name}.png`) });
+      result.screenshots.push(`${name}.png`);
+    };
+    const checkbox = '.activation-review mat-checkbox input';
+    const activate = '.activation-review button.mat-primary';
+    await page.goto(origin + route + '?configurar=1&paso=revisar', { waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(selector => {
+      const control = document.querySelector(selector);
+      return control && !control.disabled && !control.checked;
+    }, {}, checkbox);
+    check('confirmation is required and no activation has been sent', await page.$eval(activate, button => button.disabled) && !updates.length);
+    check('the review says Google will receive conversions and Meta is pending', await page.$eval('.activation-review', card => {
+      const text = card.innerText;
+      return text.includes('Enviaremos las conversiones preparadas a Google Ads.') && text.includes('Meta Ads')
+        && !text.includes('Enviaremos las conversiones preparadas a Google y Meta');
+    }));
+    check('the review names the change to the already active measurement', await page.$eval('.activation-review', card =>
+      card.querySelector('h2').innerText.trim() === 'Activa el envío de conversiones'
+      && card.querySelector('button.mat-primary').innerText.trim() === 'Activar conversiones'));
+    await capture('revision');
+    await page.click('.activation-review mat-checkbox label');
+    await page.waitForFunction(selector => !document.querySelector(selector)?.disabled, {}, activate);
+    await page.click(activate);
+    await page.waitForFunction(() => document.querySelector('.connected-summary')?.innerText.includes('Envío de conversiones autorizado para Google Ads'));
+    check('the browser confirms exactly one reviewed account and scope', result.requests.filter(row => row.method === 'PUT').length === 1
+      && result.requests.every(row => row.scope === `group:${group}` && row.status === 200));
+    assert.deepEqual(updates, [expected]);
+    const saved = '.connected-summary';
+    await page.reload({ waitUntil: 'domcontentloaded' });
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('1 cuenta pendiente de configurar para el envío'), {}, saved);
+    check('the persisted summary still shows the authorized platform', await page.$eval(saved, section =>
+      section.innerText.includes('Envío de conversiones autorizado para Google Ads')));
+    await page.$eval(saved, section => section.scrollIntoView({ block: 'center' }));
+    await capture('resumen');
+    await page.click('.workspace-tabs a[href*="vista=salud"]');
+    await page.waitForSelector('[data-health-block="signals"]');
+    check('Health retains six real blocks and never shows delivery without a receipt', await page.evaluate(() => {
+      const block = document.querySelector('[data-health-block="signals"]');
+      return document.querySelectorAll('[data-health-block]').length === 6 && block.dataset.tone !== 'good'
+        && !block.querySelector('.block-state').innerText.includes('Entrega comprobada');
+    }));
+    await page.$eval('[data-health-block="signals"]', block => block.scrollIntoView({ block: 'center' }));
+    await capture('salud');
+    assert.deepEqual(result.errors, []);
+  } catch (error) {
+    result.errors.push(error.message);
+    if (page) await page.screenshot({ path: path.join(artifacts, 'fallo.png') }).catch(() => undefined);
+    throw error;
+  } finally {
+    if (context) await context.close();
+    browser.disconnect();
+    fs.writeFileSync(path.join(artifacts, 'chromium.json'), JSON.stringify(result, null, 2), { mode: 0o600 });
+  }
+}
+
+run(JSON.parse(fs.readFileSync(0, 'utf8'))).catch(error => { console.error(error.stack); process.exitCode = 1; });

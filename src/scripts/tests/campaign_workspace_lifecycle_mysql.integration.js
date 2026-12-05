@@ -7,11 +7,14 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
 const http = require('node:http');
+const { execFile } = require('node:child_process');
 const { randomBytes, randomUUID, createHash, createHmac } = require('node:crypto');
 const { DataTypes } = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
 
 withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackServer }) => {
+  const browserWidth = Number(process.env.CAMPAIGN_WORKSPACE_CHROMIUM_WIDTH || 0);
+  assert.ok([0, 320, 390, 1440].includes(browserWidth), 'Use a supported Chromium viewport or omit it');
   models.Sequelize = require('sequelize');
   const modelDirectory = path.resolve(__dirname, '../../../models');
   for (const file of fs.readdirSync(modelDirectory).filter(file => file.endsWith('.js') && file !== 'index.js')) {
@@ -23,6 +26,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
   const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset', 'SocialAdsEntity',
+    'SocialAdsInsightsDaily', 'MetaSignalDelivery',
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
@@ -437,6 +441,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
       preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
     const routeChecks = [];
+    const checkedAt = Date.now() - 1500;
     partialSignalEvidence = {
       loadEvidence: async options => {
         const evidence = await loadWebEvidence(options);
@@ -447,7 +452,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         return evidence;
       },
       loadSignalReview: async () => ({
-        review: { enabled: true, ready: false, accounts: [{ ...google, ready: true }, { ...meta, ready: false }] },
+        review: { enabled: true, ready: false, accounts: [{ ...google, ready: true, status: 'ready', error: null,
+          checked_at: new Date(checkedAt).toISOString(), expires_at: new Date(checkedAt + 86400000).toISOString(),
+          events: [{ event: 'lead', ready: true, destination_id: '900', destination_name: 'Interesados de prueba' }] },
+        { ...meta, ready: false, status: 'failed', error: 'workspace_meta_capi_pending', events: [] }] },
         authorization: null, readyAuthorization: { schema_version: 1, clinic_ids: [81, 82],
           destinations: [{ ...google, events: [{ event: 'lead', destination_id: '900' }] }] },
       }),
@@ -464,7 +472,18 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
     assert.equal(wrongAccount.status, 409);
     assert.equal(wrongAccount.body.error, 'workspace_signal_preparation_required');
-    const mixedActive = await ok(request('PUT', '/activation', authorizeSignals, groupScope));
+    if (browserWidth) {
+      await new Promise((resolve, reject) => {
+        const run = execFile(process.execPath, [path.join(__dirname, 'fixtures', 'campaign_workspace_chromium.fixture.cjs')],
+          { timeout: 90000, maxBuffer: 32768, env: { PATH: process.env.PATH } }, error => error ? reject(error) : resolve());
+        run.stdin.on('error', () => {});
+        run.stdin.end(JSON.stringify({ actor, token, apiPort: server.address().port, group: 6, clinics: [81, 82],
+          expected: authorizeSignals, width: browserWidth, artifacts: report.root,
+          origin: process.env.CAMPAIGN_WORKSPACE_CHROMIUM_ORIGIN || 'http://localhost:4203' }));
+      });
+      report.checks.push('published Angular confirms the authorized subset with the real HTTP controller, reloads it and opens the persisted health report');
+    } else await ok(request('PUT', '/activation', authorizeSignals, groupScope));
+    const mixedActive = await ok(request('GET', '/configuration', undefined, groupScope));
     assert.deepEqual(mixedActive.configuration.activation.signals.accounts, [google]);
     assert.deepEqual(routeChecks, [[groupAccount, 81], [groupAccount, 82]]);
     const persisted = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true });
@@ -473,6 +492,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       accountId: account.account_id, campaignId, eventName: 'lead' });
     assert.equal(decision(google, '3000').allowed, true);
     assert.equal(decision(meta, '4000').reason, 'workspace_account_not_authorized');
+    const mixedReport = await ok(request('GET', '', undefined, groupScope));
+    assert.equal(mixedReport.report.healthBlocks.length, 6);
+    assert.ok(mixedReport.report.rows.some(row => row.campaign.provider === 'meta_ads' && row.campaign.campaign_id === '4000'));
+    assert.notEqual(mixedReport.report.healthBlocks.find(block => block.id === 'signals').tone, 'good');
     const replay = await request('PUT', '/activation', authorizeSignals, groupScope);
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
