@@ -85,7 +85,18 @@ async function run({ actor, token, apiPort, group, clinics, expected, width, art
     };
     const checkbox = '.activation-review mat-checkbox input';
     const activate = '.activation-review button.mat-primary';
-    await page.goto(origin + route + '?configurar=1&paso=revisar', { waitUntil: 'domcontentloaded' });
+    const reviewUrl = origin + route + '?configurar=1&paso=revisar';
+    await page.goto(reviewUrl + '&vista=salud&periodo=7', { waitUntil: 'domcontentloaded' });
+    const reportBack = '[data-qa="workspace-return-to-report"]';
+    await page.waitForSelector(reportBack, { visible: true });
+    check('the wizard has a single return in the page header', await page.$$eval('.context-return .back', controls =>
+      controls.length === 1 && controls[0].textContent.trim() === 'Volver al informe'));
+    await page.click(reportBack);
+    await page.waitForSelector('[data-health-block="signals"]');
+    const returned = new URL(page.url()).searchParams;
+    check('returning to the report restores Health and its original date range', returned.get('vista') === 'salud'
+      && returned.get('periodo') === '7' && !returned.has('configurar') && !returned.has('paso'));
+    await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(selector => {
       const control = document.querySelector(selector);
       return control && !control.disabled && !control.checked;
