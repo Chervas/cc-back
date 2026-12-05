@@ -5,6 +5,7 @@ const { graphId, revision } = require('./campaignWorkspaceMetaDestination.servic
 
 const TTL_MS = 86400000;
 const CHECK_LEASE_MS = 120000;
+const CHECK_ISSUES = new Set(['pixel_required', 'access_required', 'rate_limited', 'check_unavailable']);
 const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); };
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
@@ -38,6 +39,14 @@ function currentProof(context, targets, now) {
   return record;
 }
 
+function checkIssue(error, target) {
+  if (error.code === 'rate_limited') return 'rate_limited';
+  if (['scope_denied', 'asset_not_found'].includes(error.code)) return target.datasetId ? 'access_required' : 'pixel_required';
+  if (['provider_unauthorized', 'credential_revoked', 'secret_unavailable', 'secret_version_changed', 'operation_denied',
+    'broker_cohort_disabled', 'meta_credential_renewal_required', 'oauth_identity_mismatch'].includes(error.code)) return 'access_required';
+  return 'check_unavailable';
+}
+
 function projection(record, targets, now) {
   return {
     status: record?.status || 'unchecked',
@@ -46,6 +55,7 @@ function projection(record, targets, now) {
       const verified = !blockedReason && reusable(row, now);
       return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
         ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
+        ...(!verified && !blockedReason && CHECK_ISSUES.has(row?.check_issue) ? { check_issue: row.check_issue } : {}),
         ...(clinicName ? { clinic_name: clinicName } : {}) };
     }),
   };
@@ -129,14 +139,17 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     }
     const timeoutMs = Math.min(30000, deadline - +now());
     let result = null;
+    let issue = 'check_unavailable';
     if (timeoutMs > 0 && assureEnabled()) {
       try { result = await broker.check(started.context.brokerContext, target.clinicId, target.datasetId, { timeoutMs }); }
       catch (error) {
         // CAPI credentials and quotas are independent of Ads import. Leave the pixel pending when the check cannot prove access.
         if (error.code === 'meta_broker_scope_changed' || error.code === 'asset_revoked') fail('workspace_meta_check_conflict');
+        issue = checkIssue(error, target);
       }
     }
-    checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null });
+    checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null,
+      ...(!result ? { check_issue: issue } : {}) });
   }
   return models.sequelize.transaction(async transaction => {
     await permitted();

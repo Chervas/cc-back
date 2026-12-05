@@ -178,6 +178,17 @@ async function listBrokerDatasets(context, authorize) {
   fail('workspace_meta_inventory_incomplete');
 }
 
+function catalogueClinics(targets, datasets) {
+  const visible = new Set(datasets.map(row => row.id));
+  return targets.map(({ clinicId, clinicName, datasetId, blockedReason, webPending }) => {
+    const available = !blockedReason && !!datasetId && visible.has(datasetId);
+    return { clinic_id: clinicId, ...(clinicName ? { clinic_name: clinicName } : {}),
+      dataset_id: available ? datasetId : null,
+      status: blockedReason || (available ? 'configured' : datasetId ? 'access_required' : 'pixel_required'),
+      ...(webPending ? { web_pending: true } : {}) };
+  });
+}
+
 async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader,
   recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled }) {
   const accountId = checkInput(input).account_id;
@@ -202,12 +213,15 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   if (current.fingerprint !== context.fingerprint) fail('workspace_meta_check_conflict');
   let preparation = publicProof(current, now());
   if (preparation.state === 'access_verified' && !datasets.some(row => row.id === preparation.dataset_id)) preparation = { ...preparation, status: 'stale', state: null };
-  const suggested = datasets.length ? await recommend({ models, scope, accountId, connectionId: current.connectionId,
-    setting: current.setting, now: now() }) : null;
+  const candidateInput = { models, scope, accountId, connectionId: current.connectionId, setting: current.setting, now: now() };
+  const clinicPixels = context.catalogueOnly && !targets.length ? catalogueClinics(
+    await recommendDestinations({ ...candidateInput, includeLabels: true }), datasets) : [];
+  const suggested = !clinicPixels.length && datasets.length ? await recommend(candidateInput) : null;
   const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, now()), targets, now()) : null;
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
+    ...(clinicPixels.length ? { clinic_pixels: clinicPixels } : {}),
     ...(capiAccess ? { capi_access: capiAccess } : {}),
     ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }

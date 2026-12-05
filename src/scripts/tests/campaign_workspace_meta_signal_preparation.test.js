@@ -44,7 +44,7 @@ function harness() {
     assert.equal(path, 'act_20/adspixels'); return { data: { data: state.datasets } };
   };
   const deps = { models, scope, actorId: 7, hasAccess: async () => state.allowed, now: () => state.date, read,
-    recommend: async () => state.recommended || null };
+    recommend: async () => state.recommended || null, recommendDestinations: async () => [] };
   return { state, scope, models,
     run: (input = { account_id: '20', dataset_id: '30', expected_version: state.setting.version }, options = {}) =>
       checkMetaSignalPreparation({ ...deps, ...options, input }),
@@ -93,6 +93,30 @@ test('an enrolled account reads only its pixel catalogue through the broker, wit
   assert.deepEqual(pages, [null, 'next']);
 });
 
+test('the broker catalogue identifies each configured clinic pixel and hides IDs outside the account catalogue', async () => {
+  const h = harness();
+  h.scope.groupId = 8; h.scope.clinicIds = [1, 2, 3];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 }, { id_clinica: 3, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  const adsReader = { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1, 2, 3] }),
+    read: async () => ({ results: [{ id: '30', name: 'Píxel existente' }], nextPageToken: null }) };
+  const result = await h.load({ adsReader, capiEnabled: () => false, recommendDestinations: async options => {
+    assert.equal(options.includeLabels, true);
+    assert.equal(options.accountId, '20');
+    return [{ clinicId: 1, clinicName: 'Clínica A', datasetId: '30' },
+      { clinicId: 2, clinicName: 'Clínica B', datasetId: '31' }, { clinicId: 3, clinicName: 'Clínica C', datasetId: null }];
+  } });
+  assert.deepEqual(result.clinic_pixels, [
+    { clinic_id: 1, clinic_name: 'Clínica A', dataset_id: '30', status: 'configured' },
+    { clinic_id: 2, clinic_name: 'Clínica B', dataset_id: null, status: 'access_required' },
+    { clinic_id: 3, clinic_name: 'Clínica C', dataset_id: null, status: 'pixel_required' },
+  ]);
+  assert.equal(result.capi_access, undefined);
+  assert.equal(result.recommended_dataset_id, undefined);
+  assert.equal(h.state.setting.version, 1);
+  assert.deepEqual(h.state.audits, []);
+});
+
 test('client input cannot supply events, permissions, alternate scopes or provider URLs', () => {
   for (const input of [null, [], {}, { account_id: 20 }, { account_id: 'act_20' }, { account_id: 'https://invalid' },
     { account_id: '20', dataset_id: '30', expected_version: 0 }, { account_id: '20', dataset_id: '30', expected_version: 1, events: ['purchase'] },
@@ -137,7 +161,10 @@ test('a shared account checks the configured pixel separately for each clinic an
   };
   const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
   assert.equal((await h.load(options)).capi_access.status, 'unchecked');
-  assert.deepEqual((await run()).capi_access.targets.map(row => row.verified), [true, false]);
+  const pending = (await run()).capi_access;
+  assert.deepEqual(pending.targets.map(row => row.verified), [true, false]);
+  assert.equal(pending.targets[1].check_issue, 'access_required');
+  assert(!JSON.stringify(pending).includes('Fictitious missing CAPI grant'));
   secondAvailable = true;
   const result = await run();
   assert.equal(result.catalogue_only, true);

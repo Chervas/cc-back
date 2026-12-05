@@ -44,6 +44,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.setRequestInterception(true);
     const updates = [];
     let previewMeta = false;
+    let catalogueScenario = null;
+    let configuration;
+    let attemptedPixelWrites = 0;
     page.on('request', async request => {
       const url = new URL(request.url()), method = request.method();
       if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
@@ -58,6 +61,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             headers: { authorization: request.headers().authorization || '', ...(write ? { 'content-type': 'application/json' } : {}) },
             ...(write ? { body: request.postData() } : {}) });
           let data = await response.text();
+          if (response.ok && url.pathname === workspace + '/configuration') configuration = JSON.parse(data).configuration;
           if (previewMeta && response.ok && url.pathname === workspace + '/preparation') {
             const preparation = JSON.parse(data);
             const meta = preparation.signals.accounts.find(row => row.provider === 'meta_ads');
@@ -86,6 +90,14 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
         if (url.pathname.startsWith(workspace)) {
           if (method === 'POST' && url.pathname === workspace + '/preparation/reception-check') {
             return await respond({ success: true, pending: 0 });
+          }
+          if (url.pathname === workspace + '/meta-signals/check') attemptedPixelWrites++;
+          if (method === 'GET' && url.pathname === workspace + '/meta-signals' && catalogueScenario && configuration) {
+            const accountId = url.searchParams.get('account_id');
+            assert.equal(accountId, '8812345678');
+            return await respond({ success: true, configuration, catalogue_only: true, ...catalogueScenario,
+              preparation: { account_id: accountId, status: 'unchecked', state: null, error: null,
+                dataset_id: null, dataset_name: null, checked_at: null, expires_at: null, events: configuration.preferences.signals.events } });
           }
           result.errors.push(`Unexpected workspace route ${method} ${url.pathname}`);
           return await request.abort('blockedbyclient');
@@ -203,6 +215,43 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       && card.innerText.includes('Quedan conversiones de Meta por preparar en una clínica.')));
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await capture('meta-parcial');
+
+    previewMeta = false;
+    const metaRow = 'campaign-signal-review .signal-account[data-provider="meta_ads"]';
+    const openPixels = async () => {
+      await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
+      await page.waitForFunction(selector => document.querySelector(selector)?.innerText.trim() === 'Ver píxeles', {}, metaRow + ' button');
+      await page.click(metaRow + ' button');
+      await page.waitForSelector('[data-qa="meta-events-manager"]', { visible: true });
+      await page.waitForSelector('mat-dialog-container.mdc-dialog--open:not(.mdc-dialog--opening)');
+    };
+    catalogueScenario = { datasets: [{ id: '31', name: 'Píxel web A' }, { id: '32', name: 'Otro píxel' }], clinic_pixels: [
+      { clinic_id: clinics[0], clinic_name: 'Sede ficticia A', dataset_id: '31', status: 'configured' },
+      { clinic_id: clinics[1], clinic_name: 'Sede ficticia B', dataset_id: null, status: 'pixel_required' },
+    ] };
+    await openPixels();
+    const dialog = 'mat-dialog-container';
+    check('the shared catalogue presents the confirmed pixel and the unconfirmed clinic in separate rows',
+      await page.$$eval('[data-qa="meta-clinic-pixel"]', rows => rows.length === 2
+        && rows.every(row => getComputedStyle(row).display === 'grid')
+        && rows[0].innerText.includes('Píxel web A') && rows[0].innerText.includes('Píxel configurado')
+        && rows[1].innerText.includes('Píxel por confirmar') && !rows[1].innerText.includes('Otro píxel')));
+    check('checking the catalogue points to Meta and keeps other pixels collapsed', await page.$eval(dialog, panel =>
+      panel.querySelector('[data-qa="meta-events-manager"]').href === 'https://business.facebook.com/events_manager2/list'
+      && panel.querySelector('details').open === false && !panel.querySelector('button.mat-primary')));
+    await capture('pixeles-por-clinica');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(dialog, { hidden: true });
+    catalogueScenario = { datasets: [], capi_access: { status: 'checked', targets: [
+      { clinic_id: clinics[0], clinic_name: 'Sede ficticia A', dataset_id: '31', verified: true },
+      { clinic_id: clinics[1], clinic_name: 'Sede ficticia B', dataset_id: '32', verified: false, check_issue: 'access_required' },
+    ] } };
+    await openPixels();
+    check('the permissions receipt distinguishes an already checked clinic from a pending sender', await page.$eval(dialog, panel =>
+      panel.innerText.includes('Comprobado') && panel.innerText.includes('Permiso de envío pendiente')
+      && panel.innerText.includes('seguir recibiendo interesados') && !panel.querySelector('button.mat-primary')));
+    check('viewing both cases performs no pixel mutations', attemptedPixelWrites === 0);
+    await capture('permiso-envio-meta');
     assert.deepEqual(result.errors, []);
   } catch (error) {
     result.errors.push(error.message);
