@@ -108,6 +108,20 @@ test('a changed runtime invalidates the review without exposing its tokens', asy
   const second = await f.read();
   assert.notEqual(first.revision, second.revision); assert.equal(JSON.stringify(second).includes('private-key'), false);
 });
+test('a member installation changes the group review even when the visible reception summary is identical', async () => {
+  const f = fixture();
+  const options = { scope: { clinicIds: [1], groupId: 28 }, resolveMode: async () => null };
+  const evidence = { ...readyEvidence, configurationScope: { scope_type: 'clinic', scope_id: 1 },
+    installationRevision: [5, 'first-private-hash'] };
+  f.state.evidence.set(campaign.id, evidence);
+  const first = await f.read(options);
+  f.state.evidence.set(campaign.id, { ...evidence, installationRevision: [5, 'next-private-hash'] });
+  const next = await f.read(options);
+  assert.deepEqual(next.campaigns, first.campaigns);
+  assert.notEqual(next.revision, first.revision);
+  assert.doesNotMatch(JSON.stringify(next), /private-hash/);
+});
+
 test('signal readiness participates in the review revision without publishing the private mandate', async () => {
   const f = fixture(); const transaction = { id: 'read-transaction' };
   const review = { enabled: true, ready: true, accounts: [{ provider: 'google_ads', account_id: '123', status: 'ready' }] };

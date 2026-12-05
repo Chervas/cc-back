@@ -105,6 +105,68 @@ test('a clinic cannot migrate a shared group web policy through its own configur
   const f = fixture(); f.preparation.campaigns[0].configurationScope = { scope_type: 'group', scope_id: 28 };
   await assert.rejects(f.run(), /workspace_shared_web_scope_required/); assert.deepEqual(f.calls, ['owner']);
 });
+
+function independentGroupFixture() {
+  const f = signalFixture();
+  const { models } = f.options;
+  f.options.scope = { clinicIds: [1, 2], groupId: 28 };
+  f.authorization.clinic_ids = [1, 2];
+  const secondCampaign = { ...f.preparation.campaigns[0].campaign, campaign_id: '8', clinicId: 2 };
+  f.preparation.campaigns.push({ campaign: secondCampaign, configurationScope: { scope_type: 'clinic', scope_id: 2 } });
+  models.GrupoClinica = { findByPk: async () => ({ id_grupo: 28 }) };
+  models.Clinica.findAll = async () => [1, 2].map(id_clinica => ({ id_clinica, grupoClinicaId: 28, estado_clinica: true }));
+  models.IntakeConfig.findOne = async () => null;
+  models.IntakeConfig.findAll = async ({ where, lock }) => {
+    assert.equal(where.assignment_scope, 'clinic');
+    assert.equal(lock, 'UPDATE');
+    assert.deepEqual(where.clinic_id[require('sequelize').Op.in], [1, 2]);
+    f.calls.push('member sites locked');
+    return [{ id: 5 }, { id: 6 }];
+  };
+  models.CampaignWorkspaceSetting.findAll = async ({ where, lock }) => {
+    assert.equal(where.scope_type, 'clinic');
+    assert.equal(lock, 'UPDATE');
+    return [];
+  };
+  f.options.resolveMemberMode = async () => null;
+  const inventory = f.options.loadInventory;
+  f.options.loadInventory = async () => {
+    const result = await inventory(); result.campaigns.push(secondCampaign); return result;
+  };
+  return f;
+}
+
+test('a group can activate Mide y mejora with separate verified clinic sites and one group mandate', async () => {
+  const f = independentGroupFixture();
+  const routes = [];
+  const resolveRoute = f.options.resolveRoute;
+  f.options.resolveRoute = async options => { routes.push([options.clinicId, options.campaignId]); return resolveRoute(options); };
+  const result = await f.run();
+  assert.equal(result.configuration.activation.signals.enabled, true);
+  assert.deepEqual(routes, [[1, '7'], [1, '7'], [2, '8'], [2, '8']]);
+  assert.ok(f.calls.includes('member sites locked'));
+  assert.equal(f.calls.includes('intake'), false);
+  assert.equal(f.calls.filter(call => call === 'settings').length, 1);
+});
+
+test('separate clinic sites do not permit cross-clinic configuration or replace a local mandate', async () => {
+  for (const [kind, code] of [
+    ['another clinic', 'workspace_shared_web_scope_required'],
+    ['another group', 'workspace_shared_web_scope_required'],
+    ['own activation', 'workspace_group_clinic_measurement_exists'],
+    ['legacy managed', 'workspace_mode_transition_required'],
+  ]) {
+    const f = independentGroupFixture();
+    const site = f.preparation.campaigns[1].configurationScope;
+    if (kind === 'another clinic') site.scope_id = 1;
+    if (kind === 'another group') Object.assign(site, { scope_type: 'group', scope_id: 29 });
+    if (kind === 'own activation') f.options.models.CampaignWorkspaceSetting.findAll = async () => [{ activation: { mode: 'measurement' } }];
+    if (kind === 'legacy managed') f.options.resolveMemberMode = async ({ clinic_id }) => clinic_id === 2 ? 'managed_service' : null;
+    await assert.rejects(f.run(), { code });
+    assert.equal(f.setting.activation, null);
+    assert.equal(f.calls.includes('settings'), false);
+  }
+});
 test('existing optimization and managed modes are never silently downgraded', async () => {
   const f = fixture(); f.preparation.existing = { mode: 'guided_improvement' };
   await assert.rejects(f.run(), /workspace_mode_transition_required/); assert.deepEqual(f.calls, ['owner']);

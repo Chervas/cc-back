@@ -6,7 +6,7 @@ const { Op } = require('sequelize');
 const { settingScope, publicSettings, validateAccountSelection } = require('./campaignWorkspaceSettings.service');
 const { loadWorkspaceInventory } = require('./campaignWorkspace.service');
 const { loadWorkspacePreparation } = require('./campaignWorkspacePreparation.service');
-const { buildCampaignModeContract, CAMPAIGN_MODES } = require('./campaignMode.service');
+const { buildCampaignModeContract, CAMPAIGN_MODES, resolveActiveModeForScope } = require('./campaignMode.service');
 const { CAPI, signalTarget, loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
 const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
@@ -56,6 +56,7 @@ function selectActivationSignals({ requested, preparation, signalReview, account
 async function activateWorkspace({ models, scope, actorId, input, now = () => new Date(),
   loadPreparation = loadWorkspacePreparation, loadInventory = loadWorkspaceInventory,
   loadSignalReview = loadSignalAuthorizationReview, resolveRoute = resolveWorkspaceSignalRoute, hasAccess,
+  resolveMemberMode = resolveActiveModeForScope,
   loadOptimizationReview = loadOptimizationAuthorizationReview, checkOptimizationOverlap = assertNoOptimizationOverlap,
   optimizationDeploymentReady = process.env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true',
   deploymentReady = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true' }) {
@@ -86,6 +87,10 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       ? { assignment_scope: 'group', group_id: where.scope_id }
       : { assignment_scope: 'clinic', clinic_id: where.scope_id };
     const record = await models.IntakeConfig.findOne({ where: intakeWhere, transaction, lock: transaction.LOCK.UPDATE });
+    const groupMeasurement = where.scope_type === 'group' && input.mode === 'measurement';
+    const memberScope = { scope_type: 'clinic', scope_id: { [Op.in]: scope.clinicIds } };
+    if (groupMeasurement) await models.IntakeConfig.findAll({ where: { assignment_scope: 'clinic', clinic_id: memberScope.scope_id },
+      attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE });
     const preparation = await loadPreparation({ models, scope, transaction, now: now() });
     if (preparation.revision !== input.preparation_revision) fail('workspace_preparation_changed');
     if (!preparation.selectionConfirmed || !preparation.receptionReady) fail('workspace_reception_pending');
@@ -94,9 +99,24 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         && record.config.campaigns.active_mode === CAMPAIGN_MODES.MEASURE);
     if (preparation.existing && preparation.existing.mode !== CAMPAIGN_MODES.MEASURE
       && !(previousWorkspaceOptimization && preparation.existing.mode === CAMPAIGN_MODES.IMPROVE)) fail('workspace_mode_transition_required');
-    if (preparation.campaigns.some(row => row.campaign.assigned && row.configurationScope
-      && (row.configurationScope.scope_type !== where.scope_type || Number(row.configurationScope.scope_id) !== where.scope_id))) {
-      fail('workspace_shared_web_scope_required');
+    const separateSites = new Set();
+    for (const { campaign, configurationScope: site } of preparation.campaigns) {
+      if (!campaign.assigned || !site || (site.scope_type === where.scope_type && Number(site.scope_id) === where.scope_id)) continue;
+      if (!groupMeasurement || site.scope_type !== 'clinic' || Number(site.scope_id) !== campaign.clinicId
+        || !scope.clinicIds.includes(campaign.clinicId)) fail('workspace_shared_web_scope_required');
+      separateSites.add(campaign.clinicId);
+    }
+    if (separateSites.size) {
+      // The routed mandate applies throughout the group. Preserve an existing clinic mandate.
+      const clinicSettings = await models.CampaignWorkspaceSetting.findAll({ where: memberScope,
+        attributes: ['activation'], transaction, lock: transaction.LOCK.UPDATE });
+      if (clinicSettings.some(row => row.activation)) fail('workspace_group_clinic_measurement_exists');
+      for (const clinicId of separateSites) {
+        const mode = await resolveMemberMode({ assignment_scope: 'clinic', clinic_id: clinicId }, {
+          IntakeConfig: models.IntakeConfig, CampaignRequest: models.CampaignRequest, Clinica: models.Clinica, transaction,
+        });
+        if (mode && mode !== CAMPAIGN_MODES.MEASURE) fail('workspace_mode_transition_required');
+      }
     }
     const inventory = await loadInventory({ models, scope, transaction });
     const policyScopes = [{ scopeType: where.scope_type, scopeId: where.scope_id },

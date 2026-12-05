@@ -16,6 +16,7 @@ const { loadGoogleNativeEvidence } = require('./campaignWorkspaceGoogleReception
 const { loadMetaSignalEvidence } = require('./campaignWorkspaceSignalEvidence.service');
 const { loadGoogleSignalEvidence } = require('./campaignWorkspaceGoogleSignalEvidence.service');
 const { deriveMetaCampaignSpendFacts } = require('./campaignWorkspaceMetaSpend.service');
+const { preparationRevision } = require('../lib/intake-campaign-preparation');
 
 const LEAD_FIELDS = ['id', 'clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail', 'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'created_at'];
 const GOOGLE_MAPPING_FIELDS = ['id', 'customerId', 'descriptiveName', 'currencyCode', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'lastSyncedAt'];
@@ -299,13 +300,14 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       clinicRecord: records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === Number(clinic.id_clinica)),
       groupRecord: records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === Number(clinic.grupoClinicaId)),
     } });
-    byClinic.set(Number(clinic.id_clinica), { state, readiness: assessConsentMeasurementReadiness(state.marketingState) });
+    byClinic.set(Number(clinic.id_clinica), { state, readiness: assessConsentMeasurementReadiness(state.marketingState),
+      installationRevision: state.record ? [Number(state.record.id), preparationRevision(state.record)] : null });
   }
   const evidence = await loadNativeFormEvidence({ models, campaigns, selectedClinics, scope, now, transaction });
   for (const [id, value] of await loadGoogleNativeEvidence({ models, campaigns, selectedClinics, scope, now, transaction })) evidence.set(id, value);
   for (const campaign of campaigns) {
     if (!campaign.assigned || !['web', 'mixed'].includes(campaign.destination)) continue;
-    const { state, readiness } = byClinic.get(campaign.clinicId) || {};
+    const { state, readiness, installationRevision } = byClinic.get(campaign.clinicId) || {};
     if (!readiness) continue;
     const destinationsCovered = campaign.urls.length > 0 && campaign.urls.every(url => {
       const host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
@@ -332,6 +334,7 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     evidence.set(campaign.id, {
       ...native,
       configurationScope: state.record ? { scope_type: state.record.assignment_scope, scope_id: Number(state.record.assignment_scope === 'group' ? state.record.group_id : state.record.clinic_id) } : null,
+      installationRevision,
       privacy: { checked: true, ready, detail, key },
       // Setup and a received lead are separate evidence; mixed campaigns need both channels.
       webReception,
