@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { assessCampaignPreparation, loadWorkspacePreparation } = require('../../services/campaignWorkspacePreparation.service');
+const { assessCampaignPreparation, loadWorkspacePreparation, verifiedMeasurementPlan } = require('../../services/campaignWorkspacePreparation.service');
 
 const campaign = { id: 'google_ads:123:7', provider: 'google_ads', account_id: '123', campaign_id: '7',
   clinicId: 1, assigned: true, destination: 'web', urls: ['https://example.org/contacto'] };
@@ -103,11 +103,33 @@ test('the preparation respects saved account selections, including an explicitly
   const result = await f.read(); assert.deepEqual(result.campaigns, []);
   assert.equal(result.receptionReady, false); assert.equal(result.selectionConfirmed, false);
 });
-test('unassigned campaigns remain explicit exceptions and cannot count as prepared', async () => {
+test('unassigned campaigns remain pending without blocking explicitly covered campaigns', async () => {
   const f = fixture(); f.state.campaigns.push({ ...campaign, id: 'google_ads:123:8', campaign_id: '8', assigned: false, clinicId: null });
+  f.state.setting.preferences = { mode: 'measurement', signals: { enabled: false, events: [] }, optimization: null };
   const result = await f.read();
   assert.deepEqual(result.counts, { total: 2, assigned: 1, ready: 1, unassigned: 1 });
   assert.equal(result.campaigns[1].ready, false);
+  assert.equal(result.receptionReady, false);
+  assert.deepEqual(result.partialReception, { ready: 1, pending: 1, signals: null });
+});
+test('a verified Meta campaign can only authorize the events for its type of reception', () => {
+  const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
+  const base = { ...account, assigned: true, clinicId: 1, paused: false };
+  const checks = [
+    { campaign: { ...base, campaign_id: '31', destination: 'web' }, ready: true },
+    { campaign: { ...base, campaign_id: '32', destination: 'native' }, ready: false },
+    { campaign: { ...base, campaign_id: '33', destination: 'native', clinicId: 2 }, ready: true },
+  ];
+  const events = ['lead', 'schedule'];
+  const destinations = [{ ...account, transport: 'meta_capi_broker', clinic_destinations: [
+    { clinic_id: 1, dataset_id: '30', destination_revision: 'f'.repeat(64), events },
+    { clinic_id: 2, dataset_id: '40', destination_revision: 'e'.repeat(64), events: ['lead'] },
+  ] }];
+  const plan = verifiedMeasurementPlan({ accounts: [account], checks, events, authorization: { destinations } });
+  assert.deepEqual(plan.accounts, [{ ...account, include_future: false, campaign_ids: ['31'] }]);
+  assert.deepEqual(plan.authorization.destinations[0].clinic_destinations, [
+    { ...destinations[0].clinic_destinations[0], events: ['lead'] },
+  ]);
 });
 test('measurement checks selected campaigns when they run and keeps inactive ones in the saved selection', async () => {
   const f = fixture();

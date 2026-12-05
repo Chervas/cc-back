@@ -2,7 +2,7 @@
 
 const { cpl, freshObservation } = require('./campaignWorkspaceReport.service');
 const { workspaceSignalDecision, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
-const { capiEventOrigin } = require('./campaignWorkspaceCapiPreparation.service');
+const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 
 const INDICATORS = [
   ['no-leads', 'Campañas sin nuevos leads', 'user-group', 'Dos últimos días completos'],
@@ -38,10 +38,7 @@ function savedSignalConfiguration(campaign, clinic, settings) {
   const events = owners[0].activation.signals?.events || [];
   if (!Array.isArray(events)) return 'pending';
   // The broker accepts website and native CRM events on different acquisition paths.
-  const applicableEvents = capi ? events.filter(event => {
-    const origin = capiEventOrigin(event);
-    return origin !== null && (campaign.destination === origin || campaign.destination === 'mixed');
-  }) : events;
+  const applicableEvents = capi ? events.filter(event => campaignSupportsCapiEvent(campaign, event)) : events;
   const configured = applicableEvents.filter(eventName => {
     let firstTarget;
     return owners.every((setting, index) => {

@@ -11,6 +11,10 @@ const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK
 const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'QualifiedLead', schedule: 'Schedule' };
 const capiEventOrigin = event => Object.hasOwn(brokerEventName, event)
   ? ['lead', 'contact'].includes(event) ? 'web' : 'native' : null;
+const campaignSupportsCapiEvent = (campaign, event) => {
+  const origin = capiEventOrigin(event);
+  return !!origin && (campaign.destination === origin || campaign.destination === 'mixed');
+};
 const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
 const targetReference = row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId,
   ...(row?.sourceKey ? { sourceKey: row.sourceKey } : {}),
@@ -144,4 +148,4 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   });
 }
 
-module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof, capiEventOrigin };
+module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof, capiEventOrigin, campaignSupportsCapiEvent };

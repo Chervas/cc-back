@@ -395,7 +395,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.equal(Number((await models.LeadIntake.findByPk(receipt.body.id)).clinica_id), clinicId);
       const withReceipt = await ok(request('GET', '/preparation', undefined, groupScope));
       assert.equal(withReceipt.counts.ready, index + 1);
-      assert.equal(withReceipt.receptionReady, index === 1);
+      assert.equal(withReceipt.receptionReady, false);
       if (index === 0) {
         const early = await request('PUT', '/activation', activation(withReceipt), groupScope);
         assert.equal(early.status, 200);
@@ -404,9 +404,16 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
           [{ provider: 'google_ads', account_id: groupAccount, include_future: false, campaign_ids: [campaignId] }]);
       }
     }
-    report.checks.push('the first signed form allows partial activation of one campaign and the second completes the group review');
+    const withUnassigned = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(withUnassigned.counts.unassigned, 1);
+    assert.equal(withUnassigned.partialReception.ready, 2);
+    assert.ok(withUnassigned.partialReception.pending >= 1);
+    await ok(request('PUT', '/configuration', { expected_version: withUnassigned.configuration.version,
+      accounts: [{ ...groupSelection[0], include_future: false, campaign_ids: ['3000', '3001'] }] }, groupScope));
 
     const reviewed = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(reviewed.receptionReady, true);
+    report.checks.push('both signed forms allow verified campaigns to continue while the unassigned campaign keeps the group review partial; explicitly selecting only the verified campaigns completes it');
     const secondSite = independentSites[1];
     await secondSite.update(verifiedSite(secondSite.clinic_id, secondSite.domains[0]));
     await observePage(secondSite.clinic_id, `https://${secondSite.domains[0]}/contacto`);

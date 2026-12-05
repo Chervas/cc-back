@@ -40,14 +40,15 @@ function verifiedCampaignDomains(campaign, now) {
 function selectConfiguredDestinations({ inventory, records, accountId, connectionId, setting, now,
   includeSources = false, includeLabels = false, allowNative = false, allowAutomatic = false,
   assess = assessConsentMeasurementReadiness }) {
-  const campaigns = selectedActiveCampaigns(inventory, accountId, setting);
-  if (campaigns.some(row => !row.assigned || !['web', 'mixed', 'native'].includes(row.destination))) return [];
+  const selected = selectedActiveCampaigns(inventory, accountId, setting);
+  const partial = allowAutomatic && allowNative;
+  const campaigns = selected.filter(row => row.assigned && ['web', 'mixed', 'native'].includes(row.destination));
+  if (!partial && selected.length !== campaigns.length) return [];
   const web = campaigns.filter(row => row.destination === 'web' || row.destination === 'mixed');
   const webClinics = new Set(web.map(row => row.clinicId));
   const nativeClinics = new Set(campaigns.filter(row => ['native', 'mixed'].includes(row.destination)).map(row => row.clinicId));
   const selectedClinics = new Set(allowNative ? [...webClinics, ...nativeClinics] : webClinics);
   const byClinic = new Map();
-  const partial = allowAutomatic && allowNative;
   for (const clinicId of selectedClinics) {
     const clinic = inventory.selectedClinics.find(row => Number(row.id_clinica) === clinicId);
     if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return [];
@@ -65,7 +66,8 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
     const explicitMatches = meta.connection_id === connectionId && configuredAccount === accountId;
     const compatible = (!meta.connection_id || meta.connection_id === connectionId)
       && (!configuredAccount || configuredAccount === accountId);
-    const target = { clinicId, datasetId: meta.pixel_id, clinicName: clinic.nombre_clinica, webOrigins: new Set(), hasNative };
+    const target = { clinicId, datasetId: meta.pixel_id, clinicName: clinic.nombre_clinica,
+      webOrigins: new Set(), hasVerifiedWeb: false, hasNative };
     if (!meta.enabled || (hasWeb && !webRecord && !partial)
       || (allowAutomatic ? !compatible || (meta.pixel_id !== null && !graphId(meta.pixel_id))
         : !explicitMatches || !graphId(meta.pixel_id))) {
@@ -88,17 +90,17 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
   for (const campaign of web) {
     const domains = verifiedCampaignDomains(campaign, now);
     const target = byClinic.get(campaign.clinicId);
-    if (target.blockedReason || target.webPending) continue;
+    if (target.blockedReason || !target.domains) continue;
     if (!domains.length || domains.some(domain => !target.domains.has(domain))) {
       if (!partial) return [];
       target.webPending = true;
-      target.webOrigins.clear();
       continue;
     }
+    target.hasVerifiedWeb = true;
     if (includeSources) for (const url of campaign.urls) target.webOrigins.add(new URL(url).origin);
   }
-  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins, clinicName, hasNative, webPending, blockedReason }) => {
-    const reason = blockedReason || (webPending && !hasNative ? 'website_required' : null);
+  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins, clinicName, hasVerifiedWeb, hasNative, webPending, blockedReason }) => {
+    const reason = blockedReason || (webPending && !hasNative && !hasVerifiedWeb ? 'website_required' : null);
     return { clinicId, datasetId: reason ? null : datasetId,
       ...(includeSources ? { webOrigins: [...webOrigins].sort(), hasNative } : {}),
       ...(includeLabels && typeof clinicName === 'string' && clinicName.trim() ? { clinicName: clinicName.trim().slice(0, 255) } : {}),

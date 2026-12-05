@@ -362,6 +362,16 @@ test('recommendation needs a matching verified website for every selected web ca
     { clinicId: 1, datasetId: '30', webOrigins: ['https://www.clinic-1.example'], hasNative: true },
     { clinicId: 2, datasetId: '30', webOrigins: [], hasNative: true, webPending: true },
   ]);
+  const pendingCampaigns = [
+    { ...capi.inventory.campaigns[0], campaign_id: '98', destinationCheckedAt: null },
+    { ...capi.inventory.campaigns[0], campaign_id: '99', assigned: false, clinicId: null },
+    { ...capi.inventory.campaigns[0], campaign_id: '100', destination: 'unknown' },
+  ];
+  capi.inventory.campaigns.unshift(...pendingCampaigns);
+  assert.deepEqual(selectConfiguredDestinations(capi)[0], {
+    clinicId: 1, datasetId: '30', webOrigins: ['https://www.clinic-1.example'], hasNative: true, webPending: true,
+  });
+  capi.inventory.campaigns.splice(0, pendingCampaigns.length);
   capi.inventory.campaigns[1].destination = 'web';
   assert.deepEqual(selectConfiguredDestinations(capi)[1], {
     clinicId: 2, datasetId: null, webOrigins: [], hasNative: false, blockedReason: 'website_required',

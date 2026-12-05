@@ -7,6 +7,7 @@ const { settingScope, campaignIncluded, publicSettings } = require('./campaignWo
 const { resolveModeStateForScope } = require('./campaignMode.service');
 const { assignmentClinics } = require('./campaignWorkspaceAssignment.service');
 const { CAPI, signalTarget, loadSignalAuthorizationReview } = require('./campaignWorkspaceSignalAuthorization.service');
+const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 const { accountIncludes } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview } = require('./campaignWorkspaceOptimizationAuthorization.service');
 const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
@@ -34,8 +35,10 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
   for (const account of accounts || []) {
     const key = accountKey(account);
     const destination = approved.get(key);
+    const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events)
+      && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
     const matched = verified.filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id)
-      && (!events.length || events.some(event => signalTarget(destination, campaign.clinicId, event, events))));
+      && (!events.length || events.some(event => hasEvent(campaign, event))));
     if (!matched.length) continue;
     const campaignIds = [...new Set(matched.map(row => row.campaign_id))].sort();
     covered.push({ ...account, include_future: false, campaign_ids: campaignIds });
@@ -43,8 +46,10 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
     if (!destination) continue;
     if (destination.transport !== CAPI) destinations.push(destination);
     else {
-      const clinicIds = new Set(matched.map(row => row.clinicId));
-      destinations.push({ ...destination, clinic_destinations: destination.clinic_destinations.filter(row => clinicIds.has(row.clinic_id)) });
+      const clinicDestinations = destination.clinic_destinations.map(target => ({ ...target,
+        events: target.events.filter(event => matched.some(campaign => campaign.clinicId === target.clinic_id && hasEvent(campaign, event))),
+      })).filter(target => target.events.length);
+      destinations.push({ ...destination, clinic_destinations: clinicDestinations });
     }
   }
   return { accounts: covered, campaigns, authorization: destinations.length ? { ...authorization, destinations } : null };
@@ -131,7 +136,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const ready = assigned.filter(row => row.ready);
   const signalReview = await loadSignalReview({ models, scope, setting, now, transaction });
   const optimizationReview = await loadOptimizationReview({ models, scope, setting, campaigns, now, transaction, loadInventory: async () => inventory });
-  const receptionReady = assigned.length > 0 && ready.length === assigned.length;
+  const receptionReady = ready.length > 0 && ready.length === checks.length;
   let partialReception = null;
   if (setting?.preferences?.mode === 'measurement' && !receptionReady && ready.length) {
     const events = setting.preferences.signals.enabled ? setting.preferences.signals.events : [];

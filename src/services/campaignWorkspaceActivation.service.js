@@ -12,6 +12,7 @@ const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campa
 const { accountIncludes, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
 const { workspaceActivationAvailable, workspaceSignalAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
+const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 
 const validate = new Ajv({ allErrors: true }).compile({
   type: 'object', additionalProperties: false,
@@ -188,7 +189,8 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         && (!input.signals.accounts || accountIncludes(covered.get(accountKey(row.campaign)), row.campaign.campaign_id)))) {
         const account = signals.authorization.destinations.find(row => accountKey(row) === accountKey(campaign));
         for (const eventName of activation.signals.events) {
-          if (account?.transport === CAPI && !signalTarget(account, campaign.clinicId, eventName, activation.signals.events)) continue;
+          if (account?.transport === CAPI && (!campaignSupportsCapiEvent(campaign, eventName)
+            || !signalTarget(account, campaign.clinicId, eventName, activation.signals.events))) continue;
           try {
             const route = await resolveRoute({ models, clinicId: campaign.clinicId, provider: campaign.provider,
               accountId: campaign.account_id, campaignId: campaign.campaign_id, eventName,
