@@ -1,5 +1,6 @@
 'use strict';
 const C = require('../../services/integrations-broker/src/google-data-manager-contract');
+const { CODES: VALIDATION_CODES } = require('../../services/integrations-broker/src/google-data-manager-validation-errors');
 const { canonical } = require('../../services/integrations-broker/src/canonical');
 const fail = code => { throw Object.assign(Error(code), { code }); };
 const uuid = value => typeof value === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(value);
@@ -9,7 +10,8 @@ const exact = (value, keys) => plain(value) && Object.keys(value).sort().join(',
 const SAFE = new Set(['broker_binding_invalid', 'broker_cohort_disabled', 'broker_configuration_invalid', 'broker_response_invalid',
   'broker_timeout', 'broker_unavailable', 'invalid_request', 'operation_denied', 'scope_denied', 'asset_revoked', 'connection_blocked',
   'credential_revoked', 'secret_unavailable', 'provider_failed', 'provider_timeout', 'provider_unauthorized', 'rate_limited',
-  'audit_unavailable', 'idempotency_conflict', 'outcome_unknown', 'request_in_progress', 'conversion_paused', 'consent_not_granted']);
+  'audit_unavailable', 'idempotency_conflict', 'outcome_unknown', 'request_in_progress', 'conversion_paused', 'consent_not_granted',
+  ...Object.keys(VALIDATION_CODES)]);
 const safe = error => SAFE.has(error?.code) ? error.code : 'google_data_manager_broker_failed';
 function project(family, data, requestId, captured, expectedActionId, expectedSubmissionId) {
   if (!plain(data) || Buffer.byteLength(JSON.stringify(data)) > 32768) fail('broker_response_invalid');

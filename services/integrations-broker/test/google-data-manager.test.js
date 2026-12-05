@@ -251,6 +251,30 @@ test('Data Manager transport has exact endpoints, quota header, TLS and bounded 
     await assert.rejects(wire(options).http(input), { code: 'provider_failed' });
   }
 });
+test('Data Manager dry runs expose fixed diagnoses and discard free provider content', async () => {
+  const command = { hostname: 'datamanager.googleapis.com', path: '/v1/events:ingest', token: Buffer.from(ACCESS),
+    quotaProjectId: 'fictitious-project', json: { destinations: [], events: [], validateOnly: true } };
+  const violation = reason => ({ '@type': 'type.googleapis.com/google.rpc.BadRequest',
+    fieldViolations: [{ field: 'destinations[0]', reason, description: 'FICTITIOUS_PRIVATE_VALUE' }] });
+  const info = (reason, service = command.hostname) => ({ '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
+    domain: 'googleapis.com', reason, metadata: { service, consumer: 'FICTITIOUS_PRIVATE_VALUE' } });
+  for (const [status, errorStatus, details, code] of [
+    [400, 'INVALID_ARGUMENT', [violation('CONVERSION_ACTION_TOO_RECENTLY_CREATED')], 'data_manager_action_propagating'],
+    [400, 'INVALID_ARGUMENT', [violation('DESTINATION_ACCOUNT_ENHANCED_CONVERSIONS_TERMS_NOT_SIGNED')], 'data_manager_terms_required'],
+    [400, 'INVALID_ARGUMENT', [violation('CONVERSION_ACTION_TOO_RECENTLY_CREATED'), violation('INVALID_DESTINATION')], 'data_manager_validation_rejected'],
+    [400, 'INVALID_ARGUMENT', [violation('FICTITIOUS_PRIVATE_VALUE')], 'data_manager_validation_rejected'],
+    [403, 'PERMISSION_DENIED', [info('SERVICE_DISABLED')], 'data_manager_api_disabled'],
+    [403, 'PERMISSION_DENIED', [info('USER_PROJECT_DENIED')], 'data_manager_project_access_denied'],
+    [403, 'PERMISSION_DENIED', [info('SERVICE_DISABLED', 'analyticsdata.googleapis.com')], 'provider_unauthorized'],
+    [429, 'RESOURCE_EXHAUSTED', [], 'rate_limited'],
+  ]) {
+    const body = JSON.stringify({ error: { code: status, status: errorStatus, message: 'FICTITIOUS_PRIVATE_VALUE', details } });
+    const transport = wire({ status, body });
+    await assert.rejects(transport.http(command), error => error.code === code && error.message === code);
+    await assert.rejects(transport.http({ ...command, json: { ...command.json, validateOnly: false } }),
+      { code: status === 403 ? 'provider_unauthorized' : 'provider_failed' });
+  }
+});
 test('complete HTTPS runtime preserves receipts across SQLite reopen and refuses replay after revocation', async t => {
   const fs = require('node:fs'), path = require('node:path'), net = require('node:net');
   const { randomBytes } = require('node:crypto'), { execFileSync } = require('node:child_process');

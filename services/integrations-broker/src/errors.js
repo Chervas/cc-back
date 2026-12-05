@@ -16,6 +16,7 @@ const STATUS = Object.freeze({
   secret_unavailable: 503, audit_unavailable: 503, internal_error: 500,
   ...Object.fromEntries(Object.values(require('./whatsapp-provider-errors').PROVIDER_ERRORS).map(code => [code, 502])),
   ...Object.fromEntries(Object.values(require('./bedrock-errors').PROVIDER_ERRORS).map(code=>[code,502])),
+  ...require('./google-data-manager-validation-errors').CODES,
   secret_version_changed: 409, oauth_state_invalid: 409, oauth_identity_mismatch: 409,
   oauth_credentials_incomplete: 409, oauth_flow_busy: 409, oauth_flow_interrupted: 409,
 });

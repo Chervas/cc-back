@@ -18,7 +18,8 @@ const SAFE_CODES = new Set(['invalid_request', 'invalid_signature', 'scope_denie
   'optimization_conflict', 'optimization_expired', 'optimization_busy', 'optimization_cooldown',
   'optimization_reviewed', 'optimization_review_pending',
   ...Object.values(require('../../services/integrations-broker/src/whatsapp-provider-errors').PROVIDER_ERRORS),
-  ...Object.values(require('../../services/integrations-broker/src/bedrock-errors').PROVIDER_ERRORS)]);
+  ...Object.values(require('../../services/integrations-broker/src/bedrock-errors').PROVIDER_ERRORS),
+  ...Object.keys(require('../../services/integrations-broker/src/google-data-manager-validation-errors').CODES)]);
 const error = code => Object.assign(new Error(code), { code });
 function metaLeadCooldownError(value, status, headers = {}) {
   if (status !== 429 || value?.error?.code !== 'rate_limited') return null;

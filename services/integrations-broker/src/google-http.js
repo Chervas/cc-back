@@ -1,6 +1,7 @@
 'use strict';
 const https = require('node:https');
 const { BrokerError, fail } = require('./errors');
+const { validationError } = require('./google-data-manager-validation-errors');
 const HOSTS = new Set(['mybusiness.googleapis.com', 'businessprofileperformance.googleapis.com',
   'mybusinessbusinessinformation.googleapis.com', 'mybusinessverifications.googleapis.com', 'mybusinessaccountmanagement.googleapis.com']);
 // This transport is private to reviewed operations. It never accepts consumer headers or URLs.
@@ -96,6 +97,10 @@ function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidate
           try {
             const value = JSON.parse(Buffer.concat(chunks).toString('utf8'));
             if (!value || typeof value !== 'object' || Array.isArray(value)) fail('provider_failed');
+            if (dmWrite && json.validateOnly === true && res.statusCode !== 200) {
+              const reason = validationError(res.statusCode, value);
+              if (reason) fail(reason);
+            }
             if (oauth && res.statusCode === 400 && value.error === 'invalid_grant') fail('credential_revoked');
             if ([401, 403].includes(res.statusCode)) fail('provider_unauthorized');
             if (res.statusCode !== 200) fail('provider_failed');

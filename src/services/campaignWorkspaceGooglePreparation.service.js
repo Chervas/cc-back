@@ -10,6 +10,7 @@ const { EVENT_CATALOG, listConversionActions, mapConversionActionRow, buildClini
 const { GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE,
   ensureGoogleConnectionAccessToken } = require('./googleAdsScopedRuntime.service');
 const { uploadConversionEvent } = require('./googleDataManagerConversion.service');
+const { CODES: VALIDATION_CODES } = require('../../services/integrations-broker/src/google-data-manager-validation-errors');
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const CHECK_LEASE_MS = 2 * 60 * 1000;
@@ -90,7 +91,7 @@ function checkError(error) {
   const code = String(error.code || '').toLowerCase();
   if (/scope|token|refresh|permission|connection/.test(code) || [401, 403].includes(error.response?.status)) return 'workspace_google_permissions_required';
   if (/quota|rate_limit|google_ads_paused/.test(code) || error.response?.status === 429) return 'workspace_google_rate_limited';
-  if (code === 'data_manager_validation_unconfirmed') return code;
+  if (code === 'data_manager_validation_unconfirmed' || Object.hasOwn(VALIDATION_CODES, code)) return code;
   return 'workspace_google_check_failed';
 }
 
