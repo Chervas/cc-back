@@ -7,7 +7,7 @@ const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.
 const { freshObservation } = require('./campaignWorkspaceReport.service');
 const google = require('./campaignWorkspaceGoogleDestination.service');
 const meta = require('./campaignWorkspaceMetaDestination.service');
-const { loadLandingInstallations, pendingLandingChecks, refreshLandingChecks } = require('./campaignWorkspaceLandingChecks.service');
+const { CHECK_VERSION, loadLandingInstallations, pendingLandingChecks, refreshLandingChecks } = require('./campaignWorkspaceLandingChecks.service');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
@@ -174,7 +174,7 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
         payload: { schema_version: 1, setting_id: setting.id, provider: account.provider,
           account_id: account.account_id, cycle_at: cycleAt, selection_revision: selection,
           ...(!providerCheck ? { landing_only: true } : {}) },
-        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${providerCheck ? 'destinations' : 'pages'}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
+        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${providerCheck ? 'destinations' : `pages-v${CHECK_VERSION}`}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
       { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
         activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
     }

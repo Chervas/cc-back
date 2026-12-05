@@ -387,3 +387,58 @@ test('setup checks the exact advertised page from fresh cached inventory without
   assert.deepEqual(h.state.calls, []);
   assert.deepEqual(h.state.refreshed, []);
 });
+
+test('landings share one legal check per origin and keep prior verified observations', async () => {
+  const { CHECK_VERSION, landingPages, inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const legalChecks = new Map();
+  const site = 'https://example.test';
+  const record = { config: { texts: { legal_url: '/legal/', cookies_url: '/cookies/', privacy_url: '/privacy/' } } };
+  const fetched = [];
+  let legalRequests = 0;
+  const createInspection = () => ({
+    fetchFirstHtml: async ([url]) => {
+      fetched.push(url);
+      return { html: 'fixture', finalUrl: url };
+    },
+    evaluateSnippetHtml: async () => ({ installed: true, runtime_compatible: true,
+      consent_mode_detected: true, google_consent_mode_detected: true }),
+    verifyConfiguredLegalPages: async () => {
+      legalRequests++;
+      return { legal_urls_detected: true };
+    },
+  });
+  const [first, second, third] = [site + '/first/', site + '/second/', site + '/third/'];
+  const pages = landingPages({ urls: [first, second, third] }, { domains: ['example.test'], observations: {} }, NOW);
+  const observations = Object.fromEntries(pages.map((page, index) => [page.id, {
+    status: index === 1 ? 'verified' : 'unreachable', checked_at: NOW.toISOString(),
+    ...(index === 2 ? { version: CHECK_VERSION } : {}),
+  }]));
+  const fromCache = landingPages({ urls: [first, second, third] }, { domains: ['example.test'], observations }, NOW);
+  assert.deepEqual(fromCache.map(page => [page.status, page.due]), [
+    ['pending', true], ['verified', false], ['unreachable', false],
+  ]);
+  for (const page of pages.slice(0, 2)) {
+    assert.equal(await inspectLanding(page, record, { createInspection, legalChecks }), 'verified');
+  }
+  assert.deepEqual(fetched, [first, second]);
+  assert.equal(legalRequests, 1);
+});
+
+test('hosting throttling cannot be saved as an inaccessible page or a broken legal link', async () => {
+  const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const page = { url: 'https://example.test/ad/', domain: 'example.test', key: 'https://example.test/ad' };
+  for (const throttledStep of ['landing', 'legal']) {
+    const createInspection = () => ({
+      fetchFirstHtml: async () => throttledStep === 'landing'
+        ? { lastError: { response: { status: 429 } } }
+        : { html: 'fixture', finalUrl: page.url },
+      evaluateSnippetHtml: async () => ({ installed: true, runtime_compatible: true,
+        consent_mode_detected: true, google_consent_mode_detected: true }),
+      verifyConfiguredLegalPages: async () => ({ legal_urls_detected: false,
+        legal_pages: { legal: { reason: 'rate_limited' } } }),
+    });
+    await assert.rejects(inspectLanding(page, { config: {} }, { createInspection }), {
+      code: 'workspace_destination_site_rate_limited',
+    });
+  }
+});

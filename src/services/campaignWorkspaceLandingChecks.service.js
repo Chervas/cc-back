@@ -1,6 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
+const { setTimeout: delay } = require('node:timers/promises');
 const { preparationRevision } = require('../lib/intake-campaign-preparation');
 const { createIntakeSiteInspection } = require('../lib/intake-site-inspection');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
@@ -10,7 +11,8 @@ const { webMeasurementUrl, destinationKey, destinationIdentifier } = require('./
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const PARALLEL_CHECKS = 3;
+const CHECK_VERSION = 2;
+const HTML_REQUEST_INTERVAL_MS = 850;
 const BATCH_SIZE = 30;
 const RESULTS = new Set(['verified', 'unreachable', 'destination_changed', 'capture_missing',
   'consent_unverified', 'legal_unverified']);
@@ -53,7 +55,8 @@ function landingPages(campaign, installation, now) {
     const id = key && destinationIdentifier(key);
     const prior = id && installation?.observations[id];
     const age = prior ? +now - Date.parse(prior.checked_at) : NaN;
-    const valid = RESULTS.has(prior?.status) && age >= 0 && age < DAY_MS;
+    const valid = RESULTS.has(prior?.status) && age >= 0 && age < DAY_MS
+      && (prior.status === 'verified' || prior.version === CHECK_VERSION);
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
@@ -67,22 +70,34 @@ function pendingLandingChecks(campaign, installation, now) {
     && landingPages(campaign, installation, now).some(page => page.due);
 }
 
-async function inspectLanding(page, record, { createInspection = createIntakeSiteInspection } = {}) {
+function hostingRateLimit() {
+  return Object.assign(new Error('workspace_destination_site_rate_limited'), { code: 'workspace_destination_site_rate_limited' });
+}
+
+async function inspectLanding(page, record, { createInspection = createIntakeSiteInspection, beforeHtmlFetch, legalChecks } = {}) {
   const recordConfig = record.config || {};
   const group = record.assignment_scope === 'group';
   const inspect = createInspection({
     domain: page.domain, record, recordConfig, allowlist: record.domains,
     expectedAttr: group ? 'data-group-id' : 'data-clinic-id', expectedId: group ? record.group_id : record.clinic_id,
-    signal: AbortSignal.timeout(10000),
+    signal: AbortSignal.timeout(15000), beforeHtmlFetch,
   });
   const fetched = await inspect.fetchFirstHtml([page.url], false, true);
+  if (fetched.lastError?.response?.status === 429) throw hostingRateLimit();
   if (!fetched.html) return 'unreachable';
   // A different offer, route or protocol needs its own observation. www and trailing slash are equivalent.
   if (destinationKey(fetched.finalUrl) !== page.key) return 'destination_changed';
   const evidence = await inspect.evaluateSnippetHtml(fetched.html, fetched.finalUrl);
   if (!evidence.installed || !evidence.runtime_compatible) return 'capture_missing';
   if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return 'consent_unverified';
-  const legal = await inspect.verifyConfiguredLegalPages(fetched.finalUrl);
+  const texts = recordConfig.texts || {};
+  const legalUrls = [texts.legal_url || texts.terms_url, texts.cookies_url, texts.privacy_url];
+  // Path-relative legacy links can resolve to different pages within the same site.
+  const key = legalUrls.every(url => typeof url === 'string' && /^(?:https?:\/\/|\/(?!\/))/i.test(url.trim()))
+    ? new URL(fetched.finalUrl).origin : fetched.finalUrl;
+  const legal = legalChecks?.get(key) || await inspect.verifyConfiguredLegalPages(fetched.finalUrl);
+  if (Object.values(legal.legal_pages || {}).some(result => result.reason === 'rate_limited')) throw hostingRateLimit();
+  legalChecks?.set(key, legal);
   return legal.legal_urls_detected ? 'verified' : 'legal_unverified';
 }
 
@@ -90,17 +105,22 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   if (!pendingLandingChecks(campaign, installation, now())) return 0;
   const { record, revision } = installation;
   const pages = landingPages(campaign, installation, now()).filter(page => page.due);
+  const legalChecks = new Map();
+  let lastHtmlRequest = 0;
+  const beforeHtmlFetch = async () => {
+    const wait = lastHtmlRequest + HTML_REQUEST_INTERVAL_MS - Date.now();
+    if (wait > 0) await delay(wait);
+    lastHtmlRequest = Date.now();
+  };
   let checked = 0;
   for (let batchStart = 0; batchStart < pages.length; batchStart += BATCH_SIZE) {
     await authorize();
     const batch = pages.slice(batchStart, batchStart + BATCH_SIZE);
     const observed = {};
-    for (let offset = 0; offset < batch.length; offset += PARALLEL_CHECKS) {
-      await Promise.all(batch.slice(offset, offset + PARALLEL_CHECKS).map(async page => {
-        const status = await inspect(page, record);
-        if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
-        observed[page.id] = { status, checked_at: now().toISOString() };
-      }));
+    for (const page of batch) {
+      const status = await inspect(page, record, { beforeHtmlFetch, legalChecks });
+      if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
+      observed[page.id] = { status, checked_at: now().toISOString(), version: CHECK_VERSION };
     }
     const saved = await models.sequelize.transaction(async transaction => {
       await authorize({ transaction });
@@ -123,4 +143,4 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   return checked;
 }
 
-module.exports = { loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks, refreshLandingChecks, inspectLanding };
+module.exports = { CHECK_VERSION, loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks, refreshLandingChecks, inspectLanding };

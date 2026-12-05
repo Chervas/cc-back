@@ -52,7 +52,7 @@ const isDomainAllowed = (allowlist, domain) => {
 };
 const truncateString = (value, limit) => String(value ?? '').trim().slice(0, limit) || null;
 
-function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, expectedAttr, expectedId, signal }) {
+function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, expectedAttr, expectedId, signal, beforeHtmlFetch }) {
   const recordFeatures = recordConfig.features && typeof recordConfig.features === 'object'
     && !Array.isArray(recordConfig.features)
     ? recordConfig.features
@@ -72,6 +72,7 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
         throw new Error('La redirección salió del dominio allowlisteado');
       }
       try {
+        if (beforeHtmlFetch) await beforeHtmlFetch(safeTarget.url);
         const resp = await axios.get(safeTarget.url, {
           timeout: 8000,
           signal,
@@ -173,7 +174,7 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
           configured: true,
           reachable: false,
           url: absoluteUrl,
-          reason: 'unreachable',
+          reason: error?.response?.status === 429 ? 'rate_limited' : 'unreachable',
           details: truncateString(error?.message || 'No se pudo abrir la URL', 255),
         };
       }
