@@ -211,9 +211,13 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await ok(request('GET', '/preparation'))).receptionReady, false);
     report.checks.push('a form event without a CRM lead or linked to a foreign clinic cannot mark reception ready');
 
-    const submission = { clinic_id: clinic, source: 'web', channel: 'paid', event_id: 'qa-lifecycle-form',
-      google_ads_customer_id: account, google_ads_campaign_id: '200', page_url: url + '?gclid=fixture',
-      consent: false, form_submission: { form_id: 'fixture-form', page_url: url + '?gclid=fixture',
+    const formUrl = `https://${domain}/pedir-cita/`;
+    const submission = { clinic_id: clinic, source: 'web', source_detail: 'web_form', channel: 'paid', event_id: 'qa-lifecycle-form',
+      external_source: 'wordpress_appointment', external_id: 'qa-lifecycle-form', page_url: formUrl,
+      attribution: { google_ads_customer_id: account, google_ads_campaign_id: '200', gclid: 'click-ficticio', landing_url: url },
+      consent: { version: 'consent_mode_v2', consent_provider: 'clinicaclick', contact: 'granted', marketing: true,
+        ad_storage: 'granted', ad_user_data: 'denied', google_ads_user_data: 'denied', google_ads_click_measurement: 'granted' },
+      form_submission: { form_id: 'bs-pedir-cita', page_url: formUrl,
         fields: { nombre: 'Contacto ficticio QA', email: 'qa@example.invalid' } } };
     const submit = (body = submission, signingKey = record.hmac_key) => request('POST', '', body,
       { intake: true, authenticated: false, signingKey });
@@ -228,6 +232,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const lead = await models.LeadIntake.findByPk(accepted.body.id);
     assert.equal(lead.clinica_id, clinic); assert.equal(lead.email, 'qa@example.invalid');
     assert.equal(lead.google_ads_customer_id, account); assert.equal(lead.google_ads_campaign_id, '200');
+    assert.equal(lead.consentimiento_canal.google_ads_click_measurement, 'granted');
+    assert.equal(lead.page_url, formUrl); assert.equal(lead.landing_url, url);
     assert.equal(lead.campana_id, null);
     assert.equal(await models.LeadIntake.count(), beforeLeadCount + 1);
     assert.equal(await models.FormSubmissionEvent.count({ where: { lead_intake_id: lead.id, clinic_id: clinic } }), 1);
@@ -239,7 +245,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(duplicate.body.id, lead.id); assert.equal(await models.LeadIntake.count(), beforeLeadCount + 1);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
     assert.equal(await models.JobRequest.count(), 0);
-    report.checks.push('signed HTTP form creates CRM lead, audit and receipt without a local campaign; missing/wrong signatures and foreign domain write nothing; duplicate does not create another lead or advertising job');
+    report.checks.push('signed appointment form preserves its Google campaign and original landing, uses one lead and receipt after retry, and makes no advertising job before authorization');
     const stale = await request('PUT', '/activation', activation(preparation));
     assert.equal(stale.status, 409); assert.equal(stale.body.error, 'workspace_preparation_changed');
     preparation = await ok(request('GET', '/preparation')); assert.equal(preparation.receptionReady, true);

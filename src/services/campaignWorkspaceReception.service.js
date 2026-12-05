@@ -48,17 +48,17 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
   const eligible = campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination));
   if (!eligible.length) return new Map();
   const clinicIds = [...new Set(eligible.map(campaign => campaign.clinicId))];
-  const formClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.forms);
   const phoneClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.phone);
   const withinWindow = { [Op.between]: [new Date(now.getTime() - RECEIPT_WINDOW_MS), now] };
   // Read only delivery evidence written by the signed lead receiver or the verified WhatsApp capture.
   const [forms, phoneContacts, whatsappContacts] = await Promise.all([
-    formClinicIds.length ? models.FormSubmissionEvent.findAll({
-      where: { clinic_id: { [Op.in]: formClinicIds }, created_at: withinWindow },
+    models.FormSubmissionEvent.findAll({
+      where: { clinic_id: { [Op.in]: clinicIds }, created_at: withinWindow },
       attributes: ['clinic_id', 'page_url', 'created_at'],
-      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id'],
-        where: { clinica_id: { [Op.in]: formClinicIds } } }], raw: true, transaction,
-    }) : [],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true,
+        attributes: ['clinica_id', 'external_source', 'landing_url', 'google_ads_customer_id', 'google_ads_campaign_id'],
+        where: { clinica_id: { [Op.in]: clinicIds }, archived_at: null } }], raw: true, transaction,
+    }),
     phoneClinicIds.length ? models.LeadAttributionAudit.findAll({
       where: { 'attribution_steps.web_contact_receipt': 'tel_modal', created_at: withinWindow },
       attributes: ['created_at', [json('attribution_steps.web_phone_destination'), 'destination']],
@@ -76,6 +76,7 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     }) : [],
   ]);
   const receipts = new Map();
+  const formLandingReceipts = new Map();
   const recordReceipt = (clinicId, destination, observedAt) => {
     const receivedAt = new Date(observedAt).getTime();
     if (typeof destination !== 'string' || !/^[0-9a-f]{64}$/.test(destination) || !Number.isFinite(receivedAt)
@@ -84,8 +85,24 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     receipts.set(key, Math.max(receipts.get(key) || 0, receivedAt));
   };
   for (const row of forms) {
+    if (Number(row.clinic_id) !== Number(row['leadIntake.clinica_id'])) continue;
     const url = destinationKey(row.page_url);
-    if (url && Number(row.clinic_id) === Number(row['leadIntake.clinica_id'])) recordReceipt(row.clinic_id, destinationIdentifier(url), row.created_at);
+    if (!url) continue;
+    const appointment = row['leadIntake.external_source'] === 'wordpress_appointment';
+    if (captureByClinic.get(Number(row.clinic_id))?.forms || appointment) {
+      recordReceipt(row.clinic_id, destinationIdentifier(url), row.created_at);
+    }
+    // A validated appointment can be submitted on a different page of the advertiser's site.
+    if (!appointment) continue;
+    const initialUrl = destinationKey(row['leadIntake.landing_url']);
+    const accountId = row['leadIntake.google_ads_customer_id'];
+    const campaignId = row['leadIntake.google_ads_campaign_id'];
+    const observedAt = new Date(row.created_at).getTime();
+    if (!initialUrl || new URL(initialUrl).origin !== new URL(url).origin || !/^\d{10}$/.test(accountId || '')
+      || !/^[1-9]\d{0,31}$/.test(campaignId || '') || !Number.isFinite(observedAt)
+      || observedAt > +now || observedAt < +now - RECEIPT_WINDOW_MS) continue;
+    const key = JSON.stringify([Number(row.clinic_id), accountId, campaignId, destinationIdentifier(initialUrl)]);
+    formLandingReceipts.set(key, Math.max(formLandingReceipts.get(key) || 0, observedAt));
   }
   for (const row of phoneContacts) {
     let destination = row.destination;
@@ -120,7 +137,10 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     const destinations = [...new Set(campaign.urls.map(destinationKey))];
     const identifiers = destinations.map(url => url && destinationIdentifier(url));
     const dates = identifiers.map(identifier => identifier ? Math.max(receipts.get(`${campaign.clinicId}:${identifier}`) || 0,
-      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, identifier])) || 0) : null);
+      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, identifier])) || 0,
+      campaign.provider === 'google_ads' ? formLandingReceipts.get(JSON.stringify([
+        campaign.clinicId, campaign.account_id, campaign.campaign_id, identifier,
+      ])) || 0 : 0) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
       receivedKeys: identifiers.filter((_id, index) => !!dates[index]),

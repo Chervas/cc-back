@@ -26,7 +26,7 @@ test('receipt query is scoped, bounded and projects no patient data', async () =
     assert.equal(options.where.created_at[Op.between][0].toISOString(), '2026-09-03T10:00:00.000Z');
     assert.deepEqual(options.attributes, ['clinic_id', 'page_url', 'created_at']);
     assert.equal(options.include[0].required, true);
-    assert.deepEqual(options.include[0].attributes, ['clinica_id']);
+    assert.deepEqual(options.include[0].attributes, ['clinica_id', 'external_source', 'landing_url', 'google_ads_customer_id', 'google_ads_campaign_id']);
   });
   assert.equal(result.get(campaign.id).ready, true);
   assert.equal(JSON.stringify([...result]).includes('clinic.example'), false);
@@ -40,6 +40,21 @@ test('all advertised destinations need their own receipt; no event is not a prov
   assert.equal(result.get(campaign.id).checked, false);
   assert.equal((await load([])).get(campaign.id).checked, false);
 });
+test('a booking on another page proves only the selected Google campaign and same-site landing', async () => {
+  const google = { ...campaign, provider: 'google_ads', account_id: '5369171649', campaign_id: '42' };
+  const another = { ...google, id: 'g:1:3', campaign_id: '43' };
+  const row = { ...event, page_url: 'https://clinic.example/pedir-cita/', 'leadIntake.external_source': 'wordpress_appointment',
+    'leadIntake.landing_url': campaign.urls[0], 'leadIntake.google_ads_customer_id': '5369171649', 'leadIntake.google_ads_campaign_id': '42' };
+  const observe = fixture => loadWebReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async () => [fixture] } },
+    campaigns: [google, another], captureByClinic: new Map(), now });
+  const result = await observe(row);
+  assert.equal(result.get(google.id).ready, true);
+  assert.equal(result.get(another.id).ready, false);
+  for (const changes of [{ 'leadIntake.external_source': 'wordpress_elementor' }, { 'leadIntake.landing_url': 'https://elsewhere.example/landing' },
+    { 'leadIntake.clinica_id': 2 }, { 'leadIntake.google_ads_customer_id': '1358171649' }, { 'leadIntake.google_ads_campaign_id': null }]) {
+    assert.equal((await observe({ ...row, ...changes })).get(google.id).ready, false);
+  }
+});
 test('a WhatsApp receipt proves the exact campaign and page even when the existing lead has a different origin', async () => {
   const google = { ...campaign, provider: 'google_ads', account_id: '1', campaign_id: '2' };
   const samePageOtherCampaign = { ...google, id: 'g:1:3', campaign_id: '3' };
@@ -48,7 +63,7 @@ test('a WhatsApp receipt proves the exact campaign and page even when the existi
     campaign: JSON.stringify({ provider: 'google_ads', account_id: '1', campaign_id: '2' }) };
   const linked = { ...legacy, 'leadIntake.page_url': 'https://clinic.example/old', 'leadIntake.source': 'web',
     'leadIntake.source_detail': 'form', destination: destinationIdentifier(destinationKey(campaign.urls[0])) };
-  const read = row => loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query => {
+  const read = row => loadWebReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async () => [] }, LeadAttributionAudit: { findAll: async query => {
     assert.equal(query.where['attribution_steps.web_contact_receipt'], 'whatsapp_web');
     assert.deepEqual(query.include[0].where.clinica_id[Op.in], [1]);
     return [row];
@@ -66,7 +81,7 @@ test('phone reception accepts the repeat receipt and still reads older audits fo
   const row = { 'leadIntake.clinica_id': 1, 'leadIntake.page_url': 'https://clinic.example/other',
     'leadIntake.source': 'web', 'leadIntake.source_detail': 'web_form', created_at: now,
     destination: destinationIdentifier(destinationKey(campaign.urls[0])) };
-  const loadPhone = async row => (await loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query =>
+  const loadPhone = async row => (await loadWebReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async () => [] }, LeadAttributionAudit: { findAll: async query =>
     query.where['attribution_steps.web_contact_receipt'] === 'tel_modal' ? [row] : [] } },
     campaigns: [campaign], captureByClinic: new Map([[1, { phone: true }]]), now })).get(campaign.id);
   assert.equal((await loadPhone(row)).ready, true);
