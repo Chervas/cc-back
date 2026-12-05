@@ -336,7 +336,7 @@ function create({
       if (prior?.key === key) return prior;
       const whatsapp = entry.channel === 'whatsapp';
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
-      const webReceipt = whatsapp && !entry.ad && !entry.quickReply && !thread.lead_id && decision.kind === 'interest'
+      const webReceipt = whatsapp && !entry.ad && !entry.quickReply && decision.kind === 'interest'
         && webWhatsapp.webReference(message)
         ? await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
           occurredAt: entry.at, transaction }) : null;
@@ -422,7 +422,7 @@ function create({
                 lead_intake_id: lead.id,
                 raw_payload: { message_id: message.id },
                 attribution_steps: {
-                  ...(webReceipt ? { web_contact_receipt: webWhatsapp.RECEIPT, web_whatsapp_campaign: webReceipt.campaign,
+                  ...(webReceipt ? { ...webWhatsapp.receiptAttribution(webReceipt),
                     ...(webReceipt.identity ? { advertising_identity: webReceipt.identity } : {}) } : {}),
                   inbound_capture: {
                     channel: entry.channel,
@@ -435,9 +435,6 @@ function create({
               },
               { transaction },
             );
-            if (webReceipt) await db.WhatsAppWebOrigin.update({ used_at: new Date(entry.at),
-              used_message_id: message.id, used_conversation_id: thread.id },
-            { where: { id: webReceipt.originId, clinic_id: clinicId, used_at: null }, transaction });
           }
         }
         if (whatsapp && lead?.status_lead === 'descartado') {
@@ -448,6 +445,19 @@ function create({
         record.leadId = lead?.id || null;
         if (!lead) reason = 'lead_link_requires_review';
         else record.outcome = created ? 'created' : 'linked';
+        if (lead && webReceipt && !campaign) {
+          if (!created) {
+            // Prove reception for this message without reattributing the open lead.
+            await db.LeadAttributionAudit.create({
+              lead_intake_id: lead.id,
+              raw_payload: { message_id: message.id },
+              attribution_steps: webWhatsapp.receiptAttribution(webReceipt),
+            }, { transaction });
+          }
+          await db.WhatsAppWebOrigin.update({
+            used_at: new Date(entry.at), used_message_id: message.id, used_conversation_id: thread.id,
+          }, { where: { id: webReceipt.originId, clinic_id: clinicId, used_at: null }, transaction });
+        }
         if (created && publishLead) transaction.afterCommit(() => publishLead({ lead }));
       }
       record.reason = reason;

@@ -54,9 +54,10 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     }) : [],
     models.LeadAttributionAudit && clinicIds.length ? models.LeadAttributionAudit.findAll({
       where: { 'attribution_steps.web_contact_receipt': 'whatsapp_web', created_at: withinWindow },
-      attributes: ['created_at', [json('attribution_steps.web_whatsapp_campaign'), 'campaign']],
-      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url'],
-        where: { clinica_id: { [Op.in]: clinicIds }, source: { [Op.in]: ['google_ads', 'meta_ads'] }, source_detail: 'whatsapp_dm' } }],
+      attributes: ['created_at', [json('attribution_steps.web_whatsapp_campaign'), 'campaign'],
+        [json('attribution_steps.web_whatsapp_destination'), 'destination']],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url', 'source', 'source_detail'],
+        where: { clinica_id: { [Op.in]: clinicIds }, archived_at: null } }],
       raw: true, transaction,
     }) : [],
   ]);
@@ -78,19 +79,26 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     if (typeof attribution === 'string') {
       try { attribution = JSON.parse(attribution); } catch { continue; }
     }
-    const url = destinationKey(row['leadIntake.page_url']);
+    let destination = row.destination;
+    if (destination == null && ['google_ads', 'meta_ads'].includes(row['leadIntake.source'])
+      && row['leadIntake.source_detail'] === 'whatsapp_dm') {
+      const url = destinationKey(row['leadIntake.page_url']);
+      if (url) destination = destinationIdentifier(url);
+    }
     const at = new Date(row.created_at).getTime();
-    if (!attribution || !url || !Number.isFinite(at) || at > +now || at < +now - RECEIPT_WINDOW_MS) continue;
-    const key = JSON.stringify([Number(row['leadIntake.clinica_id']), attribution.provider, attribution.account_id, attribution.campaign_id, url]);
+    if (!attribution || typeof destination !== 'string' || !/^[0-9a-f]{64}$/.test(destination)
+      || !Number.isFinite(at) || at > +now || at < +now - RECEIPT_WINDOW_MS) continue;
+    const key = JSON.stringify([Number(row['leadIntake.clinica_id']), attribution.provider, attribution.account_id, attribution.campaign_id, destination]);
     whatsappReceipts.set(key, Math.max(whatsappReceipts.get(key) || 0, at));
   }
   return new Map(eligible.map(campaign => {
     const destinations = [...new Set(campaign.urls.map(destinationKey))];
-    const dates = destinations.map(url => url ? Math.max(receipts.get(`${campaign.clinicId}:${url}`) || 0,
-      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, url])) || 0) : null);
+    const identifiers = destinations.map(url => url && destinationIdentifier(url));
+    const dates = destinations.map((url, index) => url ? Math.max(receipts.get(`${campaign.clinicId}:${url}`) || 0,
+      whatsappReceipts.get(JSON.stringify([campaign.clinicId, campaign.provider, campaign.account_id, campaign.campaign_id, identifiers[index]])) || 0) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
-      receivedKeys: destinations.filter((_url, index) => !!dates[index]).map(destinationIdentifier),
+      receivedKeys: identifiers.filter((_id, index) => !!dates[index]),
       checkedAt: complete ? new Date(Math.min(...dates)).toISOString() : null,
       detail: complete ? 'Han llegado contactos a Interesados desde todas las páginas de los anuncios en los últimos siete días.'
         : 'Todavía no hay una recepción reciente confirmada para todos los destinos anunciados.',

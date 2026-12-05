@@ -123,6 +123,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const announcedPage = 'https://clinic.example/ads/ficha?oferta=primera';
   const webCampaign = { provider: 'google_ads', account_id: '5369171649', campaign_id: '100', id: 'google_ads:5369171649:100',
     assigned: true, clinicId: 41, destination: 'web', destinationComplete: true, urls: [announcedPage] };
+  const secondCampaign = { ...webCampaign, campaign_id: '101', id: 'google_ads:5369171649:101' };
   const capture = create({
     db,
     readSocial: async (key) => socialEntries.get(key),
@@ -134,7 +135,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     },
     resolveDirectOwner: async () => 44,
     resolveWebReceipt: args => require('../../services/campaignWorkspaceWhatsappReception.service').resolveWebWhatsappReception({
-      ...args, loadInventory: async () => ({ campaigns: [webCampaign] }),
+      ...args, loadInventory: async () => ({ campaigns: [webCampaign, secondCampaign] }),
       resolveWeb: async () => ({ record: { domains: ['clinic.example'] } }),
     }),
     publishLead: async (e) => published.push(e.lead.id),
@@ -649,6 +650,33 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     campaigns: [webCampaign], captureByClinic: new Map() });
   assert.equal(workspace.get(webCampaign.id).ready, true);
   report.checks.push('An authorized fresh WhatsApp message with a web reference creates one campaign lead and proves reception for its exact page.');
+
+  const secondOrigin = await db.WhatsAppWebOrigin.create({
+    ref: 'a0b1c2d3e4f6', clinic_id: 41, page_url: announcedPage, google_ads_customer_id: webCampaign.account_id,
+    google_ads_campaign_id: secondCampaign.campaign_id, createdAt: new Date(timestamp - 20000), expires_at: new Date(timestamp + 30000),
+    metadata: { campaign_web_origin: { version: 1, record_id: 7, meta: null } },
+  });
+  const secondWebReply = await inbound(await webChat.reload(), 'INFO\n\n[cc_ref:a0b1c2d3e4f6]');
+  const originalCount = await db.LeadIntake.count();
+  const { result: linkedAgain, execution: secondExecution } = await engine(secondWebReply);
+  assert.equal(linkedAgain.leadId, linked.id);
+  assert.equal(linkedAgain.outcome, 'linked');
+  assert.equal(await db.LeadIntake.count(), originalCount);
+  assert.equal((await webChat.reload()).lead_id, linked.id);
+  assert.equal((await linked.reload()).google_ads_campaign_id, '100');
+  assert.equal(linked.consentimiento_canal, null);
+  assert.equal((await secondOrigin.reload()).used_message_id, secondWebReply.message.id);
+  await capture.run(secondExecution);
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: linked.id,
+    'attribution_steps.web_whatsapp_campaign.campaign_id': '101' } }), 1);
+  const repeated = await inbound(webChat, 'INFO\n\n[cc_ref:a0b1c2d3e4f6]');
+  await engine(repeated);
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: linked.id,
+    'attribution_steps.web_whatsapp_campaign.campaign_id': '101' } }), 1);
+  const secondWorkspace = await require('../../services/campaignWorkspaceReception.service').loadWebReceiptEvidence({ models: db,
+    campaigns: [secondCampaign], captureByClinic: new Map() });
+  assert.equal(secondWorkspace.get(secondCampaign.id).ready, true);
+  report.checks.push('A second advertising reference proves reception on an open chat once, keeping the lead, its original campaign and its consent.');
 }).catch((e) => {
   console.error(e);
   process.exitCode = 1;

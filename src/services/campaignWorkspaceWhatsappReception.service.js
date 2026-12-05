@@ -2,7 +2,7 @@
 
 const { extractMetaWebAttribution } = require('../lib/meta-web-attribution');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
-const { destinationKey } = require('./campaignWorkspaceReception.service');
+const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 
 const RECEIPT = 'whatsapp_web';
@@ -77,4 +77,12 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
         gclid: origin.gclid, gbraid: origin.gbraid, wbraid: origin.wbraid } : { fbclid: origin.fbclid }) } };
 }
 
-module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception };
+function receiptAttribution(receipt) {
+  return {
+    web_contact_receipt: RECEIPT,
+    web_whatsapp_campaign: receipt.campaign,
+    web_whatsapp_destination: destinationIdentifier(receipt.fields.page_url),
+  };
+}
+
+module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution };

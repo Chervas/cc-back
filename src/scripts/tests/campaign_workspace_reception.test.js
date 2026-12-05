@@ -3,7 +3,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
-const { destinationKey, loadWebReceiptEvidence, combineReceptionEvidence } = require('../../services/campaignWorkspaceReception.service');
+const { destinationKey, destinationIdentifier, loadWebReceiptEvidence, combineReceptionEvidence } = require('../../services/campaignWorkspaceReception.service');
 const now = new Date('2026-09-10T10:00:00Z');
 const campaign = { id: 'g:1:2', assigned: true, clinicId: 1, destination: 'web', urls: ['https://clinic.example/landing'] };
 const event = { clinic_id: 1, 'leadIntake.clinica_id': 1, page_url: campaign.urls[0], created_at: now };
@@ -40,17 +40,27 @@ test('all advertised destinations need their own receipt; no event is not a prov
   assert.equal(result.get(campaign.id).checked, false);
   assert.equal((await load([])).get(campaign.id).checked, false);
 });
-test('a WhatsApp lead can prove its announced page only for the verified advertising campaign', async () => {
+test('a WhatsApp receipt proves the exact campaign and page even when the existing lead has a different origin', async () => {
   const google = { ...campaign, provider: 'google_ads', account_id: '1', campaign_id: '2' };
   const samePageOtherCampaign = { ...google, id: 'g:1:3', campaign_id: '3' };
-  const result = await loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query => {
+  const legacy = { 'leadIntake.clinica_id': 1, 'leadIntake.page_url': campaign.urls[0], 'leadIntake.source': 'google_ads',
+    'leadIntake.source_detail': 'whatsapp_dm', created_at: now,
+    campaign: JSON.stringify({ provider: 'google_ads', account_id: '1', campaign_id: '2' }) };
+  const linked = { ...legacy, 'leadIntake.page_url': 'https://clinic.example/old', 'leadIntake.source': 'web',
+    'leadIntake.source_detail': 'form', destination: destinationIdentifier(destinationKey(campaign.urls[0])) };
+  const read = row => loadWebReceiptEvidence({ models: { LeadIntake: {}, LeadAttributionAudit: { findAll: async query => {
     assert.equal(query.where['attribution_steps.web_contact_receipt'], 'whatsapp_web');
     assert.deepEqual(query.include[0].where.clinica_id[Op.in], [1]);
-    return [{ 'leadIntake.clinica_id': 1, 'leadIntake.page_url': campaign.urls[0], created_at: now,
-      campaign: JSON.stringify({ provider: 'google_ads', account_id: '1', campaign_id: '2' }) }];
+    return [row];
   } } }, campaigns: [google, samePageOtherCampaign], now, captureByClinic: new Map() });
-  assert.equal(result.get(google.id).ready, true);
-  assert.equal(result.get(samePageOtherCampaign.id).ready, false);
+  for (const row of [legacy, linked]) {
+    const result = await read(row);
+    assert.equal(result.get(google.id).ready, true);
+    assert.equal(result.get(samePageOtherCampaign.id).ready, false);
+  }
+  for (const destination of [null, 'unrecognized', destinationIdentifier('https://clinic.example/old')]) {
+    assert.equal((await read({ ...linked, destination })).get(google.id).ready, false);
+  }
 });
 test('old and future events are not current evidence; freshness uses server receipt time', async () => {
   for (const date of ['2026-08-01', '2026-09-11', 'invalid']) {
