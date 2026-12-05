@@ -3,6 +3,10 @@ const { test } = require('node:test'); const assert = require('node:assert/stric
 const { randomBytes, randomUUID, generateKeyPairSync } = require('node:crypto');
 const { adsFixture, CUSTOMER, MANAGER, ASSET, ACCESS, DEVELOPER } = require('./google-ads-fixture.cjs');
 const { createGoogleAdsEnrollment } = require('../src/google-ads-enrollment');
+const { createGoogleActionManagement } = require('../src/google-action-management');
+const { createGoogleDestinations } = require('../src/google-destinations');
+const Action = require('../src/google-action-management-contract');
+const Destination = require('../src/google-destination-contract');
 const { cursorCodec } = require('../src/provider-cursor'); const { Broker } = require('../src/broker');
 const { BrokerStore } = require('../src/store'); const { signRequest } = require('../src/auth');
 const contract = require('../src/google-ads-enrollment-contract'); const ads = require('../src/google-ads-contract');
@@ -28,12 +32,15 @@ function enrollmentFixture(t) {
   validateConfig(config);
   let at = Date.now(); const cursor = cursorCodec(randomBytes(32), () => at); const engines = [];
   function make(store = f.store, policy = f.policy, timeoutMs = 1000) {
-    const engine = createGoogleAdsEnrollment({ store, http: f.http, cursor, now: () => at,
-      withDeveloperSecret: async (_binding, work) => {
-        const value = Buffer.from(f.state.developer); try { return await work(value); } finally { value.fill(0); }
-      } }); engines.push(engine);
+    const withDeveloperSecret = async (_binding, work) => {
+      const value = Buffer.from(f.state.developer); try { return await work(value); } finally { value.fill(0); }
+    };
+    const engine = createGoogleAdsEnrollment({ store, http: f.http, cursor, now: () => at, withDeveloperSecret });
+    engines.push(engine);
+    const actions = createGoogleActionManagement({ store, http: f.http, now: () => at, withDeveloperSecret });
+    const destinations = createGoogleDestinations({ store, actionManagement: actions, now: () => at });
     const broker = new Broker({ store, policy, secrets: f.secrets, adsEnrollment: engine,
-      operations: { ...f.engine.operations, ...engine.operations }, now: () => at, timeoutMs });
+      operations: { ...f.engine.operations, ...engine.operations, ...actions.operations, ...destinations.operations }, now: () => at, timeoutMs });
     return { broker, engine };
   }
   const { broker, engine } = make();
@@ -61,6 +68,88 @@ function addOtherScope(policy, overrides = {}) {
   }
   return second;
 }
+function createConversionConfig(f) {
+  const config = structuredClone(f.config);
+  const binding = config.policy.connections[0];
+  const scope = binding.googleAdsEnrollmentScopes[0];
+  Object.assign(scope, { managerAccess: 'shared', allowedCustomerIds: [NEW, OTHER] });
+  const assetRef = 'ads:' + NEW;
+  config.cohort = 'google-ads-conversions-v1';
+  binding.googleDataManager = { quotaProjectId: 'fictitious-project', destinations: [] };
+  binding.googleAdsActionManagement = { accounts: [{ assetRef, enrollmentScopeRef: SCOPE, currencies: ['EUR'],
+    events: ['lead'], allowCreate: true, allowNormalize: false }] };
+  binding.googleDataManagerEnrollment = { accounts: [{ assetRef, events: ['lead'], sources: ['WEB'] }] };
+  config.policy.grants.push({ principalId: scope.readPrincipalId, tenantRef: scope.tenantRef, connectionRef: binding.connectionRef,
+    assetRef, operations: [...Object.values(Action.OPERATIONS), ...Object.values(Destination.OPERATIONS)] });
+  return config;
+}
+test('a configured shared enrollment can create a secondary action and authorize its destination only after activation', async t => {
+  const f = enrollmentFixture(t);
+  const config = validateConfig(createConversionConfig(f));
+  const { broker } = f.make(f.store, config.policy);
+  const assetRef = 'ads:' + NEW;
+  const execute = (operation, payload, changes = {}, role = 'read') =>
+    f.execute(operation, payload, { assetRef, ...changes }, broker, role);
+  const input = { mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] };
+  await assert.rejects(execute(Action.OPERATIONS.prepare, input), { code: 'scope_denied' });
+  assert.equal(f.state.sdk.length, 0);
+  const intent = f.intent();
+  await f.execute('prepare', intent, {}, broker);
+  await assert.rejects(execute(Action.OPERATIONS.prepare, input), { code: 'scope_denied' });
+  await f.execute('activate', intent, {}, broker);
+  f.state.response = { results: [candidate(OTHER)] };
+  const other = { ...f.intent(), customerId: OTHER };
+  await f.execute('prepare', other, {}, broker);
+  await f.execute('activate', other, {}, broker);
+  await assert.rejects(execute(Action.OPERATIONS.prepare, input, { assetRef: 'ads:' + OTHER }), { code: 'scope_denied' });
+  await assert.rejects(execute(Action.OPERATIONS.prepare, input, {}, 'control'), { code: 'scope_denied' });
+  await assert.rejects(execute(Action.OPERATIONS.prepare, input, { tenantRef: 'clinic:999' }), { code: 'scope_denied' });
+  await assert.rejects(execute(Action.OPERATIONS.prepare,
+    { mode: 'normalize', currency: null, targets: [{ event: 'lead', actionId: '456' }] }), { code: 'scope_denied' });
+  let writes = 0;
+  f.state.response = request => {
+    assert.equal(request.loginCustomerId, MANAGER);
+    if (request.path.endsWith('/googleAds:search')) return { results: [] };
+    assert.equal(request.path, '/v24/customers/' + NEW + '/conversionActions:mutate');
+    assert.deepEqual(request.json.operations, [{ create: {
+      name: Action.CATALOG.lead[0], category: Action.CATALOG.lead[1], type: 'UPLOAD_CLICKS', status: 'ENABLED',
+      primaryForGoal: false, countingType: 'MANY_PER_CLICK',
+      valueSettings: { defaultValue: 0, alwaysUseDefaultValue: false, defaultCurrencyCode: 'EUR' },
+    } }]);
+    if (request.json.validateOnly) return {};
+    writes++;
+    return { results: [{ resourceName: 'customers/' + NEW + '/conversionActions/456' }] };
+  };
+  const prepared = (await execute(Action.OPERATIONS.prepare, input)).data;
+  const planId = prepared.planId;
+  assert.equal((await execute(Action.OPERATIONS.validate, { planId })).data.validated, true);
+  assert.equal(writes, 0);
+  const command = randomUUID();
+  const result = await execute(Action.OPERATIONS.apply, { planId }, { requestId: command });
+  assert.deepEqual(result.data.results, [{ event: 'lead', actionId: '456', change: 'create' }]);
+  assert.equal((await execute(Action.OPERATIONS.apply, { planId }, { requestId: command })).replayed, true);
+  assert.equal(writes, 1);
+  const selected = (await execute(Destination.OPERATIONS.authorize, { planId, targets: [{ event: 'lead', sources: ['WEB'] }] })).data;
+  assert.deepEqual(selected.destinations, [{ event: 'lead', conversionActionId: '456', sources: ['WEB'] }]);
+  await f.revoke(SCOPE, broker);
+  await assert.rejects(execute(Destination.OPERATIONS.status, { authorizationId: selected.authorizationId }), { code: 'asset_revoked' });
+  await assert.rejects(execute(Action.OPERATIONS.apply, { planId }, { requestId: command }), { code: 'asset_revoked' });
+  assert.equal(writes, 1);
+});
+test('enrollment conversion configurations reject misplaced grants and permission to normalize or ingest', t => {
+  const f = enrollmentFixture(t);
+  for (const change of [
+    config => { config.policy.connections[0].googleAdsActionManagement.accounts[0].allowNormalize = true; },
+    config => { config.policy.connections[0].googleAdsEnrollmentScopes[0].allowedCustomerIds = [OTHER]; },
+    config => { config.policy.grants.at(-1).tenantRef = 'clinic:999'; },
+    config => { config.policy.grants.at(-1).principalId = 'control:test'; },
+    config => { config.policy.grants.at(-1).operations.push(ads.REVOKE_OPERATION); },
+    config => { config.policy.grants.at(-1).operations.push('google.ads.conversion.ingest.v1'); },
+  ]) {
+    const config = createConversionConfig(f); change(config);
+    assert.throws(() => validateConfig(config));
+  }
+});
 test('enrollment discovers unregistered children from a pinned root without exporting secrets or provider payloads', async t => {
   const f = enrollmentFixture(t); f.state.response.results[0].customerClient.ignored = ACCESS;
   const result = await f.execute('discover', { pageToken: null });

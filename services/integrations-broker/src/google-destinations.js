@@ -93,8 +93,7 @@ function createGoogleDestinations({ store, actionManagement, now = Date.now }) {
       return family === 'revoke' ? { ...result, state: 'revoked' } : result;
     },
     project: value => structuredClone(value),
-    commit({ request, principal, policy, result }) {
-      const binding = policy.connections.find(row => row.connectionRef === request.connectionRef);
+    commit({ request, principal, binding, result }) {
       if (family === 'authorize') {
         const checked = authorize(request, principal, binding);
         if (A.hash(result.data.destinations) !== A.hash(checked.destinations)) fail('scope_denied');

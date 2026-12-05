@@ -183,7 +183,7 @@ class Broker {
             this.store.assertAssetActive(request);
           }
           this.resourceEnrollment?.assert(request, principal, this.policy);
-          operation.commit?.({ request, principal, policy: this.policy, result });
+          operation.commit?.({ request, principal, policy: this.policy, binding, result });
         } });
       return result;
     } catch (error) {

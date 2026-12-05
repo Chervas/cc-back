@@ -8441,6 +8441,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       error: String(error.code || 'google_ads_query_failed').toLowerCase(),
       message: 'No se han podido consultar las conversiones de Google. No se ha cambiado ninguna accion.' });
   }
+  const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
   return res.json({
     success: true,
     customer_id: customerId,
@@ -8450,13 +8451,8 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     clinicaclick_mapping: result.clinicaclick_mapping,
     action_management: { mode: runtime.deliveryMode === 'broker' ? 'broker' : 'legacy',
       receipts_enabled: runtime.deliveryMode === 'broker' && require('../services/googleConversionReceiptReview.service').reviewEnabled(),
-      destinations_enabled: runtime.deliveryMode === 'broker' && process.env.GOOGLE_ADS_DESTINATIONS_BROKER_ENABLED === 'true'
-        && process.env.GOOGLE_ADS_BROKER_ENABLED === 'true'
-        && process.env.GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED === 'true' && process.env.GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED === 'true'
-        && String(process.env.RUNTIME_ROLE || '').toLowerCase() !== 'gateway',
-      enabled: runtime.deliveryMode !== 'broker' || (process.env.GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED === 'true'
-        && process.env.GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED === 'true'
-        && String(process.env.RUNTIME_ROLE || '').toLowerCase() !== 'gateway') }
+      destinations_enabled: runtime.deliveryMode === 'broker' && destinationsEnabled(customerId),
+      enabled: runtime.deliveryMode !== 'broker' || actionsEnabled(customerId) }
   });
 });
 

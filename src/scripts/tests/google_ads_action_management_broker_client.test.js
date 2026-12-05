@@ -4,8 +4,22 @@ const { test } = require('node:test'), assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { createGoogleAdsBroker } = require('../../services/googleAdsBroker.service');
 const { scopeFixture } = require('./fixtures/google_ads_broker_scope.fixture');
+const { actionsEnabled, destinationsEnabled } = require('../../services/googleAdsActionManagementAvailability');
 const C = require('../../../services/integrations-broker/src/google-action-management-contract');
 const input = () => ({ mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] });
+test('a configured CRM pilot exposes action creation and destinations only for its exact account', () => {
+  const env = {
+    GOOGLE_ADS_BROKER_ENABLED: 'true', GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED: 'true',
+    GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED: 'true', GOOGLE_ADS_DESTINATIONS_BROKER_ENABLED: 'true',
+    GOOGLE_ADS_ACTION_MANAGEMENT_CUSTOMER_IDS: '2222222222',
+  };
+  assert.equal(actionsEnabled('2222222222', env), true);
+  assert.equal(destinationsEnabled('2222222222', env), true);
+  assert.equal(actionsEnabled('3333333333', env), false);
+  assert.equal(destinationsEnabled('3333333333', env), false);
+  assert.equal(actionsEnabled('2222222222', { ...env, GOOGLE_ADS_ACTION_MANAGEMENT_CUSTOMER_IDS: '2222222222,invalid' }), false);
+  assert.equal(destinationsEnabled('2222222222', { ...env, RUNTIME_ROLE: 'gateway' }), false);
+});
 async function fixture() {
   const f = scopeFixture(), local = { at: 1, enabled: true, allowed: true, calls: [], guards: 0 };
   const changes = [{ event: 'lead', actionId: null, change: 'create' }];

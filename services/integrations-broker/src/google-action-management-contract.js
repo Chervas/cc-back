@@ -11,14 +11,16 @@ const CATALOG = Object.freeze({ lead: ['Lead - ClinicaClick', 'SUBMIT_LEAD_FORM'
   qualified_lead: ['Qualified Lead - ClinicaClick', 'QUALIFIED_LEAD'], schedule: ['Schedule - ClinicaClick', 'BOOK_APPOINTMENT'],
   purchase: ['Purchase - ClinicaClick', 'PURCHASE'] });
 const EVENTS = Object.keys(CATALOG), TTL_MS = 300000;
-const object = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
+const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
 const id = { type: ['string', 'null'], pattern: '^[1-9][0-9]{0,19}$' };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const currency = { type: 'string', pattern: '^[A-Z]{3}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000, items: object({ assetRef: ref,
   events: { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: EVENTS } },
   currencies: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: currency },
-  allowCreate: { type: 'boolean' }, allowNormalize: { type: 'boolean' } }) } });
+  allowCreate: { type: 'boolean' }, allowNormalize: { type: 'boolean' },
+  enrollmentScopeRef: { type: 'string', pattern: '^ads-enroll:(clinic|group):[1-9][0-9]{0,9}$' },
+}, ['assetRef', 'events', 'currencies', 'allowCreate', 'allowNormalize']) } });
 const prepareSchema = { mode: { enum: ['create', 'normalize'] }, currency: { ...currency, type: ['string', 'null'] },
   targets: { type: 'array', minItems: 1, maxItems: 5, items: object({ event: { enum: EVENTS }, actionId: id }) } };
 const validators = { [OPERATIONS.prepare]: schema(prepareSchema),
@@ -33,12 +35,22 @@ function validate(operation, payload) {
   return payload;
 }
 const validateBindingShape = schema({ value: bindingSchema });
+function enrollmentScope(binding, assetRef) {
+  const account = binding.googleAdsActionManagement?.accounts.find(row => row.assetRef === assetRef);
+  if (!account?.enrollmentScopeRef) return null;
+  const scope = binding.googleAdsEnrollmentScopes?.find(row => row.assetRef === account.enrollmentScopeRef);
+  const customerId = assetRef.slice(4);
+  if (!scope || scope.managerAccess !== 'shared' || !ads.customer(customerId) || assetRef !== 'ads:' + customerId
+    || !scope.allowedCustomerIds?.includes(customerId) || account.allowNormalize
+    || binding.googleAdsAccounts?.some(row => row.customerId === customerId)) fail('invalid_request');
+  return scope;
+}
 function validateBinding(binding) {
   validateBindingShape({ value: binding.googleAdsActionManagement });
   if (binding.provider !== PROVIDER) fail('invalid_request');
   const seen = new Set();
   for (const row of binding.googleAdsActionManagement.accounts) {
-    ads.resource(binding, row.assetRef);
+    if (!enrollmentScope(binding, row.assetRef)) ads.resource(binding, row.assetRef);
     if (seen.has(row.assetRef) || !row.allowCreate && !row.allowNormalize) fail('invalid_request'); seen.add(row.assetRef);
   }
 }
@@ -99,4 +111,4 @@ function result(raw, plan, account, validateOnly) {
   });
 }
 module.exports = { PROVIDER, SCOPES, OPERATIONS, CATALOG, EVENTS, TTL_MS, bindingSchema,
-  validate, validateBinding, resource, scopeDigest, hash, plan, result };
+  validate, validateBinding, enrollmentScope, resource, scopeDigest, hash, plan, result };

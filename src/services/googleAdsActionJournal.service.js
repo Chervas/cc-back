@@ -7,6 +7,7 @@ const { positive } = require('./googleAdsBrokerScope.service');
 const { Op } = require('sequelize');
 const { fromActionPlan } = require('../../services/platform-audit/src/google-action-plan-event');
 const { createRepository } = require('./platformAudit.repository');
+const { actionsEnabled } = require('./googleAdsActionManagementAvailability');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const fail = code => { throw Object.assign(Error(code), { code }); };
 const LOCAL = new Set(['google_action_session_required', 'google_action_not_found', 'google_action_conflict',
@@ -33,10 +34,7 @@ function dto(plan, command, owner, now) {
 // may read/cancel under an identical current scope; they never adopt apply rights.
 function createGoogleAdsActionJournal({ models, sessions, audit, now = Date.now,
   assertMutationAccess = assertGoogleConversionMutationAccess,
-  enabled = () => process.env.GOOGLE_ADS_BROKER_ENABLED === 'true'
-    && process.env.GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED === 'true'
-    && process.env.GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED === 'true'
-    && String(process.env.RUNTIME_ROLE || '').trim().toLowerCase() !== 'gateway' }) {
+  enabled = actionsEnabled }) {
   const getModels = () => typeof models === 'function' ? models() : models;
   const getSessions = () => sessions || require('./accessSession.service');
   return { async execute(context, family, input, options) {
@@ -58,7 +56,7 @@ function createGoogleAdsActionJournal({ models, sessions, audit, now = Date.now,
       if (runtime?.deliveryMode !== 'broker' || !runtime.brokerContext || typeof authorize !== 'function') fail('google_action_broker_required');
       if (typeof scopeKey !== 'string' || !/^(clinic|group):[1-9][0-9]{0,9}$/.test(scopeKey)) fail('invalid_request');
       const m = getModels(), events = audit || createRepository(m.PlatformAuditEvent);
-      const gate = () => { if (enabled() !== true) fail('broker_cohort_disabled'); }; gate();
+      const gate = () => { if (enabled(runtime.customerId) !== true) fail('broker_cohort_disabled'); }; gate();
       const captured = await runtime.broker.assert(runtime.account, runtime.brokerContext);
       const owner = C.hash({ actor, scopeKey, captured }), scopeDigest = C.hash(captured);
       const guard = async transaction => {

@@ -7,6 +7,11 @@ const { fail } = require('./errors');
 const PREFIX = 'google.ads.enrollment.';
 const OPERATIONS = Object.freeze(Object.fromEntries(['discover', 'prepare', 'activate', 'status'].map(name => [name, PREFIX + name + '.v1'])));
 const REVOKE_OPERATION = PREFIX + 'revoke.v1';
+const conversionOperations = Object.freeze([
+  ...Object.values(require('./google-action-management-contract').OPERATIONS),
+  ...Object.values(require('./google-destination-contract').OPERATIONS),
+  require('./google-data-manager-contract').OPERATIONS.validate,
+]);
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
 const customer = { type: 'string', pattern: '^[0-9]{10}$' };
 const id = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
@@ -125,4 +130,4 @@ function project(raw, selected = null) {
     return page.results[0].customer;
   }).filter(c => !['CLOSED', 'CANCELED'].includes(c.status));
 }
-module.exports = { PREFIX, OPERATIONS, REVOKE_OPERATION, scopeSchema, validators, scopeFor, allowsCustomer, digestFor, ownerFor, validatePolicy, query, project };
+module.exports = { PREFIX, OPERATIONS, REVOKE_OPERATION, conversionOperations, scopeSchema, validators, scopeFor, allowsCustomer, digestFor, ownerFor, validatePolicy, query, project };

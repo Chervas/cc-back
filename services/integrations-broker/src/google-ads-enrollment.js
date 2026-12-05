@@ -2,6 +2,7 @@
 const { createHash, randomUUID } = require('node:crypto');
 const contract = require('./google-ads-enrollment-contract');
 const ads = require('./google-ads-contract');
+const action = require('./google-action-management-contract');
 const { fail } = require('./errors');
 
 function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, now = Date.now }) {
@@ -64,13 +65,22 @@ function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, n
     if (request.operation !== ads.REVOKE_OPERATION && get('SELECT 1 FROM google_ads_enrollment_cancellations WHERE tenant=? AND connection=? AND customer=?',
       request.tenantRef, request.connectionRef, request.assetRef.slice(4))) fail('asset_revoked');
     const row = get('SELECT * FROM google_ads_enrollments WHERE asset=?', request.assetRef);
-    if (!row) return policy;
+    if (!row) {
+      const binding = policy.connections.find(c => c.connectionRef === request.connectionRef);
+      if (binding && action.enrollmentScope(binding, request.assetRef)) fail('scope_denied');
+      return policy;
+    }
     if (row.tenant !== request.tenantRef || row.connection !== request.connectionRef) fail('scope_denied');
     const binding = policy.connections.find(c => c.connectionRef === row.connection);
     const s = contract.scopeFor(binding, row.scope, row.tenant);
     const control = request.operation === ads.REVOKE_OPERATION && principal.id === s.controlPrincipalId;
+    const conversionScope = action.enrollmentScope(binding, request.assetRef);
+    const explicitConversion = conversionScope === s && row.state === 'active'
+      && contract.conversionOperations.includes(request.operation) && policy.grants.some(grant =>
+        grant.principalId === principal.id && grant.tenantRef === row.tenant && grant.connectionRef === row.connection
+        && grant.assetRef === row.asset && grant.operations.includes(request.operation));
     if (!control) {
-      if (principal.id !== s.readPrincipalId || !s.readOperations.includes(request.operation)
+      if (principal.id !== s.readPrincipalId || !s.readOperations.includes(request.operation) && !explicitConversion
         || row.state === 'prepared' && request.operation !== 'google.ads.discovery.read.v1'
         || !contract.allowsCustomer(s, row.customer)
         || row.config_digest !== contract.digestFor(binding, s)
@@ -78,14 +88,13 @@ function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, n
       store.assertAssetActive({ tenantRef: row.tenant, connectionRef: row.connection, assetRef: row.scope });
       if (revoked(row.asset)) fail('asset_revoked');
     }
-    // Only the exact persisted account receives the closed read/control rights
-    // from its approved scope. Never mutate the static policy or accept grants
-    // or a manager identity from an API caller.
+    // Read/control operations are projected from the enrollment. Conversions
+    // require a separate exact grant and never inherit the read allowlist.
     return { ...policy, connections: policy.connections.map(c => c !== binding ? c : { ...c,
       googleAdsAccounts: [...(c.googleAdsAccounts || []).filter(a => a.assetRef !== row.asset),
         { assetRef: row.asset, customerId: row.customer, loginCustomerId: row.manager }] }),
-    grants: [...policy.grants, { principalId: principal.id, tenantRef: row.tenant, connectionRef: row.connection,
-      assetRef: row.asset, operations: [request.operation] }] };
+    grants: explicitConversion ? policy.grants : [...policy.grants, { principalId: principal.id, tenantRef: row.tenant,
+      connectionRef: row.connection, assetRef: row.asset, operations: [request.operation] }] };
   }
   function assert(request, principal, policy) {
     if (!isOperation(request.operation)) { resolve(request, principal, policy); return; }
