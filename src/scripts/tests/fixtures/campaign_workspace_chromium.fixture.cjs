@@ -8,7 +8,7 @@ const puppeteer = require('puppeteer-core');
 const route = '/marketing/objetivos/captar-nuevos-pacientes/campanas';
 const workspace = '/api/marketing/campaign-workspace';
 
-async function run({ actor, token, apiPort, group, clinics, expected, width, artifacts, origin }) {
+async function run({ actor, token, apiPort, group, clinics, expected, width, artifacts, origin, chromiumPort = 9228 }) {
   assert.ok(['http://localhost:4203', 'http://localhost:4217'].includes(origin));
   assert.ok(Number.isInteger(apiPort) && apiPort > 1024 && apiPort < 65536 && ![4203, 4217].includes(apiPort));
   assert.match(artifacts, /^\/tmp\/cc-campaign-opt-mysql-[A-Za-z0-9]+$/);
@@ -20,7 +20,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, width, art
     grupoClinica: { id_grupo: group, nombre_grupo: groupName } }));
   const result = { width, checks: [], requests: [], errors: [], screenshots: [] };
   const check = (name, value) => { result.checks.push(name); assert.ok(value, name); };
-  const browser = await puppeteer.connect({ browserURL: 'http://127.0.0.1:9228', defaultViewport: null });
+  assert.ok(Number.isInteger(chromiumPort) && chromiumPort > 1024 && chromiumPort <= 65535);
+  const browser = await puppeteer.connect({ browserURL: `http://127.0.0.1:${chromiumPort}`, defaultViewport: null });
   let context, page;
   try {
     context = await browser.createBrowserContext();
@@ -107,6 +108,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, width, art
       return text.includes('Enviaremos las conversiones preparadas a Google Ads.') && text.includes('Meta Ads')
         && !text.includes('Enviaremos las conversiones preparadas a Google y Meta');
     }));
+    check('the review says which campaigns can send conversions now', await page.$eval('.activation-review', card =>
+      card.innerText.includes('1 campaña incluida') && card.innerText.includes('3 pendientes') && card.innerText.includes('Visita compartida')
+      && card.innerText.includes('Autorizo el envío de conversiones de las campañas incluidas.')));
     check('the review names the change to the already active measurement', await page.$eval('.activation-review', card =>
       card.querySelector('h2').innerText.trim() === 'Activa el envío de conversiones'
       && card.querySelector('button.mat-primary').innerText.trim() === 'Activar conversiones'));
@@ -121,8 +125,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, width, art
     const saved = '.connected-summary';
     await page.reload({ waitUntil: 'domcontentloaded' });
     await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('1 cuenta pendiente de configurar para el envío'), {}, saved);
-    check('the persisted summary still shows the authorized platform', await page.$eval(saved, section =>
-      section.innerText.includes('Envío de conversiones autorizado para Google Ads')));
+    check('the persisted summary still shows the authorized platform and campaign scope', await page.$eval(saved, section =>
+      section.innerText.includes('Envío de conversiones autorizado para Google Ads')
+      && section.innerText.includes('1 campaña activada')));
     await page.$eval(saved, section => section.scrollIntoView({ block: 'center' }));
     await capture('resumen');
     await page.click('.workspace-tabs a[href*="vista=salud"]');

@@ -398,11 +398,13 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.equal(withReceipt.receptionReady, index === 1);
       if (index === 0) {
         const early = await request('PUT', '/activation', activation(withReceipt), groupScope);
-        assert.equal(early.status, 409);
-        assert.equal(early.body.error, 'workspace_reception_pending');
+        assert.equal(early.status, 200);
+        assert.equal(early.body.configuration.activation.partial_reception, true);
+        assert.deepEqual(early.body.configuration.activation.account_authorizations,
+          [{ provider: 'google_ads', account_id: groupAccount, include_future: false, campaign_ids: [campaignId] }]);
       }
     }
-    report.checks.push('two signed forms reach their separate clinic sites; only the second received form completes the group review');
+    report.checks.push('the first signed form allows partial activation of one campaign and the second completes the group review');
 
     const reviewed = await ok(request('GET', '/preparation', undefined, groupScope));
     const secondSite = independentSites[1];
@@ -437,14 +439,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.deepEqual(unexpected.splice(0), ['fictitious_group_audit_failure']);
     } finally { models.CampaignWorkspaceEvent.removeHook('beforeCreate', 'qa-group-audit-failure'); }
     assert.deepEqual(await models.CampaignWorkspaceSetting.findByPk(groupSettingBefore.id, { raw: true }), groupSettingBefore);
-    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 0);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 1);
     const competingConfirmations = await Promise.all([1, 2].map(() => request('PUT', '/activation', confirmGroup, groupScope)));
     assert.deepEqual(competingConfirmations.map(result => result.status).sort(), [200, 409]);
     assert.equal(competingConfirmations.find(result => result.status === 409).body.error, 'workspace_version_conflict');
     const activeGroup = competingConfirmations.find(result => result.status === 200).body.configuration;
     assert.equal(activeGroup.activation.status, 'active');
     assert.equal(activeGroup.activation.signals.enabled, false);
-    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 1);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: groupSettingBefore.id, event_type: 'measurement_activated' } }), 2);
     assert.equal(await models.IntakeConfig.count({ where: { assignment_scope: 'group', group_id: 6 } }), 0);
     assert.deepEqual(await Promise.all(independentSites.map(snapshotSite)), sitesBeforeActivation);
     report.checks.push('an existing clinic mandate is protected; a failed audit rolls back and concurrent confirmations save one group mandate without changing either website');
@@ -467,6 +469,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     partialSignalEvidence = {
       loadEvidence: async options => {
         const evidence = await loadWebEvidence(options);
+        const unverifiedGoogle = options.campaigns.find(row => row.provider === 'google_ads' && row.campaign_id === '3001');
+        assert.ok(unverifiedGoogle);
+        evidence.set(unverifiedGoogle.id, { ...evidence.get(unverifiedGoogle.id),
+          reception: { checked: true, ready: false, detail: 'Aún no consta un contacto en este destino.' } });
         for (const campaign of options.campaigns.filter(row => row.provider === 'meta_ads' && row.assigned)) {
           campaign.destination = 'native';
           evidence.set(campaign.id, { reception: { checked: true, ready: true, detail: 'Formulario ficticio comprobado.' } });
@@ -489,7 +495,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       } }),
     };
     const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
-    assert.equal(mixed.receptionReady, true);
+    assert.equal(mixed.receptionReady, false);
+    assert.deepEqual(mixed.partialReception.signals, { accounts: [google], wouldRemoveActiveCampaigns: false,
+      campaignRefs: [mixed.campaigns.find(row => row.campaign.campaign_id === '3000').campaign.id] });
     const authorizeSignals = { ...activation(mixed), signals: { enabled: true, accounts: [google] } };
     const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
     assert.equal(wrongAccount.status, 409);
@@ -501,18 +509,20 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         run.stdin.on('error', () => {});
         run.stdin.end(JSON.stringify({ actor, token, apiPort: server.address().port, group: 6, clinics: [81, 82],
           expected: authorizeSignals, width: browserWidth, artifacts: report.root,
+          chromiumPort: Number(process.env.CAMPAIGN_WORKSPACE_CHROMIUM_PORT || 9228),
           origin: process.env.CAMPAIGN_WORKSPACE_CHROMIUM_ORIGIN || 'http://localhost:4203' }));
       });
       report.checks.push('published Angular confirms the authorized subset with the real HTTP controller, reloads it and opens the persisted health report');
     } else await ok(request('PUT', '/activation', authorizeSignals, groupScope));
     const mixedActive = await ok(request('GET', '/configuration', undefined, groupScope));
     assert.deepEqual(mixedActive.configuration.activation.signals.accounts, [google]);
-    assert.deepEqual(routeChecks, [[groupAccount, 81], [groupAccount, 82]]);
+    assert.deepEqual(routeChecks, [[groupAccount, 81]]);
     const persisted = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true });
     assert.equal(persisted.accounts.length, 2);
     const decision = (account, campaignId) => workspaceSignalDecision({ setting: persisted, provider: account.provider,
       accountId: account.account_id, campaignId, eventName: 'lead' });
     assert.equal(decision(google, '3000').allowed, true);
+    assert.equal(decision(google, '3001').reason, 'workspace_campaign_not_authorized');
     assert.equal(decision(meta, '4000').reason, 'workspace_account_not_authorized');
     const mixedReport = await ok(request('GET', '', undefined, groupScope));
     assert.equal(mixedReport.report.healthBlocks.length, 6);
@@ -521,7 +531,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const replay = await request('PUT', '/activation', authorizeSignals, groupScope);
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
-    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 2);
+    assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
     assert.equal(await models.JobRequest.count(), 2);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
 

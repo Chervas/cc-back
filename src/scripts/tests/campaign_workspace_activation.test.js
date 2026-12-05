@@ -272,6 +272,58 @@ test('a partial authorization requires explicit, fresh scope and preserves prior
   }
 });
 
+function partialCampaignFixture() {
+  const f = signalFixture();
+  const google = { provider: 'google_ads', account_id: '123' };
+  f.preparation.receptionReady = false;
+  f.preparation.campaigns[0].ready = true;
+  const pending = { ...f.preparation.campaigns[0].campaign, campaign_id: '9' };
+  f.preparation.campaigns.push({ campaign: pending, ready: false });
+  f.preparation.signals.accounts = [{ ...google, ready: true }];
+  f.input.signals.accounts = [google];
+  const inventory = f.options.loadInventory;
+  f.options.loadInventory = async () => {
+    const result = await inventory(); result.campaigns.push(pending); return result;
+  };
+  return f;
+}
+
+test('one verified campaign can activate while another in the same account stays pending', async () => {
+  const f = partialCampaignFixture();
+  const routed = [];
+  f.options.resolveRoute = async args => { routed.push(args.campaignId); return { destinationId: '10' }; };
+  await f.run();
+  assert.equal(f.setting.activation.partial_reception, true);
+  assert.equal(f.setting.accounts[0].include_future, true);
+  assert.deepEqual(f.setting.activation.account_authorizations, [{ ...f.setting.accounts[0], include_future: false, campaign_ids: ['7'] }]);
+  assert.deepEqual(routed, ['7', '7']);
+  const check = campaignId => workspaceSignalDecision({ setting: f.setting, provider: 'google_ads', accountId: '123', campaignId, eventName: 'Lead' });
+  assert.equal(check('7').allowed, true);
+  assert.equal(check('9').reason, 'workspace_campaign_not_authorized');
+  assert.equal(check('15').reason, 'workspace_campaign_not_authorized');
+
+  const current = f.setting.activation;
+  f.input.expected_version++;
+  f.preparation.campaigns[1].ready = true;
+  f.preparation.campaigns[0].ready = false;
+  await assert.rejects(f.run(), { code: 'workspace_existing_campaigns_required' });
+  assert.deepEqual(f.setting.activation, current);
+
+  f.preparation.campaigns[0].ready = true;
+  f.preparation.receptionReady = true;
+  await f.run();
+  assert.equal(f.setting.activation.partial_reception, undefined);
+  assert.equal(f.setting.activation.account_authorizations[0].include_future, true);
+  assert.equal(check('9').allowed, true);
+});
+
+test('partial reception cannot authorize conversions without identifying the reviewed accounts', async () => {
+  const f = partialCampaignFixture();
+  delete f.input.signals.accounts;
+  await assert.rejects(f.run(), { code: 'workspace_signal_preparation_required' });
+  assert.equal(f.setting.activation, null);
+});
+
 test('a native-only scope stores its mandate without creating a website', async () => {
   const f = signalFixture(); f.options.models.IntakeConfig = { findOne: async () => null,
     create: async () => assert.fail('Native reception must not create a website') };

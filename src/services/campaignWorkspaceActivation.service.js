@@ -5,11 +5,11 @@ const Ajv = require('ajv');
 const { Op } = require('sequelize');
 const { settingScope, publicSettings, validateAccountSelection } = require('./campaignWorkspaceSettings.service');
 const { loadWorkspaceInventory } = require('./campaignWorkspace.service');
-const { loadWorkspacePreparation } = require('./campaignWorkspacePreparation.service');
+const { loadWorkspacePreparation, verifiedCampaigns, verifiedMeasurementPlan, losesActiveCampaignCoverage } = require('./campaignWorkspacePreparation.service');
 const { buildCampaignModeContract, CAMPAIGN_MODES, resolveActiveModeForScope } = require('./campaignMode.service');
 const { CAPI, signalTarget, loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
-const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
+const { accountIncludes, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
 
 const validate = new Ajv({ allErrors: true }).compile({
@@ -93,7 +93,9 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE });
     const preparation = await loadPreparation({ models, scope, transaction, now: now() });
     if (preparation.revision !== input.preparation_revision) fail('workspace_preparation_changed');
-    if (!preparation.selectionConfirmed || !preparation.receptionReady) fail('workspace_reception_pending');
+    const partialReception = input.mode === 'measurement' && !preparation.receptionReady;
+    if (!preparation.selectionConfirmed || !preparation.receptionReady
+      && (!partialReception || !verifiedCampaigns(preparation.campaigns).length)) fail('workspace_reception_pending');
     const previousWorkspaceOptimization = setting.activation?.schema_version === 2 && setting.activation.mode === 'optimize'
       && setting.activation.status === 'active' && (!record || record.config?.campaigns?.workspace_policy?.setting_id === setting.id
         && record.config.campaigns.active_mode === CAMPAIGN_MODES.MEASURE);
@@ -129,8 +131,16 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       inventory, setting);
     const signalReview = input.signals.enabled ? await loadSignalReview({ models, scope, setting, transaction, now: now() }) : null;
     const previous = setting.activation || null;
+    const plan = partialReception ? verifiedMeasurementPlan({ accounts, checks: preparation.campaigns,
+      events: input.signals.enabled ? setting.preferences.signals.events : [],
+      authorization: signalReview?.readyAuthorization || signalReview?.authorization }) : null;
+    if (plan && input.signals.enabled && !input.signals.accounts) fail('workspace_signal_preparation_required');
     const signals = input.signals.enabled
-      ? selectActivationSignals({ requested: input.signals.accounts, preparation, signalReview, accounts, previous }) : null;
+      ? selectActivationSignals({ requested: input.signals.accounts, preparation,
+        signalReview: plan ? { readyAuthorization: plan.authorization } : signalReview,
+        accounts: plan?.accounts || accounts, previous }) : null;
+    if (plan && !plan.accounts.length) fail('workspace_reception_pending');
+    if (plan && signals && losesActiveCampaignCoverage(previous, accounts, signals.accounts)) fail('workspace_existing_campaigns_required');
     const optimizationReview = input.mode === 'optimize' ? await loadOptimizationReview({ models, scope, setting, transaction, now: now(),
       campaigns: preparation.campaigns.map(row => row.campaign), loadInventory: async () => inventory }) : null;
     if (input.mode === 'optimize') {
@@ -141,7 +151,8 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     await permitted();
     const activatedAt = now().toISOString();
     const activation = { schema_version: 2, mode: input.mode, status: 'active', activated_at: activatedAt,
-      activated_by_user_id: actorId, account_authorizations: signals?.accounts || accounts,
+      activated_by_user_id: actorId, account_authorizations: signals?.accounts || plan?.accounts || accounts,
+      ...(partialReception ? { partial_reception: true } : {}),
       signals: { enabled: input.signals.enabled, events: input.signals.enabled ? [...setting.preferences.signals.events] : [],
         ...(signals ? { authorization: structuredClone(signals.authorization) } : {}) },
       ...(optimizationReview ? { optimization: createOptimizationMandate({ authorization: optimizationReview.authorization, actorId, now: now() }) } : {}),
@@ -168,10 +179,10 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
         return grants.get(key);
       };
       // Validate the effective clinic/group intersection before committing the mandate.
-      const covered = new Set(signals.accounts.map(accountKey));
+      const covered = new Map(signals.accounts.map(account => [accountKey(account), account]));
       const verifiedCapi = new Set();
       for (const { campaign } of preparation.campaigns.filter(row => row.campaign.assigned
-        && (!input.signals.accounts || covered.has(accountKey(row.campaign))))) {
+        && (!input.signals.accounts || accountIncludes(covered.get(accountKey(row.campaign)), row.campaign.campaign_id)))) {
         const account = signals.authorization.destinations.find(row => accountKey(row) === accountKey(campaign));
         for (const eventName of activation.signals.events) {
           if (account?.transport === CAPI && !signalTarget(account, campaign.clinicId, eventName, activation.signals.events)) continue;

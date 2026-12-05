@@ -87,4 +87,4 @@ async function resolveWorkspaceSignalPolicy({ records = [], provider, accountId,
   return { ...result, authorizationSchema, policyRefs: policyRefs.sort((a, b) => a.setting_id.localeCompare(b.setting_id)) };
 }
 
-module.exports = { workspaceSignalDecision, resolveWorkspaceSignalPolicy, CRM_MILESTONE_SOURCE };
+module.exports = { accountIncludes, workspaceSignalDecision, resolveWorkspaceSignalPolicy, CRM_MILESTONE_SOURCE };
