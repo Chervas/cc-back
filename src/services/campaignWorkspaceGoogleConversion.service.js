@@ -1,12 +1,13 @@
 'use strict';
 const { createHash } = require('node:crypto');
+const { Op } = require('sequelize');
 const { loadGoogleAdsLegacyConnection } = require('./googleAdsLegacyConnection.service');
 const { assertGoogleAdsGrantTransport } = require('./googleAdsGrantTransport.service');
 
 const { loadSignalRoutingScope, resolveWorkspaceSignalRoute } = require('./campaignWorkspaceSignalRouting.service');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 const { workspaceSignalDecision } = require('./campaignWorkspaceSignalPolicy.service');
-const { extractGoogleLeadIdentity } = require('../lib/google-lead-routing');
+const { extractGoogleLeadIdentity, googleCampaignClinicId } = require('../lib/google-lead-routing');
 const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.service');
 const { googleWorkspaceRouteDeliveryContext } = require('./googleWorkspaceDeliveryContext.service');
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
@@ -20,8 +21,25 @@ function googleWebAuthorizationKey({ route, web, config }) {
     route.authorization.policyRefs, config])).digest('hex');
 }
 
+async function assertGoogleCampaignClinic({ models, clinic, accountId, campaignId }) {
+  const clinicId = Number(clinic.id_clinica);
+  const aliases = require('./campaignWorkspaceReport.service').accountAliases('google_ads', accountId);
+  const [accounts, assignments] = await Promise.all([
+    models.ClinicGoogleAdsAccount.findAll({ where: { customerId: { [Op.in]: aliases }, isActive: true },
+      attributes: ['assignmentScope', 'clinicaId', 'grupoClinicaId'], raw: true }),
+    campaignId ? models.ExternalCampaignAssignment.findAll({ where: { provider: 'google_ads',
+      customer_id: { [Op.in]: aliases }, campaign_id: campaignId }, attributes: ['status', 'clinica_id'], raw: true }) : [],
+  ]);
+  const assignedClinicId = googleCampaignClinicId(accounts, assignments);
+  if (!assignedClinicId) fail('workspace_google_campaign_clinic_required');
+  const groupId = Number(clinic.grupoClinicaId);
+  const coversClinic = accounts.some(row => row.assignmentScope === 'clinic' && Number(row.clinicaId) === clinicId
+    || row.assignmentScope === 'group' && groupId > 0 && Number(row.grupoClinicaId) === groupId);
+  if (assignedClinicId !== clinicId || !coversClinic) fail('workspace_google_campaign_clinic_mismatch');
+}
+
 async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, customData = {}, eventName, crmEventSource = null,
-  now = new Date(), routingScope = null, verifyRoute, webRecords = null,
+  now = new Date(), routingScope = null, verifyRoute, webRecords = null, verifyCampaignClinic = assertGoogleCampaignClinic,
   readConnection = id => loadGoogleAdsLegacyConnection(models, id) }) {
   const scope = routingScope || await loadSignalRoutingScope({ models, clinicId });
   const mandates = scope.settings.filter(row => row.activation && row.activation.schema_version !== 1);
@@ -35,6 +53,7 @@ async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, cu
   const route = await resolveWorkspaceSignalRoute({ models, provider: 'google_ads', clinicId, accountId: eligible[0],
     campaignId: identity.campaignId, eventName, crmEventSource, now, loadScope: async () => scope, verify: verifyRoute });
   if (!route) fail('workspace_signal_authorization_unavailable');
+  await verifyCampaignClinic({ models, clinic: scope.clinic, accountId: eligible[0], campaignId: identity.campaignId });
   const web = await resolveWorkspaceWebSignalContext({ models, clinic: scope.clinic, recordId, records: webRecords });
   if (route.brokerGrant) {
     await assertGoogleAdsGrantTransport(route.brokerGrant, { clinicId });
@@ -117,4 +136,4 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
     } });
 }
 
-module.exports = { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion };
+module.exports = { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion, assertGoogleCampaignClinic };

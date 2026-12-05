@@ -86,7 +86,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
   ] }, raw: true });
   const runtimes = new Map(); const policies = new Map();
   const routeContexts = new Map();
-  const routeScopes = new Map(); const routeGrants = new Map(); const routeConnections = new Map();
+  const routeScopes = new Map(); const routeGrants = new Map(); const routeConnections = new Map(); const campaignClinics = new Map();
   const nativeAccounts = new Map(); const nativeConnections = [];
   const readReceptionAccount = input => {
     const key = `${input.settingId}:${input.accountId}`;
@@ -101,6 +101,11 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
     const key = JSON.stringify([input.clinicId, input.accountId, input.setting.id, input.setting.version, input.eventName, input.destinationId]);
     if (!routeGrants.has(key)) routeGrants.set(key, require('./campaignWorkspaceSignalAuthorization.service').verifySignalDestination(input));
     return routeGrants.get(key);
+  };
+  const verifyCampaignClinic = input => {
+    const key = JSON.stringify([input.clinic.id_clinica, input.accountId, input.campaignId]);
+    if (!campaignClinics.has(key)) campaignClinics.set(key, require('./campaignWorkspaceGoogleConversion.service').assertGoogleCampaignClinic(input));
+    return campaignClinics.get(key);
   };
   const readConnection = async id => {
     if (!routeConnections.has(id)) routeConnections.set(id, loadGoogleAdsLegacyConnection(models, id));
@@ -133,7 +138,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
             }) : await require('./campaignWorkspaceGoogleConversion.service').resolveWorkspaceGoogleWebContext({
               models, clinicId: campaign.clinicId, recordId: row.intakeConfigId, eventName: row.eventName,
               customData: { customer_id: campaign.account_id, campaign_id: campaign.campaign_id }, crmEventSource: CRM_MILESTONE_SOURCE, now,
-              routingScope, verifyRoute, readConnection, webRecords: {
+              routingScope, verifyRoute, verifyCampaignClinic, readConnection, webRecords: {
                 clinicRecord: records.find(record => record.assignment_scope === 'clinic' && Number(record.clinic_id) === campaign.clinicId),
                 groupRecord: records.find(record => record.assignment_scope === 'group' && Number(record.group_id) === Number(routingScope.clinic.grupoClinicaId)),
               },

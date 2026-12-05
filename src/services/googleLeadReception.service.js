@@ -3,6 +3,7 @@ const { resolveGoogleAdsGrantTransport, assertGoogleAdsGrantTransport } = requir
 
 const crypto = require('node:crypto');
 const { Op } = require('sequelize');
+const { googleCampaignClinicId } = require('../lib/google-lead-routing');
 const { normalizePhoneDigits } = require('../lib/phone');
 const { googleAdsSearchRows } = require('../lib/googleAdsSearchRows');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
@@ -124,15 +125,8 @@ async function receivingClinic({ models, context, identity, transaction = null }
   if (!campaignIncluded(identity, context.setting)) fail('google_lead_campaign_not_selected');
   const assignments = await models.ExternalCampaignAssignment.findAll({ where: { provider: 'google_ads',
     customer_id: identity.account_id, campaign_id: identity.campaign_id }, ...options });
-  let clinicId;
-  if (assignments.length) {
-    if (assignments.length !== 1 || assignments[0].status !== 'active' || !assignments[0].clinica_id) fail('google_lead_clinic_assignment_required');
-    clinicId = Number(assignments[0].clinica_id);
-  } else {
-    if (context.accounts.some(row => row.assignmentScope !== 'clinic')
-      || new Set(context.accounts.map(row => Number(row.clinicaId))).size !== 1) fail('google_lead_clinic_assignment_required');
-    clinicId = Number(context.accounts[0].clinicaId);
-  }
+  const clinicId = googleCampaignClinicId(context.accounts, assignments);
+  if (!clinicId) fail('google_lead_clinic_assignment_required');
   const clinic = context.members.find(row => Number(row.id_clinica) === clinicId);
   if (!clinic || !context.eligible.some(account => covers(account, clinic))) fail('google_lead_clinic_scope_mismatch');
   const settings = await models.CampaignWorkspaceSetting.findAll({ where: { [Op.or]: [

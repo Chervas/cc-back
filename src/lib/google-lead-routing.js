@@ -212,6 +212,18 @@ function accountScopeKey(account) {
   return null;
 }
 
+function googleCampaignClinicId(accounts, assignments) {
+  if (assignments.length) {
+    if (assignments.length !== 1 || assignments[0].status !== 'active') return null;
+    const clinicId = Number(assignments[0].clinica_id);
+    return Number.isSafeInteger(clinicId) && clinicId > 0 ? clinicId : null;
+  }
+  const clinicId = Number(accounts[0]?.clinicaId);
+  return Number.isSafeInteger(clinicId) && clinicId > 0
+    && accounts.every(row => row.assignmentScope === 'clinic' && Number(row.clinicaId) === clinicId)
+    ? clinicId : null;
+}
+
 function selectUnambiguousAccount(accounts, { currentClinicId = null, currentGroupId = null } = {}) {
   const rows = (Array.isArray(accounts) ? accounts : [])
     .map(plainRow)
@@ -316,6 +328,7 @@ async function resolveGoogleLeadRoute({
 
 module.exports = {
   extractGoogleLeadIdentity,
+  googleCampaignClinicId,
   normalizeGoogleCampaignId,
   normalizeGoogleCustomerId,
   resolveGoogleAdsCampaignId,

@@ -3,6 +3,7 @@ const { installGoogleAdsLegacyModels } = require('./fixtures/google_ads_legacy_m
 
 const { test, mock } = require('node:test');
 const assert = require('node:assert/strict');
+const { Op } = require('sequelize');
 const { checkGooglePreparation } = require('../../services/campaignWorkspaceGooglePreparation.service');
 const { checkMetaSignalPreparation } = require('../../services/campaignWorkspaceMetaSignalPreparation.service');
 const { buildClinicaclickManagedMapping } = require('../../services/googleAdsConversionPreparation.service');
@@ -77,6 +78,7 @@ function harness() {
   const accounts = [{ provider: 'google_ads', account_id: '10', include_future: true, campaign_ids: [] },
     { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] }];
   const state = { date: new Date('2026-09-10T21:00:00Z'), calls: [], audits: [], deliveries: [], uploads: [], attempts: [],
+    campaignAssignments: [],
     clinic: { id_clinica: 1, grupoClinicaId: null, estado_clinica: true },
     setting: { id: 'setting', scope_type: 'clinic', scope_id: 1, version: 1, accounts,
       preferences: { mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] } }, signal_preparation: null },
@@ -96,7 +98,10 @@ function harness() {
     Clinica: { findByPk: async () => state.clinic },
     CampaignWorkspaceSetting: { findAll: async () => [state.setting], findOne: async () => state.setting, findByPk: async () => state.setting },
     CampaignWorkspaceEvent: { create: async row => state.audits.push(row) },
-    ClinicGoogleAdsAccount: { findAll: async () => [{ id: 5, customerId: '10', assignmentScope: 'clinic', clinicaId: 1, googleConnectionId: 8 }] },
+    ClinicGoogleAdsAccount: { findAll: async ({ where } = {}) => !where?.[Op.or] && state.googleOwners
+      ? state.googleOwners : [{ id: 5, customerId: '10', assignmentScope: 'clinic', clinicaId: 1, googleConnectionId: 8 }] },
+    ExternalCampaignAssignment: { findAll: async ({ where }) => state.campaignAssignments.filter(row => row.provider === where.provider
+      && where.customer_id[Op.in].includes(row.customer_id) && row.campaign_id === where.campaign_id) },
     ClinicMetaAsset: { findAll: async () => [{ id: 4, metaAssetId: '20', assignmentScope: 'clinic', clinicaId: 1, metaConnectionId: 7 }] },
     GoogleConnectionAssignment: { findAll: async () => state.googleAssignment.status === 'active' ? [state.googleAssignment] : [] },
     MetaConnectionAssignment: { findAll: async () => state.metaAssignment.status === 'active' ? [state.metaAssignment] : [],
@@ -378,6 +383,33 @@ test('Google workspace routing never fans out to old web destinations or accepts
   assert.equal(foreign.reason, 'workspace_account_not_authorized'); assert.equal(h.state.uploads.length, 1);
 });
 
+test('Google web events require the reviewed campaign clinic when the account belongs to a group or multiple clinics', async () => {
+  const assignment = { provider: 'google_ads', customer_id: '10', campaign_id: '40', status: 'active', clinica_id: 1 };
+  for (const owners of [[{ assignmentScope: 'group', grupoClinicaId: 8 }],
+    [{ assignmentScope: 'clinic', clinicaId: 1 }, { assignmentScope: 'clinic', clinicaId: 2 }]]) {
+    const h = harness(); h.state.clinic.grupoClinicaId = 8; await h.prepare(); await h.authorize();
+    h.state.googleOwners = owners;
+    for (const assignments of [[], [{ ...assignment, customer_id: '11' }], [{ ...assignment, campaign_id: '41' }],
+      [{ ...assignment, status: 'archived' }], [assignment, { ...assignment, clinica_id: 2 }]]) {
+      h.state.campaignAssignments = assignments;
+      assert.equal((await h.workspaceGoogleUpload()).reason, 'workspace_google_campaign_clinic_required');
+    }
+    h.state.campaignAssignments = [{ ...assignment, clinica_id: 2 }];
+    assert.equal((await h.workspaceGoogleUpload()).reason, 'workspace_google_campaign_clinic_mismatch');
+    h.state.campaignAssignments = [assignment];
+    assert.equal((await h.workspaceGoogleUpload({ customData: { gclid: 'test-click' } })).reason, 'workspace_google_campaign_clinic_required');
+    assert.equal(h.state.uploads.length, 0);
+    assert.equal((await h.workspaceGoogleUpload()).sent, true);
+  }
+});
+
+test('Google preserves click-only delivery for a single-clinic account but honours an explicit campaign assignment', async () => {
+  const h = harness(); await h.prepare(); await h.authorize();
+  h.state.campaignAssignments = [{ provider: 'google_ads', customer_id: '10', campaign_id: '40', status: 'active', clinica_id: 2 }];
+  assert.equal((await h.workspaceGoogleUpload()).reason, 'workspace_google_campaign_clinic_mismatch');
+  assert.equal((await h.workspaceGoogleUpload({ customData: { gclid: 'test-click' } })).sent, true);
+});
+
 test('Google workspace routing rechecks consent, membership and the grant after reserving an upload', async () => {
   for (const mutate of [h => { h.state.setting.activation.signals.enabled = false; },
     h => { h.record.config.features.consent_mode_enabled = false; },
@@ -418,10 +450,20 @@ test('the existing CRM lifecycle reaches the prepared Google destination without
   });
   assert.equal(result.sent, true); assert.equal(h.state.uploads[0].conversionAction, 'customers/10/conversionActions/102');
   assert.equal((await h.googleHealth()).get('google_ads:10:40').processing, 1);
+  const campaign = { provider: 'google_ads', customer_id: '10', campaign_id: '40', status: 'active', clinica_id: 1 };
+  h.state.googleOwners = [{ assignmentScope: 'clinic', clinicaId: 1 }, { assignmentScope: 'clinic', clinicaId: 2 }];
+  h.state.campaignAssignments = [campaign];
+  h.state.onGoogleReserve = () => { campaign.clinica_id = 2; };
+  const reassigned = await maybeUploadLeadLifecycleConversion({
+    lead, eventName: 'Schedule', eventId: 'appointment-2', occurredAt: h.state.date, dependencies,
+  });
+  assert.equal(reassigned.reason, 'workspace_google_campaign_clinic_mismatch');
+  assert.equal(h.state.attempts.at(-1).status, 'skipped');
+  assert.equal((await h.googleHealth()).get('google_ads:10:40').checked, false);
   attribution = [{ attribution_steps: { type: 'lead_patient_context_v1',
     lead_patient_context_v1: { version: 1, request_kind: 'patient_care' } } }];
   assert.deepEqual(await maybeUploadLeadLifecycleConversion({
-    lead, eventName: 'Schedule', eventId: 'appointment-2', occurredAt: h.state.date, dependencies,
+    lead, eventName: 'Schedule', eventId: 'appointment-3', occurredAt: h.state.date, dependencies,
   }), { sent: false, reason: 'patient_care_request' });
   assert.equal(h.state.uploads.length, 1);
 });
@@ -509,21 +551,25 @@ test('revoking a nested enhanced-conversion authorization during reservation inv
 test('Google Health shares scope and grant reads within a request but checks each campaign separately', async () => {
   const h = harness(); await h.prepare(); await h.authorize(); await h.workspaceGoogleUpload();
   await h.workspaceGoogleUpload({ eventId: 'lead-41', customData: { customer_id: '10', campaign_id: '41', gclid: 'click-41' } });
-  let scopeReads = 0; let grantReads = 0; let configReads = 0;
+  let scopeReads = 0; let grantReads = 0; let configReads = 0; let ownershipReads = 0;
   const findScopes = h.models.CampaignWorkspaceSetting.findAll;
   const findMappings = h.models.ClinicGoogleAdsAccount.findAll;
   const findConfigs = h.models.IntakeConfig.findAll;
   h.models.CampaignWorkspaceSetting.findAll = args => { scopeReads++; return findScopes(args); };
-  h.models.ClinicGoogleAdsAccount.findAll = args => { grantReads++; return findMappings(args); };
+  h.models.ClinicGoogleAdsAccount.findAll = args => {
+    if (args.where[Op.or]) grantReads++;
+    else ownershipReads++;
+    return findMappings(args);
+  };
   h.models.IntakeConfig.findAll = args => { configReads++; return findConfigs(args); };
   h.models.IntakeConfig.findOne = () => assert.fail('Health must use bulk-loaded installation records');
   const campaigns = ['40', '41'].map(id => ({ id: `google_ads:10:${id}`, provider: 'google_ads', account_id: '10', campaign_id: id, assigned: true, clinicId: 1 }));
   assert.equal((await h.googleHealth({ campaigns })).get('google_ads:10:41').processing, 1);
-  assert.equal(scopeReads, 1); assert.equal(grantReads, 1); assert.equal(configReads, 1);
+  assert.equal(scopeReads, 1); assert.equal(grantReads, 1); assert.equal(configReads, 1); assert.equal(ownershipReads, 2);
   h.state.setting.accounts[0] = { ...h.state.setting.accounts[0], include_future: false, campaign_ids: ['40'] };
   const after = await h.googleHealth({ campaigns });
   assert.equal(after.get('google_ads:10:40').processing, 1); assert.equal(after.get('google_ads:10:41').checked, false);
-  assert.equal(scopeReads, 2); assert.equal(grantReads, 2); assert.equal(configReads, 2);
+  assert.equal(scopeReads, 2); assert.equal(grantReads, 2); assert.equal(configReads, 2); assert.equal(ownershipReads, 3);
 });
 
 test('scopes without a new mandate preserve the existing Google upload behavior', async () => {
