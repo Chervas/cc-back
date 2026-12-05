@@ -9,6 +9,8 @@ const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); 
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
 const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'QualifiedLead', schedule: 'Schedule' };
+const capiEventOrigin = event => Object.hasOwn(brokerEventName, event)
+  ? ['lead', 'contact'].includes(event) ? 'web' : 'native' : null;
 const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
 const fields = targets => targets.map(row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId }));
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
@@ -50,7 +52,7 @@ function deliveryProof(context, targets, events, now) {
         || !hasEligibility(row.checked) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
       const webAllowed = target.webOrigins?.length > 0 && target.webOrigins.every(origin => row.checked.eligibleWebOrigins.includes(origin));
       const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
-        && (['lead', 'contact'].includes(event) ? webAllowed : target.hasNative));
+        && (capiEventOrigin(event) === 'web' ? webAllowed : target.hasNative));
       if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: row.checked.datasetId,
         destination_revision: row.checked.destinationRevision, events: allowedEvents });
     }
@@ -127,4 +129,4 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   });
 }
 
-module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof };
+module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof, capiEventOrigin };

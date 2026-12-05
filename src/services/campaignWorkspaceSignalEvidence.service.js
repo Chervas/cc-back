@@ -35,7 +35,8 @@ function deliveryEvidence(rows, now = new Date()) {
   return { checked: true, ready: !issues.length,
     detail: issues.length ? `Meta: ${issues.join('; ')} en las últimas 24 horas. Recibido no significa atribuido como conversión.`
       : `${counts.accepted} envíos recibidos por Meta en las últimas 24 horas. No confirma su atribución como conversiones.`,
-    received: counts.accepted + counts.warning, warnings: counts.warning, pending: rows.length - counts.accepted - counts.warning };
+    received: counts.accepted + counts.warning, warnings: counts.warning, failed: counts.failed, skipped: counts.skipped,
+    pending: rows.length - counts.accepted - counts.warning };
 }
 
 async function loadMetaSignalEvidence({ models, campaigns, selectedClinics, now = new Date(), context = resolveMetaSignalContext }) {

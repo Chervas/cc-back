@@ -61,6 +61,55 @@ test('conversion health separates saved site authorization, recent delivery and 
   assert.equal(review(campaigns, new Map()).status, 'Solo recepción');
   assert.equal(review(campaigns, new Map()).measurementNeedsReview, false);
 });
+test('Meta CAPI authorization in Health follows the acquisition paths of each campaign', () => {
+  const account = { provider: 'meta_ads', account_id: '20', include_future: true };
+  const target = { clinic_id: 1, dataset_id: '50', destination_revision: 'a'.repeat(64), events: ['schedule'] };
+  const setting = { scope_type: 'clinic', scope_id: 1, accounts: [account], activation: {
+    schema_version: 2, status: 'active', mode: 'measurement', account_authorizations: [account],
+    signals: { enabled: true, events: ['lead', 'schedule'], authorization: { schema_version: 1,
+      clinic_ids: [1], destinations: [{ ...account, transport: 'meta_capi_broker', clinic_destinations: [target] }] } },
+  } };
+  const review = (destination, signals) => {
+    const campaign = { ...row('1').campaign, ...account, clinicId: 1, campaign_id: '7', destination };
+    return buildWorkspaceHealth({ rows: [row('1', { campaign })], period: { end: '2026-09-09' } },
+      new Map([['1', { signals }]]), now, { selectedClinics: [{ id_clinica: 1 }], settings: [setting] })
+      .healthBlocks.find(block => block.id === 'signals');
+  };
+  assert.equal(review('web').status, 'Medición pendiente');
+  assert.equal(review('native').status, 'Sin entregas comprobadas');
+  assert.equal(review('unknown').status, 'Medición pendiente');
+  const receipt = { checked: true, ready: true, received: 1 };
+  const mixed = review('mixed', receipt);
+  assert.equal(mixed.status, 'Autorización parcial');
+  assert.equal(mixed.tone, 'neutral');
+  assert.equal(mixed.measurementNeedsReview, true);
+  assert.equal(mixed.checks.find(item => item.label === 'Campañas con autorización parcial').value, '1');
+  target.events = ['lead'];
+  assert.equal(review('native').status, 'Medición pendiente');
+  assert.equal(review('web').status, 'Sin entregas comprobadas');
+  target.events = ['lead', 'schedule'];
+  assert.equal(review('mixed', receipt).status, 'Entrega comprobada');
+});
+
+test('Google processing is neutral, while rejections and omissions stay distinct from unconfirmed sends', () => {
+  const item = row('1', { campaign: { ...row('1').campaign, provider: 'google_ads' } });
+  const processing = { checked: true, ready: false, received: 2, processing: 2, pending: 0, warnings: 0 };
+  const review = signals => health([item], new Map([['1', { signals }]]));
+  const waiting = review(processing);
+  const block = waiting.healthBlocks.find(item => item.id === 'signals');
+  assert.equal(block.status, 'Procesando en Google');
+  assert.equal(block.tone, 'neutral');
+  assert.deepEqual(block.findings, []);
+  assert.equal(waiting.affectedCount, 0);
+  assert.equal(block.checks.find(item => item.label === 'Procesando en Google').tone, 'neutral');
+  const failed = review({ ...processing, pending: 7, failed: 2, skipped: 3 }).healthBlocks.find(item => item.id === 'signals');
+  assert.equal(failed.tone, 'warning');
+  assert.equal(failed.findings[0].title, 'Hay envíos que necesitan revisión');
+  for (const [label, value] of [['Rechazados', '2'], ['Omitidos', '3'], ['Sin confirmar', '2']]) {
+    assert.equal(failed.checks.find(item => item.label === label).value, value);
+  }
+});
+
 test('configured forms without a recent lead stay neutral and are not counted as affected campaigns', () => {
   const result = health([row('1'), row('2')], new Map(['1', '2'].map(id => [id, { reception: {
     checked: true, ready: false, configured: true, state: 'pending_confirmation',

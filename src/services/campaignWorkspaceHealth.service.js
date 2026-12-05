@@ -2,6 +2,7 @@
 
 const { cpl, freshObservation } = require('./campaignWorkspaceReport.service');
 const { workspaceSignalDecision, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
+const { capiEventOrigin } = require('./campaignWorkspaceCapiPreparation.service');
 
 const INDICATORS = [
   ['no-leads', 'Campañas sin nuevos leads', 'user-group', 'Dos últimos días completos'],
@@ -27,19 +28,30 @@ function savedSignalConfiguration(campaign, clinic, settings) {
   if (!owners.length || owners.some(setting => setting.activation.schema_version !== 2)) return null;
   if (owners.every(setting => setting.activation.status === 'active' && setting.activation.signals?.enabled === false
     && setting.preferences?.signals?.enabled !== true)) return 'reception_only';
-  const { signalTarget } = require('./campaignWorkspaceSignalAuthorization.service');
+  const { CAPI, signalTarget } = require('./campaignWorkspaceSignalAuthorization.service');
   const matches = row => row?.provider === campaign.provider && row.account_id === campaign.account_id;
-  const events = owners[0].activation.signals?.events;
-  const configured = Array.isArray(events) && events.some(eventName => {
+  const accountsByOwner = owners.map(setting => {
+    const destinations = setting.activation.signals?.authorization?.destinations;
+    return Array.isArray(destinations) ? destinations.filter(matches) : [];
+  });
+  const capi = accountsByOwner.some(accounts => accounts.some(account => account.transport === CAPI));
+  const events = owners[0].activation.signals?.events || [];
+  if (!Array.isArray(events)) return 'pending';
+  // The broker accepts website and native CRM events on different acquisition paths.
+  const applicableEvents = capi ? events.filter(event => {
+    const origin = capiEventOrigin(event);
+    return origin !== null && (campaign.destination === origin || campaign.destination === 'mixed');
+  }) : events;
+  const configured = applicableEvents.filter(eventName => {
     let firstTarget;
-    return owners.every(setting => {
+    return owners.every((setting, index) => {
       const { signals } = setting.activation;
       const decision = workspaceSignalDecision({ setting, provider: campaign.provider, accountId: campaign.account_id,
         campaignId: campaign.campaign_id, eventName, crmEventSource: CRM_MILESTONE_SOURCE });
       if (!decision.applicable || !decision.allowed || signals.authorization?.schema_version !== 1
         || !Array.isArray(signals.authorization.clinic_ids) || !signals.authorization.clinic_ids.includes(campaign.clinicId)
         || !Array.isArray(signals.authorization.destinations)) return false;
-      const accounts = signals.authorization.destinations.filter(matches);
+      const accounts = accountsByOwner[index];
       if (accounts.length !== 1) return false;
       const target = signalTarget(accounts[0], campaign.clinicId, eventName, signals.events);
       if (!target) return false;
@@ -47,14 +59,15 @@ function savedSignalConfiguration(campaign, clinic, settings) {
       return firstTarget.destinationId === target.destinationId && firstTarget.capiRevision === target.capiRevision;
     });
   });
-  return configured ? 'authorized' : 'pending';
+  if (!configured.length) return 'pending';
+  return capi && configured.length < applicableEvents.length ? 'partial' : 'authorized';
 }
 
 function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { selectedClinics = [], settings = [] } = {}) {
   const findings = [];
   const clinics = new Map(selectedClinics.map(clinic => [Number(clinic.id_clinica), clinic]));
   const settingsByOwner = new Map(settings.map(setting => [`${setting.scope_type}:${setting.scope_id}`, setting]));
-  const signalSetup = { authorized: 0, pending: 0, reception_only: 0 };
+  const signalSetup = { authorized: 0, partial: 0, pending: 0, reception_only: 0 };
   const coverage = new Map(INDICATORS.map(([id]) => [id, { evaluated: new Set(), total: new Set(), pending: new Set(), checks: [] }]));
   const add = (row, category, title, detail, nextStep, key, severity = 'warning', extra = {}) => {
     const id = `${category}:${key || row.campaign.id}`;
@@ -141,14 +154,17 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
         observed.privacy.detail, 'Revisa el aviso de privacidad y ejecuta una nueva comprobación.', observed.privacy.key);
     }
     if (observed.signals?.checked) {
+      const signals = observed.signals;
       coverage.get('signals').evaluated.add(row.campaign.id);
-      if (Number.isSafeInteger(observed.signals.received)) {
-        coverage.get('signals').checks.push({ provider: row.campaign.provider, received: observed.signals.received,
-          processed: observed.signals.processed || 0, processing: observed.signals.processing || 0,
-          pending: observed.signals.pending || 0, warnings: observed.signals.warnings || 0 });
+      if (Number.isSafeInteger(signals.received)) {
+        coverage.get('signals').checks.push({ provider: row.campaign.provider, received: signals.received,
+          processed: signals.processed || 0, processing: signals.processing || 0,
+          failed: signals.failed || 0, skipped: signals.skipped || 0, warnings: signals.warnings || 0,
+          pending: Math.max(0, (signals.pending || 0) - (signals.failed || 0) - (signals.skipped || 0)) });
       }
-      if (!observed.signals.ready) add(row, 'signals', 'Hay señales pendientes de entrega', observed.signals.detail,
-        'Revisa los registros de entrega antes de cambiar las conversiones.', observed.signals.key);
+      const waitingForGoogle = row.campaign.provider === 'google_ads' && signals.processing > 0 && !signals.pending && !signals.warnings;
+      if (!signals.ready && !waitingForGoogle) add(row, 'signals', 'Hay envíos que necesitan revisión', signals.detail,
+        'Revisa los registros de entrega antes de cambiar las conversiones.', signals.key);
     }
     const saved = savedSignalConfiguration(row.campaign, clinics.get(row.campaign.clinicId), settingsByOwner);
     if (saved) signalSetup[saved]++;
@@ -160,6 +176,8 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
     const campaignIds = [...new Set(issues.flatMap(finding => finding.campaignIds))];
     const missing = total.size - evaluated.size;
     const conversionBlock = id === 'signals' && total.size > 0;
+    const pendingAuthorization = conversionBlock && (signalSetup.pending > 0 || signalSetup.partial > 0);
+    const processingInGoogle = conversionBlock && checks.some(row => row.provider === 'google_ads' && row.processing > 0);
     let status = issues.length ? `${campaignIds.length} ${campaignIds.length === 1 ? 'campaña afectada' : 'campañas afectadas'}`
       : !total.size ? 'No aplica' : !evaluated.size ? id === 'cost' ? 'Sin comparativa' : 'Sin comprobar' : missing ? 'Datos parciales' : pending.size ? 'Pendiente de recepción' : 'OK';
     let summary = issues[0]?.title || (!total.size ? 'No hay campañas aplicables a este indicador.'
@@ -171,12 +189,19 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
         status = 'Medición pendiente';
         summary = signalSetup.pending === 1 ? 'Falta revisar la autorización de envío de una campaña.'
           : `Falta revisar la autorización de envío de ${signalSetup.pending} campañas.`;
+      } else if (signalSetup.partial) {
+        status = 'Autorización parcial';
+        summary = signalSetup.partial === 1 ? 'Quedan conversiones por autorizar en una campaña.'
+          : `Quedan conversiones por autorizar en ${signalSetup.partial} campañas.`;
       } else if (signalSetup.reception_only === total.size && !evaluated.size) {
         status = 'Solo recepción';
         summary = 'La configuración guarda la recepción de interesados en ClinicaClick.';
       } else if (!evaluated.size && signalSetup.authorized) {
         status = 'Sin entregas comprobadas';
         summary = 'Hay autorización guardada. Aquí verás los envíos cuando Google o Meta los confirmen.';
+      } else if (processingInGoogle) {
+        status = 'Procesando en Google';
+        summary = 'Google ha recibido los envíos y aún está procesando algunos.';
       } else if (!missing) {
         status = 'Entrega comprobada';
         summary = 'Las plataformas han confirmado envíos en las últimas 24 horas.';
@@ -185,18 +210,19 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
     return {
       id, title, icon, window, findings: issues, campaignIds,
       tone: issues.length ? issues.some(issue => issue.severity === 'critical') ? 'critical' : 'warning'
-        : !total.size || missing || pending.size || conversionBlock && signalSetup.pending ? 'neutral' : 'good',
+        : !total.size || missing || pending.size || pendingAuthorization || processingInGoogle ? 'neutral' : 'good',
       status, summary,
       coverage: `Comprobadas: ${evaluated.size} de ${total.size} campañas`,
-      ...(conversionBlock ? { measurementNeedsReview: signalSetup.pending > 0 } : {}),
+      ...(conversionBlock ? { measurementNeedsReview: pendingAuthorization } : {}),
       checks: [
         ...(conversionBlock ? [
           { label: 'Autorización de envío', value: signalSetup.authorized ? `${signalSetup.authorized} de ${total.size} campañas`
-            : signalSetup.reception_only === total.size ? 'Solo recepción' : 'Pendiente de comprobar', tone: 'neutral' },
+            : signalSetup.partial ? 'Parcial' : signalSetup.reception_only === total.size ? 'Solo recepción' : 'Pendiente de comprobar', tone: 'neutral' },
         ] : []),
         { label: conversionBlock ? 'Envíos revisados' : 'Cobertura', value: `${evaluated.size} de ${total.size}`, tone: missing || !total.size ? 'neutral' : 'good' },
         ...(conversionBlock ? [
           { label: 'Atribución de conversiones', value: 'En los informes de Google Ads o Meta Ads', tone: 'neutral' },
+          ...(signalSetup.partial ? [{ label: 'Campañas con autorización parcial', value: String(signalSetup.partial), tone: 'neutral' }] : []),
         ] : []),
         ...(pending.size ? [{ label: 'Pendientes de recibir', value: String(pending.size), tone: 'neutral' }] : []),
         ...(id === 'signals' && checks.length ? [
@@ -205,9 +231,11 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
               value: String(checks.filter(row => row.provider === provider).reduce((sum, row) => sum + row.received, 0)), tone: 'neutral' })),
           ...(checks.some(row => row.provider === 'google_ads') ? [
             { label: 'Procesados sin avisos por Google', value: String(checks.reduce((sum, row) => sum + row.processed, 0)), tone: 'neutral' },
-            { label: 'Procesando en Google', value: String(checks.reduce((sum, row) => sum + row.processing, 0)), tone: checks.some(row => row.processing) ? 'warning' : 'neutral' },
+            { label: 'Procesando en Google', value: String(checks.reduce((sum, row) => sum + row.processing, 0)), tone: 'neutral' },
           ] : []),
           { label: 'Con avisos', value: String(checks.reduce((sum, row) => sum + row.warnings, 0)), tone: checks.some(row => row.warnings) ? 'warning' : 'neutral' },
+          ...(checks.some(row => row.failed) ? [{ label: 'Rechazados', value: String(checks.reduce((sum, row) => sum + row.failed, 0)), tone: 'warning' }] : []),
+          ...(checks.some(row => row.skipped) ? [{ label: 'Omitidos', value: String(checks.reduce((sum, row) => sum + row.skipped, 0)), tone: 'warning' }] : []),
           { label: 'Sin confirmar', value: String(checks.reduce((sum, row) => sum + row.pending, 0)), tone: checks.some(row => row.pending) ? 'warning' : 'neutral' },
         ] : []),
       ],
