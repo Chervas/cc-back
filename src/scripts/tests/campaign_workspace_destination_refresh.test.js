@@ -538,3 +538,55 @@ test('hosting throttling cannot be saved as an inaccessible page or a broken leg
     });
   }
 });
+
+test('a later HTML check retains fresh JavaScript controls without renewing or transferring their evidence', async () => {
+  const { CHECK_VERSION, landingPages, refreshLandingChecks, recordRenderedContactActions } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { preparationRevision } = require('../../lib/intake-campaign-preparation');
+  const url = 'https://example.test/ads/offer/?oferta=first';
+  const domain = 'example.test';
+  const htmlActions = { form: false, phone: true, whatsapp: false };
+  const record = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: [domain],
+    config: { features: { webevents_enabled: true } } };
+  const revision = preparationRevision(record);
+  const pageId = landingPages({ urls: [url] }, { domains: [domain], observations: {} }, NOW)[0].id;
+  const cache = () => record.config.campaign_landing_checks;
+  record.config.campaign_landing_checks = { revision, observations: {
+    [pageId]: { status: 'consent_unverified', version: CHECK_VERSION,
+      contact_actions: htmlActions, checked_at: NOW.toISOString(), rendered_actions: { whatsapp: true } },
+  } };
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+  let writes = 0;
+  const models = { sequelize: { transaction: run => run(transaction) }, IntakeConfig: {
+    findByPk: async () => record, update: async ({ config }) => { writes++; record.config = config; },
+  } };
+  const installation = () => ({ record, revision, domains: [domain], observations: cache().observations });
+  const read = date => landingPages({ urls: [url] }, installation(), date)[0].contactActions;
+  const later = minutes => new Date(+NOW + minutes * 60_000);
+  const refresh = (date, status = 'consent_unverified') => refreshLandingChecks({ models, campaign: {
+    urls: [url], destination: 'web', destinationComplete: true, destinationCheckedAt: date.toISOString(),
+  }, installation: installation(), authorize: async () => {}, now: () => date,
+  inspect: async () => ({ status, contact_actions: htmlActions }) });
+  const report = (date, page_url = url) => recordRenderedContactActions({ models, record, domain, eventSourceUrl: url, now: date,
+    payload: { version: 1, page_url, actions: { form: true, booking: true } } });
+
+  await report(later(20), url.replace('first', 'another'));
+  assert.equal(writes, 0);
+  await report(later(20));
+  assert.equal(writes, 1);
+  await report(later(21));
+  assert.equal(writes, 1);
+  assert.equal(await refresh(later(25)), 1);
+  assert.deepEqual(read(later(25)), { form: true, phone: true, whatsapp: true, booking: 'unverified' });
+  assert.deepEqual(cache().observations[pageId].rendered_actions, { form: later(20).toISOString(),
+    whatsapp: NOW.toISOString(), booking: later(20).toISOString() });
+
+  assert.equal(await refresh(later(1441)), 1);
+  assert.deepEqual(read(later(1441)), { form: true, phone: true, whatsapp: false, booking: 'unverified' });
+  assert.deepEqual(read(later(1461)), htmlActions);
+  await report(later(1461));
+  assert.equal(await refresh(later(1462), 'capture_missing'), 1);
+  assert.equal(cache().observations[pageId].rendered_actions, undefined);
+  const before = writes;
+  await report(later(1463));
+  assert.equal(writes, before);
+});

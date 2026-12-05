@@ -19,6 +19,7 @@ const BOOKING_TARGETS_PER_PAGE = 2;
 const BOOKING_TARGETS_PER_CAMPAIGN = 4;
 const RESULTS = new Set(['verified', 'unreachable', 'destination_changed', 'capture_missing',
   'consent_unverified', 'legal_unverified']);
+const RESULTS_WITH_RUNTIME = new Set(['verified', 'consent_unverified', 'legal_unverified']);
 const CONTACT_ACTIONS = ['form', 'phone', 'whatsapp', 'booking'];
 
 function landingInstallation(clinic, records) {
@@ -50,9 +51,23 @@ function areDestinationsCurrent(campaign, now) {
     && age >= 0 && age < DAY_MS;
 }
 
-function publishedContactActions(observation) {
-  const { contact_actions: html, rendered_actions: rendered } = observation;
-  if (!rendered) return html;
+function currentRenderedActions(observation, now) {
+  const recent = {};
+  if (observation?.version !== CHECK_VERSION || !RESULTS_WITH_RUNTIME.has(observation.status)) return recent;
+  for (const action of CONTACT_ACTIONS) {
+    const stored = observation.rendered_actions?.[action];
+    // Older browser observations used a boolean in the last HTML observation.
+    const observedAt = stored === true ? observation.checked_at : stored;
+    const age = typeof observedAt === 'string' ? +now - Date.parse(observedAt) : NaN;
+    if (age >= 0 && age < DAY_MS) recent[action] = observedAt;
+  }
+  return recent;
+}
+
+function publishedContactActions(observation, now) {
+  const html = observation.contact_actions;
+  const rendered = currentRenderedActions(observation, now);
+  if (!Object.keys(rendered).length) return html;
   const booking = html?.booking || (rendered.booking ? 'unverified' : undefined);
   return { form: !!(html?.form || rendered.form), phone: !!(html?.phone || rendered.phone),
     whatsapp: !!(html?.whatsapp || rendered.whatsapp), ...(booking ? { booking } : {}) };
@@ -71,7 +86,7 @@ function landingPages(campaign, installation, now) {
       && (prior.status === 'verified' || prior.version === CHECK_VERSION);
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
-    const contactActions = covered && valid && prior.version === CHECK_VERSION ? publishedContactActions(prior) : null;
+    const contactActions = covered && valid && prior.version === CHECK_VERSION ? publishedContactActions(prior, now) : null;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
       due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION) && age >= RETRY_MS) });
@@ -96,8 +111,8 @@ async function recordRenderedContactActions({ models, record, domain, eventSourc
     const prior = cache?.observations?.[pageId];
     const age = +now - Date.parse(prior?.checked_at);
     if (cache?.revision !== revision || prior?.version !== CHECK_VERSION || age < 0 || !(age < DAY_MS)
-      || !['verified', 'consent_unverified', 'legal_unverified'].includes(prior.status)) return [];
-    const known = publishedContactActions(prior);
+      || !RESULTS_WITH_RUNTIME.has(prior.status)) return [];
+    const known = publishedContactActions(prior, now);
     return CONTACT_ACTIONS.filter(key => payload.actions[key] === true && !known?.[key]);
   };
   if (!additions(record).length) return;
@@ -108,7 +123,7 @@ async function recordRenderedContactActions({ models, record, domain, eventSourc
     if (!novel.length) return;
     const cache = current.config.campaign_landing_checks;
     const prior = cache.observations[pageId];
-    const rendered_actions = { ...prior.rendered_actions, ...Object.fromEntries(novel.map(key => [key, true])) };
+    const rendered_actions = { ...currentRenderedActions(prior, now), ...Object.fromEntries(novel.map(key => [key, now.toISOString()])) };
     await models.IntakeConfig.update({ config: { ...current.config, campaign_landing_checks: { ...cache,
       observations: { ...cache.observations, [pageId]: { ...prior, rendered_actions } } } } }, { where: { id: record.id }, transaction, silent: true });
   });
@@ -205,11 +220,16 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
       const current = await models.IntakeConfig.findByPk(record.id, { raw: true, transaction, lock: transaction.LOCK.UPDATE });
       if (preparationRevision(current) !== revision) return false;
       const prior = current.config?.campaign_landing_checks;
-      const cutoff = +now() - DAY_MS;
-      const observations = Object.fromEntries(Object.entries(prior?.revision === revision ? prior.observations || {} : {})
+      const savedAt = now();
+      const cutoff = +savedAt - DAY_MS;
+      const previousObservations = prior?.revision === revision ? prior.observations || {} : {};
+      const observations = Object.fromEntries(Object.entries(previousObservations)
         .filter(([, value]) => Date.parse(value.checked_at) > cutoff));
       for (const [id, value] of Object.entries(observed)) {
-        if (!observations[id] || Date.parse(observations[id].checked_at) <= Date.parse(value.checked_at)) observations[id] = value;
+        const previous = previousObservations[id];
+        if (previous && Date.parse(previous.checked_at) > Date.parse(value.checked_at)) continue;
+        const rendered = RESULTS_WITH_RUNTIME.has(value.status) ? currentRenderedActions(previous, savedAt) : {};
+        observations[id] = Object.keys(rendered).length ? { ...value, rendered_actions: rendered } : value;
       }
       await models.IntakeConfig.update({ config: { ...current.config, campaign_landing_checks: { revision, observations } } },
         { where: { id: record.id }, transaction });
