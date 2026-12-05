@@ -68,6 +68,13 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             Object.assign(meta, { ready: true, status: 'ready', error: null, checked_at: new Date(checked).toISOString(),
               expires_at: new Date(checked + 86400000).toISOString(), events: [{ event: 'lead', destination_id: null,
                 destination_name: null, ready: true, clinic_ids: [clinicId], partial_clinic_ids: [clinicId] }] });
+            preparation.signals.ready = true;
+            preparation.campaigns.push({ ...affected, campaign: { ...affected.campaign,
+              id: affected.campaign.id.replace(/4000$/, '4001'), campaign_id: '4001', name: 'Otra campaña ficticia' } });
+            for (const count of ['total', 'assigned', 'ready']) preparation.counts[count] += 1;
+            const coverage = preparation.partialReception?.signals || preparation.partialSignalCoverage;
+            coverage.accounts.push({ provider: meta.provider, account_id: meta.account_id });
+            coverage.campaignRefs.push(affected.campaign.id);
             data = JSON.stringify(preparation);
           }
           result.requests.push({ method, path: url.pathname, scope: url.searchParams.get('scope'), status: response.status });
@@ -168,9 +175,13 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     const metaPanel = details + ' [data-provider="meta_ads"]';
     await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('algunas campañas'), {}, metaPanel);
     check('the Meta clinic shows explicitly that only some campaigns can send', await page.$eval(metaPanel, row => {
-      row.scrollIntoView({ block: 'center' });
+      row.scrollIntoView({ block: 'center', behavior: 'instant' });
       return row.innerText.includes('Preparación parcial') && row.innerText.includes('Sede ficticia 82 (algunas campañas)');
     }));
+    check('the confirmation keeps the authorized platforms and explains what remains', await page.$eval('.activation-review', card =>
+      card.innerText.includes('Enviaremos las conversiones preparadas a Google Ads y Meta Ads.')
+      && card.innerText.includes('Quedan conversiones de Meta por preparar en una clínica.')));
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await capture('meta-parcial');
     assert.deepEqual(result.errors, []);
   } catch (error) {
