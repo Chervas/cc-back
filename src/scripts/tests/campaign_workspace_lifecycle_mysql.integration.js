@@ -63,9 +63,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
-  const verifiedSite = (clinicId, host) => {
+  const verifiedSite = (clinicId, host, formCaptureEnabled = true) => {
     const record = { clinic_id: clinicId, assignment_scope: 'clinic', domains: [host], hmac_key: randomBytes(32).toString('hex'),
-      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick', form_intercept_enabled: true },
+      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick', form_intercept_enabled: formCaptureEnabled },
         texts: { legal_url: '/legal', cookies_url: '/cookies', privacy_url: '/privacy' } } };
     const configHash = buildVerificationConfigHash({ scopeType: 'clinic', scopeId: clinicId, domains: record.domains,
       config: record.config, hmacKey: record.hmac_key });
@@ -165,9 +165,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     let preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.campaigns[0].reason, 'destination_unverified');
     const record = verifiedSite(clinic, domain);
-    await models.IntakeConfig.create(record);
+    const site = await models.IntakeConfig.create(verifiedSite(clinic, domain, false));
     await campaign.update({ destination_detection: { workspace_google: { version: 1, source: 'workspace_google_ads',
       status: 'checked', complete: true, checked_at: new Date().toISOString(), kind: 'web', urls: [url], forms: [] } } });
+    preparation = await ok(request('GET', '/preparation'));
+    assert.equal(preparation.receptionReady, false);
+    assert.equal(preparation.campaigns[0].reason, 'web_capture_required');
+    report.checks.push('a verified site with capture turned off exposes the configuration action instead of asking for a form receipt');
+    await site.update({ config: record.config, hmac_key: record.hmac_key });
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.receptionReady, false); assert.equal(preparation.campaigns[0].reason, 'web_reception_unverified');
     const premature = await request('PUT', '/activation', activation(preparation));

@@ -20,6 +20,17 @@ test('OAuth alone cannot mark a native form ready, and native forms do not requi
   assert.equal(assessCampaignPreparation(native).reason, 'native_reception_unverified');
   assert.equal(assessCampaignPreparation(native, { reception: readyEvidence.reception }).ready, true);
 });
+test('a verified web with form capture disabled needs configuration before checking its receipts', () => {
+  const webReception = { state: 'action_required', checked: true, ready: false,
+    detail: 'La captura de formularios está desactivada.' };
+  for (const destination of ['web', 'mixed']) {
+    const result = assessCampaignPreparation({ ...campaign, destination }, { ...readyEvidence, webReception });
+    assert.equal(result.ready, false);
+    assert.equal(result.action, 'web');
+    assert.equal(result.reason, 'web_capture_required');
+    assert.equal(result.detail, webReception.detail);
+  }
+});
 test('mixed campaigns need native and web receipts, while incomplete discovery returns to destination review', () => {
   const mixed = { ...campaign, destination: 'mixed' };
   assert.equal(assessCampaignPreparation(mixed, readyEvidence).ready, false);

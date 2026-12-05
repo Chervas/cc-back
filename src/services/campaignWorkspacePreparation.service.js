@@ -30,6 +30,8 @@ function assessCampaignPreparation(campaign, evidence = {}) {
   if (!['web', 'mixed'].includes(campaign.destination)) return base;
   if (evidence.privacy?.checked !== true || evidence.privacy.ready !== true) return { ...base, action: 'web',
     reason: 'web_preparation_required', title: 'Preparar la web', detail: evidence.privacy?.detail || 'Comprueba la instalación y el consentimiento de los destinos anunciados.' };
+  if (evidence.webReception?.state === 'action_required') return { ...base, action: 'web',
+    reason: 'web_capture_required', title: 'Activar la captura de formularios', detail: evidence.webReception.detail };
   if (campaign.destination === 'mixed' && evidence.nativeReception?.ready !== true) return { ...base, action: 'native',
     reason: 'native_reception_unverified', title: 'Comprobar el formulario de la plataforma',
     detail: evidence.nativeReception?.detail || 'La campaña también utiliza formularios nativos. Falta comprobar su recepción.' };
