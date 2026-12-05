@@ -31,10 +31,11 @@ test('a known missing campaign suffix provides only an observation for an assign
   assert.equal(withObservation({}, { scope: { clinicIds: [1, 2], groupId: 55 }, mappings: [groupOwner] }).googleTrackingCheckedAt, undefined);
 });
 
-test('newer typed tracking observations can clear a warning or identify the level that needs review', () => {
+test('a fresh full tracking observation takes priority over a newer campaign-only check', () => {
   const date = now.toISOString();
-  const campaignWith = tracking => visible({ inventory: [{ ...inventory[0], destination_detection: {
-    checked_at: '2026-09-10T09:00:00.000Z', source: 'landing_page_view', channel_type: 'SEARCH',
+  const nightly = '2026-09-10T11:00:00.000Z';
+  const campaignWith = (tracking, time = new Date('2026-09-10T12:00:00.000Z')) => visible({ now: time, inventory: [{ ...inventory[0], destination_detection: {
+    checked_at: nightly, source: 'landing_page_view', channel_type: 'SEARCH',
     clinicaclick_attribution_suffix: false,
     workspace_google: { version: 1, source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: date,
       tracking_suffix: { configured: 0, campaign: 0, inherited: 0, specific: 0, conflicting: 0, ...tracking } },
@@ -45,6 +46,9 @@ test('newer typed tracking observations can clear a warning or identify the leve
   assert.equal(campaignWith({ specific: 1, campaign: 1 }).googleTrackingLevel, 'specific');
   assert.equal(campaignWith({ conflicting: 1, inherited: 1 }).googleTrackingLevel, 'conflicting');
   assert.equal(campaignWith({ specific: 1 }).googleTrackingCheckedAt, date);
+  const expired = campaignWith({ configured: 1 }, new Date('2026-09-11T10:00:00.000Z'));
+  assert.equal(expired.googleTrackingCheckedAt, nightly);
+  assert.equal(expired.googleTrackingLevel, undefined);
 });
 
 test('newer Google metric observations correct stale campaign status without granting reception or changing identity', () => {

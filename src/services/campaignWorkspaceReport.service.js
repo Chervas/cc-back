@@ -55,12 +55,12 @@ function ownsCampaignAccount(scope, owners) {
     || scope.groupId && owner.groupId === scope.groupId || scope.authorizedGroupIds?.includes(owner.groupId));
 }
 
-function googleTrackingCheck(raw, detection) {
-  const observed = Date.parse(detection?.checked_at);
+function googleTrackingCheck(raw, detection, now) {
+  const observed = observationTime(detection?.checked_at, now);
   const nightly = Date.parse(raw?.checked_at);
   const typed = detection?.tracking_suffix;
   if (detection?.source === 'workspace_google_ads' && detection.status === 'checked' && detection.complete === true
-    && Number.isFinite(observed) && (!Number.isFinite(nightly) || observed >= nightly) && typed
+    && observed !== null && +now - observed < DAY && typed
     && ['configured', 'campaign', 'specific', 'inherited', 'conflicting'].every(key => Number.isSafeInteger(typed[key]) && typed[key] >= 0)) {
     const level = ['conflicting', 'specific', 'inherited', 'campaign'].find(key => typed[key] > 0);
     return level ? { googleTrackingCheckedAt: detection.checked_at, googleTrackingLevel: level } : {};
@@ -70,7 +70,7 @@ function googleTrackingCheck(raw, detection) {
 }
 
 // Reviewed assignments win. A shared account never implicitly belongs to every clinic mapped to it.
-function visibleCampaigns({ scope, mappings, assignments, inventory }) {
+function visibleCampaigns({ scope, mappings, assignments, inventory, now = new Date() }) {
   const clinics = new Set(scope.clinicIds.map(Number));
   const mappingIndex = new Map();
   for (const mapping of mappings) {
@@ -114,7 +114,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory }) {
       nativeForms: identity.provider === 'meta_ads' ? nativeForms(detection) : googleNativeForms(item.destination_detection),
       destinationCheckedAt: verifiedSource ? detection.checked_at || null : null,
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
-      ...(identity.provider === 'google_ads' && assignedClinic ? googleTrackingCheck(item.destination_detection, detection) : {}),
+      ...(identity.provider === 'google_ads' && assignedClinic ? googleTrackingCheck(item.destination_detection, detection, now) : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
