@@ -5,7 +5,7 @@ const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
 const { assessConsentMeasurementReadiness, resolveWebMeasurementMarketingState } = require('./campaignMeasurementReadiness.service');
 const { canonicalizeIntakeDomain } = require('../lib/intake-verification-attestation');
 const { normalizeMetaAdsConfig } = require('./effectiveMarketingAssets.service');
-const { graphId } = require('./campaignWorkspaceMetaDestination.service');
+const { graphId, revision } = require('./campaignWorkspaceMetaDestination.service');
 const { canonicalExternalCampaignIdentity, externalCampaignIdentityKey } = require('./externalCampaignAssignmentTargets.service');
 
 const DAY_MS = 86400000;
@@ -47,6 +47,7 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
   const nativeClinics = new Set(campaigns.filter(row => ['native', 'mixed'].includes(row.destination)).map(row => row.clinicId));
   const selectedClinics = new Set(allowNative ? [...webClinics, ...nativeClinics] : webClinics);
   const byClinic = new Map();
+  const partial = allowAutomatic && allowNative;
   for (const clinicId of selectedClinics) {
     const clinic = inventory.selectedClinics.find(row => Number(row.id_clinica) === clinicId);
     if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return [];
@@ -54,38 +55,56 @@ function selectConfiguredDestinations({ inventory, records, accountId, connectio
     const clinicRecord = records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === clinicId);
     const groupRecord = groupId ? records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === groupId) : null;
     const hasWeb = webClinics.has(clinicId);
+    const hasNative = nativeClinics.has(clinicId);
     const state = hasWeb ? resolveWebMeasurementMarketingState({ assignment_scope: 'clinic', clinic_id: clinicId, group_id: groupId },
       { records: { clinicRecord, groupRecord } }) : null;
-    const record = hasWeb ? state.source !== 'group_fallback' && state.record : clinicRecord;
+    const webRecord = hasWeb && state.source !== 'group_fallback' ? state.record : null;
+    const record = hasWeb ? webRecord || (partial && hasNative ? clinicRecord : null) : clinicRecord;
     const meta = normalizeMetaAdsConfig(record?.config?.meta_ads);
     const configuredAccount = String(meta.ad_account_id || '').replace(/^act_/, '');
     const explicitMatches = meta.connection_id === connectionId && configuredAccount === accountId;
     const compatible = (!meta.connection_id || meta.connection_id === connectionId)
       && (!configuredAccount || configuredAccount === accountId);
-    if (!meta.enabled || (hasWeb && !record)
+    const target = { clinicId, datasetId: meta.pixel_id, clinicName: clinic.nombre_clinica, webOrigins: new Set(), hasNative };
+    if (!meta.enabled || (hasWeb && !webRecord && !partial)
       || (allowAutomatic ? !compatible || (meta.pixel_id !== null && !graphId(meta.pixel_id))
         : !explicitMatches || !graphId(meta.pixel_id))) {
+      if (partial) {
+        byClinic.set(clinicId, { ...target, datasetId: null, blockedReason: !meta.enabled ? 'measurement_disabled' : 'different_destination' });
+        continue;
+      }
       if (hasWeb) return [];
       continue;
     }
-    const target = { clinicId, datasetId: meta.pixel_id, clinicName: clinic.nombre_clinica, webOrigins: new Set() };
     if (hasWeb) {
-      const readiness = assess(state.marketingState);
-      if (!readiness.ready) return [];
-      target.domains = new Set(readiness.domains);
+      const readiness = webRecord ? assess(state.marketingState) : null;
+      if (!readiness?.ready) {
+        if (!partial) return [];
+        target.webPending = true;
+      } else target.domains = new Set(readiness.domains);
     }
     byClinic.set(clinicId, target);
   }
   for (const campaign of web) {
     const domains = verifiedCampaignDomains(campaign, now);
     const target = byClinic.get(campaign.clinicId);
-    if (!domains.length || domains.some(domain => !target.domains.has(domain))) return [];
+    if (target.blockedReason || target.webPending) continue;
+    if (!domains.length || domains.some(domain => !target.domains.has(domain))) {
+      if (!partial) return [];
+      target.webPending = true;
+      target.webOrigins.clear();
+      continue;
+    }
     if (includeSources) for (const url of campaign.urls) target.webOrigins.add(new URL(url).origin);
   }
-  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins, clinicName }) => ({ clinicId, datasetId,
-    ...(includeSources ? { webOrigins: [...webOrigins].sort(), hasNative: nativeClinics.has(clinicId) } : {}),
-    ...(includeLabels && typeof clinicName === 'string' && clinicName.trim() ? { clinicName: clinicName.trim().slice(0, 255) } : {}),
-  })).sort((a, b) => a.clinicId - b.clinicId);
+  return [...byClinic.values()].map(({ clinicId, datasetId, webOrigins, clinicName, hasNative, webPending, blockedReason }) => {
+    const reason = blockedReason || (webPending && !hasNative ? 'website_required' : null);
+    return { clinicId, datasetId: reason ? null : datasetId,
+      ...(includeSources ? { webOrigins: [...webOrigins].sort(), hasNative } : {}),
+      ...(includeLabels && typeof clinicName === 'string' && clinicName.trim() ? { clinicName: clinicName.trim().slice(0, 255) } : {}),
+      ...(reason ? { blockedReason: reason } : webPending ? { webPending: true } : {}),
+    };
+  }).sort((a, b) => a.clinicId - b.clinicId);
 }
 
 function selectConfiguredDataset(input) {
@@ -116,7 +135,9 @@ async function loadRecommendedMetaDataset(input) {
 
 async function loadRecommendedMetaDestinations(input) {
   return selectConfiguredDestinations({ ...await loadMetaDatasetInputs({ ...input, allowNative: true }), allowNative: true,
-    allowAutomatic: true, includeSources: input.includeSources, includeLabels: input.includeLabels });
+    allowAutomatic: true, includeSources: true, includeLabels: input.includeLabels }).map(target => ({ ...target,
+    sourceKey: revision([target.webOrigins, target.hasNative, target.webPending || false, target.blockedReason || null]),
+  }));
 }
 
 module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset, loadRecommendedMetaDestinations, selectConfiguredDestinations };

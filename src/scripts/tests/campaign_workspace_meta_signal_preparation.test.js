@@ -238,6 +238,39 @@ test('an authorized existing pixel can be prepared without a configured ID or th
   assert.deepEqual(checks, [[1, null], [1, '31']]);
 });
 
+test('a pending website does not stop another clinic, and preparing it only checks the new source', async () => {
+  const h = harness(); h.scope.groupId = 8; h.scope.clinicIds = [1, 2];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async id => ({ id, credentials_external: true, broker_app_id: '42' });
+  const sites = [{ clinicId: 1, datasetId: '30', sourceKey: 'a'.repeat(64) },
+    { clinicId: 2, datasetId: null, blockedReason: 'website_required', sourceKey: 'b'.repeat(64) }];
+  const calls = [];
+  const options = { capiEnabled: () => true, recommendDestinations: async () => sites,
+    adsReader: { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1, 2] }),
+      read: async () => assert.fail('CAPI checks must not require the Ads catalogue') },
+    capiBroker: { check: async (_context, clinicId, datasetId) => {
+      calls.push(clinicId);
+      return { clinicId, datasetId, datasetReadVerified: true, deliveryVerified: false };
+    } },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  const result = await run();
+  assert.deepEqual(calls, [1]);
+  assert.deepEqual(result.capi_access.targets, [{ clinic_id: 1, dataset_id: '30', verified: true },
+    { clinic_id: 2, dataset_id: null, verified: false, blocked_reason: 'website_required' }]);
+  assert.deepEqual((await run()).capi_access, result.capi_access);
+  assert.deepEqual(calls, [1]);
+  sites[1] = { clinicId: 2, datasetId: '31', sourceKey: 'c'.repeat(64) };
+  assert.equal((await run()).capi_access.targets[1].verified, true);
+  assert.deepEqual(calls, [1, 2]);
+  sites[0].sourceKey = 'd'.repeat(64);
+  assert.equal((await h.load(options)).capi_access.status, 'unchecked');
+  assert.equal((await run()).capi_access.targets[0].verified, true);
+  assert.deepEqual(calls, [1, 2, 1]);
+  assert.equal(h.state.setting.activation, null);
+  assert.doesNotMatch(JSON.stringify(result), /sourceKey|[a-f0-9]{64}/);
+});
+
 test('only the separate sender executes a permitted conversion with a stable broker request identity', async () => {
   const { createMetaWorkspaceCapiBroker } = require('../../services/metaWorkspaceCapiBroker.service');
   const context = {};
@@ -322,6 +355,19 @@ test('recommendation needs a matching verified website for every selected web ca
   delete discovered.records[1].config.meta_ads.pixel_id;
   assert.deepEqual(selectConfiguredDestinations({ ...discovered, allowAutomatic: true }),
     [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: null }]);
+  const webPending = fixture();
+  webPending.inventory.campaigns[1].urls = ['https://unverified.example'];
+  const capi = { ...webPending, allowAutomatic: true, allowNative: true, includeSources: true };
+  assert.deepEqual(selectConfiguredDestinations(capi), [
+    { clinicId: 1, datasetId: '30', webOrigins: ['https://www.clinic-1.example'], hasNative: true },
+    { clinicId: 2, datasetId: '30', webOrigins: [], hasNative: true, webPending: true },
+  ]);
+  capi.inventory.campaigns[1].destination = 'web';
+  assert.deepEqual(selectConfiguredDestinations(capi)[1], {
+    clinicId: 2, datasetId: null, webOrigins: [], hasNative: false, blockedReason: 'website_required',
+  });
+  capi.records[1].config.meta_ads.enabled = false;
+  assert.equal(selectConfiguredDestinations(capi)[1].blockedReason, 'measurement_disabled');
   const nativeOnly = fixture();
   nativeOnly.inventory.campaigns = nativeOnly.inventory.campaigns.slice(2);
   const options = { ...nativeOnly, allowNative: true, includeSources: true };

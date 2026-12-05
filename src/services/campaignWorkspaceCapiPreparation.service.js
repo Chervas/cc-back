@@ -12,7 +12,11 @@ const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'Qua
 const capiEventOrigin = event => Object.hasOwn(brokerEventName, event)
   ? ['lead', 'contact'].includes(event) ? 'web' : 'native' : null;
 const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
-const fields = targets => targets.map(row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId }));
+const targetReference = row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId,
+  ...(row?.sourceKey ? { sourceKey: row.sourceKey } : {}),
+});
+const fields = targets => targets.map(targetReference);
+const sameTarget = (left, right) => left?.clinicId === right.clinicId && left?.datasetId === right.datasetId && left?.sourceKey === right.sourceKey;
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
   && graphId(row.checked.datasetId) && (row.datasetId === null || row.checked.datasetId === row.datasetId)
   && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
@@ -33,10 +37,11 @@ function currentProof(context, targets, now) {
 function projection(record, targets, now) {
   return {
     status: record?.status || 'unchecked',
-    targets: targets.map(({ clinicId, datasetId, clinicName }) => {
+    targets: targets.map(({ clinicId, datasetId, clinicName, blockedReason, webPending }) => {
       const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
-      const verified = reusable(row, now);
+      const verified = !blockedReason && reusable(row, now);
       return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
+        ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
         ...(clinicName ? { clinic_name: clinicName } : {}) };
     }),
   };
@@ -47,6 +52,7 @@ function deliveryProof(context, targets, events, now) {
   const destinations = [];
   if (proof?.status === 'checked' && /^[a-f0-9-]{36}$/.test(proof.run_id || '')) {
     for (const target of targets) {
+      if (target.blockedReason) continue;
       const row = proof.targets.find(item => item.clinicId === target.clinicId);
       if (!checkedFor(row, now) || row.checked.credentialVerified !== true || row.checked.deliveryVerified !== false
         || !hasEligibility(row.checked) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
@@ -82,13 +88,18 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     if (!context.catalogueOnly || !assureEnabled()) fail('workspace_meta_capi_pending');
     if (Number(context.setting.version) !== input.expected_version) fail('workspace_version_conflict');
     const targets = await loadTargets(context, transaction);
-    if (!targets.length || targets.some(row => !scope.clinicIds.includes(row.clinicId)
+    if (!targets.some(row => !row.blockedReason) || targets.some(row => !scope.clinicIds.includes(row.clinicId)
       || (row.datasetId !== null && !graphId(row.datasetId)))) {
       fail('workspace_meta_automatic_destination_unavailable');
     }
-    const prior = currentProof(context, targets, now());
-    if (prior?.status === 'checking') fail('workspace_meta_check_busy');
-    if (prior?.status === 'checked' && prior.targets.every(row => reusable(row, now()))) return { context, targets, cached: prior };
+    const time = now();
+    const current = currentProof(context, targets, time);
+    if (current?.status === 'checking') fail('workspace_meta_check_busy');
+    if (current?.status === 'checked' && targets.every(target => target.blockedReason
+      || reusable(current.targets.find(row => sameTarget(row, target)), time))) return { context, targets, cached: current };
+    const previous = context.setting.signal_preparation?.meta_capi?.[context.accountId];
+    const prior = current || (previous?.status === 'checked' && previous.context_fingerprint === context.capiFingerprint
+      && Array.isArray(previous.targets) ? previous : null);
     const fingerprint = revision([context.capiFingerprint, fields(targets)]);
     await update(context, transaction, { schema_version: 1, status: 'checking', run_id: runId, fingerprint,
       started_at: now().toISOString(), targets: fields(targets) });
@@ -99,7 +110,11 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   const deadline = +now() + 40000;
   for (const target of started.targets) {
     await permitted();
-    const previous = started.prior?.targets.find(row => row.clinicId === target.clinicId);
+    if (target.blockedReason) {
+      checked.push({ ...targetReference(target), checked: null, checked_at: null });
+      continue;
+    }
+    const previous = started.prior?.targets.find(row => sameTarget(row, target));
     if (reusable(previous, now())) {
       checked.push(previous);
       continue;
@@ -113,7 +128,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         if (error.code === 'meta_broker_scope_changed' || error.code === 'asset_revoked') fail('workspace_meta_check_conflict');
       }
     }
-    checked.push({ clinicId: target.clinicId, datasetId: target.datasetId, checked: result, checked_at: result ? now().toISOString() : null });
+    checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null });
   }
   return models.sequelize.transaction(async transaction => {
     await permitted();
@@ -122,7 +137,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     const targets = await loadTargets(context, transaction);
     const active = currentProof(context, targets, now());
     if (active?.run_id !== runId || active.status !== 'checking' || active.fingerprint !== started.fingerprint) fail('workspace_meta_check_conflict');
-    const record = { schema_version: 1, status: 'checked', run_id: runId, fingerprint: started.fingerprint,
+    const record = { schema_version: 1, status: 'checked', run_id: runId, fingerprint: started.fingerprint, context_fingerprint: context.capiFingerprint,
       checked_at: now().toISOString(), targets: checked };
     await update(context, transaction, record);
     return { context, proof: projection(record, targets, now()) };
