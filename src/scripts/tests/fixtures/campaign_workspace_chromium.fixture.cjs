@@ -84,6 +84,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             headers: { 'cache-control': response.headers.get('cache-control') || 'no-store' }, body: data });
         }
         if (url.pathname.startsWith(workspace)) {
+          if (method === 'POST' && url.pathname === workspace + '/preparation/reception-check') {
+            return await respond({ success: true, pending: 0 });
+          }
           result.errors.push(`Unexpected workspace route ${method} ${url.pathname}`);
           return await request.abort('blockedbyclient');
         }
@@ -117,6 +120,23 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     const returned = new URL(page.url()).searchParams;
     check('returning to the report restores Health and its original date range', returned.get('vista') === 'salud'
       && returned.get('periodo') === '7' && !returned.has('configurar') && !returned.has('paso'));
+    await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
+    await page.waitForSelector('.preparation-campaign .landing-contact-actions');
+    check('contact actions and received contacts display separate, consistent evidence',
+      await page.$$eval('.landing-contact-actions', (rows, fullReception) => {
+        const hasStatus = (label, status) => rows.some(row => row.textContent.trim() === label
+          && row.closest('li').textContent.includes(status));
+        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto recibido')
+          && hasStatus('Teléfono · WhatsApp · Enlace de cita pendiente de comprobar',
+            fullReception ? 'Contacto recibido' : 'Esperando un contacto');
+      }, fullReception));
+    await page.$$eval('.landing-contact-actions', rows => {
+      for (const row of rows) row.closest('details').open = true;
+      rows[0].closest('li').scrollIntoView({ block: 'center', behavior: 'instant' });
+    });
+    check('the action inventory renders inside its page row at the tested width', await page.$$eval('.landing-contact-actions', rows =>
+      rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
+    await capture('acciones');
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(selector => {
       const control = document.querySelector(selector);

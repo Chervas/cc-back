@@ -385,6 +385,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     report.checks.push('a campaign resumed within the setup cooldown produces one new durable check with the same account selection');
 
     const independentSites = [];
+    const siteActions = [
+      { form: false, phone: true, whatsapp: true, booking: 'form_detected' },
+      { form: false, phone: true, whatsapp: true, booking: 'unverified' },
+    ];
     for (const [index, clinicId] of [81, 82].entries()) {
       const campaignId = '300' + index;
       const host = `sede-${clinicId}.example.invalid`;
@@ -394,7 +398,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       await models.ExternalCampaignInventory.update({ destination_detection: { workspace_google: { version: 1,
         source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: new Date().toISOString(),
         kind: 'web', urls: [pageUrl], forms: [] } } }, { where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: campaignId } });
-      await observePage(clinicId, pageUrl);
+      await observePage(clinicId, pageUrl, async () => ({ status: 'verified',
+        contact_actions: siteActions[index] }));
       const receipt = await request('POST', '', { clinic_id: clinicId, source: 'web', channel: 'paid',
         event_id: `qa-grupo-web-${clinicId}`, google_ads_customer_id: groupAccount, google_ads_campaign_id: campaignId,
         page_url: pageUrl, consent: false, form_submission: { form_id: 'fixture-group-form',
@@ -426,7 +431,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     report.checks.push('both signed forms allow verified campaigns to continue while the unassigned campaign keeps the group review partial; explicitly selecting only the verified campaigns completes it');
     const secondSite = independentSites[1];
     await secondSite.update(verifiedSite(secondSite.clinic_id, secondSite.domains[0]));
-    await observePage(secondSite.clinic_id, `https://${secondSite.domains[0]}/contacto`);
+    await observePage(secondSite.clinic_id, `https://${secondSite.domains[0]}/contacto`,
+      async () => ({ status: 'verified', contact_actions: siteActions[1] }));
     const renewed = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(renewed.configuration.version, reviewed.configuration.version);
     assert.deepEqual(renewed.campaigns, reviewed.campaigns);
@@ -492,7 +498,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         if (!fullReception) {
           const unverifiedGoogle = options.campaigns.find(row => row.provider === 'google_ads' && row.campaign_id === '3001');
           assert.ok(unverifiedGoogle);
-          evidence.set(unverifiedGoogle.id, { ...evidence.get(unverifiedGoogle.id),
+          const web = evidence.get(unverifiedGoogle.id);
+          evidence.set(unverifiedGoogle.id, { ...web,
+            webPages: web.webPages.map(page => ({ ...page, received: false })),
             reception: { checked: true, ready: false, detail: 'Aún no consta un contacto en este destino.' } });
         }
         for (const campaign of options.campaigns.filter(row => row.provider === 'meta_ads' && row.assigned)) {
