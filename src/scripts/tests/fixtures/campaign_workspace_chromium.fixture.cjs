@@ -111,7 +111,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('the review says which campaigns can send conversions now', await page.$eval('.activation-review', (card, fullReception) => {
       const text = card.innerText;
       const coverage = fullReception
-        ? text.includes('2 campañas enviarán conversiones') && text.includes('1 pendiente')
+        ? /2 campañas listas\s*·\s*1 pendiente\b/.test(text)
           && text.includes('Campañas que enviarán conversiones') && !text.includes('3 campañas incluidas')
         : text.includes('1 campaña incluida') && text.includes('3 pendientes') && text.includes('Visita compartida');
       return coverage && text.includes('Autorizo el envío de conversiones de las campañas incluidas.');
