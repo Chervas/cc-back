@@ -37,34 +37,44 @@ function verifiedCampaignDomains(campaign, now) {
   } catch { return []; }
 }
 
-function selectConfiguredDestinations({ inventory, records, accountId, connectionId, setting, now, assess = assessConsentMeasurementReadiness }) {
+function selectConfiguredDestinations({ inventory, records, accountId, connectionId, setting, now,
+  includeSources = false, allowNative = false, assess = assessConsentMeasurementReadiness }) {
   const campaigns = selectedActiveCampaigns(inventory, accountId, setting);
   if (campaigns.some(row => !row.assigned || !['web', 'mixed', 'native'].includes(row.destination))) return [];
   const web = campaigns.filter(row => row.destination === 'web' || row.destination === 'mixed');
+  const webClinics = new Set(web.map(row => row.clinicId));
+  const nativeClinics = new Set(campaigns.filter(row => ['native', 'mixed'].includes(row.destination)).map(row => row.clinicId));
+  const selectedClinics = new Set(allowNative ? [...webClinics, ...nativeClinics] : webClinics);
   const byClinic = new Map();
-  for (const campaign of web) {
-    const domains = verifiedCampaignDomains(campaign, now);
-    if (!domains.length) return [];
-    const clinicId = campaign.clinicId;
-    if (!byClinic.has(clinicId)) {
-      const clinic = inventory.selectedClinics.find(row => Number(row.id_clinica) === clinicId);
-      if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return [];
-      const groupId = Number(clinic.grupoClinicaId) || null;
-      const clinicRecord = records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === clinicId);
-      const groupRecord = groupId ? records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === groupId) : null;
-      const state = resolveWebMeasurementMarketingState({ assignment_scope: 'clinic', clinic_id: clinicId, group_id: groupId },
-        { records: { clinicRecord, groupRecord } });
-      if (!state.record || state.source === 'group_fallback') return [];
-      const meta = normalizeMetaAdsConfig(state.record.config?.meta_ads);
-      if (!meta.enabled || meta.connection_id !== connectionId || String(meta.ad_account_id || '').replace(/^act_/, '') !== accountId
-        || !graphId(meta.pixel_id)) return [];
+  for (const clinicId of selectedClinics) {
+    const clinic = inventory.selectedClinics.find(row => Number(row.id_clinica) === clinicId);
+    if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return [];
+    const groupId = Number(clinic.grupoClinicaId) || null;
+    const clinicRecord = records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === clinicId);
+    const groupRecord = groupId ? records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === groupId) : null;
+    const hasWeb = webClinics.has(clinicId);
+    const state = hasWeb ? resolveWebMeasurementMarketingState({ assignment_scope: 'clinic', clinic_id: clinicId, group_id: groupId },
+      { records: { clinicRecord, groupRecord } }) : null;
+    const record = hasWeb ? state.source !== 'group_fallback' && state.record : clinicRecord;
+    const meta = normalizeMetaAdsConfig(record?.config?.meta_ads);
+    if (!meta.enabled || meta.connection_id !== connectionId || String(meta.ad_account_id || '').replace(/^act_/, '') !== accountId
+      || !graphId(meta.pixel_id)) {
+      if (hasWeb) return [];
+      continue;
+    }
+    if (hasWeb) {
       const readiness = assess(state.marketingState);
       if (!readiness.ready) return [];
       byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id, domains: new Set(readiness.domains) });
-    }
-    if (domains.some(domain => !byClinic.get(clinicId).domains.has(domain))) return [];
+    } else byClinic.set(clinicId, { clinicId, datasetId: meta.pixel_id });
   }
-  return [...byClinic.values()].map(({ clinicId, datasetId }) => ({ clinicId, datasetId })).sort((a, b) => a.clinicId - b.clinicId);
+  for (const campaign of web) {
+    const domains = verifiedCampaignDomains(campaign, now);
+    if (!domains.length || domains.some(domain => !byClinic.get(campaign.clinicId).domains.has(domain))) return [];
+  }
+  return [...byClinic.values()].map(({ clinicId, datasetId }) => ({ clinicId, datasetId,
+    ...(includeSources ? { hasWeb: webClinics.has(clinicId), hasNative: nativeClinics.has(clinicId) } : {}),
+  })).sort((a, b) => a.clinicId - b.clinicId);
 }
 
 function selectConfiguredDataset(input) {
@@ -77,11 +87,12 @@ function selectConfiguredDataset(input) {
   return graphId(previous) && previous !== dataset ? null : dataset;
 }
 
-async function loadMetaDatasetInputs({ models, scope, accountId, connectionId, setting, now, transaction = null }) {
+async function loadMetaDatasetInputs({ models, scope, accountId, connectionId, setting, now, transaction = null, allowNative = false }) {
   const inventory = await require('./campaignWorkspace.service').loadWorkspaceInventory({ models, scope, transaction,
     accountReference: { provider: 'meta_ads', account_id: accountId } });
-  const hasWeb = selectedActiveCampaigns(inventory, accountId, setting).some(row => row.assigned && ['web', 'mixed'].includes(row.destination));
-  const records = hasWeb ? await models.IntakeConfig.findAll({ where: { [Op.or]: [
+  const needsConfig = selectedActiveCampaigns(inventory, accountId, setting).some(row => row.assigned
+    && (allowNative || ['web', 'mixed'].includes(row.destination)));
+  const records = needsConfig ? await models.IntakeConfig.findAll({ where: { [Op.or]: [
     { assignment_scope: 'clinic', clinic_id: { [Op.in]: scope.clinicIds } },
     ...(inventory.groups.length ? [{ assignment_scope: 'group', group_id: { [Op.in]: inventory.groups } }] : []),
   ] }, raw: true, transaction }) : [];
@@ -93,7 +104,8 @@ async function loadRecommendedMetaDataset(input) {
 }
 
 async function loadRecommendedMetaDestinations(input) {
-  return selectConfiguredDestinations(await loadMetaDatasetInputs(input));
+  return selectConfiguredDestinations({ ...await loadMetaDatasetInputs({ ...input, allowNative: true }), allowNative: true,
+    includeSources: input.includeSources });
 }
 
 module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset, loadRecommendedMetaDestinations, selectConfiguredDestinations };

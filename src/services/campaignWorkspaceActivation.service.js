@@ -7,7 +7,7 @@ const { settingScope, publicSettings, validateAccountSelection } = require('./ca
 const { loadWorkspaceInventory } = require('./campaignWorkspace.service');
 const { loadWorkspacePreparation } = require('./campaignWorkspacePreparation.service');
 const { buildCampaignModeContract, CAMPAIGN_MODES } = require('./campaignMode.service');
-const { loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
+const { CAPI, signalTarget, loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
 const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
@@ -149,19 +149,27 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       };
       // Validate the effective clinic/group intersection before committing the mandate.
       const covered = new Set(signals.accounts.map(accountKey));
+      const verifiedCapi = new Set();
       for (const { campaign } of preparation.campaigns.filter(row => row.campaign.assigned
         && (!input.signals.accounts || covered.has(accountKey(row.campaign))))) {
+        const account = signals.authorization.destinations.find(row => accountKey(row) === accountKey(campaign));
         for (const eventName of activation.signals.events) {
+          if (account?.transport === CAPI && !signalTarget(account, campaign.clinicId, eventName, activation.signals.events)) continue;
           try {
             const route = await resolveRoute({ models, clinicId: campaign.clinicId, provider: campaign.provider,
               accountId: campaign.account_id, campaignId: campaign.campaign_id, eventName,
               crmEventSource: CRM_MILESTONE_SOURCE, now: now(), transaction, loadScope, verify });
             if (!route) fail('workspace_signal_authorization_required');
+            if (account?.transport === CAPI) verifiedCapi.add(JSON.stringify([accountKey(account), campaign.clinicId, eventName]));
           } catch (error) {
             if (/^workspace_/.test(error.code || '')) fail(error.code);
             throw error;
           }
         }
+      }
+      if (signals.authorization.destinations.some(row => row.transport === CAPI && row.clinic_destinations.some(target =>
+        target.events.some(event => !verifiedCapi.has(JSON.stringify([accountKey(row), target.clinic_id, event])))))) {
+        fail('workspace_signal_preparation_required');
       }
     }
     await permitted();

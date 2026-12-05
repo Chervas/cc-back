@@ -58,6 +58,41 @@ function harness() {
   };
 }
 
+test('broker-bound web conversion keeps the original event ID and only sends matching data to the reviewed destination', async () => {
+  const h = harness();
+  const revision = 'd'.repeat(64);
+  const brokerContext = { fixture: true };
+  const context = async () => ({ destinationKey: 'fixture-route',
+    metaCapi: { context: brokerContext, revision },
+    workspaceAuthorization: { applicable: true, allowed: true, version: 2,
+      policyRefs: [{ setting_id: 'setting', scope_type: 'clinic', scope_id: 1, version: 2 }] } });
+  const payloads = [];
+  const capiBroker = { send: async (target, payload) => {
+    assert.equal(target, brokerContext);
+    payloads.push(payload);
+    return { status: 'accepted', eventsReceived: 1, warningCount: 0 };
+  } };
+  const input = { webIdentity: { intake_config_id: 9 }, eventId: 'ccweb_' + 'e'.repeat(32),
+    requirePersistedIdentity: true, userData: { ...h.input.userData, external_id: ['c'.repeat(64)] } };
+  const dependencies = { context, capiBroker, validateSource: async () => {} };
+  assert.equal((await h.run(input, dependencies)).sent, true);
+  assert.equal((await h.run(input, dependencies)).reason, 'meta_event_already_received');
+  assert.equal((await h.run({ ...input, requirePersistedIdentity: false }, dependencies)).reason, 'workspace_meta_web_identity_required');
+  assert.equal((await h.run({ ...input, advertisingConsent: false }, dependencies)).reason, 'consent_not_granted');
+  assert.equal((await h.run({ ...input, eventId: 'legacy-id' }, dependencies)).reason, 'workspace_meta_event_invalid');
+  assert.equal(h.state.calls.length, 0);
+  assert.deepEqual(payloads, [{ clinicId: 1, datasetId: '50', destinationRevision: revision, event: {
+    event_name: 'Lead', event_time: h.input.eventTime, event_id: input.eventId,
+    action_source: 'website', event_source_url: 'https://example.com/',
+    user_data: { em: ['a'.repeat(64)], ph: ['b'.repeat(64)], client_user_agent: 'test-agent' },
+  } }]);
+  const denied = await h.run({ ...input, eventId: 'ccweb_' + 'f'.repeat(32) }, { ...dependencies,
+    capiBroker: { send: async () => { throw Object.assign(Error(), { code: 'outcome_unknown' }); } } });
+  assert.equal(denied.status, 'unknown');
+  assert.equal(denied.reason, 'meta_broker_delivery_unresolved');
+  assert.equal(h.state.calls.length, 0);
+});
+
 test('Meta receives a minimal payload and its receipt is durable, without contacts or medical metadata in the ledger', async () => {
   const h = harness(); const result = await h.run();
   assert.equal(result.status, 'accepted'); assert.equal(result.sent, true); assert.equal(h.state.rows.length, 1);

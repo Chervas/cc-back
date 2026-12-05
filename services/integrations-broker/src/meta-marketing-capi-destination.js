@@ -84,6 +84,7 @@ function createCapiTransport({ request, pacer, now = Date.now } = {}) {
         credentialVerified: true,
         datasetReadVerified: true,
         deliveryVerified: false,
+        eligibleEvents: [...(entry.delivery?.events || [])].sort(),
         verifiedAt: now(),
         destinationRevision: revision(entry),
       };

@@ -99,6 +99,35 @@ function harness() {
   };
 }
 
+test('a native conversion uses the same paired page and account as reception, without a legacy grant', async () => {
+  const { models, state } = harness();
+  state.assignments = [];
+  models.MetaConnection.findByPk = async () => assert.fail('CAPI does not read a MetaConnection credential');
+  const bindings = [
+    { mapping_id: 5, state: 'active', enrollment_id: 'pair', scope_key: 'clinic:1', connection_ref: 'conn', asset_ref: 'meta-facebook_page:60' },
+    { mapping_id: 4, state: 'active', enrollment_id: 'pair', scope_key: 'clinic:1', connection_ref: 'conn', asset_ref: 'meta-ad_account:20' },
+  ];
+  models.MetaMarketingBrokerBinding = { findAll: async ({ where }) => bindings.filter(row => matches(row, where)) };
+  const pair = {};
+  const account = { connectionId: 7, id: '20', mappingId: 4 };
+  const dependencies = { models, now: () => state.now, resolveRoute: async () => ({
+    destinationId: '51', destinationKey: 'fixture', connectionId: 7, metaCapi: { revision: 'a'.repeat(64) }, authorization: { policyRefs: [] },
+  }), nativeReader: {
+    preparePair: async (...ids) => { assert.deepEqual(ids.slice(0, 2), [5, 4]); return pair; },
+    assertPair: async actual => {
+      assert.equal(actual, pair);
+      return { account, page: { connectionId: 7, id: '60', mappingId: 5, clinicIds: [1] }, route: { recipientClinicId: 1 } };
+    },
+  } };
+  const input = { lead_id: 123, clinic_id: 1, appointment_id: null, event_name: 'qualified_lead',
+    event_id: 'lead-123-qualified', occurred_at: state.now.toISOString() };
+  const result = await resolveLifecycleSignal(input, dependencies);
+  assert.equal(result.signal.pixelId, '51');
+  assert.equal(result.signal.verifiedNativeLeadId, '777');
+  account.connectionId = 8;
+  await assert.rejects(resolveLifecycleSignal(input, dependencies), { code: 'meta_crm_campaign_scope_changed' });
+});
+
 async function nativeWorkspace(group = false) {
   const h = harness(); const scope = { clinicIds: [1], groupId: group ? 8 : null };
   h.state.connection.metaUserId = 'qa-meta-principal';

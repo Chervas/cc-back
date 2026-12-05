@@ -68,7 +68,9 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     const authority = await reader.assert(brokerContext);
     if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
     if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
-    return { setting, accountId, connectionId: Number(eligible[0].metaConnectionId), reader, brokerContext, catalogueOnly: true,
+    const connectionId = Number(eligible[0].metaConnectionId);
+    return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, catalogueOnly: true,
+      grantFingerprint: revision([owner, Number(eligible[0].id), authority]),
       capiFingerprint: revision([authority, setting.preferences, setting.accounts]),
       fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
   }

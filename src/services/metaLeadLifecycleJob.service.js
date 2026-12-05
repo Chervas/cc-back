@@ -4,7 +4,7 @@ const crypto = require('node:crypto');
 const { Op } = require('sequelize');
 const { CRM_MILESTONE_SOURCE, resolveWorkspaceSignalPolicy } = require('./campaignWorkspaceSignalPolicy.service');
 const { resolveNativeMetaLeadIdentity, resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.service');
-const { resolveMetaLeadClinic } = require('./metaLeadReception.service');
+const { brokerPairsForPage, resolveMetaLeadClinic } = require('./metaLeadReception.service');
 const { resolveMetaSignalContext } = require('./metaWorkspaceSignalContext.service');
 const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.service');
 const { resolveLeadIntakeConfig } = require('./googleLeadLifecycleConversion.service');
@@ -42,6 +42,7 @@ function milestone({ leadId, clinicId, eventName, eventId, occurredAt }, now) {
 async function resolveLifecycleSignal(input, dependencies = {}) {
   const models = dependencies.models || require('../../models');
   const transaction = dependencies.transaction || null;
+  const resolveRoute = dependencies.resolveRoute || resolveWorkspaceSignalRoute;
   const query = transaction ? { transaction } : {};
   const now = (dependencies.now || (() => new Date()))();
   const lead = await models.LeadIntake.findByPk(input.lead_id, { raw: true, attributes: ['id', 'clinica_id',
@@ -65,10 +66,11 @@ async function resolveLifecycleSignal(input, dependencies = {}) {
   if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) fail('meta_crm_clinic_unavailable');
 
   if (webIdentity) {
-    const route = await resolveWorkspaceSignalRoute({ models, provider: 'meta_ads', accountId: webIdentity.account_id,
+    const route = await resolveRoute({ models, provider: 'meta_ads', accountId: webIdentity.account_id,
       campaignId: webIdentity.campaign_id, clinicId: input.clinic_id, eventName: input.event_name,
       crmEventSource: CRM_MILESTONE_SOURCE, now, transaction });
     if (!route) fail('meta_crm_workspace_required');
+    if (route.metaCapi) fail('workspace_meta_native_event_required');
     const contact = await models.LeadIntake.findByPk(input.lead_id, { attributes: ['id', 'email', 'telefono'], raw: true, ...query });
     const userData = require('./metaCapi.service').buildUserData({ email: contact?.email, phone: contact?.telefono, externalId: input.lead_id });
     const signal = { eventName: input.event_name, eventId: input.event_id, eventTime: +new Date(input.occurred_at) / 1000,
@@ -78,24 +80,43 @@ async function resolveLifecycleSignal(input, dependencies = {}) {
     return { signal, authorizationKey: hash([webIdentity, context.destinationKey, route.authorization.policyRefs, userData]) };
   }
 
-  // Reuse native reception's current campaign/page/account routing, not a historical clinic label.
-  const pages = await models.ClinicMetaAsset.findAll({ where: { assetType: 'facebook_page', isActive: true,
-    metaAssetId: identity.page_id, [Op.or]: [{ assignmentScope: 'clinic', clinicaId: input.clinic_id },
-      ...(clinic.grupoClinicaId ? [{ assignmentScope: 'group', grupoClinicaId: clinic.grupoClinicaId }] : [])] },
-    attributes: ['id', 'metaConnectionId'], raw: true, ...query });
-  let routed = false;
-  for (const page of pages) {
-    try {
-      const current = await resolveMetaLeadClinic({ models, identity, event: { page_id: identity.page_id },
-        pageAssetId: page.id, connectionId: page.metaConnectionId, transaction });
-      if (Number(current.id_clinica) === input.clinic_id) routed = true;
-    } catch (error) { if (!/^meta_lead_/.test(error.code || '')) throw error; }
-  }
-  if (!routed) fail('meta_crm_campaign_scope_changed');
-
-  const workspaceRoute = await resolveWorkspaceSignalRoute({ models, provider: 'meta_ads', accountId: identity.account_id,
+  const workspaceRoute = await resolveRoute({ models, provider: 'meta_ads', accountId: identity.account_id,
     campaignId: identity.campaign_id, clinicId: input.clinic_id, eventName: input.event_name,
     crmEventSource: CRM_MILESTONE_SOURCE, now, transaction });
+  let routed = false;
+  if (workspaceRoute?.metaCapi) {
+    try {
+      const reader = dependencies.nativeReader || require('./metaMarketingLeadReader.service').forModels(models);
+      // Read the committed enrollment independently of the appointment transaction.
+      // Reusing the reception authority avoids falling back to a general Meta grant.
+      const [binding] = await brokerPairsForPage(models, identity.page_id, reader);
+      if (binding) {
+        const authority = { assert: () => reader.assertPair(binding.pair) };
+        const current = await authority.assert();
+        if (current.account.connectionId === workspaceRoute.connectionId && current.account.id === identity.account_id) {
+          const observed = await resolveMetaLeadClinic({ models, identity, event: { page_id: identity.page_id },
+            pageAssetId: binding.pageAssetId, accountAssetId: binding.accountAssetId, connectionId: current.page.connectionId,
+            recipientClinicId: current.route.recipientClinicId, authority, transaction });
+          routed = Number(observed.id_clinica) === input.clinic_id;
+        }
+      }
+    } catch (error) {
+      if (!/^(meta_lead_|meta_broker_|meta_leads_disabled|scope_denied|asset_revoked|broker_cohort_disabled|meta_credential_renewal_required|meta_business_activation_uncertain|secret_version_changed)/.test(error?.code || '')) throw error;
+    }
+  } else {
+    const pages = await models.ClinicMetaAsset.findAll({ where: { assetType: 'facebook_page', isActive: true,
+      metaAssetId: identity.page_id, [Op.or]: [{ assignmentScope: 'clinic', clinicaId: input.clinic_id },
+        ...(clinic.grupoClinicaId ? [{ assignmentScope: 'group', grupoClinicaId: clinic.grupoClinicaId }] : [])] },
+      attributes: ['id', 'metaConnectionId'], raw: true, ...query });
+    for (const page of pages) {
+      try {
+        const current = await resolveMetaLeadClinic({ models, identity, event: { page_id: identity.page_id },
+          pageAssetId: page.id, connectionId: page.metaConnectionId, transaction });
+        if (Number(current.id_clinica) === input.clinic_id) routed = true;
+      } catch (error) { if (!/^meta_lead_/.test(error.code || '')) throw error; }
+    }
+  }
+  if (!routed) fail('meta_crm_campaign_scope_changed');
   if (workspaceRoute) return { signal: {
     eventName: input.event_name, eventId: input.event_id, eventTime: +new Date(input.occurred_at) / 1000,
     clinicId: input.clinic_id, campaignId: identity.campaign_id, adAccountId: identity.account_id,

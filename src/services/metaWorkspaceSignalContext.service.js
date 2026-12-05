@@ -26,6 +26,7 @@ async function resolveMetaSignalContext({ models, input, now = new Date(), trans
     if (route) {
       if (route.destinationId !== input.pixelId) fail('workspace_meta_destination_changed');
       return { destinationKey: route.destinationKey, accessToken: route.accessToken, connectionId: route.connectionId,
+        metaCapi: route.metaCapi,
         workspaceAuthorization: route.authorization, webPolicyRecord: null, signalPolicyRecord: null };
     }
   }

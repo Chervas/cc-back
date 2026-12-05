@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { resolveWorkspaceSignalPolicy, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
+const Capi = require('../../services/integrations-broker/src/meta-marketing-capi-event');
 
 const LEASE_MS = 90000;
 const RETRY_WINDOW_MS = 24 * 3600000;
@@ -68,6 +69,39 @@ function failure(error) {
     events_received: null, warning_count: null, trace_id: null };
 }
 
+function brokerPayload(input, event, datasetId, revision) {
+  const native = ['QualifiedLead', 'Schedule'].includes(event.event_name);
+  if (native && (!id(input.verifiedNativeLeadId) || input.webIdentity)) fail('workspace_meta_native_event_required');
+  if (!native && (!input.requirePersistedIdentity || !input.webIdentity)) fail('workspace_meta_web_identity_required');
+  const { external_id, ...userData } = event.user_data;
+  const payload = {
+    clinicId: input.clinicId, datasetId, destinationRevision: revision,
+    event: { ...event, user_data: userData, event_id: native ? hash(event.event_id) : event.event_id },
+  };
+  try { Capi.validate(payload); }
+  catch { fail('workspace_meta_event_invalid'); }
+  return payload;
+}
+
+function brokerReceipt(data) {
+  return {
+    status: data.status === 'rejected' ? 'failed' : data.status,
+    reason: data.status === 'rejected' ? 'meta_event_not_confirmed' : data.warningCount ? 'meta_event_warnings' : null,
+    events_received: data.eventsReceived, warning_count: data.warningCount, trace_id: null,
+  };
+}
+
+function brokerFailure(error) {
+  if (error?.code === 'rate_limited') return { status: 'failed', reason: 'meta_rate_limited' };
+  if (['scope_denied', 'asset_revoked', 'connection_blocked', 'operation_denied', 'credential_revoked',
+    'provider_unauthorized', 'secret_version_changed', 'broker_configuration_invalid', 'meta_broker_scope_changed',
+    'invalid_request', 'secret_unavailable'].includes(error?.code)) return { status: 'failed', reason: 'meta_permissions_required' };
+  if (['outcome_unknown', 'idempotency_conflict'].includes(error?.code)) {
+    return { status: 'unknown', reason: 'meta_broker_delivery_unresolved' };
+  }
+  return { status: 'unknown', reason: 'meta_response_unconfirmed' };
+}
+
 function references(authorization) {
   const refs = authorization.policyRefs;
   if (!Array.isArray(refs) || !refs.length || refs.some(ref => typeof ref.setting_id !== 'string' || !ref.setting_id
@@ -101,10 +135,14 @@ async function sendWorkspaceMetaSignal(input, dependencies = {}) {
   if (!authorization.applicable || !authorization.allowed) return { sent: false, reason: authorization.reason };
   const accountId = id(String(input.adAccountId || '').replace(/^act_/, ''));
   const datasetId = id(input.pixelId);
-  if (!accountId || !datasetId || !authorization.context.accessToken || !Number.isSafeInteger(input.clinicId) || input.clinicId < 1
+  const capi = authorization.context.metaCapi;
+  if (!accountId || !datasetId || !(capi || authorization.context.accessToken) || !Number.isSafeInteger(input.clinicId) || input.clinicId < 1
     || input.campaignId && !id(input.campaignId)) return { sent: false, reason: 'workspace_meta_destination_required' };
-  let event; let refs;
-  try { event = minimalEvent(input, now()); refs = references(authorization); }
+  let event; let refs; let payload;
+  try {
+    event = minimalEvent(input, now()); refs = references(authorization);
+    if (capi) payload = brokerPayload(input, event, datasetId, capi.revision);
+  }
   catch (error) { return { sent: false, reason: error.code }; }
   const eventKey = hash(`${event.event_name}:${event.event_id}`);
   const dedupeKey = hash(JSON.stringify([input.clinicId, accountId, datasetId, eventKey]));
@@ -144,12 +182,17 @@ async function sendWorkspaceMetaSignal(input, dependencies = {}) {
   try {
     const fresh = await check();
     if (!fresh.applicable || !fresh.allowed || fresh.context.destinationKey !== authorization.context.destinationKey
+      || fresh.context.metaCapi?.revision !== capi?.revision
       || JSON.stringify(references(fresh)) !== JSON.stringify(refs)) result = { status: 'skipped', reason: 'workspace_authorization_changed' };
+    else if (payload) {
+      const broker = dependencies.capiBroker || require('./metaWorkspaceCapiBroker.service').forModels(models);
+      result = brokerReceipt(await broker.send(fresh.context.metaCapi.context, payload));
+    }
     else result = receipt(await (dependencies.send || require('../lib/metaClient').metaSendConversion)(datasetId, { data: [event] }, {
       accessToken: fresh.context.accessToken, timeout: 8000, source: 'campaign_workspace', operation: 'crm_signal_delivery',
     }), datasetId);
   } catch (error) { result = /^workspace_/.test(error?.code || '')
-    ? { status: 'skipped', reason: 'workspace_authorization_changed' } : failure(error); }
+    ? { status: 'skipped', reason: 'workspace_authorization_changed' } : capi ? brokerFailure(error) : failure(error); }
   const [updated] = await models.MetaSignalDelivery.update({ ...result, completed_at: now(), lease_id: null },
     { where: { id: row.value.id, lease_id: leaseId, status: 'pending' } });
   if (updated !== 1) return { sent: false, reason: 'meta_delivery_result_conflict', deliveryId: row.value.id };

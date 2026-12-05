@@ -184,12 +184,46 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   assert.equal(calls[0].tenantRef, 'clinic:1');
   await assert.rejects(client.check(context, 3, '31'), { code: 'scope_denied' });
   assert.equal(calls.length, 1);
-  for (const patch of [{ clinicId: 1 }, { datasetId: '30' }, { deliveryVerified: true }, { verifiedAt: now - 60001 }, { token: 'fictitious' }]) {
+  for (const patch of [{ clinicId: 1 }, { datasetId: '30' }, { deliveryVerified: true }, { verifiedAt: now - 60001 }, { token: 'fictitious' },
+    { eligibleEvents: ['Lead', 'Lead'] }, { eligibleEvents: ['Purchase'] }]) {
     data = { ...safe, ...patch };
     await assert.rejects(client.check(context, 2, '31'), { code: 'broker_response_invalid' });
   }
+  data = { ...safe, eligibleEvents: ['Lead'] };
+  assert.deepEqual(await client.check(context, 2, '31'), data);
   gate = false;
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
+});
+
+test('only the separate sender executes a permitted conversion with a stable broker request identity', async () => {
+  const { createMetaWorkspaceCapiBroker } = require('../../services/metaWorkspaceCapiBroker.service');
+  const context = {};
+  const commands = [];
+  let gate = true;
+  const client = createMetaWorkspaceCapiBroker({
+    canDeliver: () => gate,
+    scope: { async assertContext(current) {
+      assert.equal(current, context);
+      return { kind: 'ad_account', clinicIds: [1], tenantRef: 'clinic:1', assetRef: 'meta-ad_account:20', connectionRef: 'fixture' };
+    } },
+    reader: { execute() { assert.fail('CAPI must not use the reader identity'); } },
+    sender: { async execute(command) {
+      commands.push(command);
+      return { requestId: command.requestId, data: { status: 'accepted', eventsReceived: 1, warningCount: 0 } };
+    } },
+  });
+  const payload = { clinicId: 1, datasetId: '31', destinationRevision: '1'.repeat(64), event: {
+    event_name: 'Schedule', event_id: 'a'.repeat(64), event_time: 1789074000, action_source: 'system_generated',
+    user_data: { lead_id: '123' }, custom_data: { event_source: 'crm', lead_event_source: 'ClinicaClick' },
+  } };
+  assert.equal((await client.send(context, payload)).eventsReceived, 1);
+  await client.send(context, structuredClone(payload));
+  assert.equal(commands[0].requestId, commands[1].requestId);
+  assert.equal(commands[0].operation, 'meta.marketing.capi.event.send.v1');
+  await assert.rejects(client.send(context, { ...payload, clinicId: 2 }), { code: 'scope_denied' });
+  gate = false;
+  await assert.rejects(client.send(context, payload), { code: 'workspace_meta_capi_pending' });
+  assert.equal(commands.length, 2);
 });
 
 test('automatic verification requires the installed dataset and checks the account before saving', async () => {
@@ -241,6 +275,16 @@ test('recommendation needs a matching verified website for every selected web ca
   shared.records[1].config.meta_ads.pixel_id = '31';
   assert.deepEqual(selectConfiguredDestinations(shared), [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: '31' }]);
   assert.equal(selectConfiguredDataset(shared), null);
+  const nativeOnly = fixture();
+  nativeOnly.inventory.campaigns = nativeOnly.inventory.campaigns.slice(2);
+  const options = { ...nativeOnly, allowNative: true, includeSources: true };
+  assert.deepEqual(selectConfiguredDestinations(options), [{ clinicId: 1, datasetId: '30', hasWeb: false, hasNative: true }]);
+  // A group fallback, or a pixel attached to a different account, never supplies a native clinic destination.
+  Object.assign(nativeOnly.records[0], { assignment_scope: 'group', group_id: 8, clinic_id: null });
+  assert.deepEqual(selectConfiguredDestinations(options), []);
+  Object.assign(nativeOnly.records[0], { assignment_scope: 'clinic', group_id: null, clinic_id: 1 });
+  nativeOnly.records[0].config.meta_ads.ad_account_id = 'act_21';
+  assert.deepEqual(selectConfiguredDestinations(options), []);
   for (const change of [
     f => { f.inventory.accounts[0].sharedOutsideScope = true; },
     f => { f.inventory.inventory.push({ provider: 'meta_ads', customer_id: 'act_20', campaign_id: '45', status: 'ACTIVE' }); },

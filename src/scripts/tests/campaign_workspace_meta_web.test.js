@@ -124,6 +124,21 @@ async function harness(group = false) {
   return { state, models, identity, identify, send, enqueue, run, health, campaign };
 }
 
+test('a broker-enrolled campaign can attest a persisted web lead without a legacy Meta assignment', async () => {
+  const h = await harness();
+  const inventory = { assets: h.state.assets, assignments: [], bindings: [{ mapping_id: h.state.assets[0].id, state: 'active' }],
+    decisions: h.state.decisions, inventory: [{ provider: 'meta_ads', customer_id: '20', campaign_id: '30' }] };
+  const authority = { kind: 'ad_account', id: '20', connectionId: 7, clinicIds: [1] };
+  const loadBrokerScope = () => ({ prepare: async id => { assert.equal(id, h.state.assets[0].id); return {}; },
+    assertContext: async () => authority });
+  assert.deepEqual(await h.identify({ snapshot: inventory, loadBrokerScope }), h.identity);
+  authority.clinicIds = [2];
+  assert.equal(await h.identify({ snapshot: inventory, loadBrokerScope }), null);
+  inventory.assignments = h.state.assignments;
+  inventory.bindings[0].state = 'revoked';
+  assert.equal(await h.identify({ snapshot: inventory, loadBrokerScope }), null);
+});
+
 test('Meta web attribution accepts named IDs, not names, placeholders, conflicts or raw proof claims', () => {
   assert.deepEqual(extractMetaWebAttribution({ landing_url: 'https://example.com/?cc_meta_account_id=20&cc_meta_campaign_id=30' }),
     { account_id: '20', campaign_id: '30' });

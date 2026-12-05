@@ -6,6 +6,7 @@ const { extractMetaWebAttribution, metaWebAdvertisingIdentity } = require('../li
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 const { loadSignalRoutingScope, resolveWorkspaceSignalRoute } = require('./campaignWorkspaceSignalRouting.service');
+const { forModels: brokerScope } = require('./metaMarketingBrokerReader.service');
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -22,19 +23,46 @@ async function readMetaWebInventory({ models, campaignIds, accountIds = [], tran
   const inventory = [...stored, ...social.map(row => ({ provider: 'meta_ads', customer_id: row.ad_account_id, campaign_id: row.entity_id }))];
   const { accountId } = require('./campaignWorkspaceReport.service');
   const accounts = [...new Set(inventory.flatMap(row => [accountId(row.customer_id), `act_${accountId(row.customer_id)}`]))];
-  if (!accounts.length) return { inventory: [], assets: [], assignments: [], decisions: [] };
+  if (!accounts.length) return { inventory: [], assets: [], assignments: [], decisions: [], bindings: [] };
   // Read all owners so a shared account cannot be attributed to whichever clinic requested the form.
   const assets = await models.ClinicMetaAsset.findAll({ where: { assetType: 'ad_account', isActive: true,
-    metaAssetId: { [Op.in]: accounts } }, ...options });
+    metaAssetId: { [Op.in]: accounts } }, attributes: ['id', 'metaAssetId', 'metaConnectionId', 'assignmentScope', 'clinicaId', 'grupoClinicaId'], ...options });
   const assignments = assets.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
-    scopeKey: { [Op.in]: [...new Set(assets.map(scopeKey))] } }, ...options }) : [];
+    scopeKey: { [Op.in]: [...new Set(assets.map(scopeKey))] } }, attributes: ['scopeKey', 'metaConnectionId'], ...options }) : [];
+  const bindings = assets.length && models.MetaMarketingBrokerBinding ? await models.MetaMarketingBrokerBinding.findAll({
+    where: { mapping_id: { [Op.in]: assets.map(row => row.id) } }, attributes: ['mapping_id', 'state'], ...options,
+  }) : [];
   const decisions = await models.ExternalCampaignAssignment.findAll({ where: { provider: 'meta_ads', campaign_id: { [Op.in]: campaignIds },
     customer_id: { [Op.in]: accounts } }, ...options });
-  return { inventory, assets, assignments, decisions };
+  return { inventory, assets, assignments, decisions, bindings };
+}
+
+async function authorizeWebMappings({ models, data, clinicId, loadBrokerScope }) {
+  const authorized = [];
+  for (const asset of data.assets) {
+    const bindings = (data.bindings || []).filter(row => Number(row.mapping_id) === Number(asset.id));
+    if (bindings.length) {
+      if (bindings.length !== 1 || bindings[0].state !== 'active') continue;
+      try {
+        const scope = loadBrokerScope(models);
+        const authority = await scope.assertContext(await scope.prepare(Number(asset.id)));
+        if (authority.kind === 'ad_account' && authority.id === String(asset.metaAssetId).replace(/^act_/, '')
+          && authority.connectionId === Number(asset.metaConnectionId) && authority.clinicIds.includes(clinicId)) {
+          authorized.push(asset);
+        }
+      } catch (error) {
+        if (!['meta_broker_not_active', 'meta_broker_scope_changed', 'meta_broker_binding_invalid', 'scope_denied',
+          'asset_revoked', 'broker_cohort_disabled', 'meta_credential_renewal_required', 'secret_version_changed',
+          'meta_business_activation_uncertain'].includes(error?.code)) throw error;
+      }
+    } else if (data.assignments.some(row => row.scopeKey === scopeKey(asset)
+      && Number(row.metaConnectionId) === Number(asset.metaConnectionId))) authorized.push(asset);
+  }
+  return authorized;
 }
 
 async function resolveMetaWebAdvertisingIdentity({ models, clinicId, recordId, attribution, eventSourceUrl = null,
-  transaction = null, webRecords = null, clinic: suppliedClinic = null, snapshot = null }) {
+  transaction = null, webRecords = null, clinic: suppliedClinic = null, snapshot = null, loadBrokerScope = brokerScope }) {
   if (!attribution?.campaign_id || !/^[0-9]{1,64}$/.test(attribution.campaign_id)
     || attribution.account_id && !/^[0-9]{1,64}$/.test(attribution.account_id)) return null;
   const options = { raw: true, transaction };
@@ -50,15 +78,15 @@ async function resolveMetaWebAdvertisingIdentity({ models, clinicId, recordId, a
   const { accountId, mappingIdentity, visibleCampaigns } = require('./campaignWorkspaceReport.service');
   const inventory = data.inventory.filter(row => row.campaign_id === attribution.campaign_id
     && (!attribution.account_id || accountId(row.customer_id) === attribution.account_id));
-  const authorized = data.assets.filter(asset => data.assignments.some(row => row.scopeKey === scopeKey(asset)
-    && Number(row.metaConnectionId) === Number(asset.metaConnectionId)));
+  const authorized = await authorizeWebMappings({ models, data, clinicId, loadBrokerScope });
   const decisions = data.decisions.filter(row => row.campaign_id === attribution.campaign_id);
   const campaigns = visibleCampaigns({ scope: { clinicIds: [clinicId], memberGroupIds: clinic.grupoClinicaId ? [clinic.grupoClinicaId] : [] },
-    inventory, assignments: decisions, mappings: authorized.map(row => mappingIdentity(row, 'meta_ads')) })
+    inventory, assignments: decisions, mappings: data.assets.map(row => mappingIdentity(row, 'meta_ads')) })
     .filter(row => row.assigned && row.clinicId === clinicId && (!attribution.account_id || row.account_id === attribution.account_id));
   if (campaigns.length !== 1) return null;
   const campaign = campaigns[0];
   const owners = authorized.filter(row => accountId(row.metaAssetId) === campaign.account_id);
+  if (!owners.length) return null;
   const reviews = decisions.filter(row => accountId(row.customer_id) === campaign.account_id);
   return { version: 2, verified_by: 'workspace_web_inventory', provider: 'meta_ads', clinic_id: clinicId,
     account_id: campaign.account_id, campaign_id: campaign.campaign_id, intake_config_id: Number(web.record.id),
@@ -82,6 +110,7 @@ async function resolveMetaWebSignalContext({ models, input, now = new Date(), tr
   if (!route || route.destinationId !== input.pixelId || input.adAccountId !== identity.account_id
     || input.campaignId !== identity.campaign_id) fail('workspace_meta_destination_changed');
   return { destinationKey: metaWebDestinationKey(route, current), accessToken: route.accessToken, connectionId: route.connectionId,
+    metaCapi: route.metaCapi,
     workspaceAuthorization: route.authorization, webPolicyRecord: null, signalPolicyRecord: null };
 }
 
@@ -109,6 +138,7 @@ async function sendCampaignMetaWebEvent(input, dependencies = {}) {
     const route = await resolveWorkspaceSignalRoute({ models, provider: 'meta_ads', clinicId: input.clinicId,
       accountId: identity.account_id, campaignId: identity.campaign_id, eventName: input.eventName, crmEventSource: input.crmEventSource, now });
     if (!route) fail('workspace_signal_authorization_unavailable');
+    if (route.metaCapi && !input.requirePersistedIdentity) fail('workspace_meta_web_identity_required');
     const validateSource = async () => {
       await dependencies.validateSource?.(input);
       if (!input.requirePersistedIdentity) return;
@@ -118,6 +148,9 @@ async function sendCampaignMetaWebEvent(input, dependencies = {}) {
         || require('./googleAdsConversionUpload.service').normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED') fail('workspace_meta_web_source_changed');
       const persisted = await require('./leadAdvertisingIdentity.service').resolveMetaWebLeadIdentity({ models, lead });
       if (JSON.stringify(persisted) !== JSON.stringify(identity)) fail('workspace_meta_web_source_changed');
+      if (route.metaCapi && await require('../lib/lead-request-purpose').isPatientCareRequest(lead, { models })) {
+        fail('workspace_meta_web_source_changed');
+      }
     };
     return await (dependencies.deliver || require('./metaWorkspaceSignalDelivery.service').sendWorkspaceMetaSignal)({
       ...input, webIdentity: identity, adAccountId: identity.account_id, campaignId: identity.campaign_id,

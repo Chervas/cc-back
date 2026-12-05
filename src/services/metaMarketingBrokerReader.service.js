@@ -43,7 +43,7 @@ function createMetaMarketingBrokerReader({ client, assertContext, recordCredenti
     }
   } };
 }
-function createConfiguredMetaMarketingClient({env=process.env,createClient=createIntegrationsBrokerClient,transportProfile='default'}={}) {
+function createConfiguredMetaMarketingClient({env=process.env,createClient=createIntegrationsBrokerClient,transportProfile='default',capi=false}={}) {
   if(!['default','meta-marketing'].includes(transportProfile))fail('broker_configuration_invalid');
   let client,configuration;
   function privateFile(filename) {
@@ -56,8 +56,11 @@ function createConfiguredMetaMarketingClient({env=process.env,createClient=creat
     } catch {fail('broker_configuration_invalid');} finally {if(fd!==undefined)fs.closeSync(fd);}
   }
   return {execute(command,budget) {
-    const current={origin:env.META_MARKETING_BROKER_ORIGIN,audience:env.META_MARKETING_BROKER_AUDIENCE,keyId:env.META_MARKETING_BROKER_KEY_ID,
-      keyFile:env.META_MARKETING_BROKER_KEY_FILE,caFile:env.META_MARKETING_BROKER_CA_FILE};
+    const current={origin:env.META_MARKETING_BROKER_ORIGIN,audience:env.META_MARKETING_BROKER_AUDIENCE,
+      keyId:capi?env.META_MARKETING_CAPI_BROKER_KEY_ID:env.META_MARKETING_BROKER_KEY_ID,
+      keyFile:capi?env.META_MARKETING_CAPI_BROKER_KEY_FILE:env.META_MARKETING_BROKER_KEY_FILE,caFile:env.META_MARKETING_BROKER_CA_FILE};
+    if(capi&&(!current.keyId||!current.keyFile||current.keyId===env.META_MARKETING_BROKER_KEY_ID
+      ||current.keyFile===env.META_MARKETING_BROKER_KEY_FILE))fail('broker_configuration_invalid');
     if(configuration&&JSON.stringify(configuration)!==JSON.stringify(current))fail('broker_configuration_invalid');
     if(!client){const key=privateFile(current.keyFile);try{client=createClient({origin:current.origin,audience:current.audience,keyId:current.keyId,
       privateKey:key,ca:privateFile(current.caFile),timeoutMs:30000,...(transportProfile==='meta-marketing'?{transportProfile}:{} )});configuration=current;}finally{key.fill(0);}}

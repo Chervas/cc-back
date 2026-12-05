@@ -17,8 +17,55 @@ const { loadGoogleSignalEvidence } = require('../../services/campaignWorkspaceGo
 const { maybeUploadLeadLifecycleConversion } = require('../../services/googleLeadLifecycleConversion.service');
 const { reconcileGoogleDataManagerDiagnostics } = require('../../services/googleDataManagerDiagnostics.service');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
+const { revision } = require('../../services/campaignWorkspaceMetaDestination.service');
 
 mock.method(require('../../../models').sequelize, 'query', async () => assert.fail('This suite must not access the real database'));
+
+test('Meta review binds fresh Owner eligibility only to the corresponding clinic, dataset and conversion', async () => {
+  const date = new Date('2026-09-10T21:00:00Z');
+  const scope = { clinicIds: [1, 2, 3], groupId: 8 };
+  const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
+  const events = ['lead', 'schedule'];
+  const destinations = [{ clinicId: 1, datasetId: '51', hasWeb: true, hasNative: true },
+    { clinicId: 2, datasetId: '52', hasWeb: true, hasNative: false }, { clinicId: 3, datasetId: '53', hasWeb: false, hasNative: true }];
+  const checkedAt = date.toISOString();
+  const targets = destinations.map(({ clinicId, datasetId }, index) => ({ clinicId, datasetId, checked_at: checkedAt,
+    checked: { clinicId, datasetId, credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
+      destinationRevision: String(index + 1).repeat(64), ...(index !== 2 ? { eligibleEvents: ['Lead', 'Schedule'] } : {}) } }));
+  const setting = { id: 'group', scope_type: 'group', scope_id: 8, version: 3, accounts: [account],
+    preferences: { signals: { enabled: true, events } }, signal_preparation: { meta_capi: { '20': {
+      schema_version: 1, status: 'checked', run_id: '91d2535a-2485-4e06-9d8c-a7e37c6fa13e', checked_at: checkedAt,
+      fingerprint: revision(['binding', targets.map(({ clinicId, datasetId }) => ({ clinicId, datasetId }))]), targets,
+    } } } };
+  const context = { setting, accountId: '20', catalogueOnly: true, brokerContext: { binding: 7 }, capiFingerprint: 'binding',
+    connectionId: 7, connection: { id: 7 }, grantFingerprint: 'a'.repeat(64) };
+  const models = { Clinica: { findByPk: async id => ({ id_clinica: id, grupoClinicaId: 8, estado_clinica: true }) } };
+  const resolveGrant = async () => context;
+  const loadMetaTargets = async () => destinations;
+  const result = await loadSignalAuthorizationReview({ models, scope, setting, now: date, resolveGrant, loadMetaTargets });
+  assert.deepEqual(result.review.accounts[0].events.map(event => [event.event, event.clinic_ids]), [['lead', [1, 2]], ['schedule', [1]]]);
+  assert.doesNotMatch(JSON.stringify(result.review), /destination_revision|binding/);
+  setting.activation = { schema_version: 2, mode: 'measurement', status: 'active', account_authorizations: [account],
+    signals: { enabled: true, events, authorization: result.authorization } };
+  const loadScope = async ({ clinicId }) => ({ clinic: await models.Clinica.findByPk(clinicId),
+    owners: [{ scope_type: 'group', scope_id: 8 }], settings: [setting] });
+  const route = (clinicId, eventName) => resolveWorkspaceSignalRoute({ models, clinicId, eventName, provider: 'meta_ads', campaignId: '30',
+    accountId: '20', now: date, loadScope, verify: input => verifySignalDestination({ ...input, resolveGrant }),
+    ...(eventName === 'schedule' ? { crmEventSource: require('../../services/campaignWorkspaceSignalPolicy.service').CRM_MILESTONE_SOURCE } : {}) });
+  assert.equal((await route(1, 'lead')).destinationId, '51');
+  assert.equal((await route(2, 'lead')).destinationId, '52');
+  assert.equal((await route(1, 'schedule')).metaCapi.context, context.brokerContext);
+  await assert.rejects(route(2, 'schedule'), { code: 'workspace_signal_destination_not_authorized' });
+  await assert.rejects(route(3, 'lead'), { code: 'workspace_signal_destination_not_authorized' });
+  targets[2].checked.eligibleEvents = ['Lead', 'Schedule'];
+  const nativeOnly = await loadSignalAuthorizationReview({ models, scope, setting, now: date, resolveGrant, loadMetaTargets });
+  assert.deepEqual(nativeOnly.review.accounts[0].events.map(event => [event.event, event.clinic_ids]),
+    [['lead', [1, 2]], ['schedule', [1, 3]]]);
+  const stale = await loadSignalAuthorizationReview({ models, scope, setting, now: new Date(+date + 86400000), resolveGrant, loadMetaTargets });
+  assert.equal(stale.authorization, null);
+  context.grantFingerprint = 'b'.repeat(64);
+  await assert.rejects(route(1, 'lead'), { code: 'workspace_signal_connection_changed' });
+});
 
 function harness() {
   const scope = { clinicIds: [1], groupId: null };

@@ -8,9 +8,12 @@ const CHECK_LEASE_MS = 120000;
 const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); };
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
+const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'QualifiedLead', schedule: 'Schedule' };
+const { deliveryEnabled, validEvents } = require('./metaWorkspaceCapiBroker.service');
 const fields = targets => targets.map(row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId }));
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
   && row.checked.datasetId === row.datasetId && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
+const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || validEvents(row.checked.eligibleEvents));
 
 function currentProof(context, targets, now) {
   const record = context.setting.signal_preparation?.meta_capi?.[context.accountId];
@@ -28,9 +31,26 @@ function projection(record, targets, now) {
     status: record?.status || 'unchecked',
     targets: targets.map(({ clinicId, datasetId }) => ({
       clinic_id: clinicId, dataset_id: datasetId,
-      verified: record?.status === 'checked' && record.targets.some(row => row?.clinicId === clinicId && checkedFor(row, now)),
+      verified: record?.status === 'checked' && record.targets.some(row => row?.clinicId === clinicId && reusable(row, now)),
     })),
   };
+}
+
+function deliveryProof(context, targets, events, now) {
+  const proof = currentProof(context, targets, now);
+  const destinations = [];
+  if (proof?.status === 'checked' && /^[a-f0-9-]{36}$/.test(proof.run_id || '')) {
+    for (const target of targets) {
+      const row = proof.targets.find(item => item.clinicId === target.clinicId);
+      if (!checkedFor(row, now) || row.checked.credentialVerified !== true || row.checked.deliveryVerified !== false
+        || !validEvents(row.checked.eligibleEvents) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
+      const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
+        && (['lead', 'contact'].includes(event) ? target.hasWeb : target.hasNative));
+      if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: target.datasetId,
+        destination_revision: row.checked.destinationRevision, events: allowedEvents });
+    }
+  }
+  return { proof, destinations };
 }
 
 async function checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext, loadTargets, assureEnabled = enabled,
@@ -60,7 +80,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     }
     const prior = currentProof(context, targets, now());
     if (prior?.status === 'checking') fail('workspace_meta_check_busy');
-    if (prior?.status === 'checked' && prior.targets.every(row => checkedFor(row, now()))) return { context, targets, cached: prior };
+    if (prior?.status === 'checked' && prior.targets.every(row => reusable(row, now()))) return { context, targets, cached: prior };
     const fingerprint = revision([context.capiFingerprint, fields(targets)]);
     await update(context, transaction, { schema_version: 1, status: 'checking', run_id: runId, fingerprint,
       started_at: now().toISOString(), targets: fields(targets) });
@@ -72,7 +92,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   for (const target of started.targets) {
     await permitted();
     const previous = started.prior?.targets.find(row => row.clinicId === target.clinicId);
-    if (checkedFor(previous, now())) {
+    if (reusable(previous, now())) {
       checked.push(previous);
       continue;
     }
@@ -101,4 +121,4 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   });
 }
 
-module.exports = { checkBrokerPreparation, currentProof, projection, enabled };
+module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof };
