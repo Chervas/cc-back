@@ -17,6 +17,20 @@ const lead = (id, more = {}) => ({ id, clinica_id: 1, source: 'google_ads', chan
 const fact = (more = {}) => ({ ...identity, date: '2026-09-09', spend: 10, segment: ['1', 'SEARCH', 'MOBILE'], providerConversions: 999, updatedAt: now, ...more });
 const report = (more = {}) => aggregateReport({ campaigns: visible().map(c => ({ ...c, currency: 'EUR' })), period, now, ...more });
 
+test('a known missing campaign suffix provides only an observation for an assigned Google campaign', () => {
+  const observation = { checked_at: now.toISOString(), source: 'landing_page_view', channel_type: 'SEARCH',
+    clinicaclick_attribution_suffix: false };
+  const withObservation = (patch, context) => visible({ inventory: [
+    { ...inventory[0], destination_detection: { ...observation, ...patch } },
+  ], ...context })[0];
+  assert.equal(withObservation().googleTrackingCheckedAt, now.toISOString());
+  assert.equal(withObservation().destinationComplete, false);
+  for (const patch of [{ clinicaclick_attribution_suffix: true }, { checked_at: null }, { channel_type: null },
+    { source: 'workspace_google_ads' }]) assert.equal(withObservation(patch).googleTrackingCheckedAt, undefined);
+  const groupOwner = { ...owner, clinicId: null, groupId: 55 };
+  assert.equal(withObservation({}, { scope: { clinicIds: [1, 2], groupId: 55 }, mappings: [groupOwner] }).googleTrackingCheckedAt, undefined);
+});
+
 test('newer Google metric observations correct stale campaign status without granting reception or changing identity', () => {
   const original = { ...campaign(), status: 'PAUSED', paused: true, lastSeenAt: '2026-08-12T03:20:00Z', destinationComplete: false };
   const metric = { customerId: original.account_id, campaignId: original.campaign_id, campaignStatus: 'ENABLED', updated_at: now };

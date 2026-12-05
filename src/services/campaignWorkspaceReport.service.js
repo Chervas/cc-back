@@ -100,6 +100,11 @@ function visibleCampaigns({ scope, mappings, assignments, inventory }) {
       nativeForms: identity.provider === 'meta_ads' ? nativeForms(detection) : googleNativeForms(item.destination_detection),
       destinationCheckedAt: verifiedSource ? detection.checked_at || null : null,
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
+      ...(identity.provider === 'google_ads' && assignedClinic && item.destination_detection?.source === 'landing_page_view'
+        && !!item.destination_detection.channel_type
+        && item.destination_detection.clinicaclick_attribution_suffix === false
+        && Number.isFinite(Date.parse(item.destination_detection.checked_at))
+        ? { googleTrackingCheckedAt: item.destination_detection.checked_at } : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
