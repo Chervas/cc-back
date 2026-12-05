@@ -24,9 +24,11 @@ test('receipt query is scoped, bounded and projects no patient data', async () =
   const result = await load([event], [campaign], options => {
     assert.deepEqual(options.where.clinic_id[Op.in], [1]);
     assert.equal(options.where.created_at[Op.between][0].toISOString(), '2026-09-03T10:00:00.000Z');
-    assert.deepEqual(options.attributes, ['clinic_id', 'page_url', 'created_at']);
+    assert.deepEqual(options.attributes.slice(0, 3), ['clinic_id', 'page_url', 'created_at']);
+    assert.equal(options.attributes[3][0].path, 'payload_json.event_id');
     assert.equal(options.include[0].required, true);
-    assert.deepEqual(options.include[0].attributes, ['clinica_id', 'external_source', 'landing_url', 'google_ads_customer_id', 'google_ads_campaign_id']);
+    assert.deepEqual(options.include[0].attributes, ['id', 'clinica_id', 'source', 'external_source', 'event_id',
+      'landing_url', 'google_ads_customer_id', 'google_ads_campaign_id']);
   });
   assert.equal(result.get(campaign.id).ready, true);
   assert.equal(JSON.stringify([...result]).includes('clinic.example'), false);
@@ -53,6 +55,28 @@ test('a booking on another page proves only the selected Google campaign and sam
   for (const changes of [{ 'leadIntake.external_source': 'wordpress_elementor' }, { 'leadIntake.landing_url': 'https://elsewhere.example/landing' },
     { 'leadIntake.clinica_id': 2 }, { 'leadIntake.google_ads_customer_id': '1358171649' }, { 'leadIntake.google_ads_campaign_id': null }]) {
     assert.equal((await observe({ ...row, ...changes })).get(google.id).ready, false);
+  }
+});
+test('a booking proves the Meta landing only for the signed receipt and its verified advertising identity', async () => {
+  const meta = { ...campaign, id: 'm:30:42', provider: 'meta_ads', account_id: '30', campaign_id: '42' };
+  const other = { ...meta, id: 'm:31:42', account_id: '31' };
+  const row = { ...event, event_id: 'ccweb-fixture', page_url: 'https://clinic.example/pedir-cita/',
+    'leadIntake.id': 8, 'leadIntake.source': 'web', 'leadIntake.external_source': 'wordpress_appointment',
+    'leadIntake.landing_url': campaign.urls[0], 'leadIntake.event_id': 'ccweb-fixture' };
+  const proof = { lead_intake_id: 8, identity: { version: 2, verified_by: 'workspace_web_inventory', provider: 'meta_ads',
+    clinic_id: 1, account_id: '30', campaign_id: '42', intake_config_id: 9, web_fingerprint: 'a'.repeat(64), campaign_binding: 'b'.repeat(64) } };
+  const observe = (fixture, proofs = [proof]) => loadWebReceiptEvidence({ models: { LeadIntake: {},
+    FormSubmissionEvent: { findAll: async () => [fixture] }, LeadAttributionAudit: { findAll: async query =>
+      query.where.lead_intake_id ? proofs : [] } }, campaigns: [meta, other], captureByClinic: new Map(), now });
+  const result = await observe(row);
+  assert.equal(result.get(meta.id).ready, true);
+  assert.equal(result.get(other.id).ready, false);
+  for (const fields of [{ event_id: null }, { event_id: 'later-form' }, { 'leadIntake.landing_url': 'https://elsewhere.example/landing' }]) {
+    assert.equal((await observe({ ...row, ...fields })).get(meta.id).ready, false);
+  }
+  for (const proofs of [[], [{ ...proof, identity: { ...proof.identity, clinic_id: 2 } }],
+    [proof, { ...proof, identity: { ...proof.identity, account_id: '31' } }]]) {
+    assert.equal((await observe(row, proofs)).get(meta.id).ready, false);
   }
 });
 test('a WhatsApp receipt proves the exact campaign and page even when the existing lead has a different origin', async () => {

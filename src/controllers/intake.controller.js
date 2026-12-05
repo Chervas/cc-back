@@ -169,6 +169,7 @@ const SOURCES = new Set(['meta_ads', 'google_ads', 'web', 'whatsapp', 'call_clic
 const DERIVED_MARKETING_ORIGINS = new Set(['meta_form', 'email', 'bulk_email', 'bulk_whatsapp']);
 const STATUSES = new Set(['nuevo', 'contactado', 'esperando_info', 'info_recibida', 'cualificado', 'citado', 'acudio_cita', 'convertido', 'descartado']);
 const DEDUPE_WINDOW_HOURS = parseInt(process.env.INTAKE_DEDUPE_WINDOW_HOURS || '24', 10);
+const WORDPRESS_FORM_SOURCES = new Set(['wordpress_elementor', 'wordpress_appointment']);
 const LEAD_COMPETITION_STATS_CACHE_TTL_MS = Math.max(
   60_000,
   parseInt(process.env.LEAD_COMPETITION_STATS_CACHE_TTL_MS || `${5 * 60 * 1000}`, 10) || (5 * 60 * 1000),
@@ -2957,7 +2958,7 @@ async function dedupeAndCreateLead(leadPayload, rawPayload = {}, attributionStep
     phone_hash: normalizedPhone ? hashValue(normalizedPhone) : null
   };
 
-  const deliveryScope = (payload.external_source === 'wordpress_elementor' || options.phoneClinicScoped) && payload.clinica_id
+  const deliveryScope = (WORDPRESS_FORM_SOURCES.has(payload.external_source) || options.phoneClinicScoped) && payload.clinica_id
     ? { clinica_id: payload.clinica_id } : {};
 
   const createLead = async (transaction = null) => {
@@ -3854,7 +3855,10 @@ exports.ingestLead = asyncHandler(async (req, res) => {
         payload_json: formSubmission.payload || req.body || {},
         submitted_at: formSubmission.submitted_at || new Date(),
       };
-      if (externalSource === 'wordpress_elementor' && lead?.id && eventId) {
+      if (WORDPRESS_FORM_SOURCES.has(externalSource) && lead?.id && eventId) {
+        if (externalSource === 'wordpress_appointment') {
+          attributes.payload_json = { ...attributes.payload_json, event_id: String(eventId) };
+        }
         formSubmissionEvent = await db.sequelize.transaction({ isolationLevel: 'READ COMMITTED' }, async transaction => {
           await LeadIntake.findByPk(lead.id, { attributes: ['id'], transaction, lock: transaction.LOCK.UPDATE });
           const existing = await FormSubmissionEvent.findOne({
@@ -3886,9 +3890,10 @@ exports.ingestLead = asyncHandler(async (req, res) => {
         payload: formSubmission.payload || req.body || {},
       });
     } catch (formErr) {
-      if (externalSource === 'wordpress_elementor') {
-        console.warn('wordpress_elementor_intake_retry_required');
-        return res.status(503).json({ error: 'wordpress_elementor_intake_retry_required' });
+      if (WORDPRESS_FORM_SOURCES.has(externalSource)) {
+        const code = `${externalSource}_intake_retry_required`;
+        console.warn(code);
+        return res.status(503).json({ error: code });
       }
       console.warn('⚠️ No se pudo registrar/reanudar envío de formulario:', formErr.message || formErr);
     }

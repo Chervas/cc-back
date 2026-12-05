@@ -26,7 +26,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
   const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset', 'SocialAdsEntity',
-    'SocialAdsInsightsDaily', 'MetaSignalDelivery',
+    'SocialAdsInsightsDaily', 'MetaSignalDelivery', 'MetaConnectionAssignment', 'MetaMarketingBrokerBinding',
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
@@ -246,6 +246,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(leadAudits.filter(audit => audit.attribution_steps?.type !== LEAD_PATIENT_CONTEXT_TYPE).length, 1);
     const duplicate = await submit(); assert.equal(duplicate.status, 409, JSON.stringify(duplicate.body));
     assert.equal(duplicate.body.id, lead.id); assert.equal(await models.LeadIntake.count(), beforeLeadCount + 1);
+    assert.equal(await models.FormSubmissionEvent.count({ where: { lead_intake_id: lead.id, clinic_id: clinic } }), 1);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
     assert.equal(await models.JobRequest.count(), 0);
     report.checks.push('signed appointment form preserves its Google campaign and original landing, uses one lead and receipt after retry, and makes no advertising job before authorization');
@@ -631,6 +632,50 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.notEqual(foreignContact.body.id, received.body.id);
     assert.equal((await models.LeadIntake.findByPk(foreignContact.body.id)).clinica_id, 71);
     report.checks.push('repeat phone contacts verify their own page once in the existing clinic lead; another clinic never reuses that lead or its origin');
+
+    const metaWebAccount = '9912345678', metaWebCampaign = '99101';
+    await models.ClinicMetaAsset.create({ clinicaId: clinic, assignmentScope: 'clinic', metaConnectionId: 9,
+      assetType: 'ad_account', metaAssetId: `act_${metaWebAccount}`, isActive: true });
+    await models.MetaConnectionAssignment.create({ scopeKey: `clinic:${clinic}`, assignmentScope: 'clinic', clinicaId: clinic,
+      metaConnectionId: 9, status: 'active', connectedAt: new Date() });
+    await models.ExternalCampaignInventory.create({ provider: 'meta_ads', customer_id: metaWebAccount, campaign_id: metaWebCampaign,
+      campaign_name: 'Campaña web ficticia de Meta', status: 'ACTIVE', last_seen_at: new Date() });
+    const landing = `https://${domain}/ads/cita-meta/`;
+    await observePage(clinic, landing);
+    const metaBooking = { ...submission, event_id: 'qa-meta-appointment', external_id: 'qa-meta-appointment',
+      attribution: { cc_meta_account_id: metaWebAccount, cc_meta_campaign_id: metaWebCampaign, landing_url: landing },
+      form_submission: { ...submission.form_submission, fields: { nombre: 'Solicitud ficticia Meta', email: 'booking-meta@example.invalid' } } };
+    const result = await submit(metaBooking, phoneSite.hmac_key);
+    assert.equal(result.status, 201, JSON.stringify(result.body));
+    const savedMetaReceipt = { lead_intake_id: result.body.id };
+    const { loadWebReceiptEvidence } = require('../../services/campaignWorkspaceReception.service');
+    const metaDestination = { id: 'm:qa:appointment', clinicId: clinic, assigned: true, destination: 'web',
+      destinationComplete: true, destinationCheckedAt: new Date().toISOString(),
+      provider: 'meta_ads', account_id: metaWebAccount, campaign_id: metaWebCampaign, urls: [landing] };
+    const readBooking = async (target = metaDestination) => (await loadWebReceiptEvidence({ models,
+      campaigns: [target], captureByClinic: new Map() })).get(target.id);
+    assert.equal((await readBooking()).ready, true);
+    assert.equal((await readBooking({ ...metaDestination, campaign_id: '99102' })).ready, false);
+    const metaEvidence = (await loadWebEvidence({ models, campaigns: [metaDestination],
+      selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
+      scope: { clinicIds: [clinic] }, now: new Date() })).get(metaDestination.id);
+    assert.equal(metaEvidence.reception.state, 'verified');
+    assert.deepEqual(metaEvidence.webPages, [{ received: true, status: 'verified', url: landing }]);
+    for (const replay of await Promise.all([submit(metaBooking, phoneSite.hmac_key), submit(metaBooking, phoneSite.hmac_key)])) {
+      assert.equal(replay.status, 409); assert.equal(replay.body.id, result.body.id);
+    }
+    assert.equal(await models.FormSubmissionEvent.count({ where: savedMetaReceipt }), 1);
+    const foreignBookingPage = `https://${foreignHost}/pedir-cita/`;
+    const foreignBooking = { ...metaBooking, clinic_id: 71, event_id: 'qa-meta-appointment-foreign', external_id: 'qa-meta-appointment-foreign',
+      page_url: foreignBookingPage, attribution: { ...metaBooking.attribution, landing_url: `https://${foreignHost}/ads/cita-meta/` },
+      form_submission: { ...metaBooking.form_submission, page_url: foreignBookingPage } };
+    const foreignResult = await submit(foreignBooking, foreignPhoneSite.hmac_key);
+    assert.equal(foreignResult.status, 201);
+    assert.notEqual(foreignResult.body.id, result.body.id);
+    assert.equal((await models.LeadIntake.findByPk(foreignResult.body.id)).clinica_id, 71);
+    assert.equal((await readBooking({ ...metaDestination, clinicId: 71, urls: [foreignBooking.attribution.landing_url] })).ready, false);
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
+    report.checks.push('signed Meta appointment verifies its original ad and clinic; replay preserves one form receipt and the same contact in another clinic stays separate');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }
