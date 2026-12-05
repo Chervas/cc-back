@@ -429,6 +429,12 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     await require('./fixtures/google_workspace_broker_checks.fixture')({ models, sql, report, broker, delivery, mapping,
       now: () => new Date(at), writes: () => providerWrites, calls: () => remoteCalls.length, validations,
       setAfterRemote: fn => { afterRemote = fn; }, setBeforeRemote: fn => { beforeRemote = fn; },
+      setReceiptRead: allowed => {
+        const grant = f.policy.grants[0];
+        grant.operations = grant.operations.filter(operation => operation !== C.OPERATIONS.status);
+        if (allowed) grant.operations.push(C.OPERATIONS.status);
+        remote = makeRemote();
+      },
       setProviderMode: value => { providerMode = value; } });
 
     await require('./fixtures/google_receipt_review_checks.fixture')({ models, sql, report, broker, mapping, context,

@@ -76,7 +76,7 @@ function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, n
     const control = request.operation === ads.REVOKE_OPERATION && principal.id === s.controlPrincipalId;
     const conversionScope = action.enrollmentScope(binding, request.assetRef);
     const explicitConversion = conversionScope === s && row.state === 'active'
-      && contract.conversionOperations.includes(request.operation) && policy.grants.some(grant =>
+      && contract.allowsConversionOperation(binding, row.asset, request.operation) && policy.grants.some(grant =>
         grant.principalId === principal.id && grant.tenantRef === row.tenant && grant.connectionRef === row.connection
         && grant.assetRef === row.asset && grant.operations.includes(request.operation));
     if (!control) {

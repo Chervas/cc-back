@@ -5,7 +5,7 @@ const { randomUUID, createHash } = require('node:crypto');
 
 // Invoked only inside the owned MySQL/socket fixture. These are real SQL models
 // for the fields read by the services; only Google/AWS transport is fictitious.
-module.exports = async ({ models, sql, report, broker, mapping, now, writes, calls, validations, setAfterRemote, setBeforeRemote, setProviderMode }) => {
+module.exports = async ({ models, sql, report, broker, mapping, now, writes, calls, validations, setAfterRemote, setBeforeRemote, setReceiptRead, setProviderMode }) => {
   const B = require('../../../services/googleAdsBroker.service');
   const previous = B.forModels;
   B.forModels = requested => { assert.equal(requested, models); return broker; };
@@ -51,6 +51,17 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     assert.equal(validations.filter(body => body.events[0].eventSource === 'OTHER').length, 2);
     report.checks.push('actual workspace preparation lists actions through the signed Ads broker and validates web/native origins with five fictitious validate-only calls and no event ingestion');
 
+    setReceiptRead(false);
+    try {
+      const pending = await prepare();
+      assert(pending.preparation.events.every(row => row.state === 'failed' && row.error === 'workspace_google_transport_permission_pending'));
+      const review = await authorization.loadSignalAuthorizationReview({ models, scope, setting: await getSetting(), now: now() });
+      assert.equal(review.review.accounts[0].error, 'workspace_google_transport_permission_pending');
+      assert.equal(review.authorization, null);
+      assert.equal(writes(), beforeValidation);
+    } finally { setReceiptRead(true); }
+    report.checks.push('a successful Google validation without permission to inspect the receipt cannot authorize the workspace');
+
     const deny = async () => { throw Object.assign(new Error('fictitious private error'), { code: 'scope_denied' }); };
     for (const [method, expected] of [['read', 'workspace_google_catalogue_pending'],
       ['conversion', 'workspace_google_delivery_permission_pending']]) {
@@ -95,6 +106,8 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     report.checks.push('workspace review remains token-free and runtime accepts only an in-process grant with a currently authorized clinic, rejecting fabricated or serialized grants');
 
     const cfg = await models.IntakeConfig.findByPk(1);
+    await models.ExternalCampaignAssignment.create({ provider: 'google_ads', customer_id: mapping.customerId,
+      campaign_id: '200', status: 'active', clinica_id: 71 });
     const dependencies = { models, now, ensureToken: () => assert.fail('no local OAuth in managed workspace'),
       uploadConversion: () => assert.fail('no legacy event transport in managed workspace') };
     const web = () => ({ cfgRecord: cfg, clinicId: 71, eventName: 'lead', eventId: randomUUID(),
@@ -107,7 +120,7 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
       selectedClinics: [await models.Clinica.findByPk(71, { raw: true })], now: now() });
     const firstWeb = web(), beforeWeb = writes();
     const uploaded = await uploadWeb(firstWeb);
-    assert.equal(uploaded.sent, true); assert.equal(writes(), beforeWeb + 1);
+    assert.equal(uploaded.sent, true, uploaded.reason); assert.equal(writes(), beforeWeb + 1);
     const attempt = await models.GoogleAdsConversionUploadAttempt.findByPk(uploaded.audit_id);
     assert.equal(attempt.connectionSource, 'workspace_mandate');
     assert.equal(attempt.requestMetadata.workspace_delivery.schema_version, 2);
@@ -122,8 +135,6 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     await current.update({ activation, version: current.version + 1 });
     report.checks.push('a paused SQL workspace mandate stops the managed web flow before creating an attempt or calling the provider');
 
-    await models.ExternalCampaignAssignment.create({ provider: 'google_ads', customer_id: mapping.customerId,
-      campaign_id: '200', status: 'active', clinica_id: 71 });
     const nativeId = 'fictitious-native-id';
     await models.LeadIntake.create({ id: 19, clinica_id: 71, grupo_clinica_id: 5, source: 'google_ads', source_detail: 'leadgen_form:300',
       external_source: 'google_lead_form', external_id: createHash('sha256').update(nativeId).digest('hex'),

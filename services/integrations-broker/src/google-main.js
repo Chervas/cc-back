@@ -123,7 +123,7 @@ function validateConfig(config) {
         const enrolledScope = actionContract.enrollmentScope(binding, grant.assetRef);
         if (enrolledScope) {
           if (!conversions || grant.tenantRef !== enrolledScope.tenantRef || grant.principalId !== enrolledScope.readPrincipalId
-            || grant.operations.some(op => !enrollmentContract.conversionOperations.includes(op))) fail('invalid_request');
+            || grant.operations.some(op => !enrollmentContract.allowsConversionOperation(binding, grant.assetRef, op))) fail('invalid_request');
         } else adsContract.resource(binding, grant.assetRef);
         if (grant.operations.some(op => Object.values(optimizationContract.OPERATIONS).includes(op))) optimizationContract.resource(binding, grant.assetRef);
         if (grant.operations.some(op => Object.values(actionContract.OPERATIONS).includes(op))

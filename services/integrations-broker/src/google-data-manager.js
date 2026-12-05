@@ -82,21 +82,25 @@ function createDataManagerOperations({ store, http, destinations, now = Date.now
       const raw = await http({ hostname: 'datamanager.googleapis.com', path: '/v1/events:ingest',
         token: secret, quotaProjectId: target.quotaProjectId, json, signal });
       verify();
-      return C.ingestResult(raw, requestId, operation === C.OPERATIONS.validate);
+      const result = C.ingestResult(raw, requestId, operation === C.OPERATIONS.validate);
+      if (operation === C.OPERATIONS.validate && payload.checkDelivery) {
+        result.deliveryAuthorized = [C.OPERATIONS.ingest, C.OPERATIONS.status].every(required =>
+          context.policy.grants.some(grant => grant.principalId === principalId && grant.tenantRef === tenantRef
+            && grant.connectionRef === binding.connectionRef && grant.assetRef === assetRef && grant.operations.includes(required)));
+      }
+      return result;
     },
     project(result) {
       if (Buffer.byteLength(JSON.stringify(result)) > 32768) fail('provider_failed');
       return structuredClone(result);
     },
-    commit({ request, principal, policy, result }) {
+    commit({ request, principal, binding, result }) {
       if (isReceiptRead(operation)) {
-        const binding = policy.connections.find(row => row.connectionRef === request.connectionRef);
         const { row } = receipt(request, principal, binding, operation === C.OPERATIONS.reconcile);
         if (row.id !== result.data.submissionId || row.provider_id !== result.data.requestId) fail('scope_denied');
         return;
       }
       if (operation !== C.OPERATIONS.ingest) return;
-      const binding = policy.connections.find(row => row.connectionRef === request.connectionRef);
       const target = resource(binding, request.assetRef, request.payload, principal, request.tenantRef);
       const pending = store.db.prepare('SELECT scope_digest FROM google_data_manager_receipts WHERE id=?').get(request.requestId);
       if (pending?.scope_digest !== C.scopeDigest(binding, request.assetRef, request.payload, target)) fail('scope_denied');

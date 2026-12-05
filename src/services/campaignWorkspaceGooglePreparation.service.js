@@ -67,7 +67,8 @@ async function googlePreparationContext({ models, scope, accountId, transaction 
     sorted(relevantAssignments.map(row => [row.id, row.scopeKey, row.googleConnectionId, row.status, row.connectedAt])),
     connection.id, connection.googleUserId, String(connection.scopes || '').split(/[\s,]+/).filter(Boolean).sort()]);
   const fingerprint = hash([grantFingerprint, setting.preferences,
-    sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() })))]);
+    sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() }))),
+    ...(brokerGrant ? ['broker_delivery_permission'] : [])]);
   return { setting, connection, brokerGrant, fingerprint, grantFingerprint, events, accountId, loginCustomerId: [...loginIds][0] || null };
 }
 
@@ -96,6 +97,7 @@ function checkError(error) {
 }
 
 function operationError(error, operation) {
+  if (error?.code === 'workspace_google_transport_permission_pending') return error.code;
   if (['scope_denied', 'operation_denied', 'broker_cohort_disabled'].includes(error?.code)) {
     return operation === 'catalogue' ? 'workspace_google_catalogue_pending' : 'workspace_google_delivery_permission_pending';
   }
@@ -151,9 +153,10 @@ async function checkConversions(context, { list = listConversionActions, ensureT
         const sources = ['qualified_lead', 'schedule'].includes(row.event) ? ['WEB', 'OTHER'] : ['WEB'];
         for (const eventSource of sources) {
           const response = await runtime.broker.conversion(runtime.account, runtime.brokerContext, 'validate', {
-            conversionActionId: action.id, eventName: row.event, eventSource,
+            conversionActionId: action.id, eventName: row.event, eventSource, checkDelivery: true,
           }, { requestId: crypto.randomUUID(), beforeExecute: guard, timeoutMs: remaining(12000) });
           if (response?.validated !== true || response.warningCount !== 0) fail('data_manager_validation_unconfirmed');
+          if (response.deliveryAuthorized !== true) fail('workspace_google_transport_permission_pending');
         }
         row.state = 'verified'; row.error = null; continue;
       }

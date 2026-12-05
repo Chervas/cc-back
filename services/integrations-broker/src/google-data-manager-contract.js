@@ -38,7 +38,11 @@ const eventSchema = object({ timestamp: stamp, transactionId: { type: ['string',
   userIdentifiers: { type: 'array', maxItems: 2, items: object({ type: { enum: identifiers }, sha256: digest }) },
   enhancedPolicyDigest: nullableDigest,
 });
-const validators = { [OPERATIONS.validate]: schema(choice), [OPERATIONS.ingest]: schema({ ...choice, event: eventSchema }),
+const validateChoice = schema(choice);
+const validateWithDeliveryCheck = schema({ ...choice, checkDelivery: { const: true } });
+const validators = { [OPERATIONS.validate]: payload => Object.hasOwn(payload || {}, 'checkDelivery')
+  ? validateWithDeliveryCheck(payload) : validateChoice(payload),
+  [OPERATIONS.ingest]: schema({ ...choice, event: eventSchema }),
   [OPERATIONS.status]: schema({ submissionId: uuid }), [OPERATIONS.reconcile]: schema({ submissionId: uuid }) };
 const validStamp = value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
 function validate(operation, payload) {

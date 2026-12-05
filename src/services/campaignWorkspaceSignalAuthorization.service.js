@@ -65,6 +65,7 @@ function preparedAccount(context, account, events, now) {
     else if (failedGoogleEvents.some(row => row.state === 'review')) result.error = 'workspace_signal_preparation_required';
     else if (failedGoogleEvents.some(row => row.state === 'missing')) result.error = 'workspace_google_actions_missing';
     else if (failedGoogleEvents.some(row => row.error === 'workspace_google_delivery_permission_pending')) result.error = 'workspace_google_delivery_permission_pending';
+    else if (failedGoogleEvents.some(row => row.error === 'workspace_google_transport_permission_pending')) result.error = 'workspace_google_transport_permission_pending';
     else result.error = 'workspace_signal_preparation_required';
   }
   return { review: result, destination: result.ready ? {

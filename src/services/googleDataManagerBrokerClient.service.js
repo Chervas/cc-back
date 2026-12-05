@@ -13,10 +13,10 @@ const SAFE = new Set(['broker_binding_invalid', 'broker_cohort_disabled', 'broke
   'audit_unavailable', 'idempotency_conflict', 'outcome_unknown', 'request_in_progress', 'conversion_paused', 'consent_not_granted',
   ...Object.keys(VALIDATION_CODES)]);
 const safe = error => SAFE.has(error?.code) ? error.code : 'google_data_manager_broker_failed';
-function project(family, data, requestId, captured, expectedActionId, expectedSubmissionId) {
+function project(family, data, requestId, captured, expectedActionId, payload) {
   if (!plain(data) || Buffer.byteLength(JSON.stringify(data)) > 32768) fail('broker_response_invalid');
   if (family === 'status' || family === 'reconcile') {
-    if (!exact(data, 'submissionId,requestId,requestStatusPerDestination') || data.submissionId !== expectedSubmissionId
+    if (!exact(data, 'submissionId,requestId,requestStatusPerDestination') || data.submissionId !== payload.submissionId
       || !C.providerId(data.requestId)) fail('broker_response_invalid');
     let projected;
     try { projected = C.statusResult(data, { customerId: captured.customerId, loginCustomerId: captured.loginCustomerId,
@@ -28,8 +28,10 @@ function project(family, data, requestId, captured, expectedActionId, expectedSu
   }
   if (!Number.isInteger(data.warningCount) || data.warningCount < 0 || data.warningCount > 100) fail('broker_response_invalid');
   if (family === 'validate') {
-    if (!exact(data, 'validated,warningCount') || data.validated !== (data.warningCount === 0)) fail('broker_response_invalid');
-    return { validated: data.validated, warningCount: data.warningCount };
+    const keys = payload.checkDelivery ? 'deliveryAuthorized,validated,warningCount' : 'validated,warningCount';
+    if (!exact(data, keys) || data.validated !== (data.warningCount === 0)
+      || payload.checkDelivery && typeof data.deliveryAuthorized !== 'boolean') fail('broker_response_invalid');
+    return data;
   }
   if (!exact(data, 'accepted,submissionId,requestId,warningCount') || data.accepted !== true
     || data.submissionId !== requestId || !C.providerId(data.requestId)) fail('broker_response_invalid');
@@ -77,7 +79,7 @@ function createGoogleDataManagerBrokerClient({ client, assertContext, now = Date
         tenantRef: captured.tenantRef, assetRef: captured.assetRef, payload }, { timeoutMs: Math.min(30000, deadline - now()) });
       await verify();
       if (response?.requestId !== requestId) fail('broker_response_invalid');
-      return project(family, response.data, requestId, captured, expectedActionId, payload.submissionId);
+      return project(family, response.data, requestId, captured, expectedActionId, payload);
     } catch (error) { fail(safe(error)); }
   } };
 }
