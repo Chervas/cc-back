@@ -310,6 +310,7 @@ const TARGETED_INTEGRATION_JOB_TYPES = Object.freeze([
   'managed_campaign.google_search_rollback.v1',
   'whatsapp_template_sync_delayed',
   'campaign_google_leads_sync',
+  'campaign_web_signal',
 ]);
 
 const BACKGROUND_INTEGRATION_JOB_TYPES = Object.freeze([

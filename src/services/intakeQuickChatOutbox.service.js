@@ -81,6 +81,7 @@ async function persistLeadAuditAndQuickChatOutbox({
   createLead,
   rawPayload = {},
   attributionSteps = {},
+  persistWebSignals,
 } = {}, overrides = {}) {
   if (typeof createLead !== 'function') {
     throw new Error('createLead is required for the QuickChat intake outbox');
@@ -134,6 +135,7 @@ async function persistLeadAuditAndQuickChatOutbox({
       },
     }, { transaction });
 
+    await persistWebSignals?.(lead, transaction);
     return { lead, audit, job };
   };
 

@@ -647,6 +647,9 @@ const JOB_HANDLERS = {
   campaign_meta_crm_signal: async (payload = {}, jobRequest = null) => (
     require('./metaLeadLifecycleJob.service').runMetaLeadLifecycleSignalJob(payload, jobRequest)
   ),
+  campaign_web_signal: async (payload = {}, jobRequest = null) => (
+    require('./campaignWorkspaceWebSignalJob.service').runWebSignalJob(payload, jobRequest)
+  ),
   campaign_meta_page_reception: async (payload = {}, jobRequest = null) => (
     require('./campaignWorkspaceMetaPage.service').runPageReceptionJob(payload, jobRequest)
   ),

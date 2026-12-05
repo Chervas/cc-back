@@ -1,4 +1,5 @@
 'use strict';
+const { createHash } = require('node:crypto');
 const { loadGoogleAdsLegacyConnection } = require('./googleAdsLegacyConnection.service');
 const { assertGoogleAdsGrantTransport } = require('./googleAdsGrantTransport.service');
 
@@ -13,6 +14,11 @@ const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const eventKey = value => String(value || '').replace(/[_\s-]/g, '').toLowerCase();
 const reason = error => /^workspace_[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_signal_authorization_unavailable';
+
+function googleWebAuthorizationKey({ route, web, config }) {
+  return createHash('sha256').update(JSON.stringify([route.destinationKey, web.fingerprint,
+    route.authorization.policyRefs, config])).digest('hex');
+}
 
 async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, customData = {}, eventName, crmEventSource = null,
   now = new Date(), routingScope = null, verifyRoute, webRecords = null,
@@ -53,8 +59,10 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
   const models = dependencies.models || require('../../models');
   const now = () => typeof dependencies.now === 'function' ? dependencies.now() : dependencies.now || new Date();
   const upload = dependencies.upload || require('./googleAdsConversionUpload.service').maybeUploadGoogleConversion;
-  const existingUpload = () => upload({ ...options, dependencies: { ...dependencies,
-    auditModel: dependencies.auditModel || models.GoogleAdsConversionUploadAttempt } });
+  const expected = dependencies.expectedAuthorizationKey;
+  const existingUpload = () => expected
+    ? { sent: false, reason: 'workspace_web_signal_authorization_changed' }
+    : upload({ ...options, dependencies: { ...dependencies, auditModel: dependencies.auditModel || models.GoogleAdsConversionUploadAttempt } });
   if (!['lead', 'contact', 'qualifiedlead', 'schedule', 'purchase'].includes(eventKey(options.eventName))) return existingUpload();
   let context;
   try {
@@ -73,7 +81,11 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
     if (/^workspace_/.test(error.code || '')) return { sent: false, reason: reason(error) };
     throw error;
   }
+  if (expected && (!context || googleWebAuthorizationKey(context) !== expected)) {
+    return { sent: false, reason: 'workspace_web_signal_authorization_changed' };
+  }
   if (!context) return existingUpload();
+  if (dependencies.legacyCapture) return { sent: false, reason: 'workspace_web_signal_authorization_changed' };
   const { route, web, config, campaignId } = context;
   const eventName = eventKey(options.eventName) === 'qualifiedlead' ? 'qualified_lead' : eventKey(options.eventName);
   const binding = () => googleWorkspaceRouteDeliveryContext({ context, campaignId });
@@ -84,6 +96,7 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
       googleDeliveryContext: binding,
       resolveWorkspaceSignalPolicy: async () => {
         try {
+          await dependencies.validateSource?.();
           const fresh = await resolveWorkspaceGoogleWebContext({ models, clinicId: options.clinicId, recordId: web.record.id,
             customData: options.customData, eventName, crmEventSource: options.crmEventSource, now: now() });
           if (!fresh || fresh.route.destinationKey !== route.destinationKey || fresh.web.fingerprint !== web.fingerprint
@@ -104,4 +117,4 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
     } });
 }
 
-module.exports = { resolveWorkspaceGoogleWebContext, maybeUploadCampaignGoogleConversion };
+module.exports = { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion };

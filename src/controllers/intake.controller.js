@@ -44,6 +44,7 @@ const {
   normalizeGoogleConsent,
 } = require('../services/googleAdsConversionUpload.service');
 const { maybeUploadCampaignGoogleConversion: maybeUploadGoogleConversion } = require('../services/campaignWorkspaceGoogleConversion.service');
+const { prepareWebSignals, persistLeadAndWebSignals, persistWebSignalJobs } = require('../services/campaignWorkspaceWebSignalJob.service');
 const webEventsService = require('../services/webEvents.service');
 const { getIO } = require('../services/socket.service');
 const jobRequestsService = require('../services/jobRequests.service');
@@ -3063,11 +3064,17 @@ async function dedupeAndCreateLead(leadPayload, rawPayload = {}, attributionStep
       createLead,
       rawPayload,
       attributionSteps,
+      persistWebSignals: options.webSignals?.requests.length
+        ? (lead, transaction) => persistWebSignalJobs(lead, options.webSignals, { transaction }) : undefined,
     });
     if (typeof options.onQuickChatOutboxCreated === 'function') {
       options.onQuickChatOutboxCreated(persisted);
     }
     return persisted.lead;
+  }
+
+  if (options.webSignals?.requests.length) {
+    return persistLeadAndWebSignals({ createLead, rawPayload, attributionSteps, plan: options.webSignals, models: db });
   }
 
   const lead = await createLead();
@@ -3666,9 +3673,19 @@ exports.ingestLead = asyncHandler(async (req, res) => {
     resolved_clinic_id: clinicaIdParsed,
     resolved_group_id: grupoClinicaIdParsed,
   });
+  const requestedEventName = String(coalesce(body.event_name, body.eventName) || '').trim().toLowerCase();
+  const normalizedEventNameForCapi =
+    requestedEventName === 'contact' ? 'Contact' :
+      requestedEventName === 'schedule' ? 'Schedule' :
+        requestedEventName === 'purchase' ? 'Purchase' :
+          'Lead';
+  const webSignalPlan = isDirectQuickChatSummary ? null : await prepareWebSignals({ models: db, lead: leadPayload,
+    recordId: cfg?.id, metaIdentity: metaWebIdentity, eventName: normalizedEventNameForCapi });
+  if (webSignalPlan?.reviewFailed) console.warn('workspace_web_signal_preparation_unavailable');
   try {
     lead = await dedupeAndCreateLead(leadPayload, req.body || {}, leadAttributionSteps, {
       quickChatOutbox: isQuickChatOutboxLead,
+      webSignals: webSignalPlan,
       onQuickChatOutboxCreated: ({ job }) => {
         quickChatOutboxJob = job || null;
       },
@@ -3969,117 +3986,110 @@ exports.ingestLead = asyncHandler(async (req, res) => {
     return res.status(409).json({ message: dedupeConflict.message, id: dedupeConflict.existingId, reason: dedupeConflict.message });
   }
 
-  // Permite al snippet solicitar un evento concreto (p. ej. Contact para tel_modal).
-  // Si viene vacío o es inválido, mantenemos Lead por defecto (compatibilidad).
-  const requestedEventNameRaw = coalesce(body.event_name, body.eventName);
-  const requestedEventName = requestedEventNameRaw ? String(requestedEventNameRaw).trim().toLowerCase() : '';
-  const normalizedEventNameForCapi =
-    requestedEventName === 'contact' ? 'Contact' :
-      requestedEventName === 'schedule' ? 'Schedule' :
-        requestedEventName === 'purchase' ? 'Purchase' :
-          'Lead';
-
-  const finalClinicCfg = clinicaIdParsed !== null
-    ? await IntakeConfig.findOne({ where: { clinic_id: clinicaIdParsed }, raw: true })
-    : null;
-  const finalGroupCfg = grupoClinicaIdParsed !== null
-    ? await IntakeConfig.findOne({ where: { group_id: grupoClinicaIdParsed, assignment_scope: 'group' }, raw: true })
-    : null;
-  const effectiveTracking = resolveEffectiveTrackingFromRecords({
-    clinicId: clinicaIdParsed,
-    groupId: grupoClinicaIdParsed,
-    selectedRecord: cfg,
-    clinicCfg: finalClinicCfg,
-    groupCfg: finalGroupCfg
-  });
-  const metaRuntime = await resolveMetaCapiRuntimeConfig({
-    clinicId: clinicaIdParsed,
-    groupId: grupoClinicaIdParsed,
-    selectedRecord: cfg,
-    clinicCfg: finalClinicCfg,
-    groupCfg: finalGroupCfg
-  });
-  const leadConsentModeEnabled = [cfg, finalClinicCfg, finalGroupCfg].some(isConsentModeEnabledForRecord);
-  const leadMarketingConsent = normalizeMarketingConsent(coalesce(body.consent, body.consentimiento_canal) || null);
-  const allowLeadAdPlatformEvents = !leadConsentModeEnabled || leadMarketingConsent === true;
-
-  // Emitir a Meta CAPI si hay datos mínimos
-  try {
-    const userData = buildMetaUserData({
-      email: leadEmail,
-      phone: leadTelefono,
-      ip: coalesce(ip, req.headers['x-forwarded-for'], req.socket?.remoteAddress),
-      ua: coalesce(user_agent, req.headers['user-agent']),
-      externalId: lead.id
-    });
-    if (allowLeadAdPlatformEvents && Number(lead?.clinica_id) === clinicaIdParsed) {
-      await sendMetaEvent({
-        webIdentity: await resolveMetaWebLeadIdentity({ models: db, lead }),
-        requirePersistedIdentity: true, leadId: lead.id,
-        eventName: normalizedEventNameForCapi,
-        eventTime: Math.floor(Date.now() / 1000),
-        eventId: lead.event_id || `lead-${lead.id}`,
-        actionSource: 'website',
-        eventSourceUrl: pageUrlValue || landingUrlValue || null,
-        clinicId: clinicaIdParsed,
-        source: normalizedSource,
-        sourceDetail: source_detail || null,
-        utmCampaign: utmCampaign || null,
-        userData,
-        pixelId: metaRuntime.pixelId,
-        accessToken: metaRuntime.accessToken,
-        signalPolicyRecord: metaRuntime.signalPolicyRecord,
-        webPolicyRecord: metaRuntime.webPolicyRecord,
-        adAccountId: metaRuntime.adAccountId,
-        campaignId: body.meta_ads_campaign_id || null,
-        advertisingConsent: leadMarketingConsent
-      });
-    }
-  } catch (e) {
-    console.warn('⚠️ No se pudo enviar evento Meta CAPI:', e.message || e);
-  }
-
-  // Conversión server-side de Google Ads al capturar lead/contact.
-  // Siempre que sea posible se atribuye por click id. Para los scopes/eventos
-  // autorizados y con consentimiento explícito, la misma petición añade email
-  // y teléfono normalizados + SHA-256 como Conversión mejorada; nunca adjunta
-  // tratamiento, página sensible ni datos clínicos.
-  try {
-    const googleCustomData = {
-      gclid: gclidValue || null,
-      gbraid: gbraidValue || null,
-      wbraid: wbraidValue || null,
-      client_id: gaClientIdValue || null,
-      value: coalesce(body.value, body.conversion_value),
-      currency: coalesce(body.currency, body.conversion_currency),
-      conversion_time: coalesce(body.conversion_time, body.conversionDateTime, new Date()),
-      customer_id: coalesce(googleAdsCustomerIdValue, body.customerId),
-      campaign_id: googleAdsCampaignIdValue || null,
-      conversion_action: coalesce(body.conversion_action, body.conversionAction),
-      conversion_action_id: coalesce(body.conversion_action_id, body.conversionActionId),
-      send_to: coalesce(body.send_to, body.sendTo),
-      consent: coalesce(body.consent, body.consentimiento_canal)
-    };
-    await maybeUploadGoogleConversion({
-      cfgRecord: cfg,
-      signalPolicyRecord: effectiveTracking.google_ads?.config_source === 'group' ? finalGroupCfg : finalClinicCfg,
-      googleAdsConfig: effectiveTracking.google_ads,
-      eventName: normalizedEventNameForCapi,
-      customData: googleCustomData,
-      userData: {
-        email: leadEmail,
-        phone: leadTelefono
-      },
-      consent: coalesce(body.consent, body.consentimiento_canal),
-      eventId: lead.event_id || `lead-${lead.id}`,
+  if (!webSignalPlan) {
+    const finalClinicCfg = clinicaIdParsed !== null
+      ? await IntakeConfig.findOne({ where: { clinic_id: clinicaIdParsed }, raw: true })
+      : null;
+    const finalGroupCfg = grupoClinicaIdParsed !== null
+      ? await IntakeConfig.findOne({ where: { group_id: grupoClinicaIdParsed, assignment_scope: 'group' }, raw: true })
+      : null;
+    const effectiveTracking = resolveEffectiveTrackingFromRecords({
       clinicId: clinicaIdParsed,
       groupId: grupoClinicaIdParsed,
-      assignmentScope: effectiveTracking.google_ads?.config_source === 'group' ? 'group' : 'clinic',
-      allowUpload: allowLeadAdPlatformEvents,
-      consentModeEnabled: leadConsentModeEnabled
+      selectedRecord: cfg,
+      clinicCfg: finalClinicCfg,
+      groupCfg: finalGroupCfg
     });
-  } catch (adsErr) {
-    console.warn('⚠️ Google Ads upload error (ingestLead):', adsErr.response?.data || adsErr.message || adsErr);
+    const metaRuntime = await resolveMetaCapiRuntimeConfig({
+      clinicId: clinicaIdParsed,
+      groupId: grupoClinicaIdParsed,
+      selectedRecord: cfg,
+      clinicCfg: finalClinicCfg,
+      groupCfg: finalGroupCfg
+    });
+    const leadConsentModeEnabled = [cfg, finalClinicCfg, finalGroupCfg].some(isConsentModeEnabledForRecord);
+    const leadMarketingConsent = normalizeMarketingConsent(coalesce(body.consent, body.consentimiento_canal) || null);
+    const allowLeadAdPlatformEvents = !leadConsentModeEnabled || leadMarketingConsent === true;
+
+    // Emitir a Meta CAPI si hay datos mínimos
+    try {
+      const userData = buildMetaUserData({
+        email: leadEmail,
+        phone: leadTelefono,
+        ip: coalesce(ip, req.headers['x-forwarded-for'], req.socket?.remoteAddress),
+        ua: coalesce(user_agent, req.headers['user-agent']),
+        externalId: lead.id
+      });
+      if (allowLeadAdPlatformEvents && Number(lead?.clinica_id) === clinicaIdParsed) {
+        await sendMetaEvent({
+          webIdentity: await resolveMetaWebLeadIdentity({ models: db, lead }),
+          requirePersistedIdentity: true, leadId: lead.id,
+          eventName: normalizedEventNameForCapi,
+          eventTime: Math.floor(Date.now() / 1000),
+          eventId: lead.event_id || `lead-${lead.id}`,
+          actionSource: 'website',
+          eventSourceUrl: pageUrlValue || landingUrlValue || null,
+          clinicId: clinicaIdParsed,
+          source: normalizedSource,
+          sourceDetail: source_detail || null,
+          utmCampaign: utmCampaign || null,
+          userData,
+          pixelId: metaRuntime.pixelId,
+          accessToken: metaRuntime.accessToken,
+          signalPolicyRecord: metaRuntime.signalPolicyRecord,
+          webPolicyRecord: metaRuntime.webPolicyRecord,
+          adAccountId: metaRuntime.adAccountId,
+          campaignId: body.meta_ads_campaign_id || null,
+          advertisingConsent: leadMarketingConsent
+        }, { legacyCapture: true });
+      }
+    } catch (e) {
+      console.warn('⚠️ No se pudo enviar evento Meta CAPI:', e.message || e);
+    }
+
+    // Conversión server-side de Google Ads al capturar lead/contact.
+    // Siempre que sea posible se atribuye por click id. Para los scopes/eventos
+    // autorizados y con consentimiento explícito, la misma petición añade email
+    // y teléfono normalizados + SHA-256 como Conversión mejorada; nunca adjunta
+    // tratamiento, página sensible ni datos clínicos.
+    try {
+      const googleCustomData = {
+        gclid: gclidValue || null,
+        gbraid: gbraidValue || null,
+        wbraid: wbraidValue || null,
+        client_id: gaClientIdValue || null,
+        value: coalesce(body.value, body.conversion_value),
+        currency: coalesce(body.currency, body.conversion_currency),
+        conversion_time: coalesce(body.conversion_time, body.conversionDateTime, new Date()),
+        customer_id: coalesce(googleAdsCustomerIdValue, body.customerId),
+        campaign_id: googleAdsCampaignIdValue || null,
+        conversion_action: coalesce(body.conversion_action, body.conversionAction),
+        conversion_action_id: coalesce(body.conversion_action_id, body.conversionActionId),
+        send_to: coalesce(body.send_to, body.sendTo),
+        consent: coalesce(body.consent, body.consentimiento_canal)
+      };
+      await maybeUploadGoogleConversion({
+        cfgRecord: cfg,
+        signalPolicyRecord: effectiveTracking.google_ads?.config_source === 'group' ? finalGroupCfg : finalClinicCfg,
+        googleAdsConfig: effectiveTracking.google_ads,
+        eventName: normalizedEventNameForCapi,
+        customData: googleCustomData,
+        userData: {
+          email: leadEmail,
+          phone: leadTelefono
+        },
+        consent: coalesce(body.consent, body.consentimiento_canal),
+        eventId: lead.event_id || `lead-${lead.id}`,
+        clinicId: clinicaIdParsed,
+        groupId: grupoClinicaIdParsed,
+        assignmentScope: effectiveTracking.google_ads?.config_source === 'group' ? 'group' : 'clinic',
+        allowUpload: allowLeadAdPlatformEvents,
+        consentModeEnabled: leadConsentModeEnabled,
+        dependencies: { legacyCapture: true }
+      });
+    } catch (adsErr) {
+      console.warn('⚠️ Google Ads upload error (ingestLead):', adsErr.response?.data || adsErr.message || adsErr);
+    }
   }
 
   const quickChatSummaryQueued = isCompletedChatbotLead

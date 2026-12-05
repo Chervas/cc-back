@@ -129,6 +129,7 @@ async function sendCampaignMetaWebEvent(input, dependencies = {}) {
     }
     const scope = await loadSignalRoutingScope({ models, clinicId: input.clinicId });
     if (!scope.settings.some(row => row.activation && row.activation.schema_version !== 1)) return existing(input);
+    if (dependencies.legacyCapture) return { sent: false, reason: 'workspace_web_signal_authorization_changed' };
     if (!['lead', 'contact', 'qualifiedlead', 'schedule'].includes(eventKey(input.eventName))) fail('workspace_event_not_authorized');
     if (input.advertisingConsent !== true) return { sent: false, reason: 'consent_not_granted' };
     if (input.requirePersistedIdentity && !input.webIdentity) fail('workspace_meta_web_identity_required');
