@@ -27,6 +27,40 @@ test('unknown checks and mere authorization never become green', () => {
   assert.ok(result.healthBlocks.every(block => block.tone === 'neutral'));
   assert.equal(result.healthBlocks.find(block => block.id === 'signals').status, 'Sin comprobar');
 });
+test('conversion health separates saved site authorization, recent delivery and attribution in one block', () => {
+  const campaigns = [1, 2].map(clinicId => row(String(clinicId), { campaign: {
+    ...row(String(clinicId)).campaign, clinicId, provider: 'meta_ads', account_id: '20', campaign_id: String(30 + clinicId),
+  } }));
+  const selectedClinics = [1, 2].map(id_clinica => ({ id_clinica, grupoClinicaId: 8 }));
+  const account = { provider: 'meta_ads', account_id: '20', include_future: true };
+  const destination = { provider: 'meta_ads', account_id: '20', transport: 'meta_capi_broker',
+    clinic_destinations: [{ clinic_id: 1, dataset_id: '50', destination_revision: 'a'.repeat(64), events: ['lead'] }] };
+  const setting = { scope_type: 'group', scope_id: 8, accounts: [account], activation: {
+    schema_version: 2, status: 'active', mode: 'measurement', account_authorizations: [account],
+    signals: { enabled: true, events: ['lead'], authorization: { schema_version: 1, clinic_ids: [1, 2], destinations: [destination] } },
+  } };
+  const review = (rows, evidence, settings = [setting]) => buildWorkspaceHealth({ rows, period: { end: '2026-09-09' } },
+    evidence, now, { selectedClinics, settings }).healthBlocks.find(block => block.id === 'signals');
+  const recent = new Map([['1', { signals: { checked: true, ready: true, received: 2 } }]]);
+  const group = review(campaigns, recent);
+  assert.equal(group.status, 'Medición pendiente');
+  assert.equal(group.tone, 'neutral');
+  assert.equal(group.measurementNeedsReview, true);
+  assert.deepEqual(group.findings, []);
+  assert.deepEqual(group.checks.slice(0, 3).map(({ label, value }) => [label, value]), [
+    ['Autorización de envío', '1 de 2 campañas'], ['Envíos revisados', '1 de 2'],
+    ['Atribución de conversiones', 'En los informes de Google Ads o Meta Ads'],
+  ]);
+  assert.equal(review([campaigns[0]], new Map()).status, 'Sin entregas comprobadas');
+  assert.equal(review([campaigns[0]], recent).status, 'Entrega comprobada');
+  const clinic = structuredClone(setting);
+  Object.assign(clinic, { scope_type: 'clinic', scope_id: 1 });
+  clinic.activation.signals.authorization.destinations[0].clinic_destinations[0].dataset_id = '51';
+  assert.equal(review([campaigns[0]], new Map(), [setting, clinic]).status, 'Medición pendiente');
+  setting.activation.signals = { enabled: false, events: [] };
+  assert.equal(review(campaigns, new Map()).status, 'Solo recepción');
+  assert.equal(review(campaigns, new Map()).measurementNeedsReview, false);
+});
 test('configured forms without a recent lead stay neutral and are not counted as affected campaigns', () => {
   const result = health([row('1'), row('2')], new Map(['1', '2'].map(id => [id, { reception: {
     checked: true, ready: false, configured: true, state: 'pending_confirmation',

@@ -275,7 +275,7 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
   for (const [campaignId, delivery] of googleSignals) evidence.set(campaignId, { ...evidence.get(campaignId), signals: delivery });
   const optimization = await require('./campaignWorkspaceOptimizationHistory.service').loadOptimizationIncidentEvidence({ models, campaigns });
   for (const [campaignId, pending] of optimization) evidence.set(campaignId, { ...evidence.get(campaignId), optimization: pending });
-  const report = buildWorkspaceHealth(metrics, evidence, now);
+  const report = buildWorkspaceHealth(metrics, evidence, now, { selectedClinics, settings });
   const recommendations = require('./campaignWorkspaceRecommendations.service').buildAdCostRecommendations({ report, facts, ads, leads: leads.filter(isCommercialLead), evidence, now });
   report.recommendations = recommendations;
   for (const block of report.healthBlocks) block.recommendations = recommendations.filter(item => item.category === block.id);

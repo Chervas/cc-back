@@ -86,7 +86,7 @@ test('health aggregates delivery counters while retaining missing campaign cover
   new Map([...evidence].map(([id, signals]) => [id, { signals }])), h.state.date);
   const block = report.healthBlocks.find(row => row.id === 'signals');
   assert.equal(block.status, 'Datos parciales'); assert.equal(block.checks.find(row => row.label === 'Recibidos por Meta').value, '1');
-  assert.equal(block.checks.find(row => row.label === 'Cobertura').value, '1 de 2');
+  assert.equal(block.checks.find(row => row.label === 'Envíos revisados').value, '1 de 2');
 });
 
 function schemaFixture() {

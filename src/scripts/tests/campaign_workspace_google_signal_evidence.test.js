@@ -242,7 +242,7 @@ test('health aggregates both providers once and retains incomplete campaign cove
   ]), h.now);
   const block = report.healthBlocks.find(row => row.id === 'signals');
   assert.equal(block.status, 'Datos parciales');
-  for (const [label, value] of [['Cobertura', '2 de 3'], ['Recibidos por Google', '1'], ['Recibidos por Meta', '3'], ['Procesados sin avisos por Google', '1']]) {
+  for (const [label, value] of [['Envíos revisados', '2 de 3'], ['Recibidos por Google', '1'], ['Recibidos por Meta', '3'], ['Procesados sin avisos por Google', '1']]) {
     assert.equal(block.checks.find(row => row.label === label).value, value);
   }
 });
