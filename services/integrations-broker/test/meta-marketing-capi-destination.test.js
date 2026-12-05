@@ -288,6 +288,21 @@ test('approved sender uses an exact current destination and one durable POST per
   }
 });
 
+test('signed WordPress web submissions keep their original identifiers and replay their existing receipt', async t => {
+  const r = await ready(t, { delivery: true });
+  const input = await sample(r);
+  const identifiers = ['ccw_' + '1'.repeat(64), 'ccw_evt_' + '2'.repeat(64), 'ccweb_' + '3'.repeat(32)];
+  for (const event_id of identifiers) {
+    const submission = { ...input, event: { ...input.event, event_id } };
+    assert.equal((await r.send(submission)).data.eventsReceived, 1);
+    assert.equal((await r.send(submission)).replayed, true);
+  }
+  assert.deepEqual(r.posted.map(payload => payload.data[0].event_id), identifiers);
+  await assert.rejects(r.send({ ...input, event: { ...input.event, event_id: 'ccw_' + '1'.repeat(63) } }),
+    { code: 'invalid_request' });
+  assert.equal(r.posted.length, identifiers.length);
+});
+
 test('sender rejects other clinics, stale approvals, tracking paths, unapproved web origins and unsafe event data before AWS', async t => {
   const r = await ready(t, { delivery: true });
   const input = await sample(r);
@@ -315,6 +330,8 @@ test('native CRM events accept verified Meta lead identifiers only, without clin
     custom_data: { event_source: 'crm', lead_event_source: 'ClinicaClick' } } };
   await assert.rejects(r.send({ ...input, event: { ...input.event, event_name: 'Schedule' } }), { code: 'scope_denied' });
   await assert.rejects(r.send({ ...input, event: { ...input.event, user_data: { lead_id: '5000003', em: ['c'.repeat(64)] } } }),
+    { code: 'invalid_request' });
+  await assert.rejects(r.send({ ...input, event: { ...input.event, event_id: 'ccw_' + '1'.repeat(64) } }),
     { code: 'invalid_request' });
   const result = await r.send(input);
   assert.equal(result.data.eventsReceived, 1);

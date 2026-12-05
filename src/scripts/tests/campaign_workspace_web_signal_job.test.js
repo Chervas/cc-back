@@ -124,8 +124,9 @@ test('legacy measurement keeps its existing path and consent and campaign checks
   assert.equal(organic.requests.length, 0);
 });
 
-test('a delayed Meta conversion uses the original browser event ID and only the permitted web origin', async () => {
+test('a delayed Meta conversion uses the original WordPress event ID and only the permitted web origin', async () => {
   const h = harness();
+  h.lead.event_id = h.available.lead.event_id = 'ccw_' + 'b'.repeat(64);
   await h.persist(await h.prepare());
   h.available.lead.created_at.setMilliseconds(0); // MySQL dates may truncate milliseconds.
   h.available.lead.consentimiento_canal = { analytics: true, ad_personalization: 'denied', ad_user_data: 'granted' };

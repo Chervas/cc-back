@@ -52,10 +52,11 @@ function validate(payload) {
   const event = payload.event;
   const common = 'event_name,event_time,event_id,action_source,user_data';
   const web = WEB_EVENTS.includes(event?.event_name);
+  const webId = web && typeof event.event_id === 'string'
+    && /^(?:ccweb_[0-9a-f]{32}|ccw_(?:evt_)?[0-9a-f]{64})$/.test(event.event_id);
   if (!exact(event, common + (web ? ',event_source_url' : ',custom_data')) || !EVENTS.includes(event.event_name)
     || !Number.isSafeInteger(event.event_time) || event.event_time < 1
-    || !(uuid(event.event_id) || sha(event.event_id) || web && typeof event.event_id === 'string'
-      && /^ccweb_[0-9a-f]{32}$/.test(event.event_id)) || !validUserData(event.user_data, web)) fail('invalid_request');
+    || !(uuid(event.event_id) || sha(event.event_id) || webId) || !validUserData(event.user_data, web)) fail('invalid_request');
   if (web) {
     if (event.action_source !== 'website' || typeof event.event_source_url !== 'string'
       || !event.event_source_url.endsWith('/') || !origin(event.event_source_url.slice(0, -1))) fail('invalid_request');
