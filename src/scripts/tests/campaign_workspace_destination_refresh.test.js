@@ -56,7 +56,9 @@ test('closed gates do not read the database, enqueue work or touch a provider', 
   assert.equal((await runDestinationRefresh(payload(), job(), { env: {}, models: unavailable })).disabled, true);
   const h = harness('meta_ads'); delete h.state.env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED;
   assert.equal((await h.run()).disabled, true); assert.equal(h.state.calls.length, 0);
-  assert.deepEqual(await requestSetupChecks({ input: {}, env: {}, models: unavailable }), { success: true, pending: 0 });
+  const setup = setupHarness();
+  assert.deepEqual(await setup.request({ env: {} }), { success: true, pending: 0 });
+  assert.equal(setup.state.calls.length, 0);
 });
 
 function setupHarness(provider = 'google_ads') {
@@ -345,4 +347,43 @@ test('an unexpected exception cannot leak credentials in a job result or use a d
   const h = harness('meta_ads'); h.state.refreshError = new Error('access_token=private-content');
   const result = await h.run(); assert.equal(result.error_message, 'workspace_destination_refresh_failed');
   assert.ok(!JSON.stringify(result).includes('private-content')); assert.equal(h.state.refreshed.length, 1); assert.equal(h.state.queued.length, 0);
+});
+
+test('setup checks the exact advertised page from fresh cached inventory without reading Google again', async () => {
+  const h = setupHarness();
+  delete h.state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
+  const [campaign] = h.state.campaigns;
+  Object.assign(campaign, { destination: 'web', destinationComplete: true, destinationCheckedAt: new Date(+NOW - 3000).toISOString(),
+    urls: ['https://www.example.test/ads/ficha/?oferta=17&utm_campaign=example'] });
+  h.state.campaigns.slice(1).forEach(item => { item.status = 'PAUSED'; });
+  const selectedClinics = [{ id_clinica: 1 }], inventory = { campaigns: h.state.campaigns, selectedClinics, groups: [] };
+  h.deps.models.IntakeConfig = { findAll: async () => [{ id: 5, clinic_id: 1, assignment_scope: 'clinic',
+    domains: ['example.test'], config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' } } }] };
+  h.deps.loadInventory = async () => inventory;
+  h.state.proofs.set(campaign.campaign_id, { source: 'workspace_google_ads', status: 'checked',
+    checked_at: campaign.destinationCheckedAt, access_fingerprint: 'authorized' });
+  assert.deepEqual(await h.request({ loadInventory: h.deps.loadInventory }), { success: true, pending: 1 });
+  h.deps.refreshLandings = async options => {
+    assert.equal(options.campaign, campaign);
+    assert.deepEqual(options.installation.domains, ['example.test']);
+    const { landingPages, inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+    const [page] = landingPages(options.campaign, options.installation, NOW);
+    assert.equal(page.url, 'https://www.example.test/ads/ficha/?oferta=17');
+    assert.equal(page.status, 'pending');
+    const createInspection = () => ({
+      fetchFirstHtml: async (urls, bypass, restrictHost) => {
+        assert.deepEqual(urls, [page.url]);
+        assert.equal(bypass, false); assert.equal(restrictHost, true);
+        return { html: 'fixture', finalUrl: page.url.replace('oferta=17', 'oferta=18') };
+      },
+      evaluateSnippetHtml: () => assert.fail('the other offer cannot verify the selected destination'),
+    });
+    assert.equal(await inspectLanding(page, options.installation.record, { createInspection }), 'destination_changed');
+    return 1;
+  };
+  const [queued] = h.jobs.values();
+  assert.equal(queued.payload.landing_only, true);
+  assert.equal((await h.run(queued.payload, queued)).checked_pages, 1);
+  assert.deepEqual(h.state.calls, []);
+  assert.deepEqual(h.state.refreshed, []);
 });

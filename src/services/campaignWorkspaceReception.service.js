@@ -1,10 +1,11 @@
 'use strict';
 
+const { createHash } = require('node:crypto');
 const { Op } = require('sequelize');
 const { isTrackingParameter } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 const RECEIPT_WINDOW_MS = 7 * 24 * 3600000;
 
-function destinationKey(value) {
+function webMeasurementUrl(value) {
   try {
     const url = new URL(value);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
@@ -12,11 +13,21 @@ function destinationKey(value) {
     for (const key of [...url.searchParams.keys()]) {
       if (isTrackingParameter(key)) url.searchParams.delete(key);
     }
-    url.searchParams.sort();
-    url.hostname = url.hostname.toLowerCase().replace(/^www\./, '');
-    url.pathname = url.pathname.replace(/\/+$/, '') || '/';
-    return url.href;
+    return url;
   } catch { return null; }
+}
+
+function destinationKey(value) {
+  const url = webMeasurementUrl(value);
+  if (!url) return null;
+  url.searchParams.sort();
+  url.hostname = url.hostname.toLowerCase().replace(/^www\./, '');
+  url.pathname = url.pathname.replace(/\/+$/, '') || '/';
+  return url.href;
+}
+
+function destinationIdentifier(key) {
+  return createHash('sha256').update(key).digest('hex');
 }
 
 async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now = new Date(), transaction = null }) {
@@ -59,6 +70,7 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     const dates = destinations.map(url => url ? receipts.get(`${campaign.clinicId}:${url}`) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
+      receivedKeys: destinations.filter((_url, index) => !!dates[index]).map(destinationIdentifier),
       checkedAt: complete ? new Date(Math.min(...dates)).toISOString() : null,
       detail: complete ? 'Han llegado contactos a Interesados desde todas las páginas de los anuncios en los últimos siete días.'
         : 'Todavía no hay una recepción reciente confirmada para todos los destinos anunciados.',
@@ -78,4 +90,4 @@ function combineReceptionEvidence(parts) {
   };
 }
 
-module.exports = { destinationKey, loadWebReceiptEvidence, combineReceptionEvidence };
+module.exports = { webMeasurementUrl, destinationKey, destinationIdentifier, loadWebReceiptEvidence, combineReceptionEvidence };

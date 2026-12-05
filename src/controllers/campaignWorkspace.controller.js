@@ -326,8 +326,10 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       if (!context) return;
       const result = await prepare({ models, scope: context.scope, loadInventory });
       const now = new Date();
-      const campaigns = (result.campaigns || []).map(item => ({ ...item, automaticReceptionCheck:
-        providerEnabled(item.campaign.provider, process.env) && needsSetupCheck(item.campaign, now) }));
+      const campaigns = (result.campaigns || []).map(({ webCheckPending, ...item }) => ({ ...item, automaticReceptionCheck:
+        (providerEnabled(item.campaign.provider, process.env) && needsSetupCheck(item.campaign, now))
+          || (webCheckPending === true && /^(ACTIVE|ENABLED)$/i.test(item.campaign.status || '')
+            && freshObservation(item.campaign.lastSeenAt, now)) }));
       return res.json({ ...result, campaigns, automaticReceptionCheck: campaigns.some(item => item.automaticReceptionCheck) });
     },
     requestReception: async (req, res) => {

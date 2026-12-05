@@ -28,8 +28,17 @@ function assessCampaignPreparation(campaign, evidence = {}) {
     : { ...base, action: 'native', reason: 'native_reception_unverified', title: 'Comprobar el formulario de la plataforma',
       detail: evidence.reception?.detail || 'Conectar la cuenta publicitaria no confirma el acceso a sus formularios ni la llegada de interesados.' };
   if (!['web', 'mixed'].includes(campaign.destination)) return base;
-  if (evidence.privacy?.checked !== true || evidence.privacy.ready !== true) return { ...base, action: 'web',
-    reason: 'web_preparation_required', title: 'Preparar la web', detail: evidence.privacy?.detail || 'Comprueba la instalación y el consentimiento de los destinos anunciados.' };
+  if (evidence.privacy?.checked !== true || evidence.privacy.ready !== true) {
+    const pages = evidence.webPages || [];
+    const detail = evidence.privacy?.detail || 'Comprueba la instalación y el consentimiento de las páginas de tus anuncios.';
+    if (!pages.length || pages.some(page => ['installation_missing', 'capture_missing'].includes(page.status))) {
+      return { ...base, action: 'web', reason: 'web_preparation_required', title: 'Preparar la web', detail };
+    }
+    const pending = pages.every(page => ['pending', 'verified'].includes(page.status));
+    const privacy = pages.some(page => ['consent_unverified', 'legal_unverified'].includes(page.status));
+    return { ...base, action: 'check_web', reason: 'web_landing_check_required',
+      title: pending ? 'Páginas por comprobar' : privacy ? 'Revisar el aviso de privacidad' : 'Revisar las páginas del anuncio', detail };
+  }
   if (evidence.webReception?.state === 'action_required') return { ...base, action: 'web',
     reason: 'web_capture_required', title: 'Activar la recepción web', detail: evidence.webReception.detail };
   if (campaign.destination === 'mixed' && evidence.nativeReception?.ready !== true) return { ...base, action: 'native',
@@ -65,8 +74,11 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const ownsIntakeMode = intakeRecord?.config?.campaigns?.workspace_policy?.setting_id === setting?.id
     && intakeRecord?.config?.campaigns?.active_mode === 'connect_only';
   const currentMode = workspaceMode && ownsIntakeMode ? workspaceMode : existingMode?.mode || workspaceMode;
-  const checks = campaigns.map(campaign => ({ ...assessCampaignPreparation(campaign, evidence.get(campaign.id)),
-    configurationScope: evidence.get(campaign.id)?.configurationScope || null }));
+  const checks = campaigns.map(campaign => {
+    const observation = evidence.get(campaign.id);
+    return { ...assessCampaignPreparation(campaign, observation), configurationScope: observation?.configurationScope || null,
+      ...(observation?.webPages?.length ? { webPages: observation.webPages, webCheckPending: observation.webCheckPending } : {}) };
+  });
   const assigned = checks.filter(row => row.campaign.assigned);
   const ready = assigned.filter(row => row.ready);
   const signalReview = await loadSignalReview({ models, scope, setting, now, transaction });
@@ -86,7 +98,9 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   };
   // Bind review screens to the settings and evidence they actually displayed, not browser flags.
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
-  const revision = crypto.createHash('sha256').update(JSON.stringify([body, intakeRecord || null, installations,
+  const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
+  const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
+  const revision = crypto.createHash('sha256').update(JSON.stringify([body, installation, installations,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
   return { success: true, revision, checkedAt: now.toISOString(), ...body,
     counts: inactive ? { ...body.counts, inactive } : body.counts };

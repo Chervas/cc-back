@@ -11,6 +11,8 @@ const { detectExternalCookieProviders } = require('../../lib/intake-cookie-notic
 const { detectLegacyJoinChat } = require('../../lib/intake-legacy-chat');
 const source = fs.readFileSync(path.resolve(__dirname, '../../controllers/intake.controller.js'), 'utf8');
 const handler = source.slice(source.indexOf('exports.verifySnippetInstalled ='), source.indexOf('// ===========================\n// Eventos genéricos', source.indexOf('exports.verifySnippetInstalled =')));
+const inspectionSource = fs.readFileSync(path.resolve(__dirname, '../../lib/intake-site-inspection.js'), 'utf8');
+const inspection = inspectionSource.slice(inspectionSource.indexOf('function createIntakeSiteInspection'), inspectionSource.indexOf('module.exports'));
 const loader = '<script src="https://crm.clinicaclick.com/assets/loader.js" data-group-id="5" data-event-bridge-url="/_clinicaclick/events"></script>';
 
 // Execute the actual route body with all I/O supplied as doubles. Never import
@@ -55,7 +57,7 @@ async function verify({ html = loader, bypassHtml, allowed = true, query = {}, f
       return { status: 200, data: parsed.searchParams.has('cc_cache_bust') ? (bypassHtml ?? html) : html };
     } },
   };
-  vm.runInNewContext(handler, context);
+  vm.runInNewContext(inspection + handler, context);
   const response = { code: 200, body: null, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
   await context.exports.verifySnippetInstalled({ query: { domain: 'example.test', group_id: '5', ...query } }, response);
   return { ...response, reads, requests };

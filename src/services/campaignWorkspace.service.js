@@ -5,7 +5,7 @@ const { accountId, accountAliases, ownsCampaignAccount, mappingIdentity, reportP
 const { formatDateLocal } = require('../lib/availability-calendar');
 const { jsonObject: patientContextObject, readContextSnapshot, readAttentionKind, unknownContext, plain,
   LEAD_PATIENT_CONTEXT_TYPE, LEAD_PATIENT_ATTENTION_TYPE } = require('../lib/lead-patient-context');
-const { assessConsentMeasurementReadiness, resolveWebMeasurementMarketingState } = require('./campaignMeasurementReadiness.service');
+const { loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks } = require('./campaignWorkspaceLandingChecks.service');
 const { buildWorkspaceHealth } = require('./campaignWorkspaceHealth.service');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
 const { loadWebReceiptEvidence, combineReceptionEvidence } = require('./campaignWorkspaceReception.service');
@@ -16,7 +16,6 @@ const { loadGoogleNativeEvidence } = require('./campaignWorkspaceGoogleReception
 const { loadMetaSignalEvidence } = require('./campaignWorkspaceSignalEvidence.service');
 const { loadGoogleSignalEvidence } = require('./campaignWorkspaceGoogleSignalEvidence.service');
 const { deriveMetaCampaignSpendFacts } = require('./campaignWorkspaceMetaSpend.service');
-const { preparationRevision } = require('../lib/intake-campaign-preparation');
 
 const LEAD_FIELDS = ['id', 'clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail', 'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'created_at'];
 const GOOGLE_MAPPING_FIELDS = ['id', 'customerId', 'descriptiveName', 'currencyCode', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'lastSyncedAt'];
@@ -287,49 +286,33 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
 }
 
 async function loadWebEvidence({ models, campaigns, selectedClinics, groups, scope = null, now, transaction = null }) {
-  const ids = selectedClinics.map(row => row.id_clinica);
-  const records = await models.IntakeConfig.findAll({ where: { [Op.or]: [
-    { assignment_scope: 'clinic', clinic_id: { [Op.in]: ids } },
-    ...(groups.length ? [{ assignment_scope: 'group', group_id: { [Op.in]: groups } }] : []),
-  ] }, raw: true, transaction });
-  const byClinic = new Map();
-  const captureByClinic = new Map();
-  for (const clinic of selectedClinics) {
-    const scope = { assignment_scope: 'clinic', clinic_id: clinic.id_clinica, group_id: clinic.grupoClinicaId };
-    const state = resolveWebMeasurementMarketingState(scope, { scope, records: {
-      clinicRecord: records.find(row => row.assignment_scope === 'clinic' && Number(row.clinic_id) === Number(clinic.id_clinica)),
-      groupRecord: records.find(row => row.assignment_scope === 'group' && Number(row.group_id) === Number(clinic.grupoClinicaId)),
-    } });
-    byClinic.set(Number(clinic.id_clinica), { state, readiness: assessConsentMeasurementReadiness(state.marketingState),
-      installationRevision: state.record ? [Number(state.record.id), preparationRevision(state.record)] : null });
-    const features = state.record?.config?.features;
-    captureByClinic.set(Number(clinic.id_clinica), {
-      forms: features?.form_intercept_enabled === true,
-      phone: features?.tel_modal_enabled === true,
-    });
-  }
+  const installations = await loadLandingInstallations({ models, selectedClinics, groups, transaction });
+  const captureByClinic = new Map([...installations].map(([clinicId, { record }]) => [clinicId, {
+    forms: record?.config?.features?.form_intercept_enabled === true,
+    phone: record?.config?.features?.tel_modal_enabled === true,
+  }]));
   const receipts = await loadWebReceiptEvidence({ models, campaigns, captureByClinic, now, transaction });
   const evidence = await loadNativeFormEvidence({ models, campaigns, selectedClinics, scope, now, transaction });
   for (const [id, value] of await loadGoogleNativeEvidence({ models, campaigns, selectedClinics, scope, now, transaction })) evidence.set(id, value);
   for (const campaign of campaigns) {
     if (!campaign.assigned || !['web', 'mixed'].includes(campaign.destination)) continue;
-    const { state, readiness, installationRevision } = byClinic.get(campaign.clinicId) || {};
-    if (!readiness) continue;
-    const destinationsCovered = campaign.urls.length > 0 && campaign.urls.every(url => {
-      const host = new URL(url).hostname.toLowerCase().replace(/^www\./, '');
-      return readiness.domains.includes(host);
-    });
-    const ready = readiness.ready && destinationsCovered;
-    const detail = !destinationsCovered ? 'Hay destinos publicitarios sin una comprobación de seguimiento para su dominio.'
-      : readiness.renewal_required ? 'La comprobación de la web ha caducado. Es necesario renovarla.'
-      : 'Falta completar la comprobación del aviso, las páginas legales o las señales de consentimiento.';
-    const key = destinationsCovered ? `intake:${state.record?.id || campaign.clinicId}` : campaign.id;
-    const destinationAge = +now - +new Date(campaign.destinationCheckedAt);
-    const destinationsVerified = !campaign.destinationCheck?.status && (!campaign.destinationCheckedAt || campaign.destinationComplete === true
-      && Number.isFinite(destinationAge) && destinationAge >= 0 && destinationAge < 86400000);
-    const capture = captureByClinic.get(campaign.clinicId);
-    const configured = ready && destinationsVerified && (capture?.forms || capture?.phone);
+    const installation = installations.get(campaign.clinicId);
+    if (!installation) continue;
+    const { record, revision } = installation;
     const receipt = receipts.get(campaign.id);
+    const pages = landingPages(campaign, installation, now);
+    const destinationsVerified = areDestinationsCurrent(campaign, now);
+    const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
+    const capture = captureByClinic.get(campaign.clinicId);
+    const configured = ready && (capture?.forms || capture?.phone);
+    const key = record ? `intake:${record.id}` : campaign.id;
+    const detail = pages.some(page => page.status === 'installation_missing')
+      ? 'Hay páginas de tus anuncios que todavía no tienen una web conectada en esta clínica.'
+      : pages.some(page => page.status === 'capture_missing')
+        ? 'Falta el seguimiento de ClinicaClick en alguna página de tus anuncios.'
+        : pages.some(page => ['consent_unverified', 'legal_unverified'].includes(page.status))
+          ? 'Revisa el aviso de privacidad de las páginas señaladas.'
+          : 'Falta comprobar algunas páginas de tus anuncios.';
     const webReception = !configured
       ? { checked: true, ready: false, configured: false, state: !destinationsVerified ? 'unverified' : 'action_required',
         detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail : 'Activa la captura de formularios o el modal de llamada en esta web.',
@@ -340,8 +323,12 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const native = evidence.get(campaign.id);
     evidence.set(campaign.id, {
       ...native,
-      configurationScope: state.record ? { scope_type: state.record.assignment_scope, scope_id: Number(state.record.assignment_scope === 'group' ? state.record.group_id : state.record.clinic_id) } : null,
-      installationRevision,
+      configurationScope: record ? { scope_type: record.assignment_scope, scope_id: Number(record.assignment_scope === 'group' ? record.group_id : record.clinic_id) } : null,
+      installationRevision: record ? [Number(record.id), revision] : null,
+      webCheckPending: pendingLandingChecks(campaign, installation, now),
+      webPages: pages.map(({ url, id, status }) => ({
+        url, status, received: receipt?.receivedKeys?.includes(id) === true,
+      })),
       privacy: { checked: true, ready, detail, key },
       // Setup and a received lead are separate evidence; mixed campaigns need both channels.
       webReception,

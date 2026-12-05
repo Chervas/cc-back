@@ -82,6 +82,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     record.config.snippet_verification = { attestations_by_domain: { [host]: issued.token } };
     return record;
   };
+  const { loadLandingInstallations, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  async function observePage(clinicId, pageUrl, inspect = async () => 'verified') {
+    const installations = await loadLandingInstallations({ models, selectedClinics: [{ id_clinica: clinicId }], groups: [] });
+    const checked = await refreshLandingChecks({ models, installation: installations.get(clinicId),
+      campaign: { destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(), urls: [pageUrl] },
+      inspect, authorize: async () => true });
+    assert.equal(checked, 1);
+  }
   const accessOptions = { membershipModel: models.UsuarioClinica, globalAdminCheck: () => false };
   const hasAccess = input => hasMarketingClinicScopeAccess({ ...input, ...accessOptions });
   const scheduledChecks = [];
@@ -175,9 +183,20 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       status: 'checked', complete: true, checked_at: new Date().toISOString(), kind: 'web', urls: [url], forms: [] } } });
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.receptionReady, false);
+    assert.equal(preparation.campaigns[0].reason, 'web_landing_check_required');
+    assert.equal(preparation.campaigns[0].webPages[0].status, 'pending');
+    await observePage(clinic, `https://${domain}/`);
+    assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');
+    await observePage(clinic, url, async page => {
+      assert.equal(page.url, url);
+      return 'verified';
+    });
+    preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.campaigns[0].reason, 'web_capture_required');
-    report.checks.push('a verified site with capture turned off exposes the configuration action instead of asking for a form receipt');
+    report.checks.push('a home-page check leaves the ad URL pending; its own check exposes disabled capture and changing the configuration invalidates the observations');
     await site.update({ config: record.config, hmac_key: record.hmac_key });
+    assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');
+    await observePage(clinic, url);
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.receptionReady, false); assert.equal(preparation.campaigns[0].reason, 'web_reception_unverified');
     const premature = await request('PUT', '/activation', activation(preparation));
@@ -365,6 +384,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       await models.ExternalCampaignInventory.update({ destination_detection: { workspace_google: { version: 1,
         source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: new Date().toISOString(),
         kind: 'web', urls: [pageUrl], forms: [] } } }, { where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: campaignId } });
+      await observePage(clinicId, pageUrl);
       const receipt = await request('POST', '', { clinic_id: clinicId, source: 'web', channel: 'paid',
         event_id: `qa-grupo-web-${clinicId}`, google_ads_customer_id: groupAccount, google_ads_campaign_id: campaignId,
         page_url: pageUrl, consent: false, form_submission: { form_id: 'fixture-group-form',
@@ -387,6 +407,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const reviewed = await ok(request('GET', '/preparation', undefined, groupScope));
     const secondSite = independentSites[1];
     await secondSite.update(verifiedSite(secondSite.clinic_id, secondSite.domains[0]));
+    await observePage(secondSite.clinic_id, `https://${secondSite.domains[0]}/contacto`);
     const renewed = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(renewed.configuration.version, reviewed.configuration.version);
     assert.deepEqual(renewed.campaigns, reviewed.campaigns);
@@ -506,9 +527,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
 
     const phonePage = `https://${domain}/call-only?option=1`;
     const callCampaign = { id: 'g:fixture:phone', provider: 'google_ads', account_id: account, clinicId: clinic,
-      assigned: true, destination: 'web', urls: [phonePage] };
+      assigned: true, destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(), urls: [phonePage] };
     const phoneSite = verifiedSite(clinic, domain, false, true);
     await site.update({ config: phoneSite.config, hmac_key: phoneSite.hmac_key });
+    await observePage(clinic, phonePage);
     const reception = async (campaign = callCampaign) => (await loadWebEvidence({ models, campaigns: [campaign],
       selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
       scope: { clinicIds: [clinic] }, now: new Date() })).get(campaign.id).webReception;
