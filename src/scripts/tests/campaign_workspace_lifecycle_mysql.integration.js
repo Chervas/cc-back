@@ -30,7 +30,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
-    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'EconomicBudget', 'CitaPaciente',
+    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget', 'CitaPaciente',
     'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation',
     'AutomationFlowTemplateV2', 'FlowExecutionV2'];
   await sql.query('ALTER DATABASE campaign_optimization_qa CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
@@ -758,6 +758,40 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(JSON.stringify((await site.reload()).config.campaign_landing_checks), storageBeforeReplay);
     assert.equal(await models.LeadIntake.count({ where: { page_url: renderUrl } }), 0);
     report.checks.push('a signed consented event adds rendered actions to the exact offer without confirming reception, duplicating storage or collecting field data');
+
+    const bookingClick = { ...renderedEvent, event_name: 'BookingClick', first_party_only: false,
+      google_ads_customer_id: account, google_ads_campaign_id: campaign.campaign_id,
+      gclid: 'ficticio-ignorado', page_url: `${renderUrl}&email=discard@example.invalid`,
+      event_data: { email: 'discard@example.invalid' } };
+    const googleAttemptsBeforeClicks = await models.GoogleAdsConversionUploadAttempt.count();
+    const metaDeliveriesBeforeClicks = await models.MetaSignalDelivery.count();
+    const submitClick = (eventId, changes) => acceptRendered({ ...bookingClick, event_id: eventId, ...changes });
+    await submitClick('booking-unknown-consent', { consent: null });
+    await submitClick('booking-other-site', { page_url: 'https://other.example.invalid/ads/destination' });
+    await submitClick('booking-analytics-only', { consent: { analytics_storage: 'granted' } });
+    const allowMarketing = { analytics_storage: 'granted', marketing: true };
+    await submitClick('booking-attributed', { consent: allowMarketing });
+    await submitClick('booking-conflicting-source', { consent: allowMarketing,
+      cc_meta_account_id: metaWebAccount, cc_meta_campaign_id: metaWebCampaign });
+    const clicks = await models.WebEvent.findAll({ where: { event_type: 'booking_click' }, order: [['id', 'ASC']], raw: true });
+    assert.deepEqual(clicks.map(row => row.event_id), ['booking-analytics-only', 'booking-attributed', 'booking-conflicting-source']);
+    assert.deepEqual(clicks.map(row => row.google_ads_campaign_id), [null, campaign.campaign_id, null]);
+    for (const click of clicks) {
+      assert.equal(click.page_url, renderUrl);
+      assert.equal(click.gclid, null);
+      assert.equal(Boolean(click.consent_ad_user_data), false);
+      assert.equal(click.metadata?.email, undefined);
+    }
+    assert.equal((await renderEvidence()).webPages[0].received, false);
+    assert.equal((await renderEvidence()).webPages[0].attributed, false);
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    assert.equal(await models.MetaSignalDelivery.count(), metaDeliveriesBeforeClicks);
+    const clickDay = new Date().toISOString().slice(0, 10);
+    await require('../../services/webEvents.service').aggregateWebEvents({ clinicId: clinic, start: clickDay, end: clickDay });
+    const dailyClicks = await models.WebClickDaily.findOne({ where: { clinic_id: clinic, page_url: renderUrl, click_type: 'booking_click' } });
+    assert.equal(Number(dailyClicks.clicks), 3);
+    report.checks.push('booking clicks preserve only the consented account and campaign, stay on the signed site, and never confirm receipt or prepare advertising delivery');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

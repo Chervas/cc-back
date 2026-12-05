@@ -4,7 +4,7 @@
 // execution, an accepted lead, or delivery to an advertising provider.
 const WINDOW_HOURS = 24;
 const HOUR_MS = 60 * 60 * 1000;
-const ACTIVITY_TYPES = ['page_view', 'consent_update', 'tel_click', 'whatsapp_click', 'form_submit', 'chat_open', 'chat_lead'];
+const ACTIVITY_TYPES = ['page_view', 'consent_update', 'tel_click', 'whatsapp_click', 'booking_click', 'form_submit', 'chat_open', 'chat_lead'];
 
 function attribute(tag, name) {
   const attrs = String(tag).replace(/^<\w+\b/, '').matchAll(/([^\s=<>/]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g);

@@ -5850,6 +5850,8 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   const { contact_action_inventory: contactActionInventory, ...body } = req.body || {};
 
   const eventName = body.event_name || body.eventName || 'ViewContent';
+  const normalEvent = String(eventName).trim().toLowerCase();
+  const bookingClick = ['bookingclick', 'booking_click'].includes(normalEvent);
   let clinicIdParsed = parseInteger(coalesce(body.clinic_id, body.clinica_id, body.clinicId));
   let groupIdParsed = parseInteger(coalesce(body.group_id, body.grupo_clinica_id, body.groupId));
 
@@ -6020,7 +6022,7 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
     );
     clinicIdParsed = parseInteger(pageClinic?.id_clinica);
   }
-  if (clinicIdParsed === null && groupIdParsed !== null && String(eventName).trim().toLowerCase() === 'callinitiated') {
+  if (clinicIdParsed === null && groupIdParsed !== null && normalEvent === 'callinitiated') {
     const clickedTel = cleanString(coalesce(
       body.clicked_tel,
       body.clickedTel,
@@ -6041,14 +6043,14 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   const finalGroupCfg = groupIdParsed !== null
     ? await IntakeConfig.findOne({ where: { group_id: groupIdParsed, assignment_scope: 'group' }, raw: true })
     : null;
-  const effectiveTracking = resolveEffectiveTrackingFromRecords({
+  const effectiveTracking = bookingClick ? null : resolveEffectiveTrackingFromRecords({
     clinicId: clinicIdParsed,
     groupId: groupIdParsed,
     selectedRecord: cfg,
     clinicCfg: finalClinicCfg,
     groupCfg: finalGroupCfg
   });
-  const metaRuntime = await resolveMetaCapiRuntimeConfig({
+  const metaRuntime = bookingClick ? null : await resolveMetaCapiRuntimeConfig({
     clinicId: clinicIdParsed,
     groupId: groupIdParsed,
     selectedRecord: cfg,
@@ -6060,6 +6062,12 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   const marketingConsent = normalizeMarketingConsent(body.consent || custom_data.consent || eventDataFromBody.consent || null);
   const allowAdPlatformEvents = body.first_party_only !== true
     && (!consentModeEnabled || marketingConsent === true);
+  const analyticsConsent = body.consent?.analytics === true || body.consent?.analytics_storage === 'granted';
+  const signedSite = ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source);
+  if (bookingClick && (!analyticsConsent || !signedSite || cfg?.config?.features?.webevents_enabled !== true
+    || !domain || normalizeDomain(getHostnameFromUrl(eventSourceUrl || '')) !== normalizeDomain(domain))) {
+    return res.json({ success: true });
+  }
 
   try {
     const observation = await webEventsService.recordWebEvent({
@@ -6072,17 +6080,17 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
       eventSourceUrl,
       customData: custom_data
     });
-    const analyticsConsent = body.consent?.analytics === true || body.consent?.analytics_storage === 'granted';
     if (observation?.stored && analyticsConsent && contactActionInventory
       && cfg?.config?.features?.webevents_enabled === true
-      && ['viewcontent', 'formsubmit', 'tel_click', 'whatsappclick', 'callinitiated'].includes(String(eventName).toLowerCase())
-      && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source)) {
+      && (bookingClick || ['viewcontent', 'formsubmit', 'tel_click', 'whatsappclick', 'callinitiated'].includes(normalEvent))
+      && signedSite) {
       await recordRenderedContactActions({ models: db, record: cfg, domain, eventSourceUrl, payload: contactActionInventory })
         .catch(() => console.warn('workspace_rendered_contact_actions_unavailable'));
     }
   } catch (webEventErr) {
     console.warn('⚠️ WebEvent persist error:', webEventErr.message || webEventErr);
   }
+  if (bookingClick) return res.json({ success: true });
 
   const userData = buildMetaUserData({
     email: user_data.email,
@@ -6147,8 +6155,7 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
     console.warn('⚠️ Google Ads upload error (events):', adsErr.response?.data || adsErr.message || adsErr);
   }
 
-  const normalizedEventName = String(eventName || '').trim().toLowerCase();
-  if (normalizedEventName === 'callinitiated') {
+  if (normalEvent === 'callinitiated') {
     const leadId = parseInteger(coalesce(body.lead_id, body.leadId, eventDataFromBody.lead_id, eventDataFromBody.leadId));
     const clickedTel = cleanString(coalesce(body.clicked_tel, body.clickedTel, eventDataFromBody.clicked_tel, eventDataFromBody.clickedTel));
     const pageUrl = cleanString(coalesce(body.page_url, body.pageUrl, eventDataFromBody.page_url, eventDataFromBody.pageUrl, eventSourceUrl));

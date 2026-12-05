@@ -96,6 +96,7 @@ function normalizeEventType(eventName) {
   if (['viewcontent', 'page_view', 'pageview', 'page_viewed'].includes(name)) return 'page_view';
   if (['callinitiated', 'phone_click', 'tel_click', 'click_phone', 'click_tel'].includes(name)) return 'tel_click';
   if (['whatsappclick', 'whatsapp_click', 'click_whatsapp', 'openwhatsapp', 'whatsappstarted'].includes(name)) return 'whatsapp_click';
+  if (['bookingclick', 'booking_click'].includes(name)) return 'booking_click';
   if (['formsubmit', 'form_submit', 'formsubmitted', 'submitform'].includes(name)) return 'form_submit';
   if (['consentupdate', 'consent_update'].includes(name)) return 'consent_update';
   if (name.startsWith('click')) return 'click';
@@ -125,15 +126,47 @@ function shouldStoreEvent({ cfgRecord, consent, eventType }) {
   return consent.analytics === true;
 }
 
+function sanitizeBookingClick(body, sourceUrl) {
+  let url;
+  try { url = new URL(sourceUrl); } catch { return null; }
+  if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
+  url.hash = '';
+  for (const [key, value] of [...url.searchParams]) {
+    if (!['oferta', 'categoria'].includes(key) || !/^[a-z0-9][a-z0-9-]{0,79}$/.test(value)) url.searchParams.delete(key);
+  }
+  const candidates = [];
+  if (body.consent?.marketing === true) {
+    for (const [account, id, accountFormat] of [
+      ['google_ads_customer_id', 'google_ads_campaign_id', /^\d{10}$/],
+      ['cc_meta_account_id', 'cc_meta_campaign_id', /^[1-9]\d{0,31}$/],
+    ]) {
+      if (accountFormat.test(body[account] || '') && /^[1-9]\d{0,31}$/.test(body[id] || '')) {
+        candidates.push({ [account]: String(body[account]), [id]: String(body[id]) });
+      }
+    }
+  }
+  const campaign = candidates.length === 1 ? candidates[0] : {};
+  return { ...campaign, event_data: campaign, page_url: url.href, domain: url.hostname, event_id: body.event_id,
+    session_id: body.session_id, visitor_id: body.visitor_id,
+    consent: { analytics_storage: 'granted', marketing: body.consent?.marketing === true, ad_user_data: 'denied', ad_personalization: 'denied' } };
+}
+
 async function recordWebEvent({ req, body, cfgRecord, clinicId, groupId, eventName, eventSourceUrl, customData }) {
   if (!WebEvent) return { stored: false, reason: 'model_missing' };
+  const eventType = normalizeEventType(eventName);
+  if (eventType === 'booking_click') {
+    if (normalizeConsent(body?.consent).analytics !== true) return { stored: false, reason: 'consent_or_feature_disabled' };
+    body = sanitizeBookingClick(body, eventSourceUrl);
+    if (!body) return { stored: false, reason: 'invalid_page' };
+    eventSourceUrl = body.page_url;
+    customData = null;
+  }
 
   const eventData = body?.event_data && typeof body.event_data === 'object' && !Array.isArray(body.event_data)
     ? body.event_data
     : {};
   const custom = customData && typeof customData === 'object' ? customData : {};
   const consent = normalizeConsent(body?.consent || custom.consent || eventData.consent || null);
-  const eventType = normalizeEventType(eventName);
 
   if (!shouldStoreEvent({ cfgRecord, consent, eventType })) {
     return { stored: false, reason: 'consent_or_feature_disabled' };
@@ -246,7 +279,7 @@ async function aggregateWebEvents(options = {}) {
       [sequelize.fn('COUNT', sequelize.col('id')), 'clicks'],
       [sequelize.fn('COUNT', sequelize.fn('DISTINCT', sequelize.col('session_id'))), 'unique_sessions'],
     ],
-    where: { ...where, event_type: { [Op.in]: ['tel_click', 'whatsapp_click', 'click', 'form_submit'] } },
+    where: { ...where, event_type: { [Op.in]: ['tel_click', 'whatsapp_click', 'booking_click', 'click', 'form_submit'] } },
     group: ['date', 'clinic_id', 'group_id', 'domain', 'page_url', 'event_type'],
     raw: true,
   });
