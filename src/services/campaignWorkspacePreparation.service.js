@@ -31,13 +31,13 @@ function assessCampaignPreparation(campaign, evidence = {}) {
   if (evidence.privacy?.checked !== true || evidence.privacy.ready !== true) return { ...base, action: 'web',
     reason: 'web_preparation_required', title: 'Preparar la web', detail: evidence.privacy?.detail || 'Comprueba la instalación y el consentimiento de los destinos anunciados.' };
   if (evidence.webReception?.state === 'action_required') return { ...base, action: 'web',
-    reason: 'web_capture_required', title: 'Activar la captura de formularios', detail: evidence.webReception.detail };
+    reason: 'web_capture_required', title: 'Activar la recepción web', detail: evidence.webReception.detail };
   if (campaign.destination === 'mixed' && evidence.nativeReception?.ready !== true) return { ...base, action: 'native',
     reason: 'native_reception_unverified', title: 'Comprobar el formulario de la plataforma',
     detail: evidence.nativeReception?.detail || 'La campaña también utiliza formularios nativos. Falta comprobar su recepción.' };
   if (evidence.reception?.checked !== true || evidence.reception.ready !== true) return { ...base, action: 'web',
-    reason: 'web_reception_unverified', title: 'Comprobar la recepción del formulario',
-    detail: evidence.reception?.detail || 'Falta recibir un formulario desde cada destino anunciado en Interesados (leads).' };
+    reason: 'web_reception_unverified', title: 'Comprobar si llegan contactos',
+    detail: evidence.reception?.detail || 'Falta comprobar que los contactos de cada página de los anuncios aparecen en Interesados.' };
   return { ...base, ready: true, action: null, reason: null, title: 'Recepción comprobada', detail: evidence.reception.detail };
 }
 

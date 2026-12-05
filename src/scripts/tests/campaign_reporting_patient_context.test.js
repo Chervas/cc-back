@@ -293,7 +293,7 @@ test('typed audit keys use core validation and immutable first snapshot; untyped
 test('workspace loader excludes old care leads from accepted budgets without attributing unrelated patient activity', async () => {
   const emptyEvidence = async () => new Map();
   const api = loadIsolated('../../services/campaignWorkspace.service', {
-    './campaignWorkspaceReception.service': { loadFormReceiptEvidence: emptyEvidence },
+    './campaignWorkspaceReception.service': { loadWebReceiptEvidence: emptyEvidence },
     './campaignWorkspaceNativeReception.service': { loadNativeFormEvidence: emptyEvidence },
     './campaignWorkspaceGoogleReception.service': { loadGoogleNativeEvidence: emptyEvidence },
     './campaignWorkspaceSignalEvidence.service': { loadMetaSignalEvidence: emptyEvidence },

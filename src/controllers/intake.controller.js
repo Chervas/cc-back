@@ -3665,15 +3665,20 @@ exports.ingestLead = asyncHandler(async (req, res) => {
   let lead;
   let dedupeConflict = null;
   let shouldEmitLeadCreated = false;
+  const requestedEventName = String(coalesce(body.event_name, body.eventName) || '').trim().toLowerCase();
+  const receivedPhoneContact = !isQuickChatOutboxLead && !formSubmission && normalizedSource === 'web'
+    && leadPayload.source_detail === 'tel_modal' && requestedEventName === 'contact'
+    && Boolean(clinicaIdParsed && pageUrlValue && /^\d{9,15}$/.test(normalizePhone(leadTelefono) || ''))
+    && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source);
   const leadAttributionSteps = buildWebLandingAttributionSteps(webLandingAttribution, {
     ...(metaWebIdentity ? { advertising_identity: metaWebIdentity } : {}),
     ...(webAdIdentity ? { web_ad_identity: webAdIdentity } : {}),
+    ...(receivedPhoneContact ? { web_contact_receipt: 'tel_modal' } : {}),
     clinic_match_source: clinicMatchSource || null,
     clinic_match_value: clinicMatchValue || null,
     resolved_clinic_id: clinicaIdParsed,
     resolved_group_id: grupoClinicaIdParsed,
   });
-  const requestedEventName = String(coalesce(body.event_name, body.eventName) || '').trim().toLowerCase();
   const normalizedEventNameForCapi =
     requestedEventName === 'contact' ? 'Contact' :
       requestedEventName === 'schedule' ? 'Schedule' :

@@ -8,7 +8,7 @@ const { jsonObject: patientContextObject, readContextSnapshot, readAttentionKind
 const { assessConsentMeasurementReadiness, resolveWebMeasurementMarketingState } = require('./campaignMeasurementReadiness.service');
 const { buildWorkspaceHealth } = require('./campaignWorkspaceHealth.service');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
-const { loadFormReceiptEvidence, combineReceptionEvidence } = require('./campaignWorkspaceReception.service');
+const { loadWebReceiptEvidence, combineReceptionEvidence } = require('./campaignWorkspaceReception.service');
 const { loadBudgetCampaignAttribution } = require('./campaignEconomicAttribution.service');
 const { attachLeadAdvertisingIdentities } = require('./leadAdvertisingIdentity.service');
 const { loadNativeFormEvidence } = require('./campaignWorkspaceNativeReception.service');
@@ -287,13 +287,13 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
 }
 
 async function loadWebEvidence({ models, campaigns, selectedClinics, groups, scope = null, now, transaction = null }) {
-  const receipts = await loadFormReceiptEvidence({ models, campaigns, now, transaction });
   const ids = selectedClinics.map(row => row.id_clinica);
   const records = await models.IntakeConfig.findAll({ where: { [Op.or]: [
     { assignment_scope: 'clinic', clinic_id: { [Op.in]: ids } },
     ...(groups.length ? [{ assignment_scope: 'group', group_id: { [Op.in]: groups } }] : []),
   ] }, raw: true, transaction });
   const byClinic = new Map();
+  const captureByClinic = new Map();
   for (const clinic of selectedClinics) {
     const scope = { assignment_scope: 'clinic', clinic_id: clinic.id_clinica, group_id: clinic.grupoClinicaId };
     const state = resolveWebMeasurementMarketingState(scope, { scope, records: {
@@ -302,7 +302,13 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     } });
     byClinic.set(Number(clinic.id_clinica), { state, readiness: assessConsentMeasurementReadiness(state.marketingState),
       installationRevision: state.record ? [Number(state.record.id), preparationRevision(state.record)] : null });
+    const features = state.record?.config?.features;
+    captureByClinic.set(Number(clinic.id_clinica), {
+      forms: features?.form_intercept_enabled === true,
+      phone: features?.tel_modal_enabled === true,
+    });
   }
+  const receipts = await loadWebReceiptEvidence({ models, campaigns, captureByClinic, now, transaction });
   const evidence = await loadNativeFormEvidence({ models, campaigns, selectedClinics, scope, now, transaction });
   for (const [id, value] of await loadGoogleNativeEvidence({ models, campaigns, selectedClinics, scope, now, transaction })) evidence.set(id, value);
   for (const campaign of campaigns) {
@@ -321,15 +327,16 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const destinationAge = +now - +new Date(campaign.destinationCheckedAt);
     const destinationsVerified = !campaign.destinationCheck?.status && (!campaign.destinationCheckedAt || campaign.destinationComplete === true
       && Number.isFinite(destinationAge) && destinationAge >= 0 && destinationAge < 86400000);
-    const configured = ready && destinationsVerified && state.record?.config?.features?.form_intercept_enabled === true;
+    const capture = captureByClinic.get(campaign.clinicId);
+    const configured = ready && destinationsVerified && (capture?.forms || capture?.phone);
     const receipt = receipts.get(campaign.id);
     const webReception = !configured
       ? { checked: true, ready: false, configured: false, state: !destinationsVerified ? 'unverified' : 'action_required',
-        detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail : 'La captura de formularios está desactivada.',
+        detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail : 'Activa la captura de formularios o el modal de llamada en esta web.',
         key: !destinationsVerified ? campaign.id : key }
       : { ...receipt, checked: true, ready: receipt?.ready === true, configured: true,
         state: receipt?.ready ? 'verified' : 'pending_confirmation',
-        detail: receipt?.ready ? receipt.detail : 'La web está preparada. Aún no hay una recepción reciente confirmada para todos sus destinos.' };
+        detail: receipt?.ready ? receipt.detail : 'El seguimiento está preparado. Aún falta confirmar que llegan contactos de todas las páginas de los anuncios.' };
     const native = evidence.get(campaign.id);
     evidence.set(campaign.id, {
       ...native,

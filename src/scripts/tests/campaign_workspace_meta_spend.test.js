@@ -71,7 +71,7 @@ test('Google facts/detail and caller inputs are preserved', () => {
 function closedWorkspace() {
   const filename = require.resolve('../../services/campaignWorkspace.service'); const loaded = new Module(filename, module); loaded.filename = filename; loaded.paths = module.paths;
   const stubs = {
-    './campaignWorkspaceReception.service': { loadFormReceiptEvidence: async () => new Map(), combineReceptionEvidence: () => ({}) },
+    './campaignWorkspaceReception.service': { loadWebReceiptEvidence: async () => new Map(), combineReceptionEvidence: () => ({}) },
     './campaignEconomicAttribution.service': { loadBudgetCampaignAttribution: async () => ({ supportedProviders: [], allocations: [], adAllocations: [], coverage: {} }) },
     './leadAdvertisingIdentity.service': { attachLeadAdvertisingIdentities: async () => {} },
     './campaignWorkspaceNativeReception.service': { loadNativeFormEvidence: async () => new Map() },

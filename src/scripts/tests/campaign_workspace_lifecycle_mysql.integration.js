@@ -67,9 +67,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
-  const verifiedSite = (clinicId, host, formCaptureEnabled = true) => {
+  const verifiedSite = (clinicId, host, formCaptureEnabled = true, phoneCaptureEnabled = false) => {
     const record = { clinic_id: clinicId, assignment_scope: 'clinic', domains: [host], hmac_key: randomBytes(32).toString('hex'),
-      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick', form_intercept_enabled: formCaptureEnabled },
+      config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick',
+        form_intercept_enabled: formCaptureEnabled, tel_modal_enabled: phoneCaptureEnabled },
         texts: { legal_url: '/legal', cookies_url: '/cookies', privacy_url: '/privacy' } } };
     const configHash = buildVerificationConfigHash({ scopeType: 'clinic', scopeId: clinicId, domains: record.domains,
       config: record.config, hmacKey: record.hmac_key });
@@ -502,6 +503,35 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 2);
     assert.equal(await models.JobRequest.count(), 2);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
+
+    const phonePage = `https://${domain}/call-only?option=1`;
+    const callCampaign = { id: 'g:fixture:phone', provider: 'google_ads', account_id: account, clinicId: clinic,
+      assigned: true, destination: 'web', urls: [phonePage] };
+    const phoneSite = verifiedSite(clinic, domain, false, true);
+    await site.update({ config: phoneSite.config, hmac_key: phoneSite.hmac_key });
+    const reception = async (campaign = callCampaign) => (await loadWebEvidence({ models, campaigns: [campaign],
+      selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
+      scope: { clinicIds: [clinic] }, now: new Date() })).get(campaign.id).webReception;
+    const phoneContact = { clinic_id: clinic, page_url: phonePage + '&gclid=fictional',
+      source: 'web', source_detail: 'tel_modal', event_name: 'Contact', event_id: 'qa-phone-contact',
+      lead_data: { nombre: 'Contacto de prueba', telefono: '34600000004' }, consent: { contact: true, ad_user_data: 'denied' } };
+    assert.equal((await reception()).state, 'pending_confirmation');
+    assert.equal((await submit(phoneContact, 'wrong-fictitious-key')).status, 401);
+    const wrongKind = await submit({ ...phoneContact, event_id: 'qa-click', event_name: 'CallInitiated',
+      lead_data: { ...phoneContact.lead_data, telefono: '34600000005' } }, phoneSite.hmac_key);
+    assert.equal(wrongKind.status, 201);
+    const missingPhone = await submit({ ...phoneContact, event_id: 'qa-missing-phone',
+      lead_data: { nombre: 'Contacto de prueba', email: 'no-phone@example.invalid' } }, phoneSite.hmac_key);
+    assert.equal(missingPhone.status, 201);
+    assert.equal((await reception()).ready, false);
+    const received = await submit(phoneContact, phoneSite.hmac_key);
+    assert.equal(received.status, 201, JSON.stringify(received.body));
+    assert.equal((await reception()).state, 'verified');
+    assert.equal((await reception({ ...callCampaign, urls: [phonePage.replace('option=1', 'option=2')] })).ready, false);
+    assert.equal(await models.FormSubmissionEvent.count({ where: { lead_intake_id: received.body.id } }), 0);
+    assert.equal((await submit(phoneContact, phoneSite.hmac_key)).status, 409);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), 0);
+    report.checks.push('a signed, saved phone modal contact verifies its destination with only phone capture on; invalid signature, missing phone, a call click and a different page cannot verify it');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

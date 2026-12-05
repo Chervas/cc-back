@@ -19,22 +19,35 @@ function destinationKey(value) {
   } catch { return null; }
 }
 
-async function loadFormReceiptEvidence({ models, campaigns, now = new Date(), transaction = null }) {
+async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now = new Date(), transaction = null }) {
   const eligible = campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination));
   if (!eligible.length) return new Map();
   const clinicIds = [...new Set(eligible.map(campaign => campaign.clinicId))];
-  // Read no form fields or patient identifiers. The required join confirms that the event reached the CRM in the same clinic.
-  const rows = await models.FormSubmissionEvent.findAll({
-    where: { clinic_id: { [Op.in]: clinicIds }, created_at: {
-      [Op.gte]: new Date(now.getTime() - RECEIPT_WINDOW_MS), [Op.lte]: now,
-    } },
-    attributes: ['clinic_id', 'page_url', 'created_at'],
-    include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id'],
-      where: { clinica_id: { [Op.in]: clinicIds } } }], raw: true, transaction,
-  });
+  const formClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.forms);
+  const phoneClinicIds = clinicIds.filter(id => captureByClinic.get(id)?.phone);
+  const withinWindow = { [Op.between]: [new Date(now.getTime() - RECEIPT_WINDOW_MS), now] };
+  // Read only delivery evidence. The phone marker is written by the signed lead receiver.
+  const [forms, phoneContacts] = await Promise.all([
+    formClinicIds.length ? models.FormSubmissionEvent.findAll({
+      where: { clinic_id: { [Op.in]: formClinicIds }, created_at: withinWindow },
+      attributes: ['clinic_id', 'page_url', 'created_at'],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id'],
+        where: { clinica_id: { [Op.in]: formClinicIds } } }], raw: true, transaction,
+    }) : [],
+    phoneClinicIds.length ? models.LeadAttributionAudit.findAll({
+      where: { 'attribution_steps.web_contact_receipt': 'tel_modal', created_at: withinWindow },
+      attributes: ['created_at'],
+      include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url'],
+        where: { clinica_id: { [Op.in]: phoneClinicIds }, created_at: withinWindow, source: 'web', source_detail: 'tel_modal' } }],
+      raw: true, transaction,
+    }) : [],
+  ]);
+  const rows = [
+    ...forms.filter(row => Number(row.clinic_id) === Number(row['leadIntake.clinica_id'])),
+    ...phoneContacts.map(row => ({ clinic_id: row['leadIntake.clinica_id'], page_url: row['leadIntake.page_url'], created_at: row.created_at })),
+  ];
   const receipts = new Map();
   for (const row of rows) {
-    if (Number(row.clinic_id) !== Number(row['leadIntake.clinica_id'])) continue;
     const url = destinationKey(row.page_url);
     const receivedAt = new Date(row.created_at).getTime();
     if (!url || !Number.isFinite(receivedAt) || receivedAt > now.getTime() || receivedAt < now.getTime() - RECEIPT_WINDOW_MS) continue;
@@ -47,7 +60,7 @@ async function loadFormReceiptEvidence({ models, campaigns, now = new Date(), tr
     const complete = dates.length > 0 && dates.every(Boolean);
     return [campaign.id, { checked: complete, ready: complete,
       checkedAt: complete ? new Date(Math.min(...dates)).toISOString() : null,
-      detail: complete ? 'Se han recibido formularios en Interesados desde todos los destinos anunciados durante los últimos siete días.'
+      detail: complete ? 'Han llegado contactos a Interesados desde todas las páginas de los anuncios en los últimos siete días.'
         : 'Todavía no hay una recepción reciente confirmada para todos los destinos anunciados.',
     }];
   }));
@@ -65,4 +78,4 @@ function combineReceptionEvidence(parts) {
   };
 }
 
-module.exports = { destinationKey, loadFormReceiptEvidence, combineReceptionEvidence };
+module.exports = { destinationKey, loadWebReceiptEvidence, combineReceptionEvidence };

@@ -3,12 +3,13 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
-const { destinationKey, loadFormReceiptEvidence, combineReceptionEvidence } = require('../../services/campaignWorkspaceReception.service');
+const { destinationKey, loadWebReceiptEvidence, combineReceptionEvidence } = require('../../services/campaignWorkspaceReception.service');
 const now = new Date('2026-09-10T10:00:00Z');
 const campaign = { id: 'g:1:2', assigned: true, clinicId: 1, destination: 'web', urls: ['https://clinic.example/landing'] };
 const event = { clinic_id: 1, 'leadIntake.clinica_id': 1, page_url: campaign.urls[0], created_at: now };
 async function load(rows, campaigns = [campaign], inspect = () => {}) {
-  return loadFormReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async options => { inspect(options); return rows; } } }, campaigns, now });
+  return loadWebReceiptEvidence({ models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async options => { inspect(options); return rows; } } },
+    campaigns, captureByClinic: new Map([[1, { forms: true }]]), now });
 }
 
 test('destination matching ignores advertising parameters, not functional page parameters', () => {
@@ -22,7 +23,7 @@ test('destination matching ignores advertising parameters, not functional page p
 test('receipt query is scoped, bounded and projects no patient data', async () => {
   const result = await load([event], [campaign], options => {
     assert.deepEqual(options.where.clinic_id[Op.in], [1]);
-    assert.equal(options.where.created_at[Op.gte].toISOString(), '2026-09-03T10:00:00.000Z');
+    assert.equal(options.where.created_at[Op.between][0].toISOString(), '2026-09-03T10:00:00.000Z');
     assert.deepEqual(options.attributes, ['clinic_id', 'page_url', 'created_at']);
     assert.equal(options.include[0].required, true);
     assert.deepEqual(options.include[0].attributes, ['clinica_id']);
