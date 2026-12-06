@@ -16,16 +16,21 @@ test('tracking suffixes are classified and revalidated without disclosing their 
   const campaign = destinationRows().campaign[0];
   campaign.customer.finalUrlSuffix = 'secretParameter=FICTITIOUS_NON_TRACKING_VALUE';
   campaign.campaign.finalUrlSuffix = `secretParameter=FICTITIOUS_NON_TRACKING_VALUE&cc_gads_customer_id=${CUSTOMER}&cc_gads_campaign_id={campaignid}`;
+  campaign.campaign.biddingStrategyType = 'TARGET_SPEND';
   f.state.response = { results: [campaign] };
   const page = (await f.execute('campaign_destinations', payload('campaign'))).data;
   assert.equal(page.results[0].customer.attributionSuffix, 'other');
   assert.equal(page.results[0].campaign.attributionSuffix, 'clinicaclick');
+  assert.equal(page.results[0].campaign.biddingStrategyType, 'TARGET_SPEND');
+  assert.match(f.state.calls[0].json.query, /campaign\.bidding_strategy_type/);
   assert.doesNotMatch(JSON.stringify(page), /FICTITIOUS_NON_TRACKING_VALUE|finalUrlSuffix/);
   assert.deepEqual(contract.projectPage('campaign_destinations', page, payload('campaign'), { customerId: CUSTOMER },
     { projected: true }).results, page.results);
   assert.equal(destinations.attributionSuffix(`${campaign.campaign.finalUrlSuffix}&cc_gads_campaign_id=99`, CUSTOMER, '30'), 'conflicting');
   assert.equal(destinations.attributionSuffix(`cc_gads_customer_id=9999999999&cc_gads_campaign_id={campaignid}`, CUSTOMER, '30'), 'conflicting');
   assert.equal(destinations.attributionSuffix(undefined, CUSTOMER, '30'), 'inherited');
+  const unexpectedStrategy = { ...campaign, campaign: { ...campaign.campaign, biddingStrategyType: 'unexpected provider data' } };
+  assert.equal(destinations.project(unexpectedStrategy, payload('campaign'), { customerId: CUSTOMER }).campaign.biddingStrategyType, undefined);
   page.results[0].campaign.attributionSuffix = 'FICTITIOUS_NON_TRACKING_VALUE';
   assert.throws(() => contract.projectPage('campaign_destinations', page, payload('campaign'), { customerId: CUSTOMER }, { projected: true }), /provider_failed/);
 });

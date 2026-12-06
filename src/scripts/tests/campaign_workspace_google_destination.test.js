@@ -25,11 +25,16 @@ test('strict Google references reject ownership, tokens, numeric coercion and in
   }
 });
 test('Google configuration discovery includes web and native paths without reading submissions or changing ads', async () => {
-  const h = discovery(); const result = await h.run();
+  const h = discovery();
+  h.data.campaign[0].campaign.biddingStrategyType = 'TARGET_SPEND';
+  const result = await h.run();
   assert.equal(result.kind, 'mixed'); assert.equal(result.complete, true);
+  assert.equal(result.bidding_strategy_type, 'TARGET_SPEND');
   assert.deepEqual(result.forms.map(value => value.form_id), ['50']); assert.deepEqual(result.urls, ['https://clinic.example/visit']);
   assert.ok(h.calls.every(call => call.query.startsWith('SELECT') && /LIMIT 2001$/.test(call.query) && call.timeoutMs <= 50000));
   assert.match(h.calls[0].query, /campaign\.asset_automation_settings/);
+  assert.match(h.calls[0].query, /campaign\.bidding_strategy_type/);
+  assert.equal(h.calls.length, 6);
   assert.ok(h.calls.every(call => !call.query.includes('campaign.url_expansion_opt_out')));
   assert.ok(!JSON.stringify(h.calls.map(call => call.query)).match(/submission|webhook|delivery_method|phone|email/));
   assert.ok(!JSON.stringify(result).includes('private'));

@@ -7,6 +7,7 @@ const SECTIONS = Object.freeze(['campaign', 'ad_groups', 'campaign_forms', 'acco
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
 const SUFFIX_STATES = ['inherited', 'clinicaclick', 'other', 'conflicting'];
+const biddingStrategyType = value => typeof value === 'string' && /^[A-Z][A-Z0-9_]{0,79}$/.test(value) ? value : null;
 
 function attributionSuffix(value, customerId, campaignId) {
   if (value === undefined || value === null || value === '') return 'inherited';
@@ -34,7 +35,7 @@ function query({ section, campaignId }, { customerId } = {}) {
   const campaign = `campaign.id = ${campaignId}`;
   const assetGroup = `asset_group.campaign = 'customers/${customerId}/campaigns/${campaignId}'`;
   const queries = {
-    campaign: `SELECT customer.id, customer.final_url_suffix, campaign.id, campaign.final_url_suffix, campaign.advertising_channel_type, campaign.asset_automation_settings FROM campaign WHERE ${campaign} AND campaign.status != 'REMOVED'`,
+    campaign: `SELECT customer.id, customer.final_url_suffix, campaign.id, campaign.final_url_suffix, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.asset_automation_settings FROM campaign WHERE ${campaign} AND campaign.status != 'REMOVED'`,
     ad_groups: `SELECT customer.id, campaign.id, ad_group.id, ad_group.final_url_suffix FROM ad_group WHERE ${campaign} AND ad_group.status != 'REMOVED'`,
     campaign_forms: `SELECT customer.id, campaign.id, campaign_asset.status, ${formFields} FROM campaign_asset WHERE ${campaign} AND campaign_asset.field_type = 'LEAD_FORM' AND campaign_asset.status = 'ENABLED'`,
     account_forms: `SELECT customer.id, customer_asset.status, ${formFields} FROM customer_asset WHERE customer_asset.field_type = 'LEAD_FORM' AND customer_asset.status = 'ENABLED'`,
@@ -80,6 +81,8 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
     Object.assign(result.customer, suffixProjection(row.customer, customerId, campaignId, projected));
     Object.assign(result.campaign, suffixProjection(row.campaign, customerId, campaignId, projected));
     result.campaign.advertisingChannelType = enumText(row.campaign.advertisingChannelType);
+    const strategy = biddingStrategyType(row.campaign.biddingStrategyType);
+    if (strategy) result.campaign.biddingStrategyType = strategy;
     result.campaign.assetAutomationSettings = list(row.campaign.assetAutomationSettings, 30, item => {
       if (!plain(item)) fail('provider_failed');
       return { assetAutomationType: enumText(item.assetAutomationType), assetAutomationStatus: enumText(item.assetAutomationStatus) };
@@ -111,4 +114,4 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
   return result;
 }
 
-module.exports = { MAX_ROWS, SECTIONS, query, project, attributionSuffix };
+module.exports = { MAX_ROWS, SECTIONS, query, project, attributionSuffix, biddingStrategyType };

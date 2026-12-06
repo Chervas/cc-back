@@ -51,6 +51,20 @@ test('a fresh full tracking observation takes priority over a newer campaign-onl
   assert.equal(expired.googleTrackingLevel, undefined);
 });
 
+test('click bidding is shown only from a fresh check for the same assigned campaign', () => {
+  const withStrategy = (patch, context) => visible({ now, inventory: [{ ...inventory[0], destination_detection: { workspace_google: {
+    version: 1, source: 'workspace_google_ads', status: 'checked', complete: false,
+    account_id: '1234567890', campaign_id: '100', checked_at: now.toISOString(), bidding_strategy_type: 'TARGET_SPEND', ...patch,
+  } } }], ...context })[0];
+  assert.equal(withStrategy().googleMaximizesClicks, true);
+  for (const patch of [{ bidding_strategy_type: 'MAXIMIZE_CONVERSIONS' }, { account_id: '9999999999' }, { campaign_id: '101' },
+    { status: 'failed' }, { checked_at: '2026-09-09T10:00:00Z' }, { checked_at: '2026-09-10T11:00:00Z' }]) {
+    assert.equal(withStrategy(patch).googleMaximizesClicks, undefined);
+  }
+  assert.equal(withStrategy({}, { scope: { clinicIds: [1, 2], groupId: 55 }, mappings: [{ ...owner, clinicId: null, groupId: 55 }] })
+    .googleMaximizesClicks, undefined);
+});
+
 test('newer Google metric observations correct stale campaign status without granting reception or changing identity', () => {
   const original = { ...campaign(), status: 'PAUSED', paused: true, lastSeenAt: '2026-08-12T03:20:00Z', destinationComplete: false };
   const metric = { customerId: original.account_id, campaignId: original.campaign_id, campaignStatus: 'ENABLED', updated_at: now };

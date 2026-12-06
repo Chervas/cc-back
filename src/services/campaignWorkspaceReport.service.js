@@ -69,6 +69,13 @@ function googleTrackingCheck(raw, detection, now) {
     && Number.isFinite(nightly) ? { googleTrackingCheckedAt: raw.checked_at } : {};
 }
 
+function googleClickBidding(identity, detection, now) {
+  const observed = observationTime(detection?.checked_at, now);
+  return detection?.source === 'workspace_google_ads' && detection.status === 'checked'
+    && detection.account_id === identity.account_id && detection.campaign_id === identity.campaign_id
+    && observed !== null && +now - observed < DAY && detection.bidding_strategy_type === 'TARGET_SPEND';
+}
+
 // Reviewed assignments win. A shared account never implicitly belongs to every clinic mapped to it.
 function visibleCampaigns({ scope, mappings, assignments, inventory, now = new Date() }) {
   const clinics = new Set(scope.clinicIds.map(Number));
@@ -115,6 +122,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
       destinationCheckedAt: verifiedSource ? detection.checked_at || null : null,
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
       ...(identity.provider === 'google_ads' && assignedClinic ? googleTrackingCheck(item.destination_detection, detection, now) : {}),
+      ...(identity.provider === 'google_ads' && assignedClinic && googleClickBidding(identity, detection, now) ? { googleMaximizesClicks: true } : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),

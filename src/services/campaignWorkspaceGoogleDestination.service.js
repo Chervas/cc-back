@@ -208,9 +208,11 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   if (!forms.size && !urls.size) reasons.add('no_destinations');
   const tracking = !reasons.size && urls.size ? trackingCoverage({ customer: campaignRows[0].customer, campaign,
     groups, ads, assetGroups, accountId, campaignId, projected: !!readSection }) : null;
+  const strategy = destinationContract.biddingStrategyType(campaign.biddingStrategyType);
   return { version: 1, source: SOURCE, status: 'checked', checked_at: now.toISOString(), account_id: accountId,
     campaign_id: campaignId, kind: forms.size && urls.size ? 'mixed' : forms.size ? 'lead_form' : urls.size ? 'web' : 'unknown',
     complete: reasons.size === 0, unknown_reasons: [...reasons], forms: [...forms.values()], urls: [...urls], ad_count: ads.length,
+    ...(strategy ? { bidding_strategy_type: strategy } : {}),
     ...(tracking ? { tracking_suffix: tracking } : {}) };
 }
 
