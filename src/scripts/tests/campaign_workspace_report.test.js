@@ -124,15 +124,18 @@ test('Google failed or pending checks reach the report without leaking internal 
   const detection = { version: 1, source: 'workspace_google_ads', kind: 'web', complete: true,
     checked_at: now.toISOString(), urls: ['https://clinic.example/'], status: 'failed',
     error: 'workspace_google_service_pending', run_id: 'private-run', access_fingerprint: 'private-grant' };
-  const options = { inventory: [{ ...inventory[0], destination_detection: { workspace_google: detection } }] };
+  const options = { now, inventory: [{ ...inventory[0], destination_detection: { workspace_google: detection } }] };
   let value = visible(options)[0];
   assert.equal(value.destinationComplete, false);
   assert.deepEqual(value.destinationCheck, { status: 'failed', error: 'workspace_google_service_pending' });
   assert.doesNotMatch(JSON.stringify(value), /private-run|private-grant/);
   detection.error = 'private-error'; value = visible(options)[0];
   assert.equal(value.destinationCheck.error, 'workspace_google_check_failed');
-  detection.status = 'checking'; value = visible(options)[0];
+  detection.status = 'checking'; detection.started_at = now.toISOString(); value = visible(options)[0];
   assert.deepEqual(value.destinationCheck, { status: 'checking', error: null });
+  detection.started_at = new Date(+now - 120000).toISOString(); value = visible(options)[0];
+  assert.deepEqual(value.destinationCheck, { status: 'failed', error: 'workspace_google_check_failed' });
+  assert.equal(value.destinationComplete, false);
   detection.status = 'checked'; value = visible(options)[0];
   assert.equal(value.destinationCheck, undefined); assert.equal(value.destinationComplete, true);
 });

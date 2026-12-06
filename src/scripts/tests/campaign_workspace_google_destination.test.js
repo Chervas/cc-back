@@ -142,6 +142,41 @@ test('refresh writes only versioned destination metadata and preserves other cac
   assert.ok(h.state.cached.destination_detection.workspace_google.access_fingerprint);
   assert.ok(!JSON.stringify(h.state.writes).includes('private'));
 });
+test('claim and finalization retry database contention without repeating Google reads', async () => {
+  const h = runtime();
+  const sequelize = h.dependencies.models.sequelize;
+  const transact = sequelize.transaction;
+  const healthy = runtime(); await healthy.run();
+  let attempts = 0;
+  sequelize.transaction = async run => {
+    attempts++;
+    if (attempts === 1 || attempts === 3) {
+      throw Object.assign(new Error('fictitious contention'), { original: { code: 'ER_LOCK_DEADLOCK' } });
+    }
+    return transact(run);
+  };
+  await h.run();
+  assert.equal(attempts, 4);
+  assert.deepEqual(h.calls.map(call => call.query), healthy.calls.map(call => call.query));
+  assert.equal(h.state.writes.length, 2);
+  assert.equal(h.state.cached.destination_detection.workspace_google.status, 'checked');
+});
+test('retrying local finalization still aborts if access changed', async () => {
+  const h = runtime();
+  const sequelize = h.dependencies.models.sequelize;
+  const transact = sequelize.transaction;
+  let attempts = 0;
+  sequelize.transaction = async run => {
+    if (++attempts === 2) {
+      h.state.permitted = false;
+      throw Object.assign(new Error('fictitious timeout'), { original: { code: 'ER_LOCK_WAIT_TIMEOUT' } });
+    }
+    return transact(run);
+  };
+  await assert.rejects(h.run(), { code: 'marketing_scope_forbidden' });
+  assert.equal(attempts, 3);
+  assert.equal(h.state.writes.length, 1);
+});
 test('revoked write access, stale revision and unselected accounts cannot start provider IO', async () => {
   for (const mutate of [h => { h.state.permitted = false; }, h => { h.state.setting.accounts = []; }]) {
     const h = runtime(); mutate(h); await assert.rejects(h.run()); assert.equal(h.calls.length, 0); assert.equal(h.state.writes.length, 0);

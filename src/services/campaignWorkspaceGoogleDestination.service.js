@@ -12,6 +12,7 @@ const destinationContract = require('../../services/integrations-broker/src/goog
 const SOURCE = 'workspace_google_ads';
 const TTL_MS = 86400000;
 const CACHE_KEY = 'workspace_google';
+const CHECK_LEASE_MS = 120000;
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value || null)).digest('hex');
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
@@ -21,11 +22,34 @@ const accessErrors = new Set(['broker_binding_invalid', 'asset_revoked', 'creden
   'scope_denied', 'workspace_google_permissions_required', 'google_connection_missing', 'google_oauth_legacy_closed']);
 const checkErrors = new Set(['workspace_google_permissions_required', 'workspace_google_service_pending',
   'workspace_google_rate_limited', 'workspace_google_check_failed']);
+const contentionErrors = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT']);
 
-function googleDestinationCheck(detection) {
+function googleDestinationCheck(detection, now = new Date()) {
   const status = ['checking', 'failed'].includes(detection?.status) ? detection.status : null;
+  if (status === 'checking' && !(Date.parse(detection.started_at) > +now - CHECK_LEASE_MS)) {
+    return { status: 'failed', error: 'workspace_google_check_failed' };
+  }
   return { status, error: status === 'failed'
     ? checkErrors.has(detection.error) ? detection.error : 'workspace_google_check_failed' : null };
+}
+
+async function checkTransaction(sequelize, phase, run) {
+  for (let attempt = 1; ; attempt++) {
+    try { return await sequelize.transaction(run); }
+    catch (error) {
+      const original = error.original || error.parent || error;
+      if (contentionErrors.has(original.code) && attempt < 3) {
+        // The transaction has rolled back. Retry the local phase without replaying the Google read.
+        await new Promise(resolve => setTimeout(resolve, 25 * attempt));
+        continue;
+      }
+      if (error.name === 'SequelizeDatabaseError') {
+        console.warn('Google campaign check DB error', { phase, errno: Number(original.errno) || null });
+      }
+      if (contentionErrors.has(original.code)) fail('workspace_google_check_busy');
+      throw error;
+    }
+  }
 }
 
 function googleDestinationAccessError(error) {
@@ -226,10 +250,10 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
     ...context.cached.destination_detection, [CACHE_KEY]: value,
   } }, { where: { id: context.cached.id }, transaction });
   const runId = crypto.randomUUID();
-  const started = await models.sequelize.transaction(async transaction => {
+  const started = await checkTransaction(models.sequelize, 'claim', async transaction => {
     await permitted(); const context = await googleDestinationContext({ models, scope, reference, loadInventory, now: now(), transaction });
     if (context.revision !== input.revision) fail('workspace_google_check_conflict');
-    if (context.detection?.status === 'checking' && +new Date(context.detection.started_at) > +now() - 120000) fail('workspace_google_check_busy');
+    if (googleDestinationCheck(context.detection, now()).status === 'checking') fail('workspace_google_check_busy');
     await store(context, { ...context.detection, version: 1, source: SOURCE, status: 'checking', complete: false,
       started_at: now().toISOString(), run_id: runId }, transaction);
     return context;
@@ -264,7 +288,7 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
     detection = { version: 1, source: SOURCE, status: 'failed', complete: false, kind: 'unknown',
       forms: [], urls: [], checked_at: now().toISOString(), error: googleDestinationAccessError(error) || checkError(error) };
   }
-  await models.sequelize.transaction(async transaction => {
+  await checkTransaction(models.sequelize, 'finalize', async transaction => {
     const context = await currentContext(transaction);
     await store(context, { ...detection, access_fingerprint: context.account.fingerprint }, transaction);
   });

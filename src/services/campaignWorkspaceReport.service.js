@@ -111,7 +111,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
     if (assignedClinic && !clinics.has(assignedClinic)) continue;
     const detection = (identity.provider === 'google_ads' && googleDestinationDetection(item.destination_detection)) || item.destination_detection;
     const verifiedSource = ['workspace_meta_graph', 'workspace_google_ads'].includes(detection?.source);
-    const providerCheck = identity.provider === 'meta_ads' ? destinationCheck(detection) : googleDestinationCheck(detection);
+    const providerCheck = identity.provider === 'meta_ads' ? destinationCheck(detection) : googleDestinationCheck(detection, now);
     result.set(key, {
       ...identity, id: key, name: item.campaign_name || identity.campaign_id,
       clinicId: assignedClinic, assigned: !!assignedClinic, accountName: item.account_name || identity.account_id,

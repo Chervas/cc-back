@@ -16,7 +16,7 @@ const { requestPageReception, getPageReceptionJob } = require('../services/campa
 const { saveWorkspacePreferences } = require('../services/campaignWorkspacePreferences.service');
 const { loadGooglePreparation, checkGooglePreparation } = require('../services/campaignWorkspaceGooglePreparation.service');
 const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../services/campaignWorkspaceMetaSignalPreparation.service');
-const { googleCampaignReference, googleDestinationContext, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
+const { googleCampaignReference, googleDestinationContext, googleDestinationCheck, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
 const { setupProviderEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
 const { loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
@@ -183,10 +183,10 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
         const result = await googleDestinations({ models, scope: context.scope, reference, loadInventory });
         const inventory = await loadInventory({ models, scope: context.scope });
         const evidence = await googleReception({ models, campaigns: [result.campaign], selectedClinics: inventory.selectedClinics, scope: context.scope });
+        const check = googleDestinationCheck(result.detection);
         return res.json({ success: true, revision: result.revision, campaign: result.campaign,
           canWrite: await hasAccess({ userId: context.actorId, clinicIds: context.scope.clinicIds, access: 'write' }),
-          check: result.detection ? { status: result.detection.status === 'checking' && Date.now() - +new Date(result.detection.started_at) >= 120000 ? 'failed' : result.detection.status,
-            error: result.detection.error || null,
+          check: result.detection ? { status: check.status || result.detection.status, error: check.error,
             reasons: result.detection.unknown_reasons || [] } : null,
           forms: evidence.get(result.campaign.id)?.forms || [], reception: evidence.get(result.campaign.id)?.reception || null });
       } catch (error) {

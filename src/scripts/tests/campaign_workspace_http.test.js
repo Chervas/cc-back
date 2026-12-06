@@ -14,7 +14,7 @@ const jwt = require('jsonwebtoken');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
 const settings = require('../../services/campaignWorkspaceSettings.service');
 const { campaignReference } = require('../../services/campaignWorkspaceMetaDestination.service');
-const { googleCampaignReference } = require('../../services/campaignWorkspaceGoogleDestination.service');
+const { googleCampaignReference, googleDestinationCheck } = require('../../services/campaignWorkspaceGoogleDestination.service');
 const { setupProviderEnabled, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
 
 const root = path.resolve(__dirname, '../..');
@@ -106,6 +106,7 @@ async function fixture(t, { env = {}, preparation = { success: true, campaigns: 
   overrides['../services/campaignWorkspaceSettings.service'] = { ...settings, saveWorkspaceAccounts: operations.saveWorkspaceAccounts };
   overrides['../services/campaignWorkspaceMetaDestination.service'].campaignReference = campaignReference;
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleCampaignReference = googleCampaignReference;
+  overrides['../services/campaignWorkspaceGoogleDestination.service'].googleDestinationCheck = googleDestinationCheck;
   Object.assign(overrides['../services/campaignWorkspaceDestinationRefresh.service'], { setupProviderEnabled, needsSetupCheck });
   overrides['../services/campaignWorkspaceActivation.service'] = { activateWorkspace: async input => {
     state.calls.push({ name: 'activateWorkspace', input });
