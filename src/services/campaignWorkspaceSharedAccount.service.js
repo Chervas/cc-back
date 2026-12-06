@@ -170,14 +170,37 @@ async function reconcileAutomaticSharedAssignments(options) {
 }
 
 const SYNC_ORIGIN = 'campaign_workspace_account_refresh';
+const REFRESH_COOLDOWN_MS = 5 * 60 * 1000;
 const syncType = provider => provider === 'google_ads' ? 'google_ads_recent' : 'meta_ads_recent';
-const syncAccount = (provider, id) => provider === 'google_ads' ? { customerIds: [id] } : { accountIds: [id] };
+const refreshPayload = (scope, reference) => ({
+  ...(reference.provider === 'google_ads' ? { customerIds: [reference.account_id] } : { accountIds: [reference.account_id] }),
+  ...(scope.groupId ? { groupIds: [scope.groupId] } : { clinicIds: scope.clinicIds }),
+  windowDays: 1,
+});
 const jobState = job => ({ success: true, jobId: job.id, state: job.status === 'completed'
   ? (job.result_summary?.processed > 0 ? 'updated' : 'unavailable')
   : ['failed', 'cancelled'].includes(job.status) ? 'unavailable' : 'pending' });
 
+function findReusableRefresh({ models, type, payload, namespace, transaction, now }) {
+  const { sequelize, JobRequest } = models;
+  const matches = (field, value) => sequelize.where(sequelize.literal(`JSON_EXTRACT(payload, '$.${field}')`),
+    sequelize.cast(JSON.stringify(value), 'JSON'));
+  return JobRequest.findOne({
+    where: { type, origin: SYNC_ORIGIN,
+      [Op.and]: Object.entries({ ...payload, __runtime_namespace: namespace }).map(([field, value]) => matches(field, value)),
+      [Op.or]: [
+        { status: { [Op.in]: ['pending', 'queued', 'running', 'waiting'] } },
+        { status: { [Op.in]: ['completed', 'failed', 'cancelled'] }, updated_at: { [Op.gt]: new Date(now - REFRESH_COOLDOWN_MS) } },
+      ],
+    },
+    order: [[sequelize.literal("CASE WHEN status IN ('completed','failed','cancelled') THEN 1 ELSE 0 END"), 'ASC'], ['id', 'DESC']],
+    ...query(transaction),
+  });
+}
+
 async function requestSharedAccountRefresh({ input, enqueue = require('./jobRequests.service').enqueueUniqueJobRequest,
-  schedule = require('./jobScheduler.service').triggerImmediate, ...options }) {
+  schedule = require('./jobScheduler.service').triggerImmediate,
+  namespace = require('./jobRequests.service').getCurrentRuntimeNamespace(), ...options }) {
   const { models, scope, actorId } = options;
   const reference = sharedAccountReference(input);
   const lockOwner = await prepareAssociationTransaction({ models, provider: reference.provider, accountId: reference.account_id });
@@ -186,26 +209,28 @@ async function requestSharedAccountRefresh({ input, enqueue = require('./jobRequ
     const context = await sharedAccountContext({ ...options, reference, transaction, includeInventory: false });
     await context.permitted();
     const type = syncType(reference.provider);
-    const payload = { ...syncAccount(reference.provider, reference.account_id), windowDays: 1,
-      ...(scope.groupId ? { groupIds: [scope.groupId] } : { clinicIds: scope.clinicIds }) };
-    // Two requests in the same interval reuse the same terminal or pending result.
+    const payload = refreshPayload(scope, reference);
+    // The clinic/group lock also serializes refreshes opened from different tabs.
+    // Match old jobs by their actual scope so a pending job survives rollout.
+    const existing = await findReusableRefresh({ models, type, payload, namespace, transaction, now: +(options.now?.() || new Date()) });
+    if (existing) return { job: existing, created: false };
     return enqueue({ type, payload, origin: SYNC_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
-      dedupeScope: `${SYNC_ORIGIN}:${reference.account_id}:${settingScope(scope).scope_type}:${settingScope(scope).scope_id}:${Math.floor(Date.now() / 300000)}` },
-    { transaction, activeStatuses: ['pending', 'queued', 'running', 'waiting', 'completed', 'failed', 'cancelled'] });
+      dedupeScope: `${SYNC_ORIGIN}:${reference.account_id}:${settingScope(scope).scope_type}:${settingScope(scope).scope_id}` },
+    { transaction });
   });
   if (result.created) void Promise.resolve(schedule(result.job.id)).catch(() => { /* The regular worker can pick up the committed request. */ });
   return jobState(result.job);
 }
 
-async function loadSharedAccountRefresh({ input, jobId, ...options }) {
+async function loadSharedAccountRefresh({ input, jobId,
+  namespace = require('./jobRequests.service').getCurrentRuntimeNamespace(), ...options }) {
   const reference = sharedAccountReference(input);
   if (!validId(jobId)) fail('invalid_shared_account', 400);
   const context = await sharedAccountContext({ ...options, reference, includeInventory: false });
   const job = await options.models.JobRequest.findByPk(Number(jobId), { raw: true });
-  const accountFilter = syncAccount(reference.provider, reference.account_id);
-  const scopeFilter = options.scope.groupId ? { groupIds: [options.scope.groupId] } : { clinicIds: options.scope.clinicIds };
+  const payload = { ...refreshPayload(options.scope, reference), __runtime_namespace: namespace };
   if (!job || job.type !== syncType(reference.provider) || job.origin !== SYNC_ORIGIN
-    || !Object.entries({ ...accountFilter, ...scopeFilter }).every(([key, value]) => JSON.stringify(job.payload?.[key]) === JSON.stringify(value))) {
+    || !Object.entries(payload).every(([key, value]) => JSON.stringify(job.payload?.[key]) === JSON.stringify(value))) {
     fail('workspace_account_refresh_not_found', 404);
   }
   await context.permitted();

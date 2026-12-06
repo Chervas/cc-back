@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { Op } = require('sequelize');
+const { Op, cast, where, literal } = require('sequelize');
 const { loadSharedAccountReview, assignSharedAccountCampaigns, reconcileAutomaticSharedAssignments, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../../services/campaignWorkspaceSharedAccount.service');
 
 function fixture() {
@@ -19,14 +19,15 @@ function fixture() {
     setting: { id: 'setting', version: 1, accounts: [{ provider: 'google_ads', account_id: '20', include_future: true, campaign_ids: [] }] },
   };
   const models = {
-    sequelize: { transaction: async callback => {
+    sequelize: { cast, where, literal, transaction: async callback => {
       const before = structuredClone({ assignments: state.assignments, audits: state.audits });
       try { return await callback(transaction); }
       catch (error) { state.assignments = before.assignments; state.audits = before.audits; state.rollback = true; throw error; }
     } },
     GrupoClinica: { findByPk: async id => ({ id_grupo: id, ads_assignment_mode: state.mode }),
       update: async values => { state.mode = values.ads_assignment_mode; } },
-    JobRequest: { findByPk: async id => state.job?.id === id ? state.job : null },
+    JobRequest: { findByPk: async id => state.job?.id === id ? state.job : null,
+      findOne: async options => { state.refreshQuery = options; return state.reusableRefresh || null; } },
     Clinica: { findByPk: async id => state.clinics.find(row => row.id_clinica === id), findAll: async options => {
       if (options.where.grupoClinicaId) return state.clinics.filter(row => row.grupoClinicaId === options.where.grupoClinicaId);
       if (options.where.id_clinica) return state.clinics.filter(row => row.id_clinica === options.where.id_clinica);
@@ -197,10 +198,11 @@ test('a refresh queues a read for one account and status is tied to both account
   let queued = 0;
   let triggered = 0;
   const input = { provider: 'google_ads', account_id: '20' };
-  const state = await requestSharedAccountRefresh({ ...f.options, input, enqueue: async (job, options) => {
+  const namespace = 'campaign-test';
+  const state = await requestSharedAccountRefresh({ ...f.options, input, namespace, enqueue: async (job, options) => {
     assert.ok(options.transaction);
     assert.deepEqual(job.payload, { customerIds: ['20'], groupIds: [10], windowDays: 1 });
-    f.state.job = { id: 8, type: job.type, origin: job.origin, payload: job.payload, status: 'pending' };
+    f.state.job = { id: 8, type: job.type, origin: job.origin, payload: { ...job.payload, __runtime_namespace: namespace }, status: 'pending' };
     queued++;
     return { job: f.state.job, created: true };
   }, schedule: () => { triggered++; } });
@@ -208,9 +210,27 @@ test('a refresh queues a read for one account and status is tied to both account
   assert.equal(queued, 1);
   assert.equal(triggered, 1);
   f.state.job.status = 'completed';
-  assert.equal((await loadSharedAccountRefresh({ ...f.options, input, jobId: 8 })).state, 'unavailable');
+  assert.equal((await loadSharedAccountRefresh({ ...f.options, input, namespace, jobId: 8 })).state, 'unavailable');
   f.state.job.result_summary = { processed: 1 };
-  assert.equal((await loadSharedAccountRefresh({ ...f.options, input, jobId: 8 })).state, 'updated');
+  assert.equal((await loadSharedAccountRefresh({ ...f.options, input, namespace, jobId: 8 })).state, 'updated');
+  await assert.rejects(loadSharedAccountRefresh({ ...f.options, input, namespace: 'another-runtime', jobId: 8 }),
+    { code: 'workspace_account_refresh_not_found' });
   f.state.job.payload.groupIds = [20];
-  await assert.rejects(loadSharedAccountRefresh({ ...f.options, input, jobId: 8 }), { code: 'workspace_account_refresh_not_found' });
+  await assert.rejects(loadSharedAccountRefresh({ ...f.options, input, namespace, jobId: 8 }), { code: 'workspace_account_refresh_not_found' });
+});
+
+test('a pending refresh is reused across cooldown boundaries, with a cooldown only for terminal jobs', async () => {
+  const f = fixture();
+  f.state.reusableRefresh = { id: 8, status: 'running' };
+  const input = { provider: 'google_ads', account_id: '20' };
+  const namespace = 'campaign-test';
+  const skip = () => assert.fail('an existing refresh must be reused');
+  const response = await requestSharedAccountRefresh({ ...f.options, input, namespace, enqueue: skip, schedule: skip });
+  assert.deepEqual(response, { success: true, jobId: 8, state: 'pending' });
+  const options = f.state.refreshQuery;
+  assert.equal(options.lock, 'UPDATE');
+  assert.deepEqual(options.where[Op.or][0], { status: { [Op.in]: ['pending', 'queued', 'running', 'waiting'] } });
+  assert.equal(+options.where[Op.or][1].updated_at[Op.gt], +f.options.now() - 300000);
+  assert.deepEqual(options.where[Op.and].map(filter => [filter.attribute.val.match(/'([^']+)'/)[1], JSON.parse(filter.logic.val)]),
+    [['$.customerIds', ['20']], ['$.groupIds', [10]], ['$.windowDays', 1], ['$.__runtime_namespace', namespace]]);
 });
