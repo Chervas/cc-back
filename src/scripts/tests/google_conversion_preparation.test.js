@@ -37,10 +37,18 @@ test('Google diagnostic reads only tag and conversion dates, with the original c
     conversionLastReceivedRequestDateTime: '2026-12-03 14:15:16', conversionLastConversionDate: '2026-12-04', ignored: 'unprojected',
   } };
   assert.match(query('conversion_actions', { pageToken: null, includeActivity: true }), /metrics\.conversion_last_received_request_date_time, metrics\.conversion_last_conversion_date FROM conversion_action/);
+  assert.doesNotMatch(query('conversion_actions', { pageToken: null, includeActivity: true }), /owner_customer|primary_for_goal|tag_snippets/);
   assert.doesNotMatch(query('conversion_actions', { pageToken: null }), /metrics\./);
   assert.throws(() => query('conversion_actions', { pageToken: null, includeActivity: false }), /invalid_request/);
-  const diagnostics = projectPage('conversion_actions', { results: [row] }, { includeActivity: true }, { customerId }).results;
+  const unexpected = { ...row, conversionAction: { id: '457', resourceName: `customers/${customerId}/conversionActions/457` },
+    metrics: { conversionLastReceivedRequestDateTime: '2026-11-15', conversionLastConversionDate: 'invalid' } };
+  const diagnostics = projectPage('conversion_actions', { results: [row, unexpected] }, { includeActivity: true }, { customerId }).results;
+  assert.deepEqual(diagnostics[0].conversionAction, { id: action.id, resourceName: action.resourceName });
   assert.deepEqual(diagnostics[0].metrics, { conversionLastReceivedRequestDateTime: '2026-12-03', conversionLastConversionDate: '2026-12-04' });
+  assert.deepEqual(diagnostics[1].metrics, {});
+  assert.deepEqual(projectPage('conversion_actions', { results: diagnostics }, { includeActivity: true }, { customerId }).results, diagnostics);
+  assert.throws(() => projectPage('conversion_actions', { results: [{ ...row, customer: { id: '9999999999' } }] },
+    { includeActivity: true }, { customerId }), /provider_failed/);
   assert.equal(projectPage('conversion_actions', { results: [row] }, {}, { customerId }).results[0].metrics, undefined);
   const local = mapConversionActionRow(row);
   const now = new Date('2026-12-05');

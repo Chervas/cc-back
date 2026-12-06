@@ -87,10 +87,12 @@ function query(name, payload, account) {
   if (name === 'account') return 'SELECT customer.id, customer.manager, customer.currency_code, customer.time_zone FROM customer LIMIT 2';
   if (name === 'conversion_settings') return 'SELECT customer.id, customer.conversion_tracking_setting.accepted_customer_data_terms, customer.conversion_tracking_setting.enhanced_conversions_for_leads_enabled, customer.conversion_tracking_setting.google_ads_conversion_customer FROM customer LIMIT 2';
   if (name === 'conversion_actions') {
+    if (payload.includeActivity) {
+      return 'SELECT customer.id, conversion_action.id, conversion_action.resource_name, metrics.conversion_last_received_request_date_time, metrics.conversion_last_conversion_date FROM conversion_action LIMIT 5001';
+    }
     const fields = ['customer.id', 'conversion_action.id', 'conversion_action.resource_name', 'conversion_action.owner_customer',
       'conversion_action.name', 'conversion_action.category', 'conversion_action.type', 'conversion_action.status',
       'conversion_action.counting_type', 'conversion_action.include_in_conversions_metric', 'conversion_action.primary_for_goal'];
-    if (payload.includeActivity) fields.push('metrics.conversion_last_received_request_date_time', 'metrics.conversion_last_conversion_date');
     return `SELECT ${fields.join(', ')} FROM conversion_action LIMIT 5001`;
   }
   if (name === 'campaigns') return `SELECT ${RESOURCE_FIELDS.join(', ')} FROM campaign WHERE campaign.status IN ('ENABLED', 'PAUSED', 'REMOVED') LIMIT 5001`;
@@ -208,6 +210,20 @@ function projectPage(name, raw, payload, account, options) {
       const action = row.conversionAction;
       if (!plain(action) || !integerId(action.id) || typeof action.resourceName !== 'string'
         || !new RegExp(`^customers/[0-9]{10}/conversionActions/${action.id}$`).test(action.resourceName || '')) fail('provider_failed');
+      if (payload.includeActivity) {
+        const metrics = {};
+        const identity = { customer: { id: account.customerId }, conversionAction: { id: action.id, resourceName: action.resourceName } };
+        if (row.metrics != null && !plain(row.metrics)) return { ...identity, metrics: {} };
+        for (const key of ['conversionLastReceivedRequestDateTime', 'conversionLastConversionDate']) {
+          const value = row.metrics?.[key];
+          if (value == null || value === '') continue;
+          const dateTime = typeof value === 'string' && /^(\d{4}-\d{2}-\d{2})(?:[ T](?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d(?:\.\d{1,9})?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)?)?$/.exec(value);
+          // A malformed date leaves this action unverified without hiding other actions.
+          if (!dateTime || !date(dateTime[1])) return { ...identity, metrics: {} };
+          metrics[key] = dateTime[1];
+        }
+        return { ...identity, metrics };
+      }
       const nullableBoolean = value => {
         if (value === undefined || value === null) return null;
         if (typeof value !== 'boolean') fail('provider_failed'); return value;
@@ -216,23 +232,11 @@ function projectPage(name, raw, payload, account, options) {
         || !/^customers\/[0-9]{10}$/.test(action.ownerCustomer))) fail('provider_failed');
       // Cross-account actions retain their actual resource owner. Preparation
       // must reject a foreign owner, never reconstruct an apparently local ID.
-      const result = { customer: { id: account.customerId }, conversionAction: {
+      return { customer: { id: account.customerId }, conversionAction: {
         id: action.id, resourceName: action.resourceName, ownerCustomer: action.ownerCustomer ?? null, name: text(action.name, 1024),
         category: enumText(action.category), type: enumText(action.type), status: enumText(action.status),
         countingType: enumText(action.countingType), primaryForGoal: nullableBoolean(action.primaryForGoal),
         includeInConversionsMetric: nullableBoolean(action.includeInConversionsMetric) } };
-      if (payload.includeActivity) {
-        if (row.metrics != null && !plain(row.metrics)) fail('provider_failed');
-        result.metrics = {};
-        for (const key of ['conversionLastReceivedRequestDateTime', 'conversionLastConversionDate']) {
-          const value = row.metrics?.[key];
-          if (value == null || value === '') continue;
-          if (typeof value !== 'string' || !date(value.slice(0, 10))
-            || !/^\d{4}-\d{2}-\d{2}(?: [0-2]\d:[0-5]\d:[0-5]\d)?$/.test(value)) fail('provider_failed');
-          result.metrics[key] = value.slice(0, 10);
-        }
-      }
-      return result;
     }
     if (['account', 'discovery'].includes(name)) {
       if (row.customer.manager !== undefined && (typeof row.customer.manager !== 'boolean' || name === 'account' && row.customer.manager !== false)
