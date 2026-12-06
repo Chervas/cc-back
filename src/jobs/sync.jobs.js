@@ -5041,7 +5041,8 @@ try {
     const request = brokerContext ? undefined : guardGoogleAdsLegacyRequest(account.googleConnection, googleAdsRequest);
     const assertRead = transaction => brokerContext ? googleAdsBroker.assert(account, brokerContext, { transaction })
       : googleLegacyCredentials.assert(account.googleConnection);
-    const readTyped = brokerContext ? (family, payload, budget) => googleAdsBroker.read(account, brokerContext, family, payload, budget) : undefined;
+    const readTyped = brokerContext ? (family, payload, budget) => googleAdsBroker.read(account, brokerContext, family, payload,
+      { ...budget, retryRateLimited: true }) : undefined;
     await assertRead();
     const effectiveLoginCustomerId = brokerContext ? null
       : normalizeCustomerId(account.loginCustomerId || account.managerCustomerId || ensureGoogleAdsConfig().managerId);

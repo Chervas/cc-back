@@ -10,8 +10,9 @@ function row(id = '1', date = '2026-09-01') {
 }
 const payload = { startDate: '2026-09-01', endDate: '2026-09-02' };
 function fixture() {
-  const context = Object.freeze({}); const state = { calls: [], checks: 0, at: 1, blocked: false, response: { results: [row()], nextPageToken: null } };
+  const context = Object.freeze({}); const state = { calls: [], pauses: [], checks: 0, at: 1, blocked: false, response: { results: [row()], nextPageToken: null } };
   const reader = createGoogleAdsBrokerReader({ now: () => state.at,
+    pause: async delay => { state.pauses.push(delay); state.at += delay; await state.onPause?.(); },
     assertContext: async value => { state.checks++; assert.equal(value, context); if (state.blocked) throw Object.assign(Error('blocked'), { code: 'asset_revoked' }); return structuredClone(account); },
     client: { execute: async (command, options) => {
       state.calls.push({ command, options }); await state.onCall?.(command);
@@ -48,6 +49,31 @@ test('a revocation or deadline during a broker call discards every collected row
     const f = fixture(); f.state.onCall = () => { if (mode === 'blocked') f.state.blocked = true; else f.state.at += 1000; };
     await assert.rejects(f.read('campaign_metrics', payload, { timeoutMs: 100 }), { code: mode === 'blocked' ? 'asset_revoked' : 'broker_timeout' });
     assert.equal(f.state.calls.length, 1);
+  }
+});
+test('a background sync can wait for one rate-limited page without reading earlier pages again', async () => {
+  const f = fixture();
+  f.state.onCall = () => {
+    if (f.state.calls.length === 2) throw Object.assign(Error('limited'), { code: 'rate_limited' });
+    f.state.response = f.state.calls.length === 1 ? { results: [row()], nextPageToken: 'opaque-next' }
+      : { results: [row('2')], nextPageToken: null };
+  };
+  const rows = await f.read('campaign_metrics', payload, { retryRateLimited: true });
+  assert.equal(rows.length, 2);
+  assert.deepEqual(f.state.pauses, [60000]);
+  assert.deepEqual(f.state.calls.map(x => x.command.payload.pageToken), [null, 'opaque-next', 'opaque-next']);
+  assert.equal(new Set(f.state.calls.map(x => x.command.requestId)).size, 3);
+});
+test('quota recovery rechecks access, respects its deadline and stops after one retry', async () => {
+  for (const mode of ['revoked', 'time', 'interactive', 'persistent', 'providerHint']) {
+    const f = fixture();
+    f.state.onCall = () => { throw Object.assign(Error('limited'), { code: 'rate_limited', retryAfterMs: mode === 'providerHint' ? 100000 : undefined }); };
+    if (mode === 'revoked') f.state.onPause = () => { f.state.blocked = true; };
+    await assert.rejects(f.read('campaign_metrics', payload, {
+      retryRateLimited: mode !== 'interactive', timeoutMs: mode === 'time' ? 50000 : 90000,
+    }), { code: mode === 'revoked' ? 'asset_revoked' : 'rate_limited' });
+    assert.equal(f.state.calls.length, mode === 'persistent' ? 2 : 1);
+    assert.equal(f.state.pauses.length, ['revoked', 'persistent'].includes(mode) ? 1 : 0);
   }
 });
 test('cross-page duplicates, resource mutations, cursor loops and malformed acknowledgements never produce partial results', async () => {

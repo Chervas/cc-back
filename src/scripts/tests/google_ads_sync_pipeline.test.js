@@ -56,8 +56,8 @@ function fixture() {
       assert.equal(context, state.brokerContext); if (state.blocked) throw Object.assign(Error('asset_revoked'), { code: 'asset_revoked' });
       if (options?.transaction) { assert.equal(options.transaction, transaction); state.fences.push(options.transaction); }
     },
-    read: async (account, context, family, payload) => {
-      await broker.assert(account, context); state.typed.push({ family, payload }); await state.onTyped?.(family);
+    read: async (account, context, family, payload, budget) => {
+      await broker.assert(account, context); state.typed.push({ family, payload, budget }); await state.onTyped?.(family);
       await broker.assert(account, context);
       return family === 'publishing_campaigns' ? state.campaignRows || [{ campaign: { id: '456', status: 'ENABLED', advertisingChannelType: 'SEARCH' } }] : [];
     } };
@@ -91,6 +91,7 @@ test('managed recent and backfill jobs use all eight typed read families and loc
     assert.equal(result.status, 'completed'); assert.equal(result.processed, 1); assert.equal(f.state.tokenReads, 0);
     assert.equal(f.state.requests.length, 0);
     assert.deepEqual(f.state.typed.map(row => row.family), ['account', 'campaigns', 'campaign_metrics', 'adgroup_metrics', 'publishing_campaigns', 'landing_pages', 'ads', 'ad_metrics']);
+    assert.ok(f.state.typed.every(row => row.budget?.retryRateLimited === true));
     assert.equal(f.state.fences.length, 6); assert.equal(f.state.destinations.length, 1);
     assert.equal(f.state.synced.filter(row => row.patch.lastSyncedAt).length, 1);
     assert.ok(f.state.synced.every(row => row.options.transaction));
