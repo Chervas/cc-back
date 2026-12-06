@@ -6,7 +6,7 @@ const { Op } = require('sequelize');
 const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
 const { EVENTS } = require('./campaignWorkspacePreferences.service');
 const { EVENT_CATALOG, listConversionActions, mapConversionActionRow, buildClinicaclickManagedMapping, inspectCanonicalConversion, conversionFingerprint,
-  successfulValidationResponse } = require('./googleAdsConversionPreparation.service');
+  successfulValidationResponse, existingGoogleMeasurement } = require('./googleAdsConversionPreparation.service');
 const { GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE,
   ensureGoogleConnectionAccessToken } = require('./googleAdsScopedRuntime.service');
 const { uploadConversionEvent } = require('./googleDataManagerConversion.service');
@@ -80,6 +80,7 @@ function publicProof(context, now = new Date()) {
   if (record.status === 'checking') return { ...base, status: +new Date(record.started_at) + CHECK_LEASE_MS > +now ? 'checking' : 'stale' };
   if (record.status !== 'checked' || !Number.isFinite(+new Date(record.expires_at)) || +new Date(record.expires_at) <= +now) return { ...base, status: 'stale' };
   return { ...base, status: 'checked', checked_at: record.checked_at, expires_at: record.expires_at,
+    ...(record.existing_measurement ? { existing_measurement: record.existing_measurement } : {}),
     events: context.events.map(event => record.events?.find(row => row.event === event)).filter(Boolean) };
 }
 
@@ -137,7 +138,10 @@ async function checkConversions(context, { list = listConversionActions, ensureT
         includeAllTypes: true, timeoutMs: remaining(15000) });
     }
     if (!Array.isArray(listed?.actions)) fail('workspace_google_check_failed');
-  } catch (error) { return rows.map(row => ({ ...row, error: actionRead ? operationError(error, 'catalogue') : checkError(error) })); }
+  } catch (error) {
+    const events = rows.map(row => ({ ...row, error: actionRead ? operationError(error, 'catalogue') : checkError(error) }));
+    return { events, existing_measurement: existingGoogleMeasurement(null, null, context.accountId, now()) };
+  }
   for (const row of rows) {
     const matches = listed.actions.filter(action => action.name?.trim().toLowerCase() === EVENT_CATALOG[row.event].name.toLowerCase());
     if (!matches.length) { row.state = 'missing'; row.error = 'canonical_conversion_action_required'; continue; }
@@ -169,7 +173,22 @@ async function checkConversions(context, { list = listConversionActions, ensureT
       row.state = 'verified';
     } catch (error) { row.error = context.brokerGrant ? operationError(error, 'delivery') : checkError(error); }
   }
-  return rows;
+  const baseline = existingGoogleMeasurement(listed.actions, null, context.accountId, now());
+  if (baseline.status !== 'unavailable') return { events: rows, existing_measurement: baseline };
+  let activity = null;
+  try {
+    await guard();
+    if (context.brokerGrant) {
+      const runtime = await assertGoogleAdsGrantTransport(context.brokerGrant);
+      activity = await runtime.broker.read(runtime.account, runtime.brokerContext, 'conversion_actions', { includeActivity: true },
+        { timeoutMs: remaining(8000), beforeExecute: guard });
+    } else {
+      const response = await list({ accessToken, customerId: context.accountId, loginCustomerId: context.loginCustomerId,
+        includeAllTypes: true, includeActivity: true, timeoutMs: remaining(8000) });
+      activity = response?.activity;
+    }
+  } catch { /* The optional activity report cannot invalidate the sending check. */ }
+  return { events: rows, existing_measurement: existingGoogleMeasurement(listed.actions, activity, context.accountId, now()) };
 }
 
 async function saveProof({ models, context, record, actorId, scope, transaction, eventType, now }) {
@@ -204,7 +223,7 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
     } });
     return context;
   });
-  const rows = await checkConversions(started, { ...provider, now, beforeExecute: async () => {
+  const { events, existing_measurement } = await checkConversions(started, { ...provider, now, beforeExecute: async () => {
     await permitted();
     const fresh = await googlePreparationContext({ models, scope, accountId });
     const pending = fresh.setting.signal_preparation?.google_ads?.[accountId];
@@ -218,7 +237,7 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
     const checkedAt = now();
     return saveProof({ models, context, actorId, scope, transaction, now, eventType: 'google_check_completed', record: {
       status: 'checked', fingerprint: context.fingerprint, run_id: runId, checked_at: checkedAt.toISOString(),
-      expires_at: new Date(+checkedAt + TTL_MS).toISOString(), events: rows,
+      expires_at: new Date(+checkedAt + TTL_MS).toISOString(), events, existing_measurement,
     } });
   });
 }

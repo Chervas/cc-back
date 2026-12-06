@@ -48,6 +48,7 @@ function preparedAccount(context, account, events, now) {
     return { review: { ...result, status: checking ? 'checking' : 'stale' }, destination: null };
   }
   result.checked_at = proof.checked_at; result.expires_at = proof.expires_at;
+  if (account.provider === 'google_ads' && proof.existing_measurement) result.existing_measurement = proof.existing_measurement;
   const completeEvents = account.provider === 'meta_ads' || Array.isArray(proof.events)
     && sameEvents(proof.events.map(row => row?.event), events);
   result.events = result.events.map(row => {

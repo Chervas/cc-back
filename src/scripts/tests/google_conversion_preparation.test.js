@@ -9,7 +9,7 @@ const db = require('../../../models');
 const { googleAdsSearchRows } = require('../../lib/googleAdsSearchRows');
 const { assertGoogleConversionMutationAccess } = require('../../lib/googleConversionMutationAccess');
 const { buildBaseUrls, GOOGLE_ADS_CONVERSIONS_API_VERSION } = require('../../lib/googleAdsClient');
-const { inspectCanonicalConversion, successfulValidationResponse, mapConversionActionRow } = require('../../services/googleAdsConversionPreparation.service');
+const { inspectCanonicalConversion, successfulValidationResponse, mapConversionActionRow, existingGoogleMeasurement } = require('../../services/googleAdsConversionPreparation.service');
 const { __test: { buildClinicaclickManagedMapping, ensureConversionActionsInternal } } = require('../../controllers/campaignOnboarding.controller');
 after(() => db.sequelize.close());
 
@@ -26,6 +26,28 @@ test('broker action projection preserves canonical approval and cannot approve m
     assert.equal(inspectCanonicalConversion({ listed: { actions, clinicaclick_mapping: buildClinicaclickManagedMapping(actions) },
       customerId, conversionActionId: '456', event: 'lead' }), expected);
   }
+});
+
+test('Google diagnostic reads only tag and conversion dates, with the original catalogue shape preserved', () => {
+  const { query, projectPage } = require('../../../services/integrations-broker/src/google-ads-contract');
+  const customerId = '1234567890';
+  const action = { id: '456', resourceName: `customers/${customerId}/conversionActions/456`,
+    name: 'Formulario', type: 'WEBPAGE', category: 'SUBMIT_LEAD_FORM', status: 'ENABLED', primaryForGoal: true };
+  const row = { customer: { id: customerId }, conversionAction: action, metrics: {
+    conversionLastReceivedRequestDateTime: '2026-12-03 14:15:16', conversionLastConversionDate: '2026-12-04', ignored: 'unprojected',
+  } };
+  assert.match(query('conversion_actions', { pageToken: null, includeActivity: true }), /metrics\.conversion_last_received_request_date_time, metrics\.conversion_last_conversion_date FROM conversion_action/);
+  assert.doesNotMatch(query('conversion_actions', { pageToken: null }), /metrics\./);
+  assert.throws(() => query('conversion_actions', { pageToken: null, includeActivity: false }), /invalid_request/);
+  const diagnostics = projectPage('conversion_actions', { results: [row] }, { includeActivity: true }, { customerId }).results;
+  assert.deepEqual(diagnostics[0].metrics, { conversionLastReceivedRequestDateTime: '2026-12-03', conversionLastConversionDate: '2026-12-04' });
+  assert.equal(projectPage('conversion_actions', { results: [row] }, {}, { customerId }).results[0].metrics, undefined);
+  const local = mapConversionActionRow(row);
+  const now = new Date('2026-12-05');
+  assert.equal(existingGoogleMeasurement([local], diagnostics, customerId, now).status, 'observed');
+  assert.equal(existingGoogleMeasurement([local], [], customerId, now).recommend_lead, false);
+  assert.equal(existingGoogleMeasurement([{ ...local, resource_name: 'customers/9999999999/conversionActions/456' }], [], customerId, now).status, 'shared');
+  assert.equal(existingGoogleMeasurement([local], [{ ...row, metrics: { conversionLastReceivedRequestDateTime: '2026-11-31' } }], customerId, now).status, 'unverified');
 });
 
 test('conversion requests pin a supported version without changing the version used by other jobs', () => {

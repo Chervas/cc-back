@@ -52,18 +52,61 @@ function buildClinicaclickManagedMapping(actions) {
   return mapping;
 }
 
-async function listConversionActions({ accessToken, customerId, loginCustomerId, includeAllTypes = false, search = googleAdsSearchRows, timeoutMs = 45000 }) {
+async function listConversionActions({ accessToken, customerId, loginCustomerId, includeAllTypes = false,
+  includeActivity = false, search = googleAdsSearchRows, timeoutMs = 45000 }) {
   const query = [
     'SELECT conversion_action.id, conversion_action.resource_name, conversion_action.name,',
     'conversion_action.category, conversion_action.type, conversion_action.status,',
     'conversion_action.counting_type, conversion_action.include_in_conversions_metric,',
-    'conversion_action.primary_for_goal, conversion_action.tag_snippets FROM conversion_action',
+    'conversion_action.primary_for_goal, conversion_action.tag_snippets',
+    ...(includeActivity ? [', metrics.conversion_last_received_request_date_time, metrics.conversion_last_conversion_date'] : []),
+    'FROM conversion_action',
     ...(includeAllTypes ? [] : ["WHERE conversion_action.type = 'UPLOAD_CLICKS'"]),
   ].join('\n');
   const rows = await search({ customerId, accessToken, loginCustomerId, query, timeoutMs, apiVersion: GOOGLE_ADS_CONVERSIONS_API_VERSION });
   const actions = rows.map(mapConversionActionRow).filter(action => action.id && action.status !== 'REMOVED')
     .sort((a, b) => Number(b.status === 'ENABLED') - Number(a.status === 'ENABLED'));
-  return { actions, suggested_mapping: buildSuggestedMapping(actions), clinicaclick_mapping: buildClinicaclickManagedMapping(actions) };
+  return { actions, suggested_mapping: buildSuggestedMapping(actions), clinicaclick_mapping: buildClinicaclickManagedMapping(actions),
+    ...(includeActivity ? { activity: rows.map(row => ({ ...row, metrics: row.metrics || {} })) } : {}) };
+}
+
+const LEAD_CATEGORIES = new Set([...Object.values(EVENT_CATALOG).filter(event => event.category !== 'PURCHASE').map(event => event.category),
+  'PHONE_CALL_LEAD', 'CONVERTED_LEAD', 'REQUEST_QUOTE']);
+const DAY_MS = 86400000;
+
+function existingGoogleMeasurement(actions, activity, customerId, now) {
+  const unavailable = { status: 'unavailable', actions: [], recommend_lead: false };
+  if (!Array.isArray(actions)) return unavailable;
+  const primary = actions.filter(action => action.primary_for_goal && action.status === 'ENABLED'
+    && LEAD_CATEGORIES.has(action.category));
+  // An inherited catalogue needs an explicit owner review before suggesting a change in this account.
+  if (primary.some(action => action.resource_name !== `customers/${customerId}/conversionActions/${action.id}`)) {
+    return { ...unavailable, status: 'shared' };
+  }
+  if (!primary.length) return { ...unavailable, status: 'no_primary', recommend_lead: true };
+  if (!Array.isArray(activity) || activity.length && !activity.some(row => row?.metrics)) return unavailable;
+  const records = new Map(activity.map(row => [row?.conversionAction?.resourceName, row?.metrics]));
+  const today = Date.parse(now.toISOString().slice(0, 10));
+  const date = value => {
+    const day = typeof value === 'string' ? value.slice(0, 10) : '';
+    const timestamp = Date.parse(day);
+    return /^20\d\d-\d\d-\d\d$/.test(day) && Number.isFinite(timestamp)
+      && new Date(timestamp).toISOString().slice(0, 10) === day && timestamp <= today + DAY_MS ? day : null;
+  };
+  const details = primary.map(action => {
+    const metrics = records.get(action.resource_name);
+    const last_conversion_date = date(metrics?.conversionLastConversionDate);
+    const last_tag_date = date(metrics?.conversionLastReceivedRequestDateTime);
+    const recent = last_conversion_date && today - Date.parse(last_conversion_date) <= 30 * DAY_MS;
+    const stale = action.type === 'WEBPAGE' && last_tag_date && today - Date.parse(last_tag_date) >= 7 * DAY_MS
+      && (!last_conversion_date || today - Date.parse(last_conversion_date) >= 7 * DAY_MS);
+    return { id: action.id, name: (action.name || action.id).slice(0, 160), last_conversion_date, last_tag_date,
+      status: stale ? 'stale_tag' : recent ? 'observed' : 'unverified' };
+  });
+  const needsReview = details.some(action => action.status === 'stale_tag');
+  return { status: needsReview ? 'review' : details.some(action => action.status === 'observed') ? 'observed' : 'unverified',
+    actions: details.sort((a, b) => Number(b.status === 'stale_tag') - Number(a.status === 'stale_tag')).slice(0, 12),
+    recommend_lead: needsReview };
 }
 
 function inspectCanonicalConversion({ listed, customerId, conversionActionId, event }) {
@@ -93,5 +136,5 @@ function successfulValidationResponse(response) {
 }
 
 module.exports = { EVENT_CATALOG, VALID_EVENTS, extractSendToFromTagSnippets, mapConversionActionRow,
-  buildSuggestedMapping, buildClinicaclickManagedMapping, listConversionActions, inspectCanonicalConversion,
+  buildSuggestedMapping, buildClinicaclickManagedMapping, listConversionActions, inspectCanonicalConversion, existingGoogleMeasurement,
   conversionFingerprint, successfulValidationResponse };

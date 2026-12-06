@@ -38,7 +38,7 @@ function harness() {
   installGoogleAdsLegacyModels(models);
   const dependencies = { models, scope, actorId: 7, now: () => state.date, hasAccess: async () => state.allowed,
     ensureToken: async (_, options) => { assert.equal(options.requiredScopes.length, 2); return { accessToken: 'fake-token' }; },
-    list: async () => { state.calls.push('list'); return { actions: state.actions, clinicaclick_mapping: buildClinicaclickManagedMapping(state.actions) }; },
+    list: async input => { state.calls.push(input.includeActivity ? 'activity' : 'list'); return { actions: state.actions, clinicaclick_mapping: buildClinicaclickManagedMapping(state.actions) }; },
     upload: async input => { state.calls.push(input); if (state.onUpload) await state.onUpload(); return state.response; },
   };
   return { state, models, scope, run: (extra = {}, input = { account_id: '20', expected_version: state.setting.version }) => checkGooglePreparation({ ...dependencies, ...extra, input }),
@@ -68,12 +68,44 @@ test('the scoped check survives reopen, audits both transitions and never grants
   assert.equal(result.configuration.version, 3); assert.equal(result.preparation.events[0].state, 'verified');
   assert.deepEqual((await h.read()).preparation, result.preparation);
   assert.equal(h.state.setting.activation, null); assert.equal(h.state.calls.length, 2);
+  assert.equal(result.preparation.existing_measurement.status, 'no_primary');
   const upload = h.state.calls[1];
   assert.equal(upload.validateOnly, true); assert.equal(upload.gclid, 'GCLID_1'); assert.equal(upload.eventName, 'lead');
   assert.equal(upload.customerId, '20'); assert.equal(upload.loginCustomerId, '10'); assert.ok(upload.timeoutMs <= 8000);
   for (const key of ['email', 'phone', 'userData', 'consent', 'patientId']) assert.equal(upload[key], undefined);
   assert.deepEqual(h.state.audits.map(row => row.event_type), ['google_check_started', 'google_check_completed']);
   assert.doesNotMatch(JSON.stringify([result, h.state.audits]), /fake-token|fake-refresh|principal/);
+});
+test('preparation records old web tags separately from a working conversion for another service', async () => {
+  const h = harness();
+  const sameAccount = (id, name) => ({ ...action, id, name, resource_name: `customers/20/conversionActions/${id}`,
+    primary_for_goal: true, type: 'WEBPAGE' });
+  h.state.actions.push(sameAccount('41', 'Formulario de medicina estética'), sameAccount('42', 'Formulario capilar'));
+  const calls = [];
+  const result = await h.run({ list: async input => {
+    calls.push(!!input.includeActivity);
+    return { actions: h.state.actions, clinicaclick_mapping: buildClinicaclickManagedMapping(h.state.actions),
+      activity: [
+        { conversionAction: { resourceName: h.state.actions[1].resource_name }, metrics: { conversionLastReceivedRequestDateTime: '2026-08-12 12:00:00' } },
+        { conversionAction: { resourceName: h.state.actions[2].resource_name }, metrics: { conversionLastConversionDate: '2026-09-10' } },
+      ] };
+  } });
+  assert.deepEqual(calls, [false, true]);
+  assert.equal(result.preparation.events[0].state, 'verified');
+  assert.deepEqual(result.preparation.existing_measurement, { status: 'review', recommend_lead: true, actions: [
+    { id: '41', name: 'Formulario de medicina estética', status: 'stale_tag', last_tag_date: '2026-08-12', last_conversion_date: null },
+    { id: '42', name: 'Formulario capilar', status: 'observed', last_tag_date: null, last_conversion_date: '2026-09-10' },
+  ] });
+  assert.equal(h.state.setting.activation, null);
+  assert(h.state.calls.every(input => input.validateOnly));
+  const olderOwner = await h.run({ list: async input => {
+    if (input.includeActivity) throw Error('unsupported_activity');
+    return { actions: h.state.actions, clinicaclick_mapping: buildClinicaclickManagedMapping(h.state.actions) };
+  } });
+  assert.equal(olderOwner.preparation.events[0].state, 'verified');
+  assert.deepEqual(olderOwner.preparation.existing_measurement, { status: 'unavailable', actions: [], recommend_lead: false });
+  h.state.date = new Date(+h.state.date + TTL_MS);
+  assert.equal((await h.read()).preparation.existing_measurement, undefined);
 });
 test('an in-progress or interrupted recheck cannot expose an earlier green check', async () => {
   const h = harness(); await h.run();
@@ -112,7 +144,7 @@ test('only the saved CRM events are inspected and incompatible actions never rea
     [{ ...action, type: 'WEBPAGE' }], [{ ...action, resource_name: 'customers/99/conversionActions/31' }]]) {
     const h = harness(); h.state.actions = actions;
     const result = await h.run(); assert.notEqual(result.preparation.events[0].state, 'verified');
-    assert.deepEqual(h.state.calls, ['list']);
+    assert.deepEqual(h.state.calls, actions.some(item => item.primary_for_goal) ? ['list', 'activity'] : ['list']);
   }
   const h = harness(); h.state.setting.preferences.signals.events = ['purchase'];
   await assert.rejects(h.run(), /workspace_signal_preferences_required/); assert.equal(h.state.calls.length, 0);
