@@ -15,6 +15,7 @@ const { activateWorkspace } = require('../../services/campaignWorkspaceActivatio
 const settings = require('../../services/campaignWorkspaceSettings.service');
 const { campaignReference } = require('../../services/campaignWorkspaceMetaDestination.service');
 const { googleCampaignReference } = require('../../services/campaignWorkspaceGoogleDestination.service');
+const { setupProviderEnabled, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
 
 const root = path.resolve(__dirname, '../..');
 function loadModule(relative, overrides, globals = {}) {
@@ -55,13 +56,14 @@ const writeRoutes = [
 const routes = [...readRoutes.map(([suffix, operation]) => ['GET', suffix, operation]), ...writeRoutes,
   ['PUT', '/activation', 'activateWorkspace']];
 
-async function fixture(t) {
+async function fixture(t, { env = {}, preparation = { success: true, campaigns: [] } } = {}) {
   const state = { scopes: [], accesses: [], calls: [], errors: new Map(), requests: 0 };
   t.after(() => t.diagnostic(`${state.requests} HTTP requests against the isolated loopback server`));
   const inventory = { accounts: [], campaigns: [], selectedClinics: [] };
   const campaign = { id: 'meta_ads:20:30', campaign_id: '30' };
   const results = {
     loadWorkspaceInventory: inventory,
+    loadWorkspacePreparation: preparation,
     metaCampaignContext: { revision: 'cached', campaign, connection: { accessToken: 'TEST-PRIVATE-GRANT' } },
     googleDestinationContext: { revision: 'cached', campaign, account: { accessToken: 'TEST-PRIVATE-GRANT' } },
     loadNativeFormEvidence: new Map(), loadGoogleNativeEvidence: new Map(),
@@ -104,11 +106,12 @@ async function fixture(t) {
   overrides['../services/campaignWorkspaceSettings.service'] = { ...settings, saveWorkspaceAccounts: operations.saveWorkspaceAccounts };
   overrides['../services/campaignWorkspaceMetaDestination.service'].campaignReference = campaignReference;
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleCampaignReference = googleCampaignReference;
+  Object.assign(overrides['../services/campaignWorkspaceDestinationRefresh.service'], { setupProviderEnabled, needsSetupCheck });
   overrides['../services/campaignWorkspaceActivation.service'] = { activateWorkspace: async input => {
     state.calls.push({ name: 'activateWorkspace', input });
     return activateWorkspace({ ...input, deploymentReady: false, optimizationDeploymentReady: false });
   } };
-  const controller = loadModule('controllers/campaignWorkspace.controller.js', overrides);
+  const controller = loadModule('controllers/campaignWorkspace.controller.js', overrides, { process: { env } });
   const secret = randomBytes(32).toString('hex');
   const sessionVerifier = {
     bearer(header) {
@@ -212,6 +215,22 @@ test('read access reaches each read endpoint with private no-store responses but
     f.clear(); const response = await f.request(method, suffix, { role: 'reader' });
     assert.equal(response.status, 403, suffix); assert.equal(f.state.calls.length, 0);
   }
+});
+
+test('preparation offers an expired destination check only for the scoped Google pilot', async t => {
+  const now = new Date();
+  const campaign = { provider: 'google_ads', account_id: '20', campaign_id: '30', status: 'ENABLED', assigned: true,
+    lastSeenAt: now.toISOString(), destinationCheckedAt: new Date(+now - 25 * 3600000).toISOString() };
+  const f = await fixture(t, { env: { CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES: 'group:5:google_ads:20' },
+    preparation: { campaigns: [{ campaign }, { campaign: { ...campaign, account_id: '21' } },
+      { campaign: { ...campaign, provider: 'meta_ads' } }, { campaign: { ...campaign, destinationCheckedAt: now.toISOString() } }] } });
+  const group = await f.request('GET', '/preparation');
+  assert.equal(group.status, 200);
+  assert.equal(group.body.automaticReceptionCheck, true);
+  assert.deepEqual(group.body.campaigns.map(row => row.automaticReceptionCheck), [true, false, false, false]);
+  const clinic = await f.request('GET', '/preparation', { scope: '1' });
+  assert.equal(clinic.status, 200);
+  assert.equal(clinic.body.automaticReceptionCheck, false);
 });
 
 test('write routes bind the session actor and resolved scope instead of client-supplied ownership', async t => {

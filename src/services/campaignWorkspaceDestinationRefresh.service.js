@@ -2,6 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { Op } = require('sequelize');
+const { workspaceSignalAvailable, workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 const { reconcileAutomaticSharedAssignments } = require('./campaignWorkspaceSharedAccount.service');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { freshObservation } = require('./campaignWorkspaceReport.service');
@@ -22,6 +23,13 @@ const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value
 const enabled = env => env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED === 'true';
 const providerEnabled = (provider, env) => enabled(env) && (provider === 'google_ads'
   || provider === 'meta_ads' && env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED === 'true');
+const scopedGoogleSetup = env => env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED === undefined
+  && env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES !== undefined && workspaceSignalWorkerEnabled('google_ads', env);
+
+function setupProviderEnabled(owner, provider, accountId, env = process.env) {
+  return providerEnabled(provider, env) || provider === 'google_ads' && scopedGoogleSetup(env)
+    && workspaceSignalAvailable(owner, provider, accountId, env);
+}
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const instant = deps => (deps.now || (() => new Date()))();
 const modelsFor = deps => deps.models || require('../../models');
@@ -164,7 +172,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       const key = `${account.provider}:${account.account_id}`;
       const campaigns = activeByAccount.get(key);
       if (!campaigns?.length || !id(account.account_id)) continue;
-      const providerCheck = providerEnabled(account.provider, env) && campaigns.some(row => needsSetupCheck(row, now, env));
+      const providerCheck = setupProviderEnabled(where, account.provider, account.account_id, env)
+        && campaigns.some(row => needsSetupCheck(row, now, env));
       const landingCheck = webCampaigns(campaigns, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
       if (!providerCheck && !landingCheck) continue;
       activeByAccount.delete(key);
@@ -195,10 +204,13 @@ function cacheOutcome(context, provider) {
 // One campaign per durable task keeps a large account from monopolizing the provider lease.
 async function runDestinationRefresh(payload, job, deps = {}) {
   const env = deps.env || process.env;
-  const landingOnly = job?.origin === SETUP_ORIGIN && payload?.landing_only === true;
-  if (!landingOnly && !enabled(env)) return { status: 'completed', disabled: true };
+  const setup = job?.origin === SETUP_ORIGIN;
+  const landingOnly = setup && payload?.landing_only === true;
+  const scopedSetup = setup && payload?.provider === 'google_ads' && scopedGoogleSetup(env);
+  if (!landingOnly && !enabled(env) && !scopedSetup) return { status: 'completed', disabled: true };
+  const providerAllowed = owner => setup ? setupProviderEnabled(owner, payload.provider, payload.account_id, env)
+    : providerEnabled(payload.provider, env);
   try {
-    const setup = job?.origin === SETUP_ORIGIN;
     if (job?.type !== JOB_TYPE || (!setup && job.origin !== ORIGIN)
       || (setup ? !Number.isSafeInteger(Number(job.requested_by)) || Number(job.requested_by) <= 0 : job.requested_by != null)
       || !payload || Array.isArray(payload) || payload.schema_version !== 1
@@ -208,11 +220,12 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       || setup && (typeof payload.selection_revision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.selection_revision))
       || !uuid(payload.setting_id) || !['google_ads', 'meta_ads'].includes(payload.provider)
       || !id(payload.account_id) || payload.after_campaign_id != null && !id(payload.after_campaign_id)) fail('workspace_destination_job_invalid');
-    if (!landingOnly && !providerEnabled(payload.provider, env)) return { status: 'completed', disabled: true };
+    if (!landingOnly && !providerEnabled(payload.provider, env) && !scopedSetup) return { status: 'completed', disabled: true };
     cycleTime(payload.cycle_at, instant(deps));
     const models = modelsFor(deps); const loadInventory = inventoryFor(deps);
     const hasAccess = deps.hasAccess || require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess;
     const setting = await models.CampaignWorkspaceSetting.findByPk(payload.setting_id, { raw: true });
+    if (!landingOnly && setting && !providerAllowed(setting)) return { status: 'completed', disabled: true };
     const { scope, actorId } = await refreshScope({ models, setting, ...(setup ? { actorId: Number(job.requested_by) } : {}), hasAccess });
     const settingsSignature = setup ? selectionDigest : signature;
     const initialSetting = settingsSignature(setting);
@@ -257,10 +270,10 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const reference = { account_id: payload.account_id, campaign_id: campaign.campaign_id };
     const identity = { provider: payload.provider, ...reference };
     const authorize = async ({ transaction = null } = {}) => {
-      if (!landingOnly && !providerEnabled(payload.provider, env)) fail('workspace_destination_refresh_disabled');
       cycleTime(payload.cycle_at, instant(deps));
       const latest = await models.CampaignWorkspaceSetting.findByPk(setting.id, query(transaction));
       if (!latest || settingsSignature(latest) !== initialSetting || setup && latest.preferences?.mode !== 'measurement') fail('workspace_destination_scope_changed');
+      if (!landingOnly && !providerAllowed(latest)) fail('workspace_destination_refresh_disabled');
       const current = await refreshScope({ models, setting: latest, ...(setup ? { actorId } : {}), hasAccess, transaction });
       if (JSON.stringify(current.scope) !== JSON.stringify(scope)) fail('workspace_destination_scope_changed');
       if (scope.groupId) {
@@ -327,5 +340,5 @@ async function runDestinationRefresh(payload, job, deps = {}) {
   }
 }
 
-module.exports = { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enabled, providerEnabled,
+module.exports = { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enabled, setupProviderEnabled,
   enqueueDestinationRefreshes, refreshScope, needsSetupCheck, requestSetupChecks, runDestinationRefresh };

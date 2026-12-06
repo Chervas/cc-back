@@ -18,7 +18,7 @@ const { loadGooglePreparation, checkGooglePreparation } = require('../services/c
 const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../services/campaignWorkspaceMetaSignalPreparation.service');
 const { googleCampaignReference, googleDestinationContext, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
-const { providerEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
+const { setupProviderEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
 const { loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
 const { loadOptimizationPreparation, checkOptimizationPreparation } = require('../services/campaignWorkspaceOptimizationPreparation.service');
 const { pauseWorkspaceOptimization } = require('../services/campaignWorkspaceOptimizationAuthorization.service');
@@ -326,8 +326,10 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       if (!context) return;
       const result = await prepare({ models, scope: context.scope, loadInventory });
       const now = new Date();
+      const owner = settingScope(context.scope);
       const campaigns = (result.campaigns || []).map(({ webCheckPending, ...item }) => ({ ...item, automaticReceptionCheck:
-        (providerEnabled(item.campaign.provider, process.env) && needsSetupCheck(item.campaign, now))
+        (setupProviderEnabled(owner, item.campaign.provider, item.campaign.account_id, process.env)
+          && needsSetupCheck(item.campaign, now, process.env))
           || (webCheckPending === true && /^(ACTIVE|ENABLED)$/i.test(item.campaign.status || '')
             && freshObservation(item.campaign.lastSeenAt, now)) }));
       return res.json({ ...result, campaigns, automaticReceptionCheck: campaigns.some(item => item.automaticReceptionCheck) });
