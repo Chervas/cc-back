@@ -174,7 +174,9 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
     const missing = total.size - evaluated.size;
     const conversionBlock = id === 'signals' && total.size > 0;
     const pendingAuthorization = conversionBlock && (signalSetup.pending > 0 || signalSetup.partial > 0);
-    const processingInGoogle = conversionBlock && checks.some(row => row.provider === 'google_ads' && row.processing > 0);
+    const googleChecks = conversionBlock ? checks.filter(row => row.provider === 'google_ads') : [];
+    const processingInGoogle = googleChecks.some(row => row.processing > 0);
+    const confirmedReceipts = checks.some(row => row.received > 0);
     let status = issues.length ? `${campaignIds.length} ${campaignIds.length === 1 ? 'campaña afectada' : 'campañas afectadas'}`
       : !total.size ? 'No aplica' : !evaluated.size ? id === 'cost' ? 'Sin comparativa' : 'Sin comprobar' : missing ? 'Datos parciales' : pending.size ? 'Pendiente de recepción' : 'OK';
     let summary = issues[0]?.title || (!total.size ? 'No hay campañas aplicables a este indicador.'
@@ -193,13 +195,13 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
       } else if (signalSetup.reception_only === total.size && !evaluated.size) {
         status = 'Solo recepción';
         summary = 'La configuración guarda la recepción de interesados en ClinicaClick.';
-      } else if (!evaluated.size && signalSetup.authorized) {
+      } else if (!confirmedReceipts && (signalSetup.authorized || evaluated.size)) {
         status = 'Sin entregas comprobadas';
-        summary = 'Hay autorización guardada. Aquí verás los envíos cuando Google o Meta los confirmen.';
+        summary = 'Aquí verás los envíos cuando Google o Meta los confirmen.';
       } else if (processingInGoogle) {
         status = 'Procesando en Google';
         summary = 'Google ha recibido los envíos y aún está procesando algunos.';
-      } else if (!missing) {
+      } else if (!missing && confirmedReceipts) {
         status = 'Entrega comprobada';
         summary = 'Las plataformas han confirmado envíos en las últimas 24 horas.';
       }
@@ -207,7 +209,7 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
     return {
       id, title, icon, window, findings: issues, campaignIds,
       tone: issues.length ? issues.some(issue => issue.severity === 'critical') ? 'critical' : 'warning'
-        : !total.size || missing || pending.size || pendingAuthorization || processingInGoogle ? 'neutral' : 'good',
+        : !total.size || missing || pending.size || pendingAuthorization || processingInGoogle || conversionBlock && !confirmedReceipts ? 'neutral' : 'good',
       status, summary,
       coverage: `Comprobadas: ${evaluated.size} de ${total.size} campañas`,
       ...(conversionBlock ? { measurementNeedsReview: pendingAuthorization } : {}),
@@ -218,7 +220,7 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
         ] : []),
         { label: conversionBlock ? 'Envíos revisados' : 'Cobertura', value: `${evaluated.size} de ${total.size}`, tone: missing || !total.size ? 'neutral' : 'good' },
         ...(conversionBlock ? [
-          { label: 'Atribución de conversiones', value: 'En los informes de Google Ads o Meta Ads', tone: 'neutral' },
+          { label: 'Atribución a un anuncio', value: confirmedReceipts ? 'Pendiente de verificar' : 'Sin comprobar', tone: 'neutral' },
           ...(signalSetup.partial ? [{ label: 'Campañas con autorización parcial', value: String(signalSetup.partial), tone: 'neutral' }] : []),
         ] : []),
         ...(pending.size ? [{ label: 'Pendientes de recibir', value: String(pending.size), tone: 'neutral' }] : []),
@@ -226,9 +228,9 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
           ...[['meta_ads', 'Meta'], ['google_ads', 'Google']].filter(([provider]) => checks.some(row => row.provider === provider))
             .map(([provider, label]) => ({ label: `Recibidos por ${label}`,
               value: String(checks.filter(row => row.provider === provider).reduce((sum, row) => sum + row.received, 0)), tone: 'neutral' })),
-          ...(checks.some(row => row.provider === 'google_ads') ? [
-            { label: 'Procesados sin avisos por Google', value: String(checks.reduce((sum, row) => sum + row.processed, 0)), tone: 'neutral' },
-            { label: 'Procesando en Google', value: String(checks.reduce((sum, row) => sum + row.processing, 0)), tone: 'neutral' },
+          ...(googleChecks.length ? [
+            { label: 'Procesados por Google', value: String(googleChecks.reduce((sum, row) => sum + row.processed, 0)), tone: 'neutral' },
+            { label: 'Procesando en Google', value: String(googleChecks.reduce((sum, row) => sum + row.processing, 0)), tone: 'neutral' },
           ] : []),
           { label: 'Con avisos', value: String(checks.reduce((sum, row) => sum + row.warnings, 0)), tone: checks.some(row => row.warnings) ? 'warning' : 'neutral' },
           ...(checks.some(row => row.failed) ? [{ label: 'Rechazados', value: String(checks.reduce((sum, row) => sum + row.failed, 0)), tone: 'warning' }] : []),

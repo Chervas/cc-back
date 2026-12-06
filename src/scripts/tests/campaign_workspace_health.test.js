@@ -49,10 +49,11 @@ test('conversion health separates saved site authorization, recent delivery and 
   assert.deepEqual(group.findings, []);
   assert.deepEqual(group.checks.slice(0, 3).map(({ label, value }) => [label, value]), [
     ['Autorización de envío', '1 de 2 campañas'], ['Envíos revisados', '1 de 2'],
-    ['Atribución de conversiones', 'En los informes de Google Ads o Meta Ads'],
+    ['Atribución a un anuncio', 'Pendiente de verificar'],
   ]);
   assert.equal(review([campaigns[0]], new Map()).status, 'Sin entregas comprobadas');
   assert.equal(review([campaigns[0]], recent).status, 'Entrega comprobada');
+  assert.equal(review([campaigns[0]], new Map()).checks.find(item => item.label === 'Atribución a un anuncio').value, 'Sin comprobar');
   const clinic = structuredClone(setting);
   Object.assign(clinic, { scope_type: 'clinic', scope_id: 1 });
   clinic.activation.signals.authorization.destinations[0].clinic_destinations[0].dataset_id = '51';
