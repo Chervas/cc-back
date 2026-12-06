@@ -42,7 +42,7 @@ function createGoogleAdsBrokerReader({ client, assertContext, now = Date.now, pa
       let waitedForRateLimit = false;
       // Byte-adaptive broker slices may be smaller than 250 rows. Enforce the
       // row limit independently and cap total calls; never silently truncate.
-      for (let page = 0; page < 2000;) {
+      for (let attempt = 0; attempt < 2000; attempt++) {
         // Settings has one result and no pagination. Its initial assertion is
         // the pre-request snapshot; share that fresh metadata with the caller's
         // session/ACL guard instead of querying the same binding again.
@@ -66,7 +66,6 @@ function createGoogleAdsBrokerReader({ client, assertContext, now = Date.now, pa
           await pause(cooldownMs);
           continue;
         }
-        page++;
         const after = await verify();
         await beforeExecute?.(singleSettings ? structuredClone(after) : undefined);
         if (now() >= deadline) fail('broker_timeout');
