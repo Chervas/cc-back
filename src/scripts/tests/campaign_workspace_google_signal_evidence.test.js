@@ -135,6 +135,19 @@ test('accepted means processing, not successfully processed; warnings never prod
   assert.equal(googleDeliveryEvidence([h.row], h.now).warnings, 1);
   assert.equal(googleDeliveryEvidence([h.row], h.now).ready, false);
 });
+test('form delivery reads only web lead receipts of its exact current action', async () => {
+  const h = harness();
+  const action = h.row.conversionAction;
+  h.state.rows.push({ ...h.row, eventName: 'schedule' },
+    { ...h.row, conversionAction: 'customers/1234567890/conversionActions/901' },
+    { ...h.row, intakeConfigId: null, requestMetadata: { workspace_delivery: { schema_version: 3, campaign_id: '7' } } });
+  const result = (await h.run({ webLeadAction: action })).get(h.campaign.id);
+  assert.equal(result.processed, 1);
+  const query = h.state.queries.find(([kind]) => kind === 'attempts')[1];
+  assert.equal(query.where.eventName, 'lead');
+  assert.equal(query.where.conversionAction, action);
+  assert.equal(query.where.intakeConfigId[Op.ne], null);
+});
 test('a generic or mismatched diagnostic, missing request ID or invalid completion is not proof', () => {
   const h = harness();
   for (const patch of [{ responseMetadata: null }, { status: 'invented' }, { providerRequestId: null }, { completedAt: null },

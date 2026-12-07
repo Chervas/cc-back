@@ -17,7 +17,7 @@ const MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING = 15;
 async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
   const [inventory, setting] = await Promise.all([
     loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: customerId } }),
-    models.CampaignWorkspaceSetting.findOne({ where: settingScope(scope), attributes: ['accounts'], raw: true }),
+    models.CampaignWorkspaceSetting.findOne({ where: settingScope(scope), attributes: ['id', 'version', 'accounts'], raw: true }),
   ]);
   if (!setting) return { campaigns: [] };
   const targets = inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === customerId
@@ -27,7 +27,8 @@ async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
       destinationCheckedAt, destinationComplete, destinationCheck, googleMaximizesClicks }) => ({ id: campaign_id, name, clinicId,
       provider, destination, urls, destinationCheckedAt, destinationComplete, destinationCheck, googleMaximizesClicks }))
     .sort((a, b) => a.id.localeCompare(b.id));
-  return { campaigns, targets, selectedClinics: inventory.selectedClinics, groups: inventory.groups };
+  return { campaigns, targets, selectedClinics: inventory.selectedClinics, groups: inventory.groups,
+    settingId: setting.id, settingVersion: setting.version };
 }
 
 const unavailableCampaign = campaign => ({ campaign_id: campaign.id, name: campaign.name, source: 'unavailable', actions: [] });
@@ -276,4 +277,4 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
   }
 }
 
-module.exports = { readGoogleEffectiveGoals };
+module.exports = { readGoogleEffectiveGoals, selectedGoogleCampaigns: selectedCampaigns };

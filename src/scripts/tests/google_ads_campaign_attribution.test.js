@@ -63,3 +63,16 @@ test('distinguishes an empty provider report from a refused or inconsistent read
     assert.doesNotMatch(JSON.stringify(result), /private error/);
   }
 });
+
+test('form attribution requests exactly one campaign, its assigned clinic and the managed lead action', async () => {
+  const { state, input } = fixture();
+  const webForm = { campaignId: '3', clinicId: 12 };
+  state.rows = [];
+  assert.equal((await readGoogleCampaignAttribution({ ...input, webForm })).status, 'checked');
+  assert.deepEqual(state.calls[0].campaignIds, ['3']);
+  assert.deepEqual(state.calls[0].actionIds, ['7']);
+  for (const patch of [{ rows: [conversion('4', '7', 1)] }, { rows: [conversion('3', '7', -1)] }, { rows: [], reassign: true }]) {
+    Object.assign(state, patch);
+    assert.equal((await readGoogleCampaignAttribution({ ...input, webForm })).status, 'unavailable');
+  }
+});

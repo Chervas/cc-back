@@ -126,7 +126,15 @@ test('actual endpoint code and scope helper use the broker while ignoring client
   for (const outcome of ['success', 'acl_removed', 'scope_changed', 'unauthenticated']) {
     const f = await fixture(); let permitted = true; let ids = [71];
     const scope = () => ({ assignment_scope: 'clinic', clinic_id: 71, group_id: 5, clinic_ids: [...ids] });
+    const formReads = [];
     const context = { exports: {}, process: { env: {} }, require: name => {
+      if (name === '../services/googleAdsActionManagementAvailability') return {
+        actionsEnabled: () => context.process.env.RUNTIME_ROLE !== 'gateway'
+          && context.process.env.GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED === 'true', destinationsEnabled: () => false,
+      };
+      if (name === '../services/campaignWorkspaceGoogleFormMeasurement.service') return {
+        readGoogleFormMeasurement: async input => { formReads.push(input); return { status: 'unavailable' }; },
+      };
       assert.equal(name, '../services/googleConversionReceiptReview.service');
       return { reviewEnabled: () => false };
     }, asyncHandler: fn => fn, getUserId: () => outcome === 'unauthenticated' ? null : 7,
@@ -164,6 +172,21 @@ test('actual endpoint code and scope helper use the broker while ignoring client
       context.process.env.RUNTIME_ROLE = 'gateway';
       await context.exports.listGoogleAdsConversionActions({ query: { clinic_id: 71, customer_id: f.mapping.customerId } }, res);
       assert.equal(body.action_management.mode, 'broker'); assert.equal(body.action_management.enabled, false);
+      const before = f.calls.length;
+      await context.exports.listGoogleAdsConversionActions({ query: { clinic_id: 71, customer_id: f.mapping.customerId,
+        form_measurement_campaign_id: ['3', '4'] } }, res);
+      assert.equal(status, 400);
+      assert.equal(f.calls.length, before);
+      status = 200;
+      await context.exports.listGoogleAdsConversionActions({ query: { clinic_id: 71, customer_id: f.mapping.customerId,
+        form_measurement_campaign_id: '3' } }, res);
+      assert.equal(status, 200);
+      assert.equal(body.customer_id, f.mapping.customerId);
+      assert.equal(body.form_measurement.status, 'unavailable');
+      assert.equal(formReads.length, 1);
+      assert.equal(formReads[0].campaignId, '3');
+      assert.equal(formReads[0].scope.groupId, null);
+      assert.deepEqual(Array.from(formReads[0].scope.clinicIds), [71]);
     }
   }
 });

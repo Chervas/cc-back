@@ -5,10 +5,10 @@ const { inspectCanonicalConversion, VALID_EVENTS } = require('./googleAdsConvers
 const { safe } = require('./googleAdsBrokerReader.service');
 
 async function readGoogleCampaignAttribution({ models, scope, runtime, listed, now = new Date(),
-  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory }) {
+  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory, webForm = null }) {
   if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
   const accountId = runtime.customerId;
-  const actionEvents = new Map(VALID_EVENTS.flatMap(event => {
+  const actionEvents = new Map((webForm ? ['lead'] : VALID_EVENTS).flatMap(event => {
     const id = listed.clinicaclick_mapping?.[event];
     return inspectCanonicalConversion({ listed, customerId: accountId, conversionActionId: id, event }) ? [] : [[id, event]];
   }));
@@ -17,7 +17,8 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
   const campaignScope = async () => {
     const inventory = await loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: accountId } });
     return new Map(inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === accountId
-      && row.assigned && clinicIds.has(row.clinicId)).map(row => [row.campaign_id, row.clinicId]).sort(([a], [b]) => a.localeCompare(b)));
+      && row.assigned && clinicIds.has(row.clinicId) && (!webForm || row.campaign_id === webForm.campaignId && row.clinicId === webForm.clinicId))
+      .map(row => [row.campaign_id, row.clinicId]).sort(([a], [b]) => a.localeCompare(b)));
   };
   const authorized = await campaignScope();
   if (!authorized.size) return { status: 'no_campaigns' };
@@ -46,7 +47,7 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
     const key = `${campaignId}:${actionId}`;
     if (row.customer?.id !== accountId || !authorized.has(campaignId) || !actionEvents.has(actionId)
       || row.segments?.conversionAction !== `customers/${accountId}/conversionActions/${actionId}`
-      || seen.has(key) || !Number.isFinite(count)) return { status: 'unavailable' };
+      || seen.has(key) || !Number.isFinite(count) || webForm && count < 0) return { status: 'unavailable' };
     seen.add(key);
     if (count > 0) conversions.push({ campaign_id: campaignId, clinic_id: authorized.get(campaignId),
       action_id: actionId, event: actionEvents.get(actionId), count });

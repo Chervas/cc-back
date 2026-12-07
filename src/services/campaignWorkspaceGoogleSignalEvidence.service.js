@@ -55,7 +55,8 @@ function googleDeliveryEvidence(rows, now = new Date()) {
     detail: `Google: ${issues.length ? issues.join('; ') : `${counts.processed} ${counts.processed === 1 ? 'envío procesado' : 'envíos procesados'} correctamente`} en las últimas 24 horas. No confirma su atribución como conversiones.` };
 }
 
-async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, now = new Date(), resolveRuntime = resolveScopedGoogleAdsRuntime }) {
+async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, now = new Date(), resolveRuntime = resolveScopedGoogleAdsRuntime,
+  webLeadAction = null }) {
   const credentials = googleLegacyCredentials.forModels(models);
   const assertRuntime = async runtime => {
     if (runtime.deliveryMode !== 'broker') return credentials.assert(runtime.connection);
@@ -74,10 +75,13 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
   const rows = await models.GoogleAdsConversionUploadAttempt.findAll({ where: {
     [Op.or]: eligible.map(row => ({ clinicaId: row.clinicId, customerId: row.account_id })),
     attemptedAt: { [Op.between]: [new Date(+now - FRESH_MS), now] },
+    ...(webLeadAction ? { eventName: 'lead', conversionAction: webLeadAction, intakeConfigId: { [Op.ne]: null } } : {}),
   }, attributes: ['clinicaId', 'grupoClinicaId', 'intakeConfigId', 'assignmentScope', 'customerId', 'destinationKey', 'conversionAction',
     'googleConnectionId', 'connectionSource', 'loginCustomerId', 'eventName', 'status', 'attemptedAt', 'completedAt',
     'providerRequestId', 'requestMetadata', 'responseMetadata'], order: [['attemptedAt', 'DESC']], limit: MAX_ROWS + 1, raw: true });
   if (!rows.length || rows.length > MAX_ROWS) return evidence;
+  const historyRows = webLeadAction ? rows.filter(row => row.eventName === 'lead' && row.conversionAction === webLeadAction
+    && row.intakeConfigId != null && row.requestMetadata?.workspace_delivery?.schema_version !== 3) : rows;
   const clinics = [...new Set(eligible.map(row => row.clinicId))];
   const groups = [...new Set(selectedClinics.filter(row => clinics.includes(Number(row.id_clinica))).map(row => row.grupoClinicaId).filter(Boolean))];
   const records = await models.IntakeConfig.findAll({ where: { [Op.or]: [
@@ -114,7 +118,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
     return connection;
   };
   for (const campaign of eligible) {
-    const routeHistory = rows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
+    const routeHistory = historyRows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
       && [2, 3].includes(row.requestMetadata?.workspace_delivery?.schema_version)
       && row.requestMetadata.workspace_delivery.campaign_id === campaign.campaign_id
       && timestamp(row.attemptedAt) <= +now && timestamp(row.attemptedAt) >= +now - FRESH_MS);
@@ -163,7 +167,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
       evidence.set(campaign.id, { ...googleDeliveryEvidence(verified, now), key: campaign.id });
       continue;
     }
-    const history = rows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
+    const history = historyRows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
       && row.requestMetadata?.workspace_delivery?.schema_version === 1
       && row.requestMetadata.workspace_delivery.campaign_id === campaign.campaign_id
       && timestamp(row.attemptedAt) <= +now && timestamp(row.attemptedAt) >= +now - FRESH_MS);
