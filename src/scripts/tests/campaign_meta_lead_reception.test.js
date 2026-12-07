@@ -71,7 +71,8 @@ function harness(patch = {}) {
     assertPair: async () => {
       if (!state.assignments.length) throw Object.assign(Error('meta_lead_page_access_required'), { code: 'meta_lead_page_access_required' });
       return { page: { mappingId: 10, id: '200', connectionId: 1, clinicIds: state.clinics.map(row => Number(row.id_clinica)) },
-        account: { mappingId: 11, id: '500', connectionId: 1 } };
+        account: { mappingId: 11, id: '500', connectionId: 1 },
+        route: { recipientClinicId: state.recipientClinicId ?? null, registryDefined: state.registryDefined ?? state.recipientClinicId != null } };
     },
     read: async (_pair, operation, payload) => {
       if (operation === 'receiptAccept') return { persisted: true, receipts: [{ receiptRef, event }] };
@@ -295,12 +296,25 @@ test('organic form without campaign identity cannot choose an arbitrary clinic f
   await assert.rejects(resolveMetaLeadClinic({ models: h.models, event, identity: null, pageAssetId: 10, connectionId: 1 }), /clinic_assignment_required/);
 });
 test('an explicit trusted Page route permits paid shared-account reception without inferring a group representative', async () => {
-  const h = harness({ decisions: [], recipientClinicId: 5 });
+  const h = harness({ decisions: [], recipientClinicId: 5, settings: [{ scope_type: 'group', accounts: [] }] });
   assert.equal((await runMetaLeadReceptionJob(jobPayload, null, h)).status, 'completed');
+  assert.equal((await runMetaLeadReceptionJob(jobPayload, null, h)).status, 'completed');
+  assert.equal(h.state.leads.length, 1);
   assert.equal(h.state.leads[0].clinica_id, 5);
   const conflict = harness({ decisions: [{ status: 'active', clinica_id: 5 }], recipientClinicId: 6 });
   assert.equal((await runMetaLeadReceptionJob(jobPayload, null, conflict)).error_message, 'meta_lead_clinic_scope_mismatch');
   assert.equal(conflict.state.leads.length, 0);
+});
+
+test('changing the report does not authorize outbound signals or reopen a removed Page route', async () => {
+  const h = harness({ recipientClinicId: 5, settings: [{ scope_type: 'group', accounts: [] }] });
+  const retrieved = await retrieveMetaLead({ models: h.models, event, reader: h.reader, receiptRef, pageAssetId: 10, accountAssetId: 11 });
+  await assert.rejects(resolveMetaLeadClinic({ models: h.models, event, ...retrieved, forReception: false }),
+    { code: 'meta_lead_campaign_not_selected' });
+  h.state.recipientClinicId = null;
+  h.state.registryDefined = true;
+  await assert.rejects(persistMetaLead({ models: h.models, event, retrieved }), { code: 'meta_lead_clinic_assignment_required' });
+  assert.equal(h.state.leads.length, 0);
 });
 test('organic shared Page requires the independently reviewed Page route and never takes it from the job', async () => {
   const h = harness({ decisions: [], recipientClinicId: 5, eventOverride: { ...event, ad_id: null } });

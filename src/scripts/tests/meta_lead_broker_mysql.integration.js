@@ -48,7 +48,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
       .map(row => ({ ...row, enrollment_id: owner.id, scope_key: 'group:9', connection_ref: owner.f.binding.connectionRef, app_id: '101', state: 'active' })));
     const explicit = { pageAssetRef: ownerFixture.PAGE, adAccountAssetRef: ownerFixture.ACCOUNT, recipientClinicId: 71 };
     await models.CampaignWorkspaceSetting.create({ id: 'native-lead-setting', scope_type: 'group', scope_id: 9, version: 1,
-      accounts: [{ provider: 'meta_ads', account_id: '301', include_future: true, campaign_ids: [] }], preferences: { meta_lead_routes: [explicit] } });
+      accounts: [], preferences: { meta_lead_routes: [explicit] } });
     const metadata = async (mappingId, transaction = null) => {
       const options = { raw: true, transaction, ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}) };
       const row = await models.MetaMarketingBrokerBinding.findByPk(mappingId, options);
@@ -96,7 +96,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     const first = await reception.runMetaLeadReceptionJob(job.payload, job, { models, reader, notify });
     assert.equal(first.status, 'completed'); assert.equal(await models.LeadIntake.count(), 1); assert.equal(await models.LeadAttributionAudit.count(), 1);
     assert.equal(state.sends, 0); assert.equal(state.notify.size, 1);
-    report.checks.push('Paid shared-account lead routes to the explicitly configured page clinic without inferring a representative or duplicating account mappings');
+    report.checks.push('Paid lead reaches the explicitly configured Page clinic even when the shared account is outside the report');
     const duplicates = await Promise.all([1, 2].map(() => reception.runMetaLeadReceptionJob(job.payload, job, { models, reader, notify })));
     assert(duplicates.every(result => result.status === 'completed' && result.duplicate));
     assert.equal(await models.LeadIntake.count(), 1); assert.equal(await models.LeadAttributionAudit.count(), 1); assert.equal(state.notify.size, 1);

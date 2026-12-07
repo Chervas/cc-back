@@ -150,7 +150,8 @@ function createHistoricalRecovery({ models, reader, persist = reception.persistM
             || response.lead.id !== event.lead_id || response.lead.form_id !== formId) fail('meta_lead_recovery_conflict');
           const current = await reader.assertPair(pair);
           const details = { identity: response.identity, pageAssetId, accountAssetId, connectionId: current.page.connectionId,
-            recipientClinicId: response.recipientClinicId, authority: { assert: async options => { await checkActor(options); return reader.assertPair(pair, options); } } };
+            recipientClinicId: response.recipientClinicId, forReception: true,
+            authority: { assert: async options => { await checkActor(options); return reader.assertPair(pair, options); } } };
           const clinic = await resolveClinic({ models, event, ...details });
           const formResponse = require('./metaLeadFormResponse.service').validatedResponse(response.form_response, formId);
           retrieved = { lead: response.lead, clinic, responseVersion: 2, formResponse, ...details };

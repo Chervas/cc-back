@@ -84,6 +84,15 @@ test('paid receipt without a campaign assignment uses the exact direct-clinic ac
   const { result } = await f.ingest('501');assert.equal(result.status, 'completed');
   assert.equal(f.state.leads[0].clinica_id, 95);assert.equal(f.state.leads[0].source, 'meta_ads');assert.equal(f.state.leads[0].channel, 'paid');
 });
+test('a paid direct-clinic form is received even when the clinic leaves all Meta campaigns out of the report', async () => {
+  const f = fixture();
+  f.state.workspace.accounts = [];
+  f.state.organic = false;
+  const { result } = await f.ingest('501');
+  assert.equal(result.status, 'completed');
+  assert.equal(f.state.leads[0].clinica_id, 95);
+  assert.equal(f.state.audits[0].attribution_steps.advertising_identity.campaign_id, '901');
+});
 test('first admitted clinic retains its automatic binding and direct recipient while redelivery deduplicates the form', async () => {
   const f = fixture(undefined, { clinicId: 123, connectionRef: 'meta-marketing-auto-clinic-123-v1' });
   await f.ingest('501');await f.ingest('501');

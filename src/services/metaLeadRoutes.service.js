@@ -24,7 +24,8 @@ async function loadRoute({ models, page, account, transaction = null }) {
   const setting = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type, scope_id: Number(scopeId) },
     attributes: ['id', 'version', 'preferences'], ...options });
   if (setting && (!Number.isSafeInteger(Number(setting.version)) || Number(setting.version) < 1)) fail('meta_lead_route_invalid');
-  const normalized = routes(setting?.preferences?.meta_lead_routes);
+  const registry = setting?.preferences?.meta_lead_routes;
+  const normalized = routes(registry);
   const selected = normalized.find(row => row.pageAssetRef === page.assetRef);
   if (selected && selected.adAccountAssetRef !== account.assetRef) fail('meta_lead_route_invalid');
   const recipientClinicId = selected?.recipientClinicId ?? null;
@@ -34,7 +35,7 @@ async function loadRoute({ models, page, account, transaction = null }) {
     if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)
       || scope_type === 'group' && Number(clinic.grupoClinicaId) !== Number(scopeId)) fail('meta_lead_route_invalid');
   }
-  return { recipientClinicId, digest: createHash('sha256').update(JSON.stringify([page.scopeKey,
+  return { recipientClinicId, registryDefined: registry !== undefined, digest: createHash('sha256').update(JSON.stringify([page.scopeKey,
     setting?.id ?? null, setting ? Number(setting.version) : null, normalized])).digest('hex') };
 }
 // Explicit business configuration writer for the administrative operator. It

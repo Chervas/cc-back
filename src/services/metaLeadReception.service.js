@@ -158,11 +158,12 @@ function covers(asset, clinic) {
     : asset.assignmentScope === 'group' && Number(asset.grupoClinicaId) === Number(clinic.grupoClinicaId);
 }
 
-async function resolveMetaLeadClinic({ models, event, identity, pageAssetId, connectionId, accountAssetId, recipientClinicId = null, authority, transaction = null }) {
+async function resolveMetaLeadClinic({ models, event, identity, pageAssetId, connectionId, accountAssetId, recipientClinicId = null, authority, transaction = null, forReception = false }) {
   // The legacy lifecycle/CAPI caller may only reuse local routing here; it
   // receives no provider credential or newly enabled transport. Native inbound
   // reception always supplies the live paired broker authority.
   const current = authority ? await authority.assert({ transaction }) : null;
+  if (forReception && current?.route?.registryDefined && current.route.recipientClinicId === null) fail('meta_lead_clinic_assignment_required');
   const load = current ? mappedAssets : activeAssets;
   const pages = await load(models, 'facebook_page', [event.page_id], transaction);
   const page = pages.find(row => Number(row.id) === Number(pageAssetId) && Number(row.metaConnectionId) === Number(connectionId));
@@ -198,6 +199,14 @@ async function resolveMetaLeadClinic({ models, event, identity, pageAssetId, con
     const clinic = await models.Clinica.findByPk(candidates[0], query(transaction));
     if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica) || !covers(page, clinic)
       || !accounts.some(row => covers(row, clinic)) || current && !current.page.clinicIds.includes(Number(clinic.id_clinica))) fail('meta_lead_clinic_scope_mismatch');
+    // A verified, explicitly routed Page or an enrolled clinic's own Page/account
+    // pair already authorizes native reception. Reporting and outbound signals
+    // still require their own campaign selection.
+    const clinicId = Number(clinic.id_clinica);
+    const explicitRoute = current?.route?.recipientClinicId === clinicId && recipientClinicId === clinicId;
+    const directRoute = current?.route?.registryDefined === false && current.page.scopeKey === `clinic:${clinicId}`
+      && page.assignmentScope === 'clinic' && accounts.every(row => row.assignmentScope === 'clinic');
+    if (forReception && (explicitRoute || directRoute)) return clinic;
     const settings = await models.CampaignWorkspaceSetting.findAll({ where: { [Op.or]: [
       { scope_type: 'clinic', scope_id: clinic.id_clinica },
       ...(clinic.grupoClinicaId ? [{ scope_type: 'group', scope_id: clinic.grupoClinicaId }] : []),
@@ -228,7 +237,7 @@ async function retrieveMetaLead({ models, event, reader, receiptRef, pageAssetId
   const current = await reader.assertPair(pair);
   const authority = { assert: options => reader.assertPair(pair, options) };
   const details = { identity: data.identity, pageAssetId: Number(pageAssetId), accountAssetId: Number(accountAssetId),
-    connectionId: current.page.connectionId, recipientClinicId: data.recipientClinicId, authority };
+    connectionId: current.page.connectionId, recipientClinicId: data.recipientClinicId, authority, forReception: true };
   const clinic = await resolveMetaLeadClinic({ models, event, ...details });
   return { lead: data.lead, clinic, responseVersion, formResponse, ...details };
 }
