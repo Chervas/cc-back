@@ -4,6 +4,7 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 const { readGoogleEffectiveGoals } = require('../../services/googleAdsEffectiveGoals.service');
+const { conversionFingerprint } = require('../../services/googleAdsConversionPreparation.service');
 const { preparationRevision } = require('../../lib/intake-campaign-preparation');
 const { CHECK_VERSION, landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
 
@@ -57,6 +58,69 @@ test('distinguishes inherited and campaign-specific actions, including a seconda
   assert.deepEqual(calls[0].payload.campaignIds, ['3', '4']);
   assert.deepEqual(calls.find(call => call.payload.section === 'campaign_goals').payload.campaignIds, ['4']);
   assert.deepEqual(calls.find(call => call.payload.section === 'custom_goals').payload.customGoalIds, ['61']);
+});
+
+function proposalFixture() {
+  const { input, data, campaigns, calls } = fixture();
+  const target = campaigns[0];
+  target.id = `google_ads:${customer}:3`;
+  target.destination = 'native';
+  const schedule = { id: '18', resource_name: ref('18'), name: 'Schedule - ClinicaClick', type: 'UPLOAD_CLICKS',
+    category: 'BOOK_APPOINTMENT', status: 'ENABLED', counting_type: 'MANY_PER_CLICK', primary_for_goal: false };
+  const providerAction = action(schedule.id, { category: schedule.category, origin: 'WEBSITE' }, false,
+    { name: schedule.name, type: schedule.type, countingType: schedule.counting_type });
+  data.actions.push(providerAction);
+  const period = { start: '2026-11-07', end: '2026-12-06' };
+  const attribution = { campaign_id: '3', clinic_id: 12, action_id: '18', event: 'schedule', count: 3 };
+  const proof = { schema_version: 1, status: 'checked', fingerprint: 'fixture-grant', checked_at: input.now.toISOString(),
+    expires_at: new Date(+input.now + 86400000).toISOString(),
+    events: [{ event: 'schedule', action_id: schedule.id, action_fingerprint: conversionFingerprint(schedule), state: 'verified', error: null }] };
+  const state = { ready: true, version: 1, fingerprint: proof.fingerprint, brokerGrant: {} };
+  input.listed = { clinicaclick_mapping: { schedule: schedule.id }, actions: [schedule] };
+  input.attribution = Promise.resolve({ status: 'checked', period, conversions: [attribution] });
+  input.loadContext = async () => {
+    return { events: ['schedule'], accountId: customer, fingerprint: state.fingerprint, brokerGrant: state.brokerGrant,
+      setting: { version: state.version, signal_preparation: { google_ads: { [customer]: proof } } } };
+  };
+  input.loadEvidence = async ({ campaigns: selected }) => {
+    assert.deepEqual(selected.map(row => row.id), [target.id]);
+    if (state.changeVersion) state.version++;
+    if (state.moveClinic) target.clinicId = 15;
+    return new Map([[target.id, { reception: { checked: true, ready: state.ready } }]]);
+  };
+  return { input, state, schedule, providerAction, proof, target, attribution, data, calls, period };
+}
+
+test('builds a proposal from current reception, the technical proof and the attributable canonical action', async () => {
+  const { input, calls, period } = proposalFixture();
+  const got = await readGoogleEffectiveGoals(input);
+  assert.deepEqual(got.campaigns[0].proposal, { event: 'schedule', clinic_id: 12, action_id: '18', count: 3, period });
+  assert.equal(got.campaigns[1].proposal, undefined);
+  assert(calls.every(call => ['effective_goals', 'conversion_actions'].includes(call.family)));
+});
+
+test('suppresses proposals on stale proof, an incompatible provider mapping or a moved campaign', async t => {
+  for (const [label, change] of [
+    ['another action was measured', ({ attribution }) => { attribution.action_id = '17'; }],
+    ['another clinic was measured', ({ attribution }) => { attribution.clinic_id = 15; }],
+    ['the action changed since validation', ({ schedule }) => { schedule.name = 'Replaced action'; }],
+    ['Google returned a different action in the effective goals read', ({ providerAction }) => { providerAction.conversionAction.status = 'HIDDEN'; }],
+    ['the proof has expired', ({ proof }) => { proof.expires_at = '2026-12-06T00:00:00Z'; }],
+    ['the checked runtime lost the broker grant', ({ state }) => { state.brokerGrant = null; }],
+    ['the reception is pending', ({ state }) => { state.ready = false; }],
+    ['the selection changed during the check', ({ state }) => { state.changeVersion = true; }],
+    ['the campaign moved during the check', ({ state }) => { state.moveClinic = true; }],
+    ['a current action still receives data', ({ data }) => {
+      data.actions.push(action('16', lead, true));
+      data.activity.push({ conversionAction: { resourceName: ref('16') },
+        metrics: { conversionLastReceivedRequestDateTime: '2026-12-06', conversionLastConversionDate: '2026-12-06' } });
+    }],
+  ]) await t.test(label, async () => {
+    const example = proposalFixture();
+    change(example);
+    const result = await readGoogleEffectiveGoals(example.input);
+    assert(result.campaigns?.every(goal => !goal.proposal) ?? result.status === 'unavailable');
+  });
 });
 
 test('only the exact effective website action is compared with fresh landing observations of its own clinic', async () => {

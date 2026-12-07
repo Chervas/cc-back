@@ -8443,12 +8443,14 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   }
   const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
   const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.group_id };
-  const [attribution, effectiveGoals] = await Promise.all([
-    req.query.include_attribution === 'true' ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
+  const attributionRead = req.query.include_attribution === 'true'
+    ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
       models: db, scope: workspaceScope, runtime, listed: result,
-    }) : null,
+    }) : null;
+  const [attribution, effectiveGoals] = await Promise.all([
+    attributionRead,
     req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
-      models: db, scope: workspaceScope, runtime,
+      models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead,
     }) : null,
   ]);
   if ((attribution || effectiveGoals) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;

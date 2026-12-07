@@ -4,7 +4,8 @@ const { Op } = require('sequelize');
 const { formatDateLocal } = require('../lib/availability-calendar');
 const { freshObservation } = require('./campaignWorkspaceReport.service');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
-const { existingGoogleMeasurement, mapConversionActionRow } = require('./googleAdsConversionPreparation.service');
+const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGooglePreparation.service');
+const { existingGoogleMeasurement, mapConversionActionRow, inspectCanonicalConversion, conversionFingerprint } = require('./googleAdsConversionPreparation.service');
 const { safe } = require('./googleAdsBrokerReader.service');
 const { MAX_TAG_ACTIONS } = require('../../services/integrations-broker/src/google-effective-goals-contract');
 const { isTagTarget } = require('../../services/integrations-broker/src/google-web-tag-target');
@@ -16,13 +17,14 @@ async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
     models.CampaignWorkspaceSetting.findOne({ where: settingScope(scope), attributes: ['accounts'], raw: true }),
   ]);
   if (!setting) return { campaigns: [] };
-  const campaigns = inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === customerId
+  const targets = inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === customerId
     && row.assigned && scope.clinicIds.includes(row.clinicId) && row.status === 'ENABLED' && !row.paused
-    && campaignIncluded(row, setting)).map(({ campaign_id, name, clinicId, provider, destination, urls,
+    && campaignIncluded(row, setting));
+  const campaigns = targets.map(({ campaign_id, name, clinicId, provider, destination, urls,
       destinationCheckedAt, destinationComplete, destinationCheck }) => ({ id: campaign_id, name, clinicId,
       provider, destination, urls, destinationCheckedAt, destinationComplete, destinationCheck }))
     .sort((a, b) => a.id.localeCompare(b.id));
-  return { campaigns, selectedClinics: inventory.selectedClinics, groups: inventory.groups };
+  return { campaigns, targets, selectedClinics: inventory.selectedClinics, groups: inventory.groups };
 }
 
 const unavailableCampaign = campaign => ({ campaign_id: campaign.id, name: campaign.name, source: 'unavailable', actions: [] });
@@ -135,7 +137,61 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
   }
 }
 
-async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date(),
+async function addCampaignGoalProposals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
+  loadContext, loadEvidence, assess }) {
+  if (attribution?.status !== 'checked' || !attribution.conversions.length) return;
+  const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
+  const catalogue = new Map(listed.actions.map(action => [action.id, action]));
+  const confirmed = new Map(actions.map(row => {
+    const action = mapConversionActionRow(row);
+    return [action.id, conversionFingerprint(action)];
+  }));
+  const candidates = report.flatMap(goal => {
+    const campaign = byCampaign.get(goal.campaign_id);
+    if (!campaign || goal.source === 'unavailable') return [];
+    const allInactive = goal.actions.length > 0 && goal.actions.every(action => action.status === 'stale_tag');
+    if (!goal.no_conversions && !allInactive) return [];
+    const signals = ['qualified_lead', 'schedule'].flatMap(event => {
+      const actionId = listed.clinicaclick_mapping?.[event];
+      if (goal.actions.some(action => action.id === actionId)
+        || inspectCanonicalConversion({ listed, customerId, conversionActionId: actionId, event })) return [];
+      const fingerprint = conversionFingerprint(catalogue.get(actionId));
+      if (confirmed.get(actionId) !== fingerprint) return [];
+      const result = attribution.conversions.find(row => row.event === event && row.action_id === actionId
+        && row.campaign_id === campaign.campaign_id && row.clinic_id === campaign.clinicId && Number.isFinite(row.count) && row.count > 0);
+      return result ? [{ result, fingerprint }] : [];
+    });
+    return signals.length ? [{ goal, campaign, signals }] : [];
+  });
+  if (!candidates.length) return;
+  const contextInput = { models, scope, accountId: customerId };
+  const context = await loadContext(contextInput);
+  if (!context.brokerGrant) return;
+  const proof = publicProof(context, now);
+  if (proof.status !== 'checked') return;
+  const usable = candidates.flatMap(candidate => {
+    const signal = candidate.signals.find(({ result, fingerprint }) => proof.events.some(row => row.event === result.event
+      && row.action_id === result.action_id && row.action_fingerprint === fingerprint && row.state === 'verified' && row.error === null));
+    return signal ? [{ ...candidate, result: signal.result }] : [];
+  });
+  if (!usable.length) return;
+  const evidence = await loadEvidence({ models, campaigns: usable.map(row => row.campaign),
+    selectedClinics: selection.selectedClinics, groups: selection.groups, scope, now });
+  const current = await loadContext(contextInput);
+  if (!current.brokerGrant || current.setting.id !== context.setting.id || current.setting.version !== context.setting.version
+    || current.fingerprint !== context.fingerprint) return;
+  for (const { goal, campaign, result } of usable) {
+    if (assess(campaign, evidence.get(campaign.id)).ready) {
+      goal.proposal = { event: result.event, clinic_id: result.clinic_id, action_id: result.action_id,
+        count: result.count, period: attribution.period };
+    }
+  }
+}
+
+async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date(), listed, attribution,
+  loadContext = googlePreparationContext,
+  loadEvidence = require('./campaignWorkspace.service').loadWebEvidence,
+  assess = require('./campaignWorkspacePreparation.service').assessCampaignPreparation,
   loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory }) {
   if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
   const customerId = runtime.customerId;
@@ -179,6 +235,10 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     });
     // Older brokers and incomplete website inspections leave only this evidence pending.
     await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
+    if (listed && attribution) {
+      await addCampaignGoalProposals(report, selection, { models, scope, customerId, listed,
+        attribution: await attribution, actions, now, loadContext, loadEvidence, assess }).catch(() => {});
+    }
     if (JSON.stringify(campaigns) !== JSON.stringify((await selectedCampaigns(scopeQuery)).campaigns)) return { status: 'unavailable' };
     return { status: 'checked', campaigns: report };
   } catch (error) {
