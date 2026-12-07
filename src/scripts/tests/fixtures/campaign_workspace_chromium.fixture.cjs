@@ -91,6 +91,13 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
           if (method === 'POST' && url.pathname === workspace + '/preparation/reception-check') {
             return await respond({ success: true, pending: 0 });
           }
+          if (method === 'GET' && url.pathname === workspace + '/google-preparation') {
+            const accountId = url.searchParams.get('account_id');
+            assert.equal(accountId, expected.signals.accounts.find(account => account.provider === 'google_ads')?.account_id);
+            assert.equal(url.searchParams.get('scope'), `group:${group}`);
+            return await respond({ success: true, configuration,
+              preparation: { account_id: accountId, status: 'checked', events: [], existing_measurement: { status: 'unavailable' } } });
+          }
           if (url.pathname === workspace + '/meta-signals/check') attemptedPixelWrites++;
           if (method === 'GET' && url.pathname === workspace + '/meta-signals' && catalogueScenario && configuration) {
             const accountId = url.searchParams.get('account_id');
@@ -161,17 +168,21 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       return text.includes('Enviaremos las conversiones preparadas a Google Ads.') && text.includes('Meta Ads')
         && !text.includes('Enviaremos las conversiones preparadas a Google y Meta');
     }));
+    await page.click('[data-qa="review-campaign-coverage"] summary');
     check('the review says which campaigns can send conversions now', await page.$eval('.activation-review', (card, fullReception) => {
-      const text = card.innerText;
-      const coverage = fullReception
-        ? /2 campañas listas\s*·\s*1 pendiente\b/.test(text)
-          && text.includes('Campañas que enviarán conversiones') && !text.includes('3 campañas incluidas')
-        : text.includes('1 campaña incluida') && text.includes('3 pendientes') && text.includes('Visita compartida');
-      return coverage && text.includes('Autorizo el envío de conversiones de las campañas incluidas.');
+      const heading = card.querySelector('header p').innerText;
+      const sections = [...card.querySelectorAll('[data-qa="review-campaign-coverage"] section')];
+      const included = sections.find(section => section.querySelector('h3')?.innerText === 'Incluidas');
+      const pending = sections.find(section => section.querySelector('h3')?.innerText === 'Pendientes');
+      const countsMatch = included?.querySelectorAll('li').length === (fullReception ? 2 : 1)
+        && pending?.querySelectorAll('li').length === (fullReception ? 1 : 3);
+      const summaryMatches = fullReception ? /2 campañas incluidas\s*·\s*1 pendiente\b/.test(heading)
+        : /1 campaña incluida\s*·\s*3 pendientes\b/.test(heading) && pending?.innerText.includes('Visita compartida');
+      return countsMatch && summaryMatches && card.innerText.includes('Autorizo el envío de conversiones a Google Ads.');
     }, fullReception));
     check('the review names the change to the already active measurement', await page.$eval('.activation-review', card =>
       card.querySelector('h2').innerText.trim() === 'Activa el envío de conversiones'
-      && card.querySelector('button.mat-primary').innerText.trim() === 'Activar conversiones'));
+      && card.querySelector('button.mat-primary').innerText.trim() === 'Activar envío a Google'));
     const details = '.activation-review details.activation-accounts campaign-signal-review';
     await page.$eval(details, panel => { panel.closest('details').open = true; });
     check('the Meta account shows deployment status without offering an unavailable action', await page.$eval(
@@ -222,7 +233,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     const openPixels = async () => {
       await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(selector => document.querySelector(selector)?.innerText.trim() === 'Ver píxeles', {}, metaRow + ' button');
-      await page.click(metaRow + ' button');
+      await page.locator(metaRow + ' button').setTimeout(10000).click();
       await page.waitForSelector('[data-qa="meta-events-manager"]', { visible: true });
       await page.waitForSelector('mat-dialog-container.mdc-dialog--open:not(.mdc-dialog--opening)');
     };

@@ -705,6 +705,38 @@ test('hosting throttling cannot be saved as an inaccessible page or a broken leg
   }
 });
 
+test('a hosting limit saves the verified pages and the retry resumes at the first pending page', async () => {
+  const { landingPages, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { preparationRevision } = require('../../lib/intake-campaign-preparation');
+  const record = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
+  const revision = preparationRevision(record);
+  const campaign = { destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
+    urls: ['https://example.test/ads/primera/', 'https://example.test/ads/segunda/', 'https://example.test/ads/tercera/'] };
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+  const models = { sequelize: { transaction: run => run(transaction) }, IntakeConfig: {
+    findByPk: async () => record, update: async ({ config }) => { record.config = config; },
+  } };
+  const installation = () => ({ record, domains: record.domains, revision,
+    observations: record.config.campaign_landing_checks?.observations || {} });
+  const statuses = () => landingPages(campaign, installation(), NOW).map(page => page.status);
+  const inspected = [];
+  const args = { models, campaign, authorize: async () => {}, now: () => NOW };
+  await assert.rejects(refreshLandingChecks({ ...args, installation: installation(), inspect: async page => {
+    inspected.push(page.url);
+    if (page.url === campaign.urls[1]) throw Object.assign(new Error(), { code: 'workspace_destination_site_rate_limited' });
+    return { status: 'verified', contact_actions: { form: true } };
+  } }), { code: 'workspace_destination_site_rate_limited' });
+  assert.deepEqual(inspected, campaign.urls.slice(0, 2));
+  assert.deepEqual(statuses(), ['verified', 'pending', 'pending']);
+  inspected.length = 0;
+  assert.equal(await refreshLandingChecks({ ...args, installation: installation(), inspect: async page => {
+    inspected.push(page.url);
+    return { status: 'verified', contact_actions: { form: true } };
+  } }), 2);
+  assert.deepEqual(inspected, campaign.urls.slice(1));
+  assert.deepEqual(statuses(), ['verified', 'verified', 'verified']);
+});
+
 test('a later HTML check retains fresh JavaScript controls without renewing or transferring their evidence', async () => {
   const { CHECK_VERSION, landingPages, refreshLandingChecks, recordRenderedContactActions } = require('../../services/campaignWorkspaceLandingChecks.service');
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');

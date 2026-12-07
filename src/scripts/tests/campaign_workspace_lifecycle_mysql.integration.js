@@ -82,7 +82,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     record.config.snippet_verification = { attestations_by_domain: { [host]: issued.token } };
     return record;
   };
-  const { loadLandingInstallations, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { landingPages, loadLandingInstallations, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
   async function observePage(clinicId, pageUrl, inspect = async () => ({ status: 'verified' })) {
     const installations = await loadLandingInstallations({ models, selectedClinics: [{ id_clinica: clinicId }], groups: [] });
     const checked = await refreshLandingChecks({ models, installation: installations.get(clinicId),
@@ -187,7 +187,19 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(preparation.receptionReady, false);
     assert.equal(preparation.campaigns[0].reason, 'web_landing_check_required');
     assert.equal(preparation.campaigns[0].webPages[0].status, 'pending');
-    await observePage(clinic, `https://${domain}/`);
+    const homepage = `https://${domain}/`;
+    const interruptedScan = { destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(),
+      urls: [homepage, url] };
+    const installations = await loadLandingInstallations({ models, selectedClinics: [{ id_clinica: clinic }], groups: [] });
+    await assert.rejects(refreshLandingChecks({ models, campaign: interruptedScan, installation: installations.get(clinic),
+      authorize: async () => true, inspect: async page => {
+        if (page.url === url) throw Object.assign(new Error(), { code: 'workspace_destination_site_rate_limited' });
+        return { status: 'verified' };
+      } }), { code: 'workspace_destination_site_rate_limited' });
+    const afterThrottle = await loadLandingInstallations({ models, selectedClinics: [{ id_clinica: clinic }], groups: [] });
+    assert.deepEqual(landingPages(interruptedScan, afterThrottle.get(clinic), new Date()).map(page => page.status),
+      ['verified', 'pending']);
+    report.checks.push('a hosting limit preserves the completed page in MySQL and leaves the throttled ad page pending');
     assert.equal((await ok(request('GET', '/preparation'))).campaigns[0].webPages[0].status, 'pending');
     await observePage(clinic, url, async page => {
       assert.equal(page.url, url);

@@ -18,6 +18,7 @@ const HTML_REQUEST_INTERVAL_MS = 850;
 const BATCH_SIZE = 30;
 const BOOKING_TARGETS_PER_PAGE = 2;
 const BOOKING_TARGETS_PER_CAMPAIGN = 4;
+const HOSTING_RATE_LIMIT = 'workspace_destination_site_rate_limited';
 const RESULTS = new Set(['verified', 'unreachable', 'destination_changed', 'capture_missing',
   'consent_unverified', 'legal_unverified']);
 const RESULTS_WITH_RUNTIME = new Set(['verified', 'consent_unverified', 'legal_unverified']);
@@ -142,7 +143,7 @@ function pendingLandingChecks(campaign, installation, now) {
 }
 
 function hostingRateLimit() {
-  return Object.assign(new Error('workspace_destination_site_rate_limited'), { code: 'workspace_destination_site_rate_limited' });
+  return Object.assign(new Error(HOSTING_RATE_LIMIT), { code: HOSTING_RATE_LIMIT });
 }
 
 async function inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal) {
@@ -229,14 +230,21 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   let checked = 0;
   for (let batchStart = 0; batchStart < pages.length; batchStart += BATCH_SIZE) {
     await authorize();
-    const batch = pages.slice(batchStart, batchStart + BATCH_SIZE);
     const observed = {};
-    for (const page of batch) {
-      const { status, contact_actions, server_form } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
-      if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
-      observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
-        ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
+    let rateLimit;
+    try {
+      for (const page of pages.slice(batchStart, batchStart + BATCH_SIZE)) {
+        const { status, contact_actions, server_form } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
+        if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
+        observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
+          ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
+      }
+    } catch (error) {
+      if (error?.code !== HOSTING_RATE_LIMIT) throw error;
+      rateLimit = error;
     }
+    const observedCount = Object.keys(observed).length;
+    if (!observedCount && rateLimit) throw rateLimit;
     const saved = await models.sequelize.transaction(async transaction => {
       await authorize({ transaction });
       const current = await models.IntakeConfig.findByPk(record.id, { raw: true, transaction, lock: transaction.LOCK.UPDATE });
@@ -257,8 +265,9 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
         { where: { id: record.id }, transaction });
       return true;
     });
+    if (rateLimit) throw rateLimit;
     if (!saved) break;
-    checked += batch.length;
+    checked += observedCount;
   }
   return checked;
 }
