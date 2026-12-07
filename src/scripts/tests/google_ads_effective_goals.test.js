@@ -101,6 +101,35 @@ test('builds a proposal from current reception, the technical proof and the attr
   assert(calls.every(call => ['effective_goals', 'conversion_actions'].includes(call.family)));
 });
 
+test('advises each search campaign known to maximize clicks using enough exact verified conversions', async t => {
+  for (const [label, change, expected] of [
+    ['healthy objective and enough conversions', ({ data, attribution }) => {
+      data.activity[0].metrics.conversionLastReceivedRequestDateTime = '2026-12-06';
+      attribution.count = 15;
+    }, 'consider_conversions'],
+    ['enough conversions but for another clinic', ({ attribution }) => { attribution.count = 50; attribution.clinic_id = 15; }, 'keep_clicks'],
+    ['technical proof without enough attributed conversions', ({ attribution }) => { attribution.count = 14; }, 'keep_clicks'],
+    ['enough conversions but outdated technical proof', ({ attribution, proof }) => {
+      attribution.count = 23; proof.expires_at = '2026-12-06T00:00:00Z';
+    }, 'keep_clicks'],
+    ['enough conversions but reception needs review', ({ attribution, state }) => { attribution.count = 23; state.ready = false; }, 'keep_clicks'],
+    ['no current strategy observation', ({ target }) => { delete target.googleMaximizesClicks; }, undefined],
+    ['another campaign type', ({ data }) => { data.campaign_configs[0].campaign.advertisingChannelType = 'DISPLAY'; }, undefined],
+  ]) await t.test(label, async () => {
+    const example = proposalFixture();
+    example.target.googleMaximizesClicks = true;
+    change(example);
+    const result = await readGoogleEffectiveGoals(example.input);
+    const [target, other] = result.campaigns;
+    assert.equal(target.bidding?.state, expected);
+    assert.equal(other.bidding, undefined);
+    if (expected === 'consider_conversions') {
+      assert.deepEqual(target.bidding, { state: expected, event: 'schedule', clinic_id: 12, count: 15, period: example.period });
+      assert.equal(target.proposal, undefined);
+    }
+  });
+});
+
 function reviewFixture() {
   const { input, schedule } = proposalFixture();
   const accountRef = `customers/${customer}`;

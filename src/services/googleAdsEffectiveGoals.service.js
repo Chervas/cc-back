@@ -12,6 +12,8 @@ const { MAX_TAG_ACTIONS } = require('../../services/integrations-broker/src/goog
 const { isTagTarget } = require('../../services/integrations-broker/src/google-web-tag-target');
 const { areDestinationsCurrent, landingPages, loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
 
+const MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING = 15;
+
 async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
   const [inventory, setting] = await Promise.all([
     loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: customerId } }),
@@ -22,8 +24,8 @@ async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
     && row.assigned && scope.clinicIds.includes(row.clinicId) && row.status === 'ENABLED' && !row.paused
     && campaignIncluded(row, setting));
   const campaigns = targets.map(({ campaign_id, name, clinicId, provider, destination, urls,
-      destinationCheckedAt, destinationComplete, destinationCheck }) => ({ id: campaign_id, name, clinicId,
-      provider, destination, urls, destinationCheckedAt, destinationComplete, destinationCheck }))
+      destinationCheckedAt, destinationComplete, destinationCheck, googleMaximizesClicks }) => ({ id: campaign_id, name, clinicId,
+      provider, destination, urls, destinationCheckedAt, destinationComplete, destinationCheck, googleMaximizesClicks }))
     .sort((a, b) => a.id.localeCompare(b.id));
   return { campaigns, targets, selectedClinics: inventory.selectedClinics, groups: inventory.groups };
 }
@@ -138,7 +140,7 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
   }
 }
 
-async function addCampaignGoalProposals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
+async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
   loadContext, loadEvidence, assess, proposalCampaignId }) {
   if (attribution?.status !== 'checked' || !attribution.conversions.length) return;
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
@@ -152,16 +154,19 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
     const campaign = byCampaign.get(goal.campaign_id);
     if (!campaign || goal.source === 'unavailable') return [];
     const allInactive = goal.actions.length > 0 && goal.actions.every(action => action.status === 'stale_tag');
-    if (!goal.no_conversions && !allInactive) return [];
+    const reviewGoal = !!goal.no_conversions || allInactive;
+    if (!reviewGoal && (!goal.bidding || proposalCampaignId)) return [];
     const signals = ['qualified_lead', 'schedule'].flatMap(event => {
       const actionId = listed.clinicaclick_mapping?.[event];
-      if (goal.actions.some(action => action.id === actionId)
-        || inspectCanonicalConversion({ listed, customerId, conversionActionId: actionId, event })) return [];
+      if (inspectCanonicalConversion({ listed, customerId, conversionActionId: actionId, event })) return [];
       const fingerprint = conversionFingerprint(catalogue.get(actionId));
       if (confirmed.get(actionId) !== fingerprint) return [];
       const result = attribution.conversions.find(row => row.event === event && row.action_id === actionId
         && row.campaign_id === campaign.campaign_id && row.clinic_id === campaign.clinicId && Number.isFinite(row.count) && row.count > 0);
-      return result ? [{ result, fingerprint }] : [];
+      if (!result) return [];
+      const replaceCurrentGoal = reviewGoal && !goal.actions.some(action => action.id === actionId);
+      const supportsBidding = !proposalCampaignId && goal.bidding && result.count >= MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING;
+      return replaceCurrentGoal || supportsBidding ? [{ result, fingerprint, replaceCurrentGoal, supportsBidding }] : [];
     });
     return signals.length ? [{ goal, campaign, signals }] : [];
   });
@@ -172,9 +177,9 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
   const proof = publicProof(context, now);
   if (proof.status !== 'checked') return;
   const usable = candidates.flatMap(candidate => {
-    const signal = candidate.signals.find(({ result, fingerprint }) => proof.events.some(row => row.event === result.event
+    const signals = candidate.signals.filter(({ result, fingerprint }) => proof.events.some(row => row.event === result.event
       && row.action_id === result.action_id && row.action_fingerprint === fingerprint && row.state === 'verified' && row.error === null));
-    return signal ? [{ ...candidate, result: signal.result }] : [];
+    return signals.length ? [{ ...candidate, signals }] : [];
   });
   if (!usable.length) return;
   const evidence = await loadEvidence({ models, campaigns: usable.map(row => row.campaign),
@@ -182,11 +187,15 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
   const current = await loadContext(contextInput);
   if (!current.brokerGrant || current.setting.id !== context.setting.id || current.setting.version !== context.setting.version
     || current.fingerprint !== context.fingerprint) return;
-  for (const { goal, campaign, result } of usable) {
-    if (assess(campaign, evidence.get(campaign.id)).ready) {
-      goal.proposal = { event: result.event, clinic_id: result.clinic_id, action_id: result.action_id,
-        count: result.count, period: attribution.period };
-    }
+  for (const { goal, campaign, signals } of usable) {
+    if (!assess(campaign, evidence.get(campaign.id)).ready) continue;
+    const result = signals.find(signal => signal.replaceCurrentGoal)?.result;
+    if (result) goal.proposal = { event: result.event, clinic_id: result.clinic_id, action_id: result.action_id,
+      count: result.count, period: attribution.period };
+    // Both views must still recommend the same conversion when a replacement is proposed.
+    const biddingSignal = signals.find(signal => signal.supportsBidding && (!result || signal.result === result))?.result;
+    if (biddingSignal) goal.bidding = { state: 'consider_conversions', clinic_id: campaign.clinicId,
+      event: biddingSignal.event, count: biddingSignal.count, period: attribution.period };
   }
   return { settingId: current.setting.id, settingVersion: current.setting.version, fingerprint: current.fingerprint };
 }
@@ -234,6 +243,10 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     const evidence = { configs, customerGoals, campaignGoals, customGoals, actions, activity, customerId, now };
     const report = campaigns.map(campaign => {
       const goal = effectiveActions(campaign, evidence);
+      if (!goalReview && campaign.googleMaximizesClicks && goal.source !== 'unavailable'
+        && configs.find(row => row.campaign.id === campaign.id)?.campaign.advertisingChannelType === 'SEARCH') {
+        goal.bidding = { state: 'keep_clicks', clinic_id: campaign.clinicId };
+      }
       const gap = gaps.get(campaign.id);
       return goal.source !== 'unavailable' && gap ? { ...goal, no_conversions: gap } : goal;
     });
@@ -241,7 +254,7 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     if (!goalReview) await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
     let revision;
     if (listed && attribution) {
-      revision = await addCampaignGoalProposals(report, selection, { models, scope, customerId, listed,
+      revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
         attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
         proposalCampaignId: goalReview?.campaignId }).catch(() => {});
     }
