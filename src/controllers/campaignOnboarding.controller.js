@@ -8556,15 +8556,19 @@ exports.workspaceGoogleGoalStatus = asyncHandler(async (req, res) => {
   if (!workspaceGoalConfirmationEnabled()) return res.status(409).json({ success: false, error: 'goal_policy_workspace_unavailable' });
   const scope = await resolveScopeFromInput({ clinicIdRaw: clinicId, groupIdRaw: groupId });
   if (!(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'write'))) return;
-  const rows = await db.GoogleAdsGoalPolicyJournal.findAll({ where: { policy_id: null, customer_id: customerId,
-    lease_token: req.params.requestId }, attributes: ['id', 'state', 'journal'], raw: true, useMaster: true, limit: 2 });
-  const row = rows.length === 1 ? rows[0] : null;
-  const context = row?.journal?.workspace;
+  const mandate = await db.GoogleAdsWorkspaceGoalMandate.findOne({ where: { customer_id: customerId,
+    request_id: req.params.requestId }, attributes: ['id', 'authorization'], raw: true, useMaster: true });
+  const context = mandate?.authorization;
   if (!(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'write'))) return;
   if (!context || context.actorUserId !== Number(userId) || context.scope?.group_id !== (scope.assignment_scope === 'group' ? scope.group_id : null)
     || context.scope?.clinic_id !== scope.clinic_id) return res.json({ success: true, outcome: 'pending' });
+  const rows = await db.GoogleAdsGoalPolicyJournal.findAll({ where: { authority_type: 'workspace', policy_id: mandate.id,
+    customer_id: customerId, lease_token: req.params.requestId, mandate_digest: context.mandateDigest },
+  attributes: ['id', 'state'], raw: true, useMaster: true, limit: 2 });
+  const row = rows.length === 1 ? rows[0] : null;
+  if (!row) return res.json({ success: true, outcome: 'pending' });
   const outcome = row.state === 'complete' ? 'applied' : row.state === 'abandoned' ? 'not_applied' : 'pending';
-  return res.json({ success: true, outcome, campaign_id: context.campaignId, ...(outcome === 'pending' ? { reference: row.id } : {}) });
+  return res.json({ success: true, outcome, campaign_id: context.workspace.campaignId, ...(outcome === 'pending' ? { reference: row.id } : {}) });
 });
 
 exports.validateGoogleDataManagerConversion = asyncHandler(async (req, res) => {

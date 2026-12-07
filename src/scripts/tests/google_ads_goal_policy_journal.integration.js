@@ -20,8 +20,15 @@ async function main(){return withIsolatedCampaignMysql(async({sql,models,report}
  assert.match(report.mysql,/^8\.(?:0|4)\./);if(process.env.GOAL_POLICY_MYSQL_EXPECTED_VERSION)assert.equal(report.mysql,process.env.GOAL_POLICY_MYSQL_EXPECTED_VERSION);const q=sql.getQueryInterface(),ddl=[];
  const wrapped={createTable:async(...args)=>{const value=await q.createTable(...args);const[w]=await sql.query('SHOW WARNINGS');assert.equal(w.length,0);ddl.push({operation:'CREATE_TABLE',warnings:0});return value;},addIndex:async(...args)=>{const value=await q.addIndex(...args);const[w]=await sql.query('SHOW WARNINGS');assert.equal(w.length,0);ddl.push({operation:'ADD_INDEX',warnings:0});return value;}};
  await require('../../../migrations/20261030090000-create-google-ads-goal-policy-journals').up(wrapped,D);assert.equal(ddl.length,4);
- await require('../../../migrations/20261207213000-allow-workspace-google-goal-journals').up(q,D);
+ const workspaceStatements=[];
+ sql.options.logging=message=>workspaceStatements.push(message.replace(/^Executing \(.+?\): /,''));
+ await require('../../../migrations/20261207213000-create-google-ads-workspace-goal-mandates').up(q,D);
+ sql.options.logging=false;
+ const {statementKind}=require('../../lib/rdsSchemaMigrationPolicy');
+ assert.deepEqual(workspaceStatements.map(statement=>statementKind(statement,[],report.database)),['ddl','ddl','ddl']);
+ report.checks.push('workspace_migrations_fit_production_additive_policy');
  models.GoogleAdsGoalPolicyJournal=require('../../../models/googleadsgoalpolicyjournal')(sql,D);
+ models.GoogleAdsWorkspaceGoalMandate=require('../../../models/googleadsworkspacegoalmandate')(sql,D);
  models.CampaignOptimizationPolicy=require('../../../models/campaignoptimizationpolicy')(sql,D);
  models.IntakeConfig=sql.define('GoalFixtureIntake',{id:{type:D.INTEGER,primaryKey:true},config:D.JSON,
   assignment_scope:D.STRING,clinic_id:D.INTEGER,group_id:D.INTEGER},{tableName:'IntakeConfigs',timestamps:false});
@@ -198,8 +205,10 @@ async function main(){return withIsolatedCampaignMysql(async({sql,models,report}
  const applied=await confirmWorkspaceGoal(workspaceInput);
  assert.equal(applied.verification.healthy,true);assert.equal(observed.length-workspaceBefore,4);
  const workspaceRow=await Journal.findByPk(applied.goal_policy_journal_id,{raw:true});
- assert.equal(workspaceRow.policy_id,null);assert.equal(workspaceRow.state,'complete');
- assert.equal(workspaceRow.journal.workspace.actorUserId,7);assert.equal(workspaceRow.journal.workspace.campaignId,'10');
+ assert.equal(workspaceRow.authority_type,'workspace');assert.equal(workspaceRow.state,'complete');
+ const authorization=await models.GoogleAdsWorkspaceGoalMandate.findByPk(workspaceRow.policy_id,{raw:true});
+ assert.equal(authorization.authorization.actorUserId,7);assert.equal(authorization.authorization.workspace.campaignId,'10');
+ assert.equal(authorization.request_id,workspaceInput.requestId);assert.equal(authorization.authorization.mandateDigest,workspaceRow.mandate_digest);
  assert.equal((await models.IntakeConfig.findByPk(workspaceIntake.id)).config.google_ads.goal_policy.accounts[0].owned_custom_goal_resource_name,GOAL);
  report.checks.push('workspace_confirmation_uses_verified_goal_ack_and_ownership_commit');
  await workspaceIntake.reload();await workspaceIntake.update({config:bound.config});
@@ -220,9 +229,30 @@ async function main(){return withIsolatedCampaignMysql(async({sql,models,report}
  assert.equal(observed.length-workspaceBefore,4);
  report.checks.push('workspace_lost_permission_before_dispatch_releases_lock_without_mutation');
 
- // Actual oracle is metadata only for the one additive table.
- const[columns]=await sql.query("SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,EXTRA,CHARACTER_SET_NAME,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='GoogleAdsGoalPolicyJournals' ORDER BY ORDINAL_POSITION");
- const[indexes]=await sql.query("SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='GoogleAdsGoalPolicyJournals' ORDER BY INDEX_NAME,SEQ_IN_INDEX");
- assert.equal(columns.length,16);assert.equal(columns.find(column=>column.COLUMN_NAME==='policy_id').IS_NULLABLE,'YES');assert.equal(new Set(indexes.map(x=>x.INDEX_NAME)).size,4);const[tables]=await sql.query("SELECT ENGINE,TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='GoogleAdsGoalPolicyJournals'");const[foreignKeys]=await sql.query("SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='GoogleAdsGoalPolicyJournals' AND REFERENCED_TABLE_NAME IS NOT NULL");assert.equal(tables[0].ENGINE,'InnoDB');assert.equal(tables[0].TABLE_COLLATION,'utf8mb4_0900_ai_ci');assert.equal(foreignKeys.length,0);report.goalJournalOracle={columns,indexes,ddl,table:tables[0],foreignKeys};
+ const edited={...workspaceInput,requestId:randomUUID()};checks=0;
+ await assert.rejects(confirmWorkspaceGoal({...edited,beforeExecute:async()=>{
+  if(++checks===2){
+   const saved=await models.GoogleAdsWorkspaceGoalMandate.findOne({where:{request_id:edited.requestId}});
+   await saved.update({authorization:{...saved.authorization,actorUserId:8}});
+  }
+  return true;
+ }}),{code:'GOAL_POLICY_WORKSPACE_NOT_APPLIED'});
+ assert.equal(observed.length-workspaceBefore,4);
+ report.checks.push('workspace_changed_durable_authority_sends_zero_operations');
+
+ // Compare the migrated tables against the contract read by the RDS operator.
+ const oracle=async name=>{
+  const options={replacements:[name]};
+  const [columns]=await sql.query('SELECT COLUMN_NAME,COLUMN_TYPE,IS_NULLABLE,COLUMN_DEFAULT,EXTRA,CHARACTER_SET_NAME,COLLATION_NAME,GENERATION_EXPRESSION FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY ORDINAL_POSITION',options);
+  const [indexes]=await sql.query('SELECT INDEX_NAME,NON_UNIQUE,SEQ_IN_INDEX,COLUMN_NAME,SUB_PART,INDEX_TYPE FROM information_schema.STATISTICS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? ORDER BY INDEX_NAME,SEQ_IN_INDEX',options);
+  const [[table]]=await sql.query('SELECT ENGINE,TABLE_COLLATION FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=?',options);
+  const [foreignKeys]=await sql.query('SELECT CONSTRAINT_NAME FROM information_schema.KEY_COLUMN_USAGE WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=? AND REFERENCED_TABLE_NAME IS NOT NULL',options);
+  return{...table,columns,indexes,foreignKeys};
+ };
+ const journalOracle=await oracle('GoogleAdsGoalPolicyJournals');
+ assert.equal(journalOracle.columns.find(column=>column.COLUMN_NAME==='policy_id').IS_NULLABLE,'NO');
+ assert.equal(journalOracle.columns.find(column=>column.COLUMN_NAME==='authority_type').COLUMN_DEFAULT,'optimization');
+ report.goalJournalOracle=journalOracle;
+ report.workspaceMandateOracle=await oracle('GoogleAdsWorkspaceGoalMandates');
  });}
 main().catch(e=>{console.error(e);process.exitCode=1;});

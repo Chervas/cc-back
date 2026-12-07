@@ -13,14 +13,22 @@ function failure(code,id=null,packet=null){return Object.assign(Error(code),{cod
 const fail=(code,id,packet)=>{throw failure(code,id,packet);};
 const bounded=value=>{if(Buffer.byteLength(canonical(value))>MAX_BYTES)fail('GOAL_POLICY_JOURNAL_FULL');return value;};
 function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwnership,now=()=>new Date()}){
- const {sequelize,GoogleAdsGoalPolicyJournal:Journal,IntakeConfig}=models||{};
+ const {sequelize,GoogleAdsGoalPolicyJournal:Journal,GoogleAdsWorkspaceGoalMandate:Mandate,IntakeConfig}=models||{};
  if(typeof sequelize?.transaction!=='function'||!Journal||!IntakeConfig||typeof verifyAuthority!=='function'||typeof persistGoalOwnership!=='function')fail('GOAL_POLICY_JOURNAL_CONFIGURATION_INVALID');
  const contexts=new WeakMap();
+ const workspaceApproval=({input,authority})=>({schema:1,workspace:input.workspace,scope:input.scope,actorUserId:input.actorUserId,
+   intakeConfigId:input.intakeConfigId,planDigest:input.planDigest,mandateDigest:authority.mandateDigest});
  async function authority(context,transaction){
   const captured=contexts.get(context);if(!captured)fail('GOAL_POLICY_JOURNAL_CONTEXT_INVALID');
   const current=await verifyAuthority(captured.input,{transaction});
   if(!current||!sha(current.scopeDigest)||!sha(current.mandateDigest)||!Number.isSafeInteger(current.policyVersion)
    ||!uuid(current.leaseToken)||canonical(current)!==canonical(captured.authority))fail('GOAL_POLICY_JOURNAL_AUTHORITY_CHANGED');
+  if(captured.mandateId){
+   const {input}=captured;
+   const saved=plain(await Mandate.findByPk(captured.mandateId,transaction?{transaction,lock:transaction.LOCK.UPDATE}:{useMaster:true}));
+   if(saved?.customer_id!==input.account.customer_id||saved.request_id!==input.leaseToken
+    ||canonical(saved.authorization)!==canonical(workspaceApproval(captured)))fail('GOAL_POLICY_JOURNAL_AUTHORITY_CHANGED');
+  }
   return captured;
  }
  async function tx(work,id){let completed=false;
@@ -28,7 +36,8 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
   catch(error){if(completed)throw failure('GOAL_POLICY_LOCAL_COMMIT_UNKNOWN',id);throw error;}
  }
  const locked=async(id,transaction)=>{const row=await Journal.findByPk(id,{transaction,lock:transaction.LOCK.UPDATE});if(!row)fail('GOAL_POLICY_JOURNAL_MISSING',id);return row;};
- function checkRow(row,captured){const r=plain(row);if(r.policy_id!=captured.input.policyId||r.intake_config_id!=captured.input.intakeConfigId||r.customer_id!==captured.input.account.customer_id
+ function checkRow(row,captured){const r=plain(row);if(r.authority_type!==(captured.mandateId?'workspace':'optimization')
+  ||String(r.policy_id)!==String(captured.mandateId??captured.input.policyId)||r.intake_config_id!=captured.input.intakeConfigId||r.customer_id!==captured.input.account.customer_id
   ||r.scope_digest!==captured.authority.scopeDigest||r.mandate_digest!==captured.authority.mandateDigest||r.policy_version!==captured.authority.policyVersion||r.lease_token!==captured.authority.leaseToken)fail('GOAL_POLICY_JOURNAL_SCOPE_CHANGED',r.id);return r;}
  async function update(row,patch,transaction){const r=plain(row);if(patch.journal)bounded(patch.journal);
   const [changed]=await Journal.update({...patch,version:Number(r.version)+1,updated_at:now()},{where:{id:r.id,version:r.version},transaction});
@@ -37,7 +46,7 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
  return{
   async assert(context){await authority(context);return true;},
   async context(input){
-   if(!input||!(input.policyId===null ? input.workspace : Number.isSafeInteger(input.policyId)&&input.policyId>0)
+   if(!input||!(input.policyId===null ? input.workspace&&Mandate : Number.isSafeInteger(input.policyId)&&input.policyId>0)
     ||!Number.isSafeInteger(input.intakeConfigId)||input.intakeConfigId<1
     ||!input.account||!/^[0-9]{10}$/.test(input.account.customer_id||'')||!sha(input.planDigest))fail('GOAL_POLICY_JOURNAL_CONTEXT_INVALID');
    const source=structuredClone(input),a=await verifyAuthority(source,{});
@@ -45,26 +54,32 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
    const token=Object.freeze({});contexts.set(token,{input:source,authority:structuredClone(a)});return token;
   },
   async begin(context){
-   const id=randomUUID();return tx(async transaction=>{
+   const id=randomUUID();const result=await tx(async transaction=>{
     const captured=await authority(context,transaction),input=captured.input,a=captured.authority;
     if(input.policyId===null&&a.ownedGoalResourceName!==input.account.owned_custom_goal_resource_name)
      fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
     const lock=hash({family:'goal_policy',customerId:input.account.customer_id});
     const active=await Journal.findOne({where:{active_lock_key:lock},transaction,lock:transaction.LOCK.UPDATE});
     if(active)fail('GOAL_POLICY_JOURNAL_UNRESOLVED',plain(active).id);
-    if(input.policyId===null&&await Journal.findOne({where:{customer_id:input.account.customer_id,lease_token:a.leaseToken},transaction}))
+    const workspace=input.policyId===null;
+    const confirmationKey={customer_id:input.account.customer_id,request_id:a.leaseToken};
+    if(workspace&&await Mandate.findOne({where:confirmationKey,transaction,lock:transaction.LOCK.UPDATE}))
      fail('GOAL_POLICY_WORKSPACE_CONFIRMATION_USED');
     // No TTL cleanup. A full retained history closes before any provider call.
     if(await Journal.count({where:{customer_id:input.account.customer_id},transaction})>=MAX_HISTORY)fail('GOAL_POLICY_JOURNAL_FULL');
     const commands=Object.fromEntries(KEYS.map(key=>[key,{requestId:key==='prepare'?id:randomUUID(),state:'reserved',payloadSha256:null,responseSha256:null}]));
-    const journal=bounded({schema:1,commands,observed:null,ownership:null,account:input.account,
-     ...(input.policyId===null?{workspace:{...input.workspace,actorUserId:input.actorUserId,scope:input.scope}}:{})});
-    await Journal.create({id,policy_id:input.policyId,intake_config_id:input.intakeConfigId,customer_id:input.account.customer_id,
+    const journal=bounded({schema:1,commands,observed:null,ownership:null,account:input.account});
+    const mandate=workspace?plain(await Mandate.create({...confirmationKey,authorization:bounded(workspaceApproval(captured)),created_at:now()},{transaction})):null;
+    await Journal.create({id,policy_id:mandate?.id??input.policyId,authority_type:workspace?'workspace':'optimization',
+     intake_config_id:input.intakeConfigId,customer_id:input.account.customer_id,
      scope_key:hash({scope:input.scope,customerId:input.account.customer_id,strategyRef:input.account.strategy_ref,campaignIds:input.account.campaign_ids}),
      active_lock_key:lock,plan_digest:input.planDigest,scope_digest:a.scopeDigest,mandate_digest:a.mandateDigest,policy_version:a.policyVersion,lease_token:a.leaseToken,
      state:'prepared',journal,version:1,created_at:now(),updated_at:now()},{transaction});
-    return{id,commands:structuredClone(commands),mandateSha256:a.mandateDigest};
+    return{commands:structuredClone(commands),mandateSha256:a.mandateDigest,mandateId:mandate?.id};
    },id);
+   const {mandateId,...created}=result;
+   if(mandateId)contexts.get(context).mandateId=mandateId;
+   return{id,...created};
   },
   async intent(context,id,key,payload){
    if(!KEYS.includes(key))fail('GOAL_POLICY_JOURNAL_COMMAND_INVALID',id);
@@ -107,7 +122,7 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
   async abandonBeforeGoal(id){
    await tx(async transaction=>{
     const row=await locked(id,transaction),r=plain(row);
-    if(r.policy_id!==null||KEYS.slice(1).some(key=>r.journal.commands[key].state!=='reserved'))
+    if(r.authority_type!=='workspace'||KEYS.slice(1).some(key=>r.journal.commands[key].state!=='reserved'))
      fail('GOAL_POLICY_JOURNAL_OUTCOME_UNKNOWN',id);
     await update(row,{state:'abandoned',active_lock_key:null},transaction);
    },id);
