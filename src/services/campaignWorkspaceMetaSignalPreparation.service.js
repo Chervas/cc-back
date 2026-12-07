@@ -157,8 +157,8 @@ async function listAccountDatasets(context, read = require('../lib/metaClient').
   return [...unique.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-async function listBrokerDatasets(context, authorize) {
-  const deadline = Date.now() + 40000;
+async function listBrokerDatasets(context, authorize, budgetMs = 40000) {
+  const deadline = Date.now() + budgetMs;
   const datasets = new Map(), cursors = new Set();
   let pageToken = null;
   for (let page = 0; page < 5; page++) {
@@ -197,13 +197,27 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   };
   const loadContext = () => metaSignalPreparationContext({ models, scope, accountId, now: now(), catalogueOnly: true, adsReader });
   await authorize();
-  let context, current, datasets, targets;
+  let context, current, datasets, targets, targetRevision, accountPixels;
   try {
     context = await loadContext();
     targets = context.catalogueOnly && capiEnabled() ? await recommendDestinations({ models, scope, accountId,
       connectionId: context.connectionId, setting: context.setting, now: now(), includeLabels: true }) : [];
     // The clinic's dedicated CAPI proof does not need the Ads catalogue grant.
     datasets = targets.length ? [] : context.catalogueOnly ? await listBrokerDatasets(context, authorize) : await listAccountDatasets(context, read);
+    if (targets.length) {
+      const observedAt = now();
+      const access = capi.projection(capi.currentProof(context, targets, observedAt), targets, observedAt);
+      if (access.targets.some(target => ['access_required', 'pixel_required'].includes(target.check_issue))) {
+        targetRevision = revision(targets);
+        try {
+          accountPixels = await listBrokerDatasets(context, authorize, 8000);
+        } catch (error) {
+          if (!['workspace_meta_pixel_catalogue_pending', 'workspace_meta_permissions_required',
+            'workspace_meta_rate_limited', 'workspace_meta_check_timeout', 'workspace_meta_inventory_incomplete',
+            'workspace_meta_unavailable'].includes(checkError(error)) || error.code === 'marketing_scope_forbidden') throw error;
+        }
+      }
+    }
     current = await loadContext();
   } catch (error) {
     if (error.code === 'marketing_scope_forbidden' || error.code?.startsWith('workspace_') || error.code === 'scope_not_found') throw error;
@@ -217,12 +231,18 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   const clinicPixels = context.catalogueOnly && !targets.length ? catalogueClinics(
     await recommendDestinations({ ...candidateInput, includeLabels: true }), datasets) : [];
   const suggested = !clinicPixels.length && datasets.length ? await recommend(candidateInput) : null;
-  const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, now()), targets, now()) : null;
+  if (accountPixels) {
+    const currentTargets = await recommendDestinations({ ...candidateInput, includeLabels: true });
+    if (!capiEnabled() || targetRevision !== revision(currentTargets)) fail('workspace_meta_check_conflict');
+  }
+  const observedAt = now();
+  const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, observedAt), targets, observedAt) : null;
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
     ...(clinicPixels.length ? { clinic_pixels: clinicPixels } : {}),
     ...(capiAccess ? { capi_access: capiAccess } : {}),
+    ...(accountPixels ? { account_pixels: accountPixels } : {}),
     ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }
 

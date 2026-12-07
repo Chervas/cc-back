@@ -138,6 +138,9 @@ test('a shared account checks the configured pixel separately for each clinic an
   const brokerContext = {};
   const sites = [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: '31' }];
   const checked = [];
+  const catalogueReads = [];
+  let catalogueError = null;
+  let catalogueReadHook = () => {};
   let secondAvailable = false;
   const options = {
     capiEnabled: () => true,
@@ -148,7 +151,15 @@ test('a shared account checks the configured pixel separately for each clinic an
         assert.equal(context, brokerContext);
         return { id: '20', clinicIds: [1, 2] };
       },
-      async read() { return { results: sites.map(row => ({ id: row.datasetId, name: 'Fictitious pixel' })), nextPageToken: null }; },
+      async read(context, family, payload, { timeoutMs }) {
+        assert.equal(context, brokerContext);
+        assert.equal(family, 'pixels');
+        assert(timeoutMs > 0 && timeoutMs <= 8000);
+        catalogueReads.push(payload.pageToken);
+        if (catalogueError) throw Object.assign(Error('Sensitive provider response'), { code: catalogueError });
+        catalogueReadHook();
+        return { results: [{ id: '31', name: 'Píxel existente de la clínica' }], nextPageToken: null };
+      },
     },
     capiBroker: {
       async check(context, clinicId, datasetId) {
@@ -161,10 +172,27 @@ test('a shared account checks the configured pixel separately for each clinic an
   };
   const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
   assert.equal((await h.load(options)).capi_access.status, 'unchecked');
+  assert.deepEqual(catalogueReads, []);
   const pending = (await run()).capi_access;
   assert.deepEqual(pending.targets.map(row => row.verified), [true, false]);
   assert.equal(pending.targets[1].check_issue, 'access_required');
   assert(!JSON.stringify(pending).includes('Fictitious missing CAPI grant'));
+  const partial = await h.load(options);
+  assert.deepEqual(partial.capi_access, pending);
+  assert.deepEqual(partial.datasets, []);
+  assert.deepEqual(partial.account_pixels, [{ id: '31', name: 'Píxel existente de la clínica' }]);
+  assert.deepEqual(catalogueReads, [null]);
+  const checkedVersion = h.state.setting.version;
+  catalogueError = 'scope_denied';
+  const denied = await h.load(options);
+  assert.deepEqual(denied.capi_access, pending);
+  assert.equal(denied.account_pixels, undefined);
+  assert.equal(h.state.setting.version, checkedVersion);
+  catalogueError = null;
+  catalogueReadHook = () => { sites[1] = { clinicId: 2, datasetId: '33' }; };
+  await assert.rejects(h.load(options), { code: 'workspace_meta_check_conflict' });
+  sites[1] = { clinicId: 2, datasetId: '31' };
+  catalogueReadHook = () => {};
   secondAvailable = true;
   const result = await run();
   assert.equal(result.catalogue_only, true);
@@ -175,6 +203,7 @@ test('a shared account checks the configured pixel separately for each clinic an
   assert.equal(h.state.setting.activation, null);
   assert.equal(result.preparation.state, null);
   assert.deepEqual((await h.load(options)).capi_access, result.capi_access);
+  assert.deepEqual(catalogueReads, [null, null, null]);
   assert.deepEqual((await run()).capi_access, result.capi_access);
   assert.equal(checked.length, 3);
   assert(!h.state.setting.signal_preparation.meta_ads);
