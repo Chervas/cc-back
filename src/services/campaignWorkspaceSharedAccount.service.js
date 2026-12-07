@@ -9,6 +9,7 @@ const { settingScope, campaignIncluded } = require('./campaignWorkspaceSettings.
 const { assignmentClinics, createReviewedAssignment } = require('./campaignWorkspaceAssignment.service');
 const { buildClinicMatcher } = require('../lib/clinicAttribution');
 const { findManagedCampaignAssociationAccountScope, prepareAssociationTransaction } = require('./managedCampaignAssociationScopes.service');
+const { loadMetaFormClinicEvidence } = require('./metaLeadAttributionView.service');
 
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -140,12 +141,23 @@ async function loadSharedAccountReview(options) {
   const full = options.view === 'assignments';
   const filtered = result.campaigns.filter(row => (full || !row.assigned) && `${row.name} ${row.campaign_id}`.toLocaleLowerCase('es').includes(search.toLocaleLowerCase('es')));
   const counts = full && pendingSharedAssignments(result.campaigns, result.setting, now).get(`${reference.provider}:${reference.account_id}`);
-  return { success: true, account: result.account, revision: result.revision, clinics: assignmentClinics(result.clinics),
+  const clinics = assignmentClinics(result.clinics);
+  const visible = filtered.slice((page - 1) * 10, page * 10);
+  let formEvidence = new Map();
+  if (full && result.automatic && reference.provider === 'meta_ads') {
+    formEvidence = await loadMetaFormClinicEvidence({
+      models: options.models, clinicIds: clinics.map(clinic => clinic.id), account: reference.account_id, now,
+      campaignIds: visible.filter(row => row.active && !row.assigned && !row.automaticClinicId).map(row => row.campaign_id),
+    });
+    if (formEvidence.size) await result.permitted();
+  }
+  return { success: true, account: result.account, revision: result.revision, clinics,
     page, pageSize: 10, total: filtered.length,
     ...(full ? { automatic: result.automatic, pending: counts?.included || 0, pendingOutsideSelection: counts?.outsideSelection || 0 } : {}),
-    campaigns: filtered.slice((page - 1) * 10, page * 10).map(row => ({ campaign_id: row.campaign_id, name: row.name,
+    campaigns: visible.map(row => ({ campaign_id: row.campaign_id, name: row.name,
       status: row.status || 'UNKNOWN', revision: row.revision, included: campaignIncluded(row, result.setting),
-      ...(full ? { clinicId: row.clinicId || null, automaticClinicId: row.automaticClinicId, active: row.active, lastSeenAt: row.lastSeenAt || null } : {}) })),
+      ...(full ? { clinicId: row.clinicId || null, automaticClinicId: row.automaticClinicId, active: row.active, lastSeenAt: row.lastSeenAt || null,
+        ...(formEvidence.has(row.campaign_id) ? { formClinicId: formEvidence.get(row.campaign_id) } : {}) } : {}) })),
   };
 }
 

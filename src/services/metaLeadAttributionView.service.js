@@ -62,7 +62,7 @@ function entityIndex(rows) {
   return index;
 }
 
-async function loadMetaLeadAttribution({ models, leads = [], transaction = null }) {
+async function loadNativeMetaProofs({ models, leads, transaction }) {
   const eligible = leads.filter(nativeLead);
   if (!eligible.length || !models.LeadAttributionAudit) return new Map();
   const byId = new Map(eligible.map(lead => [String(lead.id), lead]));
@@ -88,6 +88,11 @@ async function loadMetaLeadAttribution({ models, leads = [], transaction = null 
     const proof = nativeMetaProof(lead, grouped.get(id) || []);
     if (proof) proofs.set(id, proof);
   }
+  return proofs;
+}
+
+async function loadMetaLeadAttribution({ models, leads = [], transaction = null }) {
+  const proofs = await loadNativeMetaProofs({ models, leads, transaction });
   const identities = [...proofs.values()].map(proof => proof.identity).filter(Boolean);
   const keys = [...new Map(identities.flatMap(identity => [
     { account: identity.account_id, level: 'campaign', id: identity.campaign_id },
@@ -123,4 +128,28 @@ async function loadMetaLeadAttribution({ models, leads = [], transaction = null 
   return result;
 }
 
-module.exports = { loadMetaLeadAttribution, nativeMetaProof };
+async function loadMetaFormClinicEvidence({ models, clinicIds, account, campaignIds, now }) {
+  if (!clinicIds.length || !campaignIds.length || !models.LeadIntake || !models.LeadAttributionAudit) return new Map();
+  const limit = 500;
+  const leads = await models.LeadIntake.findAll({ where: {
+    clinica_id: { [Op.in]: clinicIds }, source: 'meta_ads', channel: 'paid', external_source: 'meta_leadgen',
+    created_at: { [Op.between]: [new Date(+now - 7 * 86400000), now] }, archived_at: null,
+  }, attributes: ['id', 'clinica_id', 'source', 'channel', 'external_source', 'external_id', 'source_detail', 'gclid', 'gbraid', 'wbraid',
+    'google_ads_customer_id', 'google_ads_campaign_id', 'ttclid'], limit: limit + 1, raw: true });
+  // An incomplete sample might hide a second clinic. Leave those assignments to the regular review.
+  if (leads.length > limit) return new Map();
+  const proofs = await loadNativeMetaProofs({ models, leads });
+  const observed = new Map();
+  const candidates = new Set(campaignIds);
+  const authorizedClinics = new Set(clinicIds);
+  for (const lead of leads) {
+    const identity = proofs.get(String(lead.id))?.identity;
+    const clinicId = Number(lead.clinica_id);
+    if (!authorizedClinics.has(clinicId) || identity?.account_id !== account || !candidates.has(identity.campaign_id)) continue;
+    if (!observed.has(identity.campaign_id)) observed.set(identity.campaign_id, new Set());
+    observed.get(identity.campaign_id).add(clinicId);
+  }
+  return new Map([...observed].filter(([, clinics]) => clinics.size === 1).map(([campaign, clinics]) => [campaign, [...clinics][0]]));
+}
+
+module.exports = { loadMetaLeadAttribution, nativeMetaProof, loadMetaFormClinicEvidence };

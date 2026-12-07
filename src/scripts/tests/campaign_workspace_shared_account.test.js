@@ -183,6 +183,35 @@ test('active campaigns outside the objective are counted separately from include
   assert.equal(f.state.assignments.length, 0);
 });
 
+test('the editable Meta list shows a verified form clinic without assigning the campaign', async () => {
+  const f = fixture();
+  f.state.provider = 'meta_ads';
+  f.state.owners = [{ id: 1, assignmentScope: 'group', grupoClinicaId: 10, metaConnectionId: 7 }];
+  f.state.setting.accounts[0].provider = 'meta_ads';
+  for (const row of f.state.campaigns) {
+    Object.assign(row, { provider: 'meta_ads', status: 'ACTIVE', lastSeenAt: '2026-09-11T10:00:00Z' });
+  }
+  const models = f.options.models;
+  models.LeadIntake = { findAll: async ({ where }) => {
+    assert.deepEqual(where.clinica_id[Op.in], [1, 2]);
+    return [{ id: 8, clinica_id: 2, source: 'meta_ads', channel: 'paid',
+      external_source: 'meta_leadgen', external_id: '601', source_detail: 'leadgen_form:603' }];
+  } };
+  models.LeadAttributionAudit = { findAll: async () => [{
+    lead_intake_id: 8, native_provider: 'meta_leadgen', native_lead_id: '601', native_page_id: '602', native_form_id: '603',
+    identity: { version: 1, verified_by: 'meta_graph', provider: 'meta_ads', clinic_id: 2, account_id: '20',
+      campaign_id: '100', adset_id: '120', ad_id: '130', page_id: '602', form_id: '603' },
+  }] };
+  const reviewed = await f.read({ view: 'assignments' });
+  const campaign = reviewed.campaigns.find(row => row.campaign_id === '100');
+  assert.equal(campaign.formClinicId, 2);
+  assert.equal(campaign.clinicId, null);
+  assert.equal(campaign.automaticClinicId, null);
+  assert.equal(f.state.assignments.length, 0);
+  assert.equal(f.state.audits.length, 0);
+  assert.ok(!(await f.read()).campaigns.some(row => 'formClinicId' in row));
+});
+
 test('one reviewed save can enable the name rule and assign different clinics atomically', async () => {
   const f = fixture();
   f.state.owners = f.state.owners.slice(0, 1);

@@ -6,7 +6,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const { Op } = require('sequelize');
-const { loadMetaLeadAttribution, nativeMetaProof } = require('../../services/metaLeadAttributionView.service');
+const { loadMetaLeadAttribution, nativeMetaProof, loadMetaFormClinicEvidence } = require('../../services/metaLeadAttributionView.service');
 const { buildLeadAttributionView, buildMarketingOriginWhere } = require('../../lib/lead-attribution-view');
 
 const lead = overrides => ({ id: 1, clinica_id: 7, external_source: 'meta_leadgen', external_id: '501',
@@ -130,6 +130,39 @@ test('several clinics are bulk-read without exchanging their attribution', async
   assert.equal(result.get('2').campaign_name, null);
   assert.equal(result.get('2').customer_id, '800');
   assert.equal(calls.length, 2);
+});
+
+test('assignment hints require recent native receipts for the exact account and agreement on the clinic', async () => {
+  const receipts = [
+    audit(),
+    audit({ lead_intake_id: 2, native_lead_id: '502', identity: identity({ clinic_id: 8, campaign_id: '711' }) }),
+    audit({ lead_intake_id: 3, native_lead_id: '503', identity: identity({ campaign_id: '711' }) }),
+    audit({ lead_intake_id: 4, native_lead_id: '504', identity: identity({ account_id: '800', campaign_id: '712' }) }),
+    audit({ lead_intake_id: 5, native_lead_id: '505', identity: identity({ campaign_id: '713', verified_by: 'browser' }) }),
+    audit({ lead_intake_id: 6, native_lead_id: '506', identity: identity({ clinic_id: 8, campaign_id: '714' }) }),
+  ];
+  const { models, calls } = modelsFor(receipts);
+  const today = new Date('2026-12-07T06:00:00Z');
+  models.LeadIntake = { async findAll(options) {
+    assert.deepEqual(options.where.clinica_id[Op.in], [7, 8]);
+    assert.deepEqual(options.where.created_at[Op.between], [new Date('2026-11-30T06:00:00Z'), today]);
+    assert.equal(options.where.archived_at, null);
+    assert.equal(options.where.external_source, 'meta_leadgen');
+    assert.ok(options.attributes.every(key => !['nombre', 'telefono', 'email', 'raw_payload'].includes(key)));
+    return receipts.map(({ lead_intake_id, native_lead_id, identity }) => lead({ id: lead_intake_id,
+      external_id: native_lead_id, clinica_id: identity.clinic_id }));
+  } };
+  const evidence = await loadMetaFormClinicEvidence({ models, clinicIds: [7, 8], account: '700',
+    campaignIds: ['710', '711', '712', '713'], now: today });
+  assert.deepEqual([...evidence], [['710', 7]]);
+  assert.deepEqual(calls.map(([type]) => type), ['audits']);
+});
+
+test('a truncated intake sample never suggests a clinic', async () => {
+  const { models, calls } = modelsFor();
+  models.LeadIntake = { findAll: async ({ limit }) => Array.from({ length: limit }, () => lead()) };
+  assert.equal((await loadMetaFormClinicEvidence({ models, clinicIds: [7], account: '700', campaignIds: ['710'], now: new Date() })).size, 0);
+  assert.equal(calls.length, 0);
 });
 
 test('non-native leads and conflicting-provider leads do not query Meta attribution', async () => {
