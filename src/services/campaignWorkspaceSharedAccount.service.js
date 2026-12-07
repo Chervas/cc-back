@@ -28,6 +28,18 @@ const validId = value => Number.isSafeInteger(Number(value)) && Number(value) > 
 const active = (row, now) => /^(ACTIVE|ENABLED)$/i.test(row.status) && freshObservation(row.lastSeenAt, now);
 const ids = rows => [...new Set(rows.map(row => Number(row.id_clinica)))].sort((a, b) => a - b);
 
+function pendingSharedAssignments(campaigns, setting, now = new Date()) {
+  const pending = new Map();
+  for (const row of campaigns) {
+    if (row.assigned || !active(row, now)) continue;
+    const key = `${row.provider}:${row.account_id}`;
+    const counts = pending.get(key) || { included: 0, outsideSelection: 0 };
+    counts[campaignIncluded(row, setting) ? 'included' : 'outsideSelection'] += 1;
+    pending.set(key, counts);
+  }
+  return pending;
+}
+
 function sharedAccountReference(input) {
   if (!validateReference(input)) fail('invalid_shared_account', 400);
   return { provider: input.provider, account_id: input.account_id };
@@ -104,12 +116,14 @@ async function loadSharedAccountReview(options) {
   const reference = sharedAccountReference(options.input);
   const page = Number(options.page || 1); const search = String(options.search || '').trim();
   if (!Number.isSafeInteger(page) || page < 1 || page > 100000 || search.length > 100) fail('invalid_shared_account_page', 400);
-  const result = await sharedAccountContext({ ...options, reference });
+  const now = options.now?.() || new Date();
+  const result = await sharedAccountContext({ ...options, reference, now: () => now });
   const full = options.view === 'assignments';
   const filtered = result.campaigns.filter(row => (full || !row.assigned) && `${row.name} ${row.campaign_id}`.toLocaleLowerCase('es').includes(search.toLocaleLowerCase('es')));
+  const counts = full && pendingSharedAssignments(result.campaigns, result.setting, now).get(`${reference.provider}:${reference.account_id}`);
   return { success: true, account: result.account, revision: result.revision, clinics: assignmentClinics(result.clinics),
     page, pageSize: 10, total: filtered.length,
-    ...(full ? { automatic: result.automatic, pending: result.campaigns.filter(row => row.active && !row.assigned && campaignIncluded(row, result.setting)).length } : {}),
+    ...(full ? { automatic: result.automatic, pending: counts?.included || 0, pendingOutsideSelection: counts?.outsideSelection || 0 } : {}),
     campaigns: filtered.slice((page - 1) * 10, page * 10).map(row => ({ campaign_id: row.campaign_id, name: row.name,
       status: row.status || 'UNKNOWN', revision: row.revision, included: campaignIncluded(row, result.setting),
       ...(full ? { clinicId: row.clinicId || null, automaticClinicId: row.automaticClinicId, active: row.active, lastSeenAt: row.lastSeenAt || null } : {}) })),
@@ -237,4 +251,4 @@ async function loadSharedAccountRefresh({ input, jobId,
   return jobState(job);
 }
 
-module.exports = { sharedAccountReference, sharedAccountContext, loadSharedAccountReview, assignSharedAccountCampaigns, reconcileAutomaticSharedAssignments, requestSharedAccountRefresh, loadSharedAccountRefresh };
+module.exports = { sharedAccountReference, sharedAccountContext, pendingSharedAssignments, loadSharedAccountReview, assignSharedAccountCampaigns, reconcileAutomaticSharedAssignments, requestSharedAccountRefresh, loadSharedAccountRefresh };

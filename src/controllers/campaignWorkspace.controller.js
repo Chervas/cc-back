@@ -6,7 +6,7 @@ const { resolveClinicScope } = require('../lib/clinicScope');
 const { getAccessibleMarketingClinicIds, hasMarketingClinicScopeAccess } = require('../lib/marketingScopeAccess');
 const { loadCampaignWorkspace, loadWorkspaceInventory, loadWebEvidence } = require('../services/campaignWorkspace.service');
 const { freshObservation } = require('../services/campaignWorkspaceReport.service');
-const { settingScope, publicSettings, saveWorkspaceAccounts, campaignIncluded } = require('../services/campaignWorkspaceSettings.service');
+const { settingScope, publicSettings, saveWorkspaceAccounts } = require('../services/campaignWorkspaceSettings.service');
 const { loadWorkspacePreparation } = require('../services/campaignWorkspacePreparation.service');
 const { activateWorkspace } = require('../services/campaignWorkspaceActivation.service');
 const { assignWorkspaceCampaign } = require('../services/campaignWorkspaceAssignment.service');
@@ -19,7 +19,7 @@ const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../se
 const { googleCampaignReference, googleDestinationContext, googleDestinationCheck, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
 const { setupProviderEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
-const { loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
+const { pendingSharedAssignments, loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
 const { loadOptimizationPreparation, checkOptimizationPreparation } = require('../services/campaignWorkspaceOptimizationPreparation.service');
 const { pauseWorkspaceOptimization } = require('../services/campaignWorkspaceOptimizationAuthorization.service');
 const { loadOptimizationHistory, resolveOptimizationReview } = require('../services/campaignWorkspaceOptimizationHistory.service');
@@ -350,17 +350,14 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       if (!context) return;
       const row = await models.CampaignWorkspaceSetting.findOne({ where: settingScope(context.scope), raw: true });
       const inventory = await loadInventory({ models, scope: context.scope });
-      const pending = new Map();
-      for (const campaign of inventory.campaigns) {
-        if (campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status) || !freshObservation(campaign.lastSeenAt)
-          || !campaignIncluded(campaign, row)) continue;
-        const key = `${campaign.provider}:${campaign.account_id}`;
-        pending.set(key, (pending.get(key) || 0) + 1);
-      }
+      const pending = pendingSharedAssignments(inventory.campaigns, row);
       return res.json({ success: true, configuration: publicSettings(row, context.scope),
         canWrite: await hasAccess({ userId: context.actorId, clinicIds: context.scope.clinicIds, access: 'write' }),
         scope: { clinicIds: context.scope.clinicIds, groupId: context.scope.groupId || null },
-        accounts: inventory.accounts.map(account => ({ ...account, pendingAssignmentCount: pending.get(`${account.provider}:${account.id}`) || 0 })),
+        accounts: inventory.accounts.map(account => {
+          const counts = pending.get(`${account.provider}:${account.id}`);
+          return { ...account, pendingAssignmentCount: counts?.included || 0, pendingAssignmentCountOutsideSelection: counts?.outsideSelection || 0 };
+        }),
         campaigns: inventory.campaigns });
     },
     put: async (req, res) => {

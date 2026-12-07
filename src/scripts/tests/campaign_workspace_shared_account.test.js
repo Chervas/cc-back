@@ -165,6 +165,24 @@ test('the editable list exposes only its clinics and treats stale active statuse
   assert.deepEqual(reviewed.automatic, { enabled: false, delimiter: '**' });
 });
 
+test('active campaigns outside the objective are counted separately from included campaigns', async () => {
+  const f = fixture();
+  f.state.owners = f.state.owners.slice(0, 1);
+  f.state.setting.accounts[0].include_future = false;
+  f.state.setting.accounts[0].campaign_ids = ['100'];
+  for (const row of f.state.campaigns.slice(0, 5)) {
+    Object.assign(row, { status: 'ENABLED', lastSeenAt: '2026-09-11T10:00:00Z' });
+  }
+  f.state.campaigns[2].status = 'PAUSED';
+  f.state.campaigns[3].lastSeenAt = '2026-09-01T10:00:00Z';
+  Object.assign(f.state.campaigns[4], { assigned: true, clinicId: 2 });
+  const state = await f.read({ view: 'assignments', search: 'campaign 01' });
+  assert.equal(state.pending, 1);
+  assert.equal(state.pendingOutsideSelection, 1);
+  assert.equal(state.campaigns.length, 1);
+  assert.equal(f.state.assignments.length, 0);
+});
+
 test('one reviewed save can enable the name rule and assign different clinics atomically', async () => {
   const f = fixture();
   f.state.owners = f.state.owners.slice(0, 1);

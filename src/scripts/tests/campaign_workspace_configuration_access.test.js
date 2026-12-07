@@ -66,6 +66,18 @@ test('shared-account routes retain scope guards and pass the session actor to th
     const h = harness(); await h.run(method, { query: { scope: 'all' } }); assert.equal(h.res.statusCode, 400);
   }
 });
+test('configuration returns the two assignment counts without changing the saved selection', async () => {
+  const account = { provider: 'google_ads', id: '20' };
+  const setting = { version: 3, accounts: [{ provider: 'google_ads', account_id: '20', campaign_ids: ['91'], include_future: false }] };
+  const observation = new Date(Date.now() - 60000).toISOString();
+  const campaigns = ['91', '92'].map(campaign_id => ({ provider: 'google_ads', account_id: '20', campaign_id,
+    status: 'ENABLED', lastSeenAt: observation, assigned: false }));
+  const h = harness({ models: { CampaignWorkspaceSetting: { findOne: async () => setting } },
+    loadInventory: async () => ({ accounts: [account], campaigns }) });
+  await h.run('get');
+  assert.deepEqual(h.res.body.accounts, [{ ...account, pendingAssignmentCount: 1, pendingAssignmentCountOutsideSelection: 1 }]);
+  assert.deepEqual(h.res.body.configuration.accounts, setting.accounts);
+});
 test('Google destination check enforces write scope and cached reads expose no private grant', async () => {
   const forbidden = harness({ hasAccess: async input => input.access === 'read', refreshGoogle: () => assert.fail('forbidden check') });
   await forbidden.run('refreshGoogle'); assert.equal(forbidden.res.statusCode, 403);

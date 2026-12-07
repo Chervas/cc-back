@@ -16,6 +16,7 @@ const settings = require('../../services/campaignWorkspaceSettings.service');
 const { campaignReference } = require('../../services/campaignWorkspaceMetaDestination.service');
 const { googleCampaignReference, googleDestinationCheck } = require('../../services/campaignWorkspaceGoogleDestination.service');
 const { setupProviderEnabled, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+const { pendingSharedAssignments } = require('../../services/campaignWorkspaceSharedAccount.service');
 
 const root = path.resolve(__dirname, '../..');
 function loadModule(relative, overrides, globals = {}) {
@@ -108,6 +109,7 @@ async function fixture(t, { env = {}, preparation = { success: true, campaigns: 
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleCampaignReference = googleCampaignReference;
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleDestinationCheck = googleDestinationCheck;
   Object.assign(overrides['../services/campaignWorkspaceDestinationRefresh.service'], { setupProviderEnabled, needsSetupCheck });
+  overrides['../services/campaignWorkspaceSharedAccount.service'].pendingSharedAssignments = pendingSharedAssignments;
   overrides['../services/campaignWorkspaceActivation.service'] = { activateWorkspace: async input => {
     state.calls.push({ name: 'activateWorkspace', input });
     return activateWorkspace({ ...input, deploymentReady: false, optimizationDeploymentReady: false });
