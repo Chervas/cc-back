@@ -285,6 +285,19 @@ test('a scope revocation or cache edit during provider IO cannot be committed', 
     assert.equal(h.state.writes[0].destination_detection.complete, false);
   }
 });
+test('a Meta check can finish after MySQL reorders the JSON keys of its saved lease', async () => {
+  const h = harness();
+  h.state.beforeTransaction = count => {
+    if (count !== 2) return;
+    const pending = h.state.cached.destination_detection;
+    h.state.cached.destination_detection = Object.fromEntries(Object.entries(pending).reverse());
+    assert.notEqual(revision(h.state.cached.destination_detection), revision(pending));
+  };
+  await h.run();
+  assert.equal(h.state.cached.destination_detection.complete, true);
+  assert.equal(h.state.cached.destination_detection.check_status, undefined);
+  assert.equal(h.state.writes.length, 2);
+});
 test('provider identities are checked against the chosen account and campaign, including forms and conflicting duplicates', async () => {
   for (const patch of [{ account_id: '999' }, { campaign_id: '999' }, { id: 10 }]) {
     const h = harness(); h.state.graphRows = [ad('10', patch)];

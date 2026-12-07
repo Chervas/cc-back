@@ -2,6 +2,7 @@
 
 const crypto = require('node:crypto');
 const { setTimeout: wait } = require('node:timers/promises');
+const { isDeepStrictEqual } = require('node:util');
 const { Op } = require('sequelize');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { MAX_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
@@ -295,7 +296,8 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
   try { await models.sequelize.transaction(async transaction => {
     if (authorize) await authorize({ transaction });
     const latest = await metaCampaignContext({ models, scope, reference, loadInventory, transaction, now: clock(), reader });
-    if (latest.revision !== revision(pending) || Number(latest.connection.id) !== Number(context.connection.id)
+    // MySQL can reorder JSON object keys when saving the lease. Compare the persisted content.
+    if (!isDeepStrictEqual(latest.cached?.destination_detection, pending) || Number(latest.connection.id) !== Number(context.connection.id)
       || latest.authorityFingerprint !== context.authorityFingerprint
       || latest.campaign.clinicId !== context.campaign.clinicId || revision(latest.setting) !== revision(context.setting)) fail('workspace_meta_check_conflict');
     // Update only the destination cache. No campaign, asset assignment, subscription or advertising setting changes.
