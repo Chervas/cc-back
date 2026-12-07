@@ -1862,7 +1862,31 @@ $tests['native bridge preserves declared interest for server validation, enforce
 };
 
 $tests['native bridge advertises optional ad fields without exposing installation secrets'] = static function () {
-    ccw_test_assert(CCW_Intake_Bridge::native_capabilities() === array('native_web_ad_attribution' => 1), 'unexpected capability payload');
+    ccw_test_assert(CCW_Intake_Bridge::native_capabilities() === array('native_web_ad_attribution' => 1, 'form_probe' => 1), 'unexpected capability payload');
+};
+
+$tests['signed form probe uses the published WordPress form without forwarding any contact'] = static function () {
+    $setup = ccw_test_setup_intake('form-probe');
+    $now = 1784280000;
+    $request = array_intersect_key($setup['fields'], array_fill_keys(array('web_project_id', 'web_revision_id', 'web_page_id', 'web_form_id'), true));
+    $request += array('version' => 1, 'issued_at' => $now, 'nonce' => str_repeat('a', 32), 'url' => 'https://cliente.example.test/cita/');
+    $encoded = rtrim(strtr(base64_encode(json_encode($request)), '+/', '-_'), '=');
+    $server = array('REQUEST_METHOD' => 'OPTIONS', 'HTTP_X_CC_FORM_PROBE' => $encoded,
+        'HTTP_X_CC_FORM_PROBE_SIGNATURE' => hash_hmac('sha256', 'clinicaclick-form-probe:' . $encoded, $setup['secret']));
+    $response = $setup['bridge']->probe_form($server, $now);
+    ccw_test_assert($response['nonce'] === $request['nonce'], 'proof was not bound to the check');
+    ccw_test_assert($response['signature'] === hash_hmac('sha256', 'clinicaclick-form-proof:' . $request['nonce'] . ':' . $response['body'], $setup['secret']), 'bad proof signature');
+    $payload = json_decode(base64_decode(strtr($response['body'], '-_', '+/'), true), true);
+    ccw_test_assert($payload['email'] === 'form-probe@example.invalid' && $payload['web_form_id'] === $request['web_form_id'], 'test used a different form or contact');
+    ccw_test_assert($payload['channel'] === 'organic' && $payload['consent']['ad_user_data'] === 'denied', 'test acquired ad data');
+    ccw_test_throws('ccw_form_probe_invalid', static function () use ($setup, $server, $now) {
+        $setup['bridge']->probe_form($server, $now + 121);
+    });
+    $server['HTTP_X_CC_FORM_PROBE_SIGNATURE'] = str_repeat('a', 64);
+    ccw_test_throws('ccw_form_probe_unauthorized', static function () use ($setup, $server, $now) {
+        $setup['bridge']->probe_form($server, $now);
+    });
+    ccw_test_assert($GLOBALS['ccw_test_posts'] === array(), 'probe forwarded a contact');
 };
 
 $tests['native bridge forwards explicit ad IDs and ignores malformed optional metadata'] = static function () {

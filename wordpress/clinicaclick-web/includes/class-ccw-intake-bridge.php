@@ -231,7 +231,15 @@ final class CCW_Intake_Bridge
         }
 
         if (strtoupper((string) ($_SERVER['REQUEST_METHOD'] ?? '')) === 'OPTIONS') {
-            $this->emit_json(200, self::native_capabilities());
+            try {
+                $this->emit_json(200, isset($_SERVER['HTTP_X_CC_FORM_PROBE'])
+                    ? $this->probe_form($_SERVER) : self::native_capabilities());
+            } catch (CCW_Error $error) {
+                $status = (int) ($error->details()['http_status'] ?? 400);
+                $this->emit_json($status, array('error' => $error->error_code()));
+            } catch (Throwable $error) {
+                $this->emit_json(503, array('error' => 'ccw_form_probe_unavailable'));
+            }
             return;
         }
 
@@ -249,7 +257,53 @@ final class CCW_Intake_Bridge
 
     public static function native_capabilities()
     {
-        return array('native_web_ad_attribution' => 1);
+        return array('native_web_ad_attribution' => 1, 'form_probe' => 1);
+    }
+
+    /** A signed OPTIONS request exercises the active form without forwarding a lead. */
+    public function probe_form(array $server, $now = null)
+    {
+        $now = $now === null ? time() : (int) $now;
+        $encoded = (string) ($server['HTTP_X_CC_FORM_PROBE'] ?? '');
+        $signature = (string) ($server['HTTP_X_CC_FORM_PROBE_SIGNATURE'] ?? '');
+        if (strtoupper((string) ($server['REQUEST_METHOD'] ?? '')) !== 'OPTIONS'
+            || !preg_match('/^[a-zA-Z0-9_-]{1,2048}$/D', $encoded) || !preg_match('/^[a-f0-9]{64}$/D', $signature)) {
+            $this->fail('ccw_form_probe_invalid', 400);
+        }
+        $request = json_decode(base64_decode(strtr($encoded, '-_', '+/'), true), true);
+        if (!is_array($request) || ($request['version'] ?? null) !== 1 || !is_int($request['issued_at'] ?? null)
+            || abs($now - $request['issued_at']) > 120 || !is_string($request['nonce'] ?? null)
+            || !preg_match('/^[a-f0-9]{32}$/D', $request['nonce']) || !is_string($request['url'] ?? null)) {
+            $this->fail('ccw_form_probe_invalid', 400);
+        }
+        $identity = array_intersect_key($request, array_fill_keys(array('web_project_id', 'web_revision_id', 'web_page_id', 'web_form_id'), true));
+        if (count($identity) !== 4 || array_filter($identity, static function ($value) { return !is_string($value); })) {
+            $this->fail('ccw_form_probe_invalid', 400);
+        }
+        $interest = $request['interest'] ?? '';
+        if (!is_string($interest) || ($interest !== '' && !preg_match('/^[a-z0-9][a-z0-9_-]{0,63}$/D', $interest))) {
+            $this->fail('ccw_form_probe_invalid', 400);
+        }
+        $fixture = http_build_query($identity + array('first_name' => 'Prueba', 'last_name' => 'Técnica', 'interest' => $interest,
+            'email' => 'form-probe@example.invalid', 'phone' => '+12025550123', 'message' => 'Prueba técnica',
+            'preferred_contact' => 'email', 'privacy_consent' => '1', '_cc_ad_user_data' => 'denied', '_cc_ad_personalization' => 'denied'));
+        $simulated = array('REQUEST_METHOD' => 'POST', 'CONTENT_TYPE' => 'application/x-www-form-urlencoded',
+            'HTTP_REFERER' => $request['url']);
+        $this->assert_request_envelope($simulated, $fixture);
+        $fields = $this->parse_form_body($fixture);
+        $context = $this->trusted_context($simulated, $fields);
+        $secret = (string) $context['runtime']['measurement']['hmac_key'];
+        if (!hash_equals(hash_hmac('sha256', 'clinicaclick-form-probe:' . $encoded, $secret), $signature)) {
+            $this->fail('ccw_form_probe_unauthorized', 403);
+        }
+        $lead = $this->validate_lead_fields($fields, $context['form_contract']);
+        $event_id = $this->event_id($context, $lead, $secret, $now);
+        $payload = $this->build_payload($context, $lead, $simulated, 'unknown', $event_id, $now);
+        $body = wp_json_encode($payload, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+        if (!is_string($body)) $this->fail('ccw_form_probe_unavailable', 503);
+        $proof = rtrim(strtr(base64_encode($body), '+/', '-_'), '=');
+        return array('version' => 1, 'nonce' => $request['nonce'], 'body' => $proof,
+            'signature' => hash_hmac('sha256', 'clinicaclick-form-proof:' . $request['nonce'] . ':' . $proof, $secret));
     }
 
     /**

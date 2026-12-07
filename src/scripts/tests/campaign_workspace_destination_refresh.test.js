@@ -770,6 +770,28 @@ test('a hosting limit saves the verified pages and the retry resumes at the firs
   assert.deepEqual(statuses(), ['verified', 'verified', 'verified']);
 });
 
+test('only verified pages can show a form proof, independently of reception', async () => {
+  const { landingPages, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { preparationRevision } = require('../../lib/intake-campaign-preparation');
+  const record = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
+  const campaign = { destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
+    urls: ['https://example.test/ads/primera/', 'https://example.test/ads/segunda/'] };
+  const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+  const models = { sequelize: { transaction: run => run(transaction) }, IntakeConfig: {
+    findByPk: async () => record, update: async ({ config }) => { record.config = config; },
+  } };
+  const installation = () => ({ record, domains: record.domains, revision: preparationRevision(record),
+    observations: record.config.campaign_landing_checks?.observations || {} });
+  assert.equal(await refreshLandingChecks({ models, campaign, installation: installation(), authorize: async () => {},
+    now: () => NOW, inspect: async page => ({ status: page.url === campaign.urls[0] ? 'verified' : 'consent_unverified',
+      server_form: true, form_probe: 'verified' }) }), 2);
+  const pages = landingPages(campaign, installation(), NOW);
+  assert.equal(pages[0].formProbe, 'verified');
+  assert.equal(pages[1].formProbe, undefined);
+  assert(pages.every(page => page.received === undefined));
+  assert(landingPages(campaign, installation(), new Date(+NOW + 86400000)).every(page => page.formProbe === undefined));
+});
+
 test('existing server form evidence stays visible during the Google booking tag refresh', () => {
   const { landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
   const domain = 'example.test';

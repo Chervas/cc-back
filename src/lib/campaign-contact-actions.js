@@ -118,4 +118,25 @@ function bookingForm(html, pageUrl) {
   return contactForms(htmlElements(parseDocument(html)), new URL(pageUrl));
 }
 
-module.exports = { scanContactActions, bookingForm };
+function nativeFormProbeIdentity(html, pageUrl) {
+  const page = new URL(pageUrl);
+  const forms = htmlElements(parseDocument(html)).filter(node => isContactForm(node)
+    && node.attribs['data-cc-native-intake'] === 'true' && isServerForm(node, page));
+  if (forms.length !== 1) return null;
+  const controls = htmlElements(forms[0]);
+  const fields = controls.filter(node => node.name === 'input' && node.attribs.type === 'hidden');
+  const identity = {};
+  const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
+  for (const [name, pattern] of Object.entries({ web_project_id: uuid, web_revision_id: uuid,
+    web_page_id: uuid, web_form_id: /^[a-z0-9][a-z0-9_-]{2,63}$/i })) {
+    const values = fields.filter(node => node.attribs.name === name).map(node => node.attribs.value);
+    if (values.length !== 1 || typeof values[0] !== 'string' || !pattern.test(values[0])) return null;
+    identity[name] = values[0];
+  }
+  const interest = controls.find(node => node.name === 'select' && node.attribs.name === 'interest');
+  const choice = interest && htmlElements(interest).find(node => node.name === 'option'
+    && !Object.hasOwn(node.attribs, 'disabled') && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(node.attribs.value || ''));
+  return { ...identity, ...(choice ? { interest: choice.attribs.value } : {}) };
+}
+
+module.exports = { scanContactActions, bookingForm, nativeFormProbeIdentity };

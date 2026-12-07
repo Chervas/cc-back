@@ -2,7 +2,7 @@
 Contributors: clinicaclick
 Requires at least: 5.8
 Requires PHP: 7.4
-Stable tag: 2.0.0-alpha.17
+Stable tag: 2.0.0-alpha.18
 License: Proprietary
 
 Medición de ClinicaClick y publicación segura de landings firmadas con caché local.
@@ -14,6 +14,10 @@ hashes, conmuta la caché local de forma atómica y sirve las landings bajo
 `/cita/` sin consultar el CRM en cada visita. Los formularios usan un puente
 same-origin con allowlist, honeypot y rate-limit que firma el JSON hacia intake
 con scope/HMAC tomados solo del runtime firmado.
+
+En la comprobación de campañas, el puente acepta una prueba firmada del
+formulario publicado. Verifica los datos ficticios en el servidor sin
+reenviar el formulario al receptor de contactos.
 
 Esta versión es una pre-release técnica: necesita los endpoints descritos en
 README.md y no debe instalarse en producción hasta superar el gate W5.
