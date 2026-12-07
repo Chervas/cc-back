@@ -113,8 +113,12 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
     for (const action of goal.actions.filter(item => needsCheck(item, goal))) {
       const target = targetById.get(action.id);
       if (!isTagTarget(target)) continue;
+      const matched = observed.filter(page => page.googleWebTags.includes(target));
+      const tagManagerUnverified = observed.filter(page =>
+        page.googleTagManagerDeclared && !page.googleWebTags.includes(target)).length;
       action.web_tag = { expected_pages: pages.length, checked_pages: observed.length,
-        matching_pages: observed.filter(page => page.googleWebTags.includes(target)).length };
+        matching_pages: matched.length,
+        ...(tagManagerUnverified ? { tag_manager_unverified_pages: tagManagerUnverified } : {}) };
     }
   }
 }

@@ -81,23 +81,41 @@ function publishedContactActions(observation, now) {
     whatsapp: !!(html?.whatsapp || rendered.whatsapp), ...(booking ? { booking } : {}) };
 }
 
-function inlineGoogleTags(html) {
+function googleTagDeclarations(html) {
   const pending = parseDocument(html).children.slice();
   const targets = new Set();
+  const containerId = /^GTM-[A-Z0-9]{4,16}$/;
+  let tagManager = false;
+  let tagTargetsComplete = true;
   while (pending.length) {
     const node = pending.pop();
     if (node.type === 'script') {
       const { src, type } = node.attribs;
-      if (src !== undefined || !['', 'text/javascript', 'application/javascript', 'module'].includes((type || '').trim().toLowerCase())) continue;
-      const found = webTagTargets(node.children.map(child => child.data || '').join(''));
-      if (found === null) return null;
+      const source = src || node.attribs['data-src'] || node.attribs['data-cmplz-src'];
+      if (source && /^(?:https:)?\/\/www\.googletagmanager\.com\/gtm\.js\?/.test(source)) {
+        const url = new URL(source, 'https://www.googletagmanager.com');
+        tagManager ||= containerId.test(url.searchParams.get('id') || '');
+      }
+      const code = node.children.map(child => child.data || '').join('');
+      tagManager ||= /\/\/www\.googletagmanager\.com\/gtm\.js\?id=/.test(code)
+        && /['"]GTM-[A-Z0-9]{4,16}['"]/.test(code);
+      if (src !== undefined || !tagTargetsComplete
+        || !['', 'text/javascript', 'application/javascript', 'module'].includes((type || '').trim().toLowerCase())) continue;
+      const found = webTagTargets(code);
+      if (found === null) {
+        tagTargetsComplete = false;
+        continue;
+      }
       for (const target of found) targets.add(target);
-      if (!isTagTargets([...targets])) return null;
+      tagTargetsComplete = isTagTargets([...targets]);
     } else if (node.type === 'tag' && !['template', 'noscript'].includes(node.name)) {
       for (const child of node.children) pending.push(child);
     }
   }
-  return [...targets].sort();
+  return {
+    google_web_tags: tagTargetsComplete ? [...targets].sort() : null,
+    ...(tagManager ? { google_tag_manager_declared: true } : {}),
+  };
 }
 
 function landingPages(campaign, installation, now) {
@@ -119,6 +137,7 @@ function landingPages(campaign, installation, now) {
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
       ...(tagObservation && prior.google_web_tags !== null ? { googleWebTags: prior.google_web_tags } : {}),
+      ...(tagObservation && prior.google_tag_manager_declared === true ? { googleTagManagerDeclared: true } : {}),
       ...(covered && valid && prior.version === CHECK_VERSION && prior.server_form === true
         && RESULTS_WITH_RUNTIME.has(prior.status) ? { serverForm: true } : {}),
       due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION
@@ -233,7 +252,7 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   const texts = recordConfig.texts || {};
   const legalUrls = [texts.legal_url || texts.terms_url, texts.cookies_url, texts.privacy_url];
   const checkLegal = checkedUrl => checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks });
-  const observation = async status => ({ status, google_web_tags: inlineGoogleTags(fetched.html),
+  const observation = async status => ({ status, ...googleTagDeclarations(fetched.html),
     ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal).catch(() => null) });
   if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
   if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
@@ -260,10 +279,12 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     let rateLimit;
     try {
       for (const page of pages.slice(batchStart, batchStart + BATCH_SIZE)) {
-        const { status, contact_actions, server_form, google_web_tags } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
+        const { status, contact_actions, server_form, google_web_tags, google_tag_manager_declared } =
+          await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
         if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
         observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
           ...(google_web_tags === null || isTagTargets(google_web_tags) ? { google_web_tags } : {}),
+          ...(google_tag_manager_declared === true ? { google_tag_manager_declared } : {}),
           ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
       }
     } catch (error) {

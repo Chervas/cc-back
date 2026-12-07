@@ -575,6 +575,7 @@ test('the inventory lists public contact actions and follows the same-site booki
     <script>gtag('event', 'conversion', {send_to: 'AW-123456789/Formulario'});</script>
     <script>// gtag('event', 'conversion', {send_to: 'AW-123456789/Comentada'});</script>
     <script type="application/json">{"send_to":"AW-123456789/Datos"}</script>
+    <script type="text/plain" data-cmplz-src="https://www.googletagmanager.com/gtm.js?id=GTM-TEST01"></script>
     <template><script>gtag('event', 'conversion', {send_to: 'AW-123456789/Inerte'});</script></template>`;
   const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true,
     security_transport: 'same_origin_server_bridge' };
@@ -605,6 +606,7 @@ test('the inventory lists public contact actions and follows the same-site booki
   for (const page of landingPages(campaign, { ...installation, observations: cache }, NOW)) {
     assert.deepEqual(page.contactActions, actions);
     assert.equal(page.serverForm, true);
+    assert.equal(page.googleTagManagerDeclared, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);
     assert.deepEqual(page.googleWebTags, [require('node:crypto').createHash('sha256').update('AW-123456789/Formulario').digest('hex')]);
     assert.equal(page.due, false);
@@ -612,6 +614,24 @@ test('the inventory lists public contact actions and follows the same-site booki
   assert.ok(!JSON.stringify(cache).includes('34600000000'));
   assert.ok(!JSON.stringify(cache).includes('/pedir-cita/'));
   assert.ok(!JSON.stringify(cache).includes('AW-123456789'));
+  assert.ok(!JSON.stringify(cache).includes('GTM-TEST01'));
+});
+
+test('only nonempty Tag Manager declarations on observed landings count', async () => {
+  const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const page = { url: 'https://example.test/ads/', key: 'https://example.test/ads', domain: 'example.test' };
+  const inspect = html => inspectLanding(page, { config: {} }, { createInspection: () => ({
+    fetchFirstHtml: async () => ({ html, finalUrl: page.url }),
+    evaluateSnippetHtml: async () => ({ installed: true, runtime_compatible: true,
+      consent_mode_detected: true, google_consent_mode_detected: true }),
+    verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }),
+  }) });
+  const script = '<script src="//www.googletagmanager.com/gtm.js?id=GTM-VALID"></script>';
+  assert.equal((await inspect(script)).google_tag_manager_declared, true);
+  assert.equal((await inspect(`<script>(function(i){var src='https://www.googletagmanager.com/gtm.js?id='+i})('GTM-VALID');</script>`)).google_tag_manager_declared, true);
+  assert.equal((await inspect(`<template>${script}</template>
+    <script src="https://www.googletagmanager.com/gtm.js?id="></script>
+    <script src="https://example.test/gtm.js?id=GTM-VALID"></script>`)).google_tag_manager_declared, undefined);
 });
 
 test('only a same-origin signed form can prepare reception without browser interception', async () => {
