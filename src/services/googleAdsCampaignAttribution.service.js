@@ -1,0 +1,56 @@
+'use strict';
+
+const { reportPeriod } = require('./campaignWorkspaceReport.service');
+const { inspectCanonicalConversion, VALID_EVENTS } = require('./googleAdsConversionPreparation.service');
+const { safe } = require('./googleAdsBrokerReader.service');
+
+async function readGoogleCampaignAttribution({ models, scope, runtime, listed, now = new Date(),
+  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory }) {
+  if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
+  const accountId = runtime.customerId;
+  const actionEvents = new Map(VALID_EVENTS.flatMap(event => {
+    const id = listed.clinicaclick_mapping?.[event];
+    return inspectCanonicalConversion({ listed, customerId: accountId, conversionActionId: id, event }) ? [] : [[id, event]];
+  }));
+  if (!actionEvents.size) return { status: 'no_actions' };
+  const clinicIds = new Set(scope.clinicIds);
+  const campaignScope = async () => {
+    const inventory = await loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: accountId } });
+    return new Map(inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === accountId
+      && row.assigned && clinicIds.has(row.clinicId)).map(row => [row.campaign_id, row.clinicId]).sort(([a], [b]) => a.localeCompare(b)));
+  };
+  const authorized = await campaignScope();
+  if (!authorized.size) return { status: 'no_campaigns' };
+  const campaignIds = [...authorized.keys()];
+  const { start, end } = reportPeriod(30, now);
+  const deadline = Date.now() + 18000;
+  const rows = [];
+  try {
+    for (let offset = 0; offset < campaignIds.length; offset += 200) {
+      const remaining = deadline - Date.now();
+      if (remaining < 1000) return { status: 'unavailable' };
+      rows.push(...await runtime.broker.read(runtime.account, runtime.brokerContext, 'campaign_attribution', {
+        campaignIds: campaignIds.slice(offset, offset + 200), actionIds: [...actionEvents.keys()], startDate: start, endDate: end,
+      }, { timeoutMs: remaining }));
+    }
+  } catch (error) {
+    return { status: 'unavailable', reason: safe(error) };
+  }
+  if (JSON.stringify([...authorized]) !== JSON.stringify([...(await campaignScope())])) return { status: 'unavailable' };
+  const seen = new Set();
+  const conversions = [];
+  for (const row of rows) {
+    const campaignId = row.campaign?.id;
+    const actionId = row.segments?.conversionAction?.split('/').at(-1);
+    const count = row.metrics?.allConversionsByConversionDate;
+    const key = `${campaignId}:${actionId}`;
+    if (row.customer?.id !== accountId || !authorized.has(campaignId) || !actionEvents.has(actionId)
+      || row.segments?.conversionAction !== `customers/${accountId}/conversionActions/${actionId}`
+      || seen.has(key) || !Number.isFinite(count)) return { status: 'unavailable' };
+    seen.add(key);
+    if (count > 0) conversions.push({ campaign_id: campaignId, event: actionEvents.get(actionId), count });
+  }
+  return { status: 'checked', period: { start, end }, campaigns_checked: campaignIds.length, conversions };
+}
+
+module.exports = { readGoogleCampaignAttribution };

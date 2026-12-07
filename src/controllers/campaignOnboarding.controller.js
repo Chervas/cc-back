@@ -8442,6 +8442,12 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       message: 'No se han podido consultar las conversiones de Google. No se ha cambiado ninguna accion.' });
   }
   const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
+  const attribution = req.query.include_attribution === 'true'
+    ? await require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
+      models: db, scope: { clinicIds: scope.clinic_ids, groupId: scope.group_id }, runtime, listed: result,
+    })
+    : null;
+  if (attribution && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
   return res.json({
     success: true,
     customer_id: customerId,
@@ -8449,6 +8455,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     actions: result.actions,
     suggested_mapping: result.suggested_mapping,
     clinicaclick_mapping: result.clinicaclick_mapping,
+    ...(attribution ? { attribution } : {}),
     action_management: { mode: runtime.deliveryMode === 'broker' ? 'broker' : 'legacy',
       receipts_enabled: runtime.deliveryMode === 'broker' && require('../services/googleConversionReceiptReview.service').reviewEnabled(),
       destinations_enabled: runtime.deliveryMode === 'broker' && destinationsEnabled(customerId),

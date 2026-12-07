@@ -8,12 +8,13 @@ const optimizationEvidence = require('./google-optimization-evidence-contract');
 const optimizationTargets = require('./google-optimization-targets-contract');
 const campaignQuality = require('./google-campaign-quality-contract');
 const goalPolicy = require('./google-goal-policy-contract');
+const attribution = require('./google-campaign-attribution-contract');
 const PROVIDER = 'google_ads';
 const PREFIX = 'google.ads.';
 const API_VERSION = 'v24';
 const SCOPES = Object.freeze(['https://www.googleapis.com/auth/adwords']);
 const FAMILIES = Object.freeze(['account', 'campaigns', 'campaign_metrics', 'adgroup_metrics',
-  'publishing_campaigns', 'landing_pages', 'ads', 'ad_metrics', 'discovery', 'conversion_actions', 'conversion_settings', 'leads', 'campaign_destinations', 'optimization', 'optimization_targets', 'campaign_quality', 'goal_policy', ...optimizationEvidence.FAMILIES]);
+  'publishing_campaigns', 'landing_pages', 'ads', 'ad_metrics', 'discovery', 'conversion_actions', 'conversion_settings', 'leads', 'campaign_destinations', 'optimization', 'optimization_targets', 'campaign_quality', 'campaign_attribution', 'goal_policy', ...optimizationEvidence.FAMILIES]);
 const singleResult = name => ['account', 'discovery', 'conversion_settings'].includes(name);
 const OPERATIONS = Object.freeze(FAMILIES.map(name => PREFIX + name + '.read.v1'));
 const REVOKE_OPERATION = PREFIX + 'asset.revoke.v1';
@@ -21,7 +22,7 @@ const PROVIDER_PAGE_SIZE = 10000;
 const PAGE_SIZE = 250;
 const MAX_ROWS = 100000;
 const rowLimit = (name, payload) => optimizationEvidence.FAMILIES.includes(name) ? optimizationEvidence.limit(name, payload)
-  : name === 'goal_policy' ? goalPolicy.limit(payload) : name === 'campaign_quality' ? payload.campaignIds.length : singleResult(name) ? 1 : name === 'leads' ? leads.MAX_ROWS : name === 'optimization_targets' ? optimizationTargets.MAX_ROWS : name === 'optimization' ? optimization.MAX_ROWS : name === 'campaign_destinations' ? destinations.MAX_ROWS : ['campaigns', 'publishing_campaigns', 'conversion_actions'].includes(name) ? 5000
+  : name === 'goal_policy' ? goalPolicy.limit(payload) : name === 'campaign_quality' ? payload.campaignIds.length : name === 'campaign_attribution' ? attribution.limit(payload) : singleResult(name) ? 1 : name === 'leads' ? leads.MAX_ROWS : name === 'optimization_targets' ? optimizationTargets.MAX_ROWS : name === 'optimization' ? optimization.MAX_ROWS : name === 'campaign_destinations' ? destinations.MAX_ROWS : ['campaigns', 'publishing_campaigns', 'conversion_actions'].includes(name) ? 5000
   : ['ads', 'ad_metrics'].includes(name) ? 200000 : MAX_ROWS;
 const RESOURCE_FIELDS = ['customer.id', 'campaign.id', 'campaign.name', 'campaign.status',
   'campaign.serving_status', 'campaign.primary_status', 'campaign.primary_status_reasons'];
@@ -63,6 +64,7 @@ function family(operation) {
 function validate(operation, payload) {
   const name = family(operation);
   if (name === 'campaign_quality') return campaignQuality.validate(payload);
+  if (name === 'campaign_attribution') return attribution.validate(payload);
   if (name === 'goal_policy') return goalPolicy.validate(payload);
   if (name === 'conversion_actions' && Object.hasOwn(payload || {}, 'includeActivity')) conversionActivity(payload);
   else validators[name](payload);
@@ -80,6 +82,7 @@ function query(name, payload, account) {
   if (name === 'optimization') return optimization.query(payload, account);
   if (name === 'optimization_targets') return optimizationTargets.query(payload, account);
   if (name === 'campaign_quality') return campaignQuality.query(payload);
+  if (name === 'campaign_attribution') return attribution.query(payload, account);
   if (name === 'goal_policy') return goalPolicy.query(payload);
   if (optimizationEvidence.FAMILIES.includes(name)) return optimizationEvidence.query(name, payload);
   if (name === 'leads') return leads.query(payload);
@@ -162,6 +165,7 @@ function projectAd(row, payload, result, inventory) {
     policySummary: { approvalStatus: enumText(policy?.approvalStatus), reviewStatus: enumText(policy?.reviewStatus) } });
 }
 function rowKey(result) {
+  if (result.segments?.conversionAction) return JSON.stringify([result.customer.id, 'conversion_attribution', result.campaign.id, result.segments.conversionAction]);
   if (result.asset || result.assetGroup) return JSON.stringify([result.customer.id, result.campaign?.id,
     result.adGroup?.id, result.assetGroup?.id, result.asset?.id]);
   if (result.leadFormSubmissionData) return JSON.stringify([result.customer.id, 'lead', result.leadFormSubmissionData.id]);
@@ -187,6 +191,7 @@ function projectPage(name, raw, payload, account, options) {
     if (name === 'optimization') return optimization.project(row, payload, account);
     if (name === 'optimization_targets') return optimizationTargets.project(row, payload, account);
     if (name === 'campaign_quality') return campaignQuality.project(row, payload, account);
+    if (name === 'campaign_attribution') return attribution.project(row, payload, account);
     if (name === 'goal_policy') return goalPolicy.project(row, payload, account);
     if (optimizationEvidence.FAMILIES.includes(name)) return optimizationEvidence.project(name, row, payload, account);
     if (name === 'leads') return leads.project(row, payload, account);

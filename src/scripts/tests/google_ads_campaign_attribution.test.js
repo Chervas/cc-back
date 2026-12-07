@@ -1,0 +1,65 @@
+'use strict';
+
+const { test } = require('node:test');
+const assert = require('node:assert/strict');
+const { readGoogleCampaignAttribution } = require('../../services/googleAdsCampaignAttribution.service');
+
+const accountId = '1234567890';
+const conversion = (campaignId, actionId, value) => ({ customer: { id: accountId }, campaign: { id: campaignId },
+  segments: { conversionAction: `customers/${accountId}/conversionActions/${actionId}` },
+  metrics: { allConversionsByConversionDate: value } });
+const campaign = (id, clinicId, extra = {}) => ({ provider: 'google_ads', account_id: accountId,
+  campaign_id: id, clinicId, assigned: true, ...extra });
+
+function fixture() {
+  const state = {
+    campaigns: [campaign('3', 12), campaign('4', 15), campaign('5', 17), campaign('6', 12, { assigned: false })],
+    rows: [conversion('3', '7', 1.5), conversion('4', '7', 0)],
+    calls: [],
+  };
+  const input = {
+    models: {},
+    scope: { clinicIds: [12, 15], groupId: 10 },
+    runtime: { deliveryMode: 'broker', customerId: accountId, account: 'fixture', brokerContext: {},
+      broker: { async read(account, context, family, payload) {
+        assert.equal(account, 'fixture');
+        assert.equal(family, 'campaign_attribution');
+        state.calls.push(payload);
+        if (state.reassign) state.campaigns[0].clinicId = 15;
+        if (state.providerError) throw Object.assign(Error('fixture private error'), { code: state.providerError });
+        return state.rows;
+      } } },
+    listed: { clinicaclick_mapping: { lead: '7', schedule: '8' }, actions: [
+      { id: '7', name: 'Lead - ClinicaClick', resource_name: `customers/${accountId}/conversionActions/7`,
+        type: 'UPLOAD_CLICKS', category: 'SUBMIT_LEAD_FORM', counting_type: 'MANY_PER_CLICK', status: 'ENABLED', primary_for_goal: false },
+      { id: '8', name: 'Schedule - ClinicaClick', type: 'WEBPAGE', status: 'ENABLED' },
+    ] },
+    now: new Date('2026-12-07T06:35:00Z'),
+    async loadInventory({ accountReference }) {
+      assert.deepEqual(accountReference, { provider: 'google_ads', account_id: accountId });
+      return { campaigns: state.campaigns };
+    },
+  };
+  return { state, input };
+}
+
+test('reads only assigned campaigns in scope and verified conversion action IDs', async () => {
+  const { state, input } = fixture();
+  const result = await readGoogleCampaignAttribution(input);
+  assert.deepEqual(state.calls, [{ campaignIds: ['3', '4'], actionIds: ['7'], startDate: '2026-11-07', endDate: '2026-12-06' }]);
+  assert.deepEqual(result, { status: 'checked', period: { start: '2026-11-07', end: '2026-12-06' },
+    campaigns_checked: 2, conversions: [{ campaign_id: '3', event: 'lead', count: 1.5 }] });
+});
+
+test('distinguishes an empty provider report from a refused or inconsistent read', async () => {
+  for (const patch of [{ rows: [] }, { providerError: 'scope_denied' }, { reassign: true },
+    { rows: [conversion('5', '7', 1)] }, { rows: [conversion('3', '8', 1)] },
+    { rows: [conversion('3', '7', 1), conversion('3', '7', 1)] }]) {
+    const { state, input } = fixture();
+    Object.assign(state, patch);
+    const result = await readGoogleCampaignAttribution(input);
+    assert.equal(result.status, patch.rows?.length === 0 ? 'checked' : 'unavailable');
+    assert.ok(!result.conversions?.length);
+    assert.doesNotMatch(JSON.stringify(result), /private error/);
+  }
+});
