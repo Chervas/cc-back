@@ -2,6 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { Op } = require('sequelize');
 const { readGoogleEffectiveGoals } = require('../../services/googleAdsEffectiveGoals.service');
 
 const customer = '1234567890';
@@ -36,7 +37,7 @@ function fixture() {
     models: { CampaignWorkspaceSetting: { async findOne() { return { accounts: [{ provider: 'google_ads', account_id: customer, campaign_ids: selection }] }; } } },
     runtime: { deliveryMode: 'broker', customerId: customer, account: 'fixture', brokerContext: {},
       broker: { async read(account, context, family, payload) {
-        assert.equal(account, 'fixture');
+        assert.equal(account, input.runtime.account);
         calls.push({ family, payload }); return data[payload.section || 'activity'];
       } } },
     now: new Date('2026-12-07T07:15:00Z'),
@@ -67,4 +68,34 @@ test('a shared conversion owner, incomplete provider result or moving scope cann
   const original = revoked.input.runtime.broker.read;
   revoked.input.runtime.broker.read = (...args) => { revoked.selection.splice(1, 1); return original(...args); };
   assert.deepEqual(await readGoogleEffectiveGoals(revoked.input), { status: 'unavailable' });
+});
+
+test('a week of traffic without conversions is shown only with current and complete scoped Google metrics', async t => {
+  const start = '2026-11-28', end = '2026-12-04';
+  const now = new Date('2026-12-06T23:15:00Z'); // Already December 7 in the advertising account timezone.
+  const rowsFor = campaignId => Array.from({ length: 7 }, (_, index) => ({ campaignId,
+    date: new Date(Date.UTC(2026, 10, 28 + index)).toISOString().slice(0, 10),
+    clicks: index ? '0' : '5', conversions: '0.000000', updated_at: now,
+  }));
+  for (const [label, change, expectGap] of [
+    ['complete', rows => rows, true],
+    ['coverage gap', rows => rows.slice(0, 6), false],
+    ['stale observation', rows => rows.map((row, i) => i ? row : { ...row, updated_at: '2026-12-03' }), false],
+    ['no traffic', rows => rows.map(row => ({ ...row, clicks: '0' })), false],
+    ['confirmed conversion', rows => rows.map((row, i) => i ? row : { ...row, conversions: '0.250000' }), false],
+  ]) await t.test(label, async () => {
+    const { input, data } = fixture();
+    input.now = now;
+    input.runtime.account = { id: 33, timeZone: 'Europe/Madrid' };
+    data.campaign_configs.pop();
+    input.models.GoogleAdsInsightsDaily = { async findAll({ where }) {
+      assert.deepEqual(where, { clinicGoogleAdsAccountId: 33, customerId: customer, campaignId: { [Op.in]: ['3', '4'] },
+        date: { [Op.between]: [start, end] } });
+      return [...change(rowsFor('3')), ...rowsFor('4')];
+    } };
+    const { campaigns } = await readGoogleEffectiveGoals(input);
+    assert.deepEqual(campaigns[0].no_conversions, expectGap ? { start, end, clicks: 5 } : undefined);
+    assert.equal(campaigns[1].source, 'unavailable');
+    assert.equal(campaigns[1].no_conversions, undefined);
+  });
 });
