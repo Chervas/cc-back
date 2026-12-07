@@ -15,7 +15,7 @@ function detectExternalCookieProviders(source) {
     add('Complianz', /cmplz-|complianz/i);
     add('Cookiebot', /cookiebot|CybotCookiebot/i);
     add('OneTrust', /onetrust|Optanon/i);
-    add('CookieYes', /cookieyes|cky-consent/i);
+    add('CookieYes', /cookieyes|cky-consent|\/wp-content\/plugins\/cookie-law-info\/legacy\//i);
     add('Iubenda', /iubenda/i);
     add('Didomi', /didomi/i);
     add('Borlabs Cookie', /borlabs-cookie/i);
