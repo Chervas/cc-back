@@ -11,7 +11,7 @@ const Capi=require('./meta-marketing-capi-destination');
 const CapiEvent=require('./meta-marketing-capi-event');
 const isCapiOperation=operation=>[Capi.OPERATION,CapiEvent.SEND].includes(operation);
 const enrolledOperations=[...M.OPERATIONS,...Object.values(A.OPERATIONS),...Object.values(L.OPERATIONS),...Social.ops,Capi.OPERATION,CapiEvent.SEND];
-function createMetaMarketingEnrollment({store,secrets,http,environment,socialInbox,socialInboxAdvancedChannels=[],subscriptionPacer,now=()=>Date.now(),adsRead,adsHttp,leadAds,leadsHttp,leadRecovery,credentialEpochs,businessConfig,enrolledAssetAccess,resolvePolicy,admissionAdsReadScopeKeys,capiDestinations,capiTransport}){
+function createMetaMarketingEnrollment({store,secrets,http,environment,socialInbox,socialInboxAdvancedChannels=[],subscriptionPacer,now=()=>Date.now(),adsRead,adsHttp,leadAds,leadsHttp,leadRecovery,credentialEpochs,businessConfig,enrolledAssetAccess,resolvePolicy,admissionAdsReadScopeKeys,capiDestinations,capiTransport,capiSwitches}){
   const single=require('./meta-marketing-social-single').createSingleClinicSocial({store,channels:socialInboxAdvancedChannels,now});
   const socialConsent=(socialInbox || socialInboxAdvancedChannels.length) && credentialEpochs && require('./meta-marketing-social-consent').journal(store);
   if(resolvePolicy!==undefined&&typeof resolvePolicy!=='function')fail('invalid_request');
@@ -428,15 +428,18 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
       reserved=true;
       // Successful prepare replay uses its immutable selection; activate and every
       // read verify the provider again. No code exchange or Secrets mutation here.
-      let assets=context.assets,data;
+      let assets=context.assets,data,capiVersionId;
       if(capiOperation){
         const entry=context.capiEntry;
         const authorize=()=>{if(check().capiEntry!==entry)fail('scope_denied');};
-        data=await secrets.withCapiCredential(binding,entry,borrowed=>{
+        const deliver=effectiveEntry=>secrets.withCapiCredential(binding,effectiveEntry,borrowed=>{
           authorize();
+          capiVersionId=effectiveEntry.versionId;
           return capiTransport({binding,entry,...borrowed,signal,authorize,...(sendingCapi?{event:request.payload.event,
             markDispatched:()=>{capiDispatched=true;}}:{})});
         },signal);
+        const switches=capiSwitches?.();
+        data=await (switches?switches.withCredential(entry,deliver):deliver(entry));
       }else if(request.operation===Social.outcome){
         const digest=C.hash(canonical({operation:Social.send,tenantRef:request.tenantRef,connectionRef:request.connectionRef,assetRef:request.assetRef,payload:request.payload}));
         const previous=get('SELECT digest,state,result FROM commands WHERE principal=? AND id=?',principal.id,request.payload.attemptId);
@@ -496,7 +499,10 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
       store.complete(principal.id,request.requestId,response,event('integration.completed','success','meta_enrollment_'+action+'_completed'),{
         persistResult:!isAssetOperation||request.operation===Social.send||sendingCapi,mutate:()=>{
           context=check();if(store.backlog().pending>=policy.maxBacklog)fail('audit_unavailable');
-          if(isAssetOperation)return;
+          if(isAssetOperation){
+            if(sendingCapi)capiSwitches?.()?.accepted(context.capiEntry,capiVersionId,request.requestId,data);
+            return;
+          }
           exclusions(assets,enrollmentId);
           if(!row){
             const selectionDigest=E.selectionDigest(context.flow,binding,assets);
@@ -552,10 +558,11 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
       return { binding: current.binding, revision: connection.revision, enrollmentId: current.row.id,
         audit(candidateId, state) {
           if (store.backlog().pending >= policy.maxBacklog) fail('audit_unavailable');
-          const staged = state === 'staged';
+          if (!['requested', 'staged', 'switching', 'active', 'revoking', 'retired'].includes(state)) fail('invalid_request');
+          const completed = ['staged', 'active', 'retired'].includes(state);
           store.appendAudit(eventFor({ ...request, requestId: candidateId }, principal, authorityPolicy,
-            staged ? 'integration.completed' : 'integration.requested', staged ? 'success' : 'accepted',
-            staged ? 'meta_capi_renewal_staged' : 'meta_capi_renewal_requested', now()));
+            completed ? 'integration.completed' : 'integration.requested', completed ? 'success' : 'accepted',
+            `meta_capi_renewal_${state}`, now()));
         } };
     },
     providerLifecycleAuthority,

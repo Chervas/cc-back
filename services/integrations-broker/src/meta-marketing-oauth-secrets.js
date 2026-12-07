@@ -129,13 +129,44 @@ function createMetaMarketingOAuthSecrets({ client, accountId, prefix, kmsKeyArn 
         if (JSON.stringify(result)?.includes(secret.toString('utf8'))) fail('secret_unavailable'); return result;
       } catch (e) { throw cleanError(e); } finally { if (abort) signal?.removeEventListener('abort', abort); secret?.fill(0); borrowed?.fill(0); }
   }
+  const capiStage = versionId => 'CC_CAPI_' + versionId.replaceAll('-', '');
+  async function withCapiVersion(binding, entry, stage, work, signal) {
+    let token;
+    const wipe = () => token?.fill(0);
+    try {
+      if (!entry.secretArn.startsWith(base + 'capi/') || entry.secretArn === binding.secretArn
+        || entry.secretArn === binding.clientSecretArn || entry.appId !== K.bindingFor(binding).appId) fail('secret_unavailable');
+      return await application(binding, async appSecret => {
+        const result = await read(entry.secretArn, entry.versionId, stage, signal);
+        const secret = JSON.parse(result.SecretString);
+        delete result.SecretString;
+        if (!C.exact(secret, 'version,kind,appId,subjectId,datasetId,token') || secret.version !== 1
+          || secret.kind !== 'meta-marketing-capi' || !['appId', 'subjectId', 'datasetId'].every(key => secret[key] === entry[key])
+          || !tokenText(secret.token)) fail('secret_unavailable');
+        token = Buffer.from(secret.token);
+        delete secret.token;
+        signal.addEventListener('abort', wipe, { once: true });
+        check(signal);
+        const assertCurrent = async () => {
+          await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+          await verifyStage(binding.clientSecretArn, K.bindingFor(binding).appVersionId, 'AWSCURRENT', signal);
+        };
+        const assertVersion = () => verifyStage(entry.secretArn, entry.versionId, stage, signal);
+        const output = await work({ token, appSecret, assertCurrent, assertVersion });
+        await verifyStage(entry.secretArn, entry.versionId, stage, signal);
+        if (JSON.stringify(output)?.includes(token.toString('utf8'))) fail('secret_unavailable');
+        return output;
+      }, signal, false);
+    } catch (error) { throw cleanError(error); }
+    finally { signal.removeEventListener('abort', wipe); wipe(); }
+  }
   return {
     encode: envelope,
     withApplication: (binding, work, signal) => application(binding, work, signal, true),
     async putCapiRotationCandidate(entry, versionId, token, signal) {
       if (!entry.secretArn.startsWith(base + 'capi/') || !C.uuid(versionId) || entry.versionId === versionId
         || !Buffer.isBuffer(token) || !tokenText(token.toString('utf8'))) fail('invalid_request');
-      const stage = 'CC_CAPI_' + versionId.replaceAll('-', '');
+      const stage = capiStage(versionId);
       const SecretString = JSON.stringify({ version: 1, kind: 'meta-marketing-capi', appId: entry.appId,
         subjectId: entry.subjectId, datasetId: entry.datasetId, token: token.toString('utf8') });
       try {
@@ -147,37 +178,41 @@ function createMetaMarketingOAuthSecrets({ client, accountId, prefix, kmsKeyArn 
         await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
       } catch (error) { throw cleanError(error); }
     },
-    async withCapiCredential(binding, entry, work, signal) {
-      let token;
-      const wipe = () => token?.fill(0);
+    withCapiCredential: (binding, entry, work, signal) => withCapiVersion(binding, entry, 'AWSCURRENT', work, signal),
+    withCapiCandidate: (binding, entry, work, signal) => withCapiVersion(binding, entry, capiStage(entry.versionId), work, signal),
+    withPreviousCapiCredential: (binding, entry, work, signal) => withCapiVersion(binding, entry, 'AWSPREVIOUS', work, signal),
+    async currentCapiVersion(entry, signal) {
+      if (!entry.secretArn.startsWith(base + 'capi/')) fail('secret_unavailable');
       try {
-        if (!entry.secretArn.startsWith(base + 'capi/') || entry.secretArn === binding.secretArn
-          || entry.secretArn === binding.clientSecretArn || entry.appId !== K.bindingFor(binding).appId) fail('secret_unavailable');
-        return await application(binding, async appSecret => {
-          const result = await read(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
-          const secret = JSON.parse(result.SecretString);
-          if (!C.exact(secret, 'version,kind,appId,subjectId,datasetId,token') || secret.version !== 1
-            || secret.kind !== 'meta-marketing-capi' || !['appId', 'subjectId', 'datasetId'].every(key => secret[key] === entry[key])
-            || !tokenText(secret.token)) fail('secret_unavailable');
-          token = Buffer.from(secret.token);
-          delete secret.token;
-          delete result.SecretString;
-          signal.addEventListener('abort', wipe, { once: true });
-          check(signal);
-          const assertCurrent = async () => {
-            await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
-            await verifyStage(binding.clientSecretArn, K.bindingFor(binding).appVersionId, 'AWSCURRENT', signal);
-          };
-          const output = await work({ token, appSecret, assertCurrent });
-          await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
-          if (JSON.stringify(output)?.includes(token.toString('utf8'))) fail('secret_unavailable');
-          return output;
-        }, signal, false);
+        const info = await describe(entry.secretArn, signal);
+        const current = Object.entries(info.VersionIdsToStages).filter(([, labels]) => labels.includes('AWSCURRENT'));
+        if (current.length !== 1) fail('secret_version_changed');
+        return current[0][0];
       } catch (error) { throw cleanError(error); }
-      finally {
-        signal.removeEventListener('abort', wipe);
-        wipe();
-      }
+    },
+    async promoteCapiCandidate(entry, nextVersion, signal, beforeDispatch) {
+      if (!entry.secretArn.startsWith(base + 'capi/') || !C.uuid(nextVersion) || nextVersion === entry.versionId) fail('invalid_request');
+      try {
+        await verifyStage(entry.secretArn, nextVersion, capiStage(nextVersion), signal);
+        await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+        beforeDispatch();
+        await client.send(new UpdateSecretVersionStageCommand({ SecretId: entry.secretArn, VersionStage: 'AWSCURRENT',
+          RemoveFromVersionId: entry.versionId, MoveToVersionId: nextVersion }), { abortSignal: signal });
+        await verifyStage(entry.secretArn, nextVersion, 'AWSCURRENT', signal);
+      } catch (error) { throw cleanError(error); }
+    },
+    async clearCapiCandidateStage(entry, signal) {
+      if (!entry.secretArn.startsWith(base + 'capi/') || !C.uuid(entry.versionId)) fail('invalid_request');
+      try {
+        const info = await describe(entry.secretArn, signal);
+        const labels = info.VersionIdsToStages[entry.versionId];
+        if (!labels?.includes('AWSCURRENT')) fail('secret_version_changed');
+        const stage = capiStage(entry.versionId);
+        if (!labels.includes(stage)) return;
+        await client.send(new UpdateSecretVersionStageCommand({ SecretId: entry.secretArn, VersionStage: stage,
+          RemoveFromVersionId: entry.versionId }), { abortSignal: signal });
+        await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+      } catch (error) { throw cleanError(error); }
     },
     async withLeadVerification(binding, reference, work, signal) {
       let body,borrowed,abort;

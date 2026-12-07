@@ -5,10 +5,10 @@ const { BrokerError, fail } = require('./errors'), { tokenText } = require('./wh
 const C = require('./meta-marketing-oauth-contract'), M = require('./meta-marketing-contract');
 function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 8000, now = () => Date.now(),pacer,agencyBootstrap } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) fail('invalid_request');
-  async function exchange(params, signal, { version = M.GRAPH_VERSION, beforeDispatch, requireExpiry } = {}) {
+  async function exchange(params, signal, { version = M.GRAPH_VERSION, beforeDispatch, requireExpiry, revocation } = {}) {
     if (signal.aborted) fail('provider_timeout');
-    const pacing=require('./meta-marketing-graph-pacing').scoped({pacer,request,now},params.client_id);
-    return pacing.run(signal,()=>new Promise((resolve, reject) => {
+    const pacing = require('./meta-marketing-graph-pacing').scoped({ pacer, request, now }, params.client_id);
+    const dispatch = () => new Promise((resolve, reject) => {
       let req, response, timer, settled = false, bytes = 0; const chunks = [];
       const finish = (error, value) => {
         if (settled) return; settled = true; clearTimeout(timer); signal.removeEventListener('abort', abort);
@@ -17,9 +17,8 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
       const abort = () => { finish(new BrokerError('provider_timeout')); response?.destroy(); req?.destroy(); };
       timer = setTimeout(abort, timeoutMs); timer.unref?.();
       try {
-        beforeDispatch?.();
         req = pacing.request({ protocol: 'https:', hostname: 'graph.facebook.com', port: 443, method: 'GET',
-          path: `/${version}/oauth/access_token?${new URLSearchParams(params)}`, agent: false,
+          path: `/${version}/oauth/${revocation ? 'revoke' : 'access_token'}?${new URLSearchParams(params)}`, agent: false,
           rejectUnauthorized: true, minVersion: 'TLSv1.2', headers: { accept: 'application/json', 'accept-encoding': 'identity' } }, res => {
           response = res;
           if (settled) { res.destroy(); return; }
@@ -37,6 +36,11 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
             try {
               raw = Buffer.concat(chunks); const value = JSON.parse(raw.toString('utf8'));
               if(pacer&&[4,17,32,613].includes(value?.error?.code))fail('rate_limited');
+              if (revocation) {
+                if (!C.exact(value, 'success') || ![true, 'true'].includes(value.success)) fail('provider_failed');
+                finish(null, true);
+                return;
+              }
               if (!value || value.error || !tokenText(value.access_token) || value.token_type !== undefined && value.token_type.toLowerCase?.() !== 'bearer') fail('oauth_credentials_incomplete');
               const expiries = [value.expires_in, value.expires].filter(v => v !== undefined);
               if (requireExpiry && (value.token_type !== 'bearer' || !Number.isSafeInteger(value.expires_in))) fail('oauth_credentials_incomplete');
@@ -50,9 +54,22 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
         req.on('error', () => finish(new BrokerError('provider_failed'))); signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted || settled) abort(); else req.end();
       } catch (error) { finish(error instanceof BrokerError ? error : new BrokerError('provider_failed')); req?.destroy(); }
-    }));
+    });
+    return pacing.run(signal, async () => {
+      if (beforeDispatch) await beforeDispatch();
+      if (signal.aborted) fail('provider_timeout');
+      return dispatch();
+    });
   }
   return {
+    async revokePreviousCapiToken({ binding, entry, token, previousToken, appSecret, signal, beforeDispatch }) {
+      if (entry.appId !== K.bindingFor(binding).appId || typeof beforeDispatch !== 'function' || !(signal instanceof AbortSignal)
+        || ![token, previousToken].every(value => Buffer.isBuffer(value) && tokenText(value.toString('utf8')))
+        || token.equals(previousToken) || !Buffer.isBuffer(appSecret) || !/^[a-f0-9]{32}$/.test(appSecret.toString('ascii'))) fail('invalid_request');
+      return exchange({ client_id: entry.appId, client_secret: appSecret.toString('ascii'),
+        access_token: token.toString('utf8'), revoke_token: previousToken.toString('utf8') }, signal,
+      { version: K.graphVersion(binding), revocation: true, beforeDispatch });
+    },
     async withRefreshedCapiToken({ binding, entry, token, appSecret, signal, beforeDispatch }, work) {
       const owner = K.bindingFor(binding);
       if (entry.appId !== owner.appId || typeof beforeDispatch !== 'function' || typeof work !== 'function'

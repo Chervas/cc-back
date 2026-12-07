@@ -66,6 +66,12 @@ function validateConfig(config) {
     if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length
       || targets.some(arn => !config.capiDestinations?.destinations.some(entry => entry.secretArn === arn && entry.delivery))) fail('invalid_request');
   }
+  if (config && Object.hasOwn(config, 'capiActivateSecretArns')) {
+    fields.push('capiActivateSecretArns');
+    const targets = config.capiActivateSecretArns;
+    if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length
+      || targets.some(arn => !config.capiRenewalSecretArns?.includes(arn))) fail('invalid_request');
+  }
   if (config && Object.hasOwn(config,'leadAds')) {fields.push('leadAds');L.config(config.leadAds);if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');}
   if (config && Object.hasOwn(config,'socialInboxAdvancedChannels')) {
     fields.push('socialInboxAdvancedChannels');
@@ -167,7 +173,7 @@ function validateConfig(config) {
 async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest,leadsRequest,capiRequest,adsNow=Date.now,adsWait}={}) {
   const config=validateConfig(JSON.parse(privateFile(filename))),cert=privateFile(config.tlsCertFile,65536),key=privateFile(config.tlsKeyFile,65536);
   const store=new BrokerStore(config.stateFile);let aws,oauth,enrollment,renewal,instagram,business,maintenance,server,timer,draining,adsHttp,leadsHttp,cursorKey;
-  let capiRotation, capiRotationTimer;
+  let capiRotation, capiSwitches, capiRotationTimer, capiReconcileTimer;
   try {
     if(!config.credentialRenewal&&store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta_marketing_credential_renewals'").get()
       &&store.db.prepare('SELECT 1 FROM meta_marketing_credential_renewals LIMIT 1').get())fail('invalid_request');
@@ -203,17 +209,25 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
     const credentialEpochs=config.credentialRenewal?createMetaMarketingCredentialEpochs({store}):null;
     const capiTransport=config.capiDestinations&&Capi.createCapiTransport({request:capiRequest,pacer,now:adsNow});
     if(config.assetEnrollment)enrollment=createMetaMarketingEnrollment({store,secrets,http,subscriptionPacer:pacer,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,environment:config.environment,...(businessConfigs(config).length?{businessConfig:businessRegistry(config)}:{}),...(credentialEpochs?{credentialEpochs}:{}),...(config.adsRead?{adsRead:config.adsRead}:{}),...(adsHttp?{adsHttp}:{}),...(config.leadAds?{leadAds:config.leadAds,leadsHttp}:{}),...(config.leadRecovery?{leadRecovery:config.leadRecovery}:{}),...(config.enrolledAssetAccess?{enrolledAssetAccess:config.enrolledAssetAccess}:{}),
-      ...(capiTransport?{capiDestinations:config.capiDestinations,capiTransport}:{}),
+      ...(capiTransport?{capiDestinations:config.capiDestinations,capiTransport,capiSwitches:()=>capiSwitches}:{}),
       ...(admission?{resolvePolicy:(request,principal,base)=>admission.resolve(request,principal,base),
         ...(config.admission.adsReadScopeKeys?{admissionAdsReadScopeKeys:config.admission.adsReadScopeKeys}:{})}:{})});
     if(config.credentialRenewal)renewal=createMetaMarketingCredentialRenewal({store,epochs:credentialEpochs,enrollment,oauth,secrets,http,environment:config.environment,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,
       ...(admission?{resolvePolicy:(request,principal,base)=>admission.resolve(request,principal,base)}:{})});
     const resolveOwnerBinding=ref=>config.policy.connections.find(value=>value.connectionRef===ref)||admission?.resolveBinding(ref);
+    const capiAuthority = entry => enrollment.capiRotationAuthority(entry, config.policy, resolveOwnerBinding);
+    const reportCapiRotation = result => process.stdout.write(JSON.stringify({ event: 'meta_marketing_capi_rotation', ...result }) + '\n');
+    if (config.capiDestinations && (config.capiActivateSecretArns || store.db.prepare(
+      "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta_marketing_capi_switches'").get())) {
+      capiSwitches = require('./meta-marketing-capi-switches').createCapiSwitches({ store,
+        enabledArns: config.capiActivateSecretArns || [], authorize: capiAuthority, secrets, transport: capiTransport, http,
+        now: adsNow, report: reportCapiRotation });
+    }
     if (config.capiRenewalSecretArns) {
       const entries = config.capiDestinations.destinations.filter(entry => config.capiRenewalSecretArns.includes(entry.secretArn));
       capiRotation = require('./meta-marketing-capi-rotation').createCapiRotation({ store, entries,
-        authorize: entry => enrollment.capiRotationAuthority(entry, config.policy, resolveOwnerBinding), secrets, http, transport: capiTransport,
-        now: adsNow, report: result => process.stdout.write(JSON.stringify({ event: 'meta_marketing_capi_rotation', ...result }) + '\n') });
+        authorize: capiAuthority, secrets, http, transport: capiTransport, switches: capiSwitches,
+        now: adsNow, report: reportCapiRotation });
     }
     const instagramTargets=config.instagramExtension?Instagram.targets(config.instagramExtension,config.environment,ACCOUNT):[];
     const resolveInstagramPolicy=(request,principal,base)=>{
@@ -268,10 +282,14 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
       capiRotationTimer = setInterval(rotate, 86400000);
       capiRotationTimer.unref();
       rotate();
+      if (config.capiActivateSecretArns) {
+        capiReconcileTimer = setInterval(() => capiRotation.tick({ reconcileOnly: true }), 60000);
+        capiReconcileTimer.unref();
+      }
     }
-    const close=()=>closing||=(async()=>{clearInterval(timer);clearInterval(capiRotationTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth.close();await new Promise(resolve=>{server.close(resolve);server.closeIdleConnections?.();});await draining;aws.close();key.fill(0);cursorKey?.fill(0);store.close();})();
+    const close=()=>closing||=(async()=>{clearInterval(timer);clearInterval(capiRotationTimer);clearInterval(capiReconcileTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth.close();await new Promise(resolve=>{server.close(resolve);server.closeIdleConnections?.();});await draining;aws.close();key.fill(0);cursorKey?.fill(0);store.close();})();
     return {server,store,broker,close};
-  } catch(error) {clearInterval(timer);clearInterval(capiRotationTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth?.close();server?.close();aws?.close();key.fill(0);cursorKey?.fill(0);store.close();throw error;}
+  } catch(error) {clearInterval(timer);clearInterval(capiRotationTimer);clearInterval(capiReconcileTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth?.close();server?.close();aws?.close();key.fill(0);cursorKey?.fill(0);store.close();throw error;}
 }
 if(require.main===module)main(process.argv[2]).then(runtime=>{
   const stop=()=>runtime.close().catch(()=>{process.exitCode=1;});process.once('SIGTERM',stop);process.once('SIGINT',stop);

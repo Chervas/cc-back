@@ -73,9 +73,27 @@ function fixture(t, { discovery = false, enrollment = false, renewal = false, le
       if (state.losePut) { state.losePut = false; throw Error('FICTITIOUS_ACK_LOST'); }
       result = { ARN: input.SecretId, VersionId: input.ClientRequestToken, VersionStages: [...versions.get(input.ClientRequestToken).stages] };
     } else if(name==='UpdateSecretVersionStageCommand'){
-      assert(input.SecretId===binding.secretArn || state.admittedSlotArns?.has(input.SecretId));assert.match(input.VersionStage,/^CC_META_CREDENTIAL_[a-f0-9]{32}$/);assert.equal(input.RemoveFromVersionId,undefined);
-      assert(versions.has(input.MoveToVersionId));assert(![...versions].some(([id,v])=>id!==input.MoveToVersionId&&v.stages.includes(input.VersionStage)));
-      const stages=versions.get(input.MoveToVersionId).stages;if(!stages.includes(input.VersionStage))stages.push(input.VersionStage);
+      if (input.SecretId.includes('/capi/')) {
+        const from = versions.get(input.RemoveFromVersionId);
+        assert(from?.stages.includes(input.VersionStage));
+        if (input.VersionStage === 'AWSCURRENT') {
+          const to = versions.get(input.MoveToVersionId);
+          assert(to?.stages.some(label => /^CC_CAPI_[a-f0-9]{32}$/.test(label)));
+          for (const version of versions.values()) version.stages = version.stages.filter(label => label !== 'AWSPREVIOUS');
+          from.stages = from.stages.filter(label => label !== 'AWSCURRENT').concat('AWSPREVIOUS');
+          to.stages.push('AWSCURRENT');
+          if (state.loseCapiPromotion) { state.loseCapiPromotion = false; throw Error('FICTITIOUS_ACK_LOST'); }
+        } else {
+          assert.match(input.VersionStage, /^CC_CAPI_[a-f0-9]{32}$/);
+          assert(from.stages.includes('AWSCURRENT'));
+          assert.equal(input.MoveToVersionId, undefined);
+          from.stages = from.stages.filter(label => label !== input.VersionStage);
+        }
+      } else {
+        assert(input.SecretId===binding.secretArn || state.admittedSlotArns?.has(input.SecretId));assert.match(input.VersionStage,/^CC_META_CREDENTIAL_[a-f0-9]{32}$/);assert.equal(input.RemoveFromVersionId,undefined);
+        assert(versions.has(input.MoveToVersionId));assert(![...versions].some(([id,v])=>id!==input.MoveToVersionId&&v.stages.includes(input.VersionStage)));
+        const stages=versions.get(input.MoveToVersionId).stages;if(!stages.includes(input.VersionStage))stages.push(input.VersionStage);
+      }
       result={ARN:input.SecretId};
     } else assert.fail('Unexpected AWS operation ' + name);
     return state.afterAws ? state.afterAws(command, result) : result;

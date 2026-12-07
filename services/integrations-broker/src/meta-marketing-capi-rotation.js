@@ -7,8 +7,9 @@ const { fingerprint } = require('./meta-marketing-credential-shape');
 
 const DAY = 86400000;
 const RENEWAL_WINDOW = 14 * DAY;
+const sourceVersionDigest = entry => createHash('sha256').update(canonical([entry.secretArn, entry.versionId])).digest('hex');
 
-function createCapiRotation({ store, entries, authorize, secrets, transport, http, now = Date.now, report }) {
+function createCapiRotation({ store, entries, authorize, secrets, transport, http, switches, now = Date.now, report }) {
   if (!entries.length || typeof http.withRefreshedCapiToken !== 'function') fail('invalid_request');
   const get = store.db.prepare('SELECT * FROM meta_marketing_capi_rotations WHERE source_version_digest=?');
   const insert = store.db.prepare(`INSERT INTO meta_marketing_capi_rotations
@@ -18,14 +19,17 @@ function createCapiRotation({ store, entries, authorize, secrets, transport, htt
   const stop = new AbortController();
   let running;
 
-  async function prepare(entry, signal) {
-    const key = createHash('sha256').update(canonical([entry.secretArn, entry.versionId])).digest('hex');
+  async function prepare(declared, signal) {
+    await switches?.advance(declared, signal);
+    if (switches?.isTransitioning(declared)) return;
+    const entry = switches?.activeEntry(declared) || declared;
+    const key = sourceVersionDigest(entry);
     const existing = get.get(key);
     if (existing) return; // A lost response must be reconciled, even across a restart.
-    const authority = authorize(entry);
+    const authority = authorize(declared);
     const check = () => {
       if (signal.aborted) fail('provider_timeout');
-      const current = authorize(entry);
+      const current = authorize(declared);
       if (current.enrollmentId !== authority.enrollmentId || current.revision !== authority.revision
         || fingerprint(current.binding) !== fingerprint(authority.binding)) fail('connection_blocked');
       return current;
@@ -64,16 +68,20 @@ function createCapiRotation({ store, entries, authorize, secrets, transport, htt
       grant.audit(candidateId, 'staged');
     });
     report({ outcome: 'staged', clinicId: entry.clinicId, datasetId: entry.datasetId, versionId: candidateId, expiresAt: candidate });
+    await switches?.advance(declared, signal);
   }
 
   return {
-    tick() {
+    tick({ reconcileOnly = false } = {}) {
       if (stop.signal.aborted) return Promise.resolve();
       return running ||= (async () => {
         for (const entry of entries) {
           if (stop.signal.aborted) break;
           const signal = AbortSignal.any([stop.signal, AbortSignal.timeout(60000)]);
-          try { await prepare(entry, signal); }
+          try {
+            if (reconcileOnly) await switches?.advance(entry, signal);
+            else await prepare(entry, signal);
+          }
           catch (error) {
             if (!stop.signal.aborted) report({ outcome: 'pending', clinicId: entry.clinicId, datasetId: entry.datasetId,
               reason: error instanceof BrokerError ? error.code : 'internal_error' });
@@ -85,4 +93,4 @@ function createCapiRotation({ store, entries, authorize, secrets, transport, htt
   };
 }
 
-module.exports = { createCapiRotation };
+module.exports = { createCapiRotation, sourceVersionDigest };

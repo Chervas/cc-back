@@ -69,12 +69,13 @@ function select(settings, request, binding, now = Date.now()) {
 }
 
 function createCapiTransport({ request, pacer, now = Date.now } = {}) {
-  return async ({ binding, entry, token, appSecret, signal, authorize, assertCurrent, event, markDispatched, inspectForRenewal }) => {
+  return async ({ binding, entry, token, appSecret, signal, authorize, assertCurrent, event, markDispatched, inspectForRenewal, allowInvalidToken }) => {
     const graph = createMetaMarketingHttp({ request, pacer, now, authorize, appId: entry.appId,
       graphVersion: bindingFor(binding).graphVersion || GRAPH_VERSION, beforePost: assertCurrent, onPost: markDispatched });
     const appToken = Buffer.concat([Buffer.from(entry.appId + '|'), appSecret]);
     try {
       const debug = await graph({ action: 'inspect', id: entry.appId, token: appToken, candidate: token, signal });
+      if (allowInvalidToken && debug?.data?.is_valid === false) return { invalid: true };
       const credential = inspectCredential(debug, { appId: entry.appId, subjectId: entry.appScopedSubjectId ?? entry.subjectId,
         scopes: ['ads_management'] }, now(), ['ads_management']);
       if (credential.tokenType !== 'SYSTEM_USER') fail('oauth_identity_mismatch');
@@ -113,4 +114,4 @@ function createCapiTransport({ request, pacer, now = Date.now } = {}) {
   };
 }
 
-module.exports = { OPERATION, COHORT, config, validate, select, createCapiTransport };
+module.exports = { OPERATION, COHORT, config, validate, select, revision, createCapiTransport };

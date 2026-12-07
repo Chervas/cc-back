@@ -15,6 +15,7 @@ const M = require('../src/meta-marketing-contract');
 const Cap = require('../src/meta-marketing-capi-destination');
 const CapiEvent = require('../src/meta-marketing-capi-event');
 const { createCapiRotation } = require('../src/meta-marketing-capi-rotation');
+const { createCapiSwitches } = require('../src/meta-marketing-capi-switches');
 const { createMetaMarketingOAuthHttp } = require('../src/meta-marketing-oauth-http');
 const { signRequest } = require('../src/auth');
 const { fixture, TOKEN, APP } = require('./meta-marketing-oauth-fixture.cjs');
@@ -99,8 +100,9 @@ async function ready(t, { enabled = true, delivery = false, appScopedSubjectId }
     return req;
   };
   const store = f.current.store;
+  let switches;
   const enrollment = createMetaMarketingEnrollment({ store, secrets: f.secrets, http: f.http, environment: 'staging', now: f.now,
-    ...(enabled && { capiDestinations, capiTransport: Cap.createCapiTransport({ request, now: f.now }) }) });
+    ...(enabled && { capiDestinations, capiTransport: Cap.createCapiTransport({ request, now: f.now }), capiSwitches: () => switches }) });
   t.after(() => enrollment.close());
   const broker = new Broker({ store, secrets: f.secrets, policy: f.policy, policyResolver: enrollment,
     operations: enrollment.operations, now: f.now });
@@ -112,34 +114,43 @@ async function ready(t, { enabled = true, delivery = false, appScopedSubjectId }
       audience: f.policy.audience, now: f.now() }) : f.signed(command, role);
     return broker.execute(signed.raw, signed.headers);
   };
-  return { f, store, check, send, calls, posted, provider, request, entry, secret, secretValue, capiDestinations, enrollment, sender: keys.privateKey };
+  return { f, store, check, send, calls, posted, provider, request, entry, secret, secretValue, capiDestinations, enrollment,
+    setSwitches: value => { switches = value; }, sender: keys.privateKey };
 }
 
-function rotation(r, { failExchange = false } = {}) {
+function rotation(r, { failExchange = false, autoActivate = false, failRevocation = false, revokeApplied = true } = {}) {
   const { f, entry, enrollment } = r;
   const reports = [];
-  let exchanges = 0;
+  let exchanges = 0, revocations = 0;
   const http = createMetaMarketingOAuthHttp({ now: f.now, request(options, respond) {
     const url = new URL('https://graph.facebook.com' + options.path);
     assert.equal(options.hostname, 'graph.facebook.com');
     assert.equal(options.method, 'GET');
     assert.equal(options.rejectUnauthorized, true);
-    assert.equal(url.pathname, '/v24.0/oauth/access_token');
-    assert.equal(url.searchParams.get('set_token_expires_in_60_days'), 'true');
-    assert.equal(url.searchParams.get('grant_type'), 'fb_exchange_token');
-    assert.equal(url.searchParams.get('fb_exchange_token'), capiToken);
+    const revoking = url.pathname.endsWith('/oauth/revoke');
+    if (revoking) {
+      assert.equal(url.searchParams.get('access_token'), replacementToken);
+      assert.equal(url.searchParams.get('revoke_token'), capiToken);
+      revocations++;
+    } else {
+      assert.equal(url.pathname, '/v24.0/oauth/access_token');
+      assert.equal(url.searchParams.get('set_token_expires_in_60_days'), 'true');
+      assert.equal(url.searchParams.get('grant_type'), 'fb_exchange_token');
+      assert.equal(url.searchParams.get('fb_exchange_token'), capiToken);
+      exchanges++;
+    }
     assert.equal(url.searchParams.get('client_secret'), APP);
     assert.equal(url.searchParams.get('client_id'), entry.appId);
-    exchanges++;
     const req = new EventEmitter();
     req.destroy = () => {};
     req.end = () => queueMicrotask(() => {
-      if (failExchange) return req.emit('error', Error('FICTITIOUS_UNKNOWN'));
+      if (revoking && revokeApplied) r.provider.debug.is_valid = false;
+      if (revoking ? failRevocation : failExchange) return req.emit('error', Error('FICTITIOUS_UNKNOWN'));
       const res = new PassThrough();
       res.statusCode = 200;
       res.headers = { 'content-type': 'application/json' };
       respond(res);
-      res.end(JSON.stringify({ access_token: replacementToken, token_type: 'bearer', expires_in: 60 * 86400 }));
+      res.end(JSON.stringify(revoking ? { success: 'true' } : { access_token: replacementToken, token_type: 'bearer', expires_in: 60 * 86400 }));
     });
     return req;
   } });
@@ -147,11 +158,17 @@ function rotation(r, { failExchange = false } = {}) {
     assert.throws(() => createCapiRotation({ store: r.store, entries: [entry], http }), /no such table/);
     r.store.db.exec(readFileSync(resolve(__dirname, '../deploy/meta-marketing-capi-rotation.sql'), 'utf8'));
   }
-  const worker = createCapiRotation({ store: r.store, entries: [entry],
-    authorize: value => enrollment.capiRotationAuthority(value, f.policy, () => f.binding),
-    secrets: f.secrets, http, transport: Cap.createCapiTransport({ request: r.request, now: f.now }),
-    now: f.now, report: result => reports.push(result) });
-  return { worker, reports, http, count: () => exchanges };
+  const deps = { store: r.store, authorize: value => enrollment.capiRotationAuthority(value, f.policy, () => f.binding),
+    secrets: f.secrets, http, transport: Cap.createCapiTransport({ request: r.request, now: f.now }), now: f.now,
+    report: result => reports.push(result) };
+  let switches;
+  if (autoActivate) {
+    r.store.db.exec(readFileSync(resolve(__dirname, '../deploy/meta-marketing-capi-switches.sql'), 'utf8'));
+    switches = createCapiSwitches({ ...deps, enabledArns: [entry.secretArn] });
+    r.setSwitches(switches);
+  }
+  const worker = createCapiRotation({ ...deps, entries: [entry], switches });
+  return { worker, reports, http, switches, count: () => exchanges, revocations: () => revocations };
 }
 
 test('Owner prepares one replacement near expiry, verifies permissions and leaves the pinned version active', async t => {
@@ -212,6 +229,104 @@ test('Owner parks uncertain renewal and refuses a token with changed permissions
       assert.equal((await r.check()).data.credentialVerified, true);
     });
   }
+});
+
+test('Owner changes the exact version, keeps authorization stable and retires only after a new durable CAPI receipt', async t => {
+  const r = await ready(t, { delivery: true });
+  const configured = { ...r.f.config, capiDestinations: r.capiDestinations, capiRenewalSecretArns: [r.entry.secretArn] };
+  assert.doesNotThrow(() => validateConfig({ ...configured, capiActivateSecretArns: [r.entry.secretArn] }));
+  assert.throws(() => validateConfig({ ...configured, capiActivateSecretArns: [r.f.binding.clientSecretArn] }), { code: 'invalid_request' });
+  r.provider.receipt = { events_received: 1 };
+  const original = await sample(r);
+  assert.equal((await r.send(original)).data.status, 'accepted');
+  r.provider.debug.expires_at = Math.floor((r.f.now() + 5 * day) / 1000);
+  r.provider.candidate = { ...r.provider.debug, expires_at: Math.floor((r.f.now() + 60 * day) / 1000) };
+  r.f.state.loseCapiPromotion = true;
+  const first = rotation(r, { autoActivate: true });
+  await first.worker.tick();
+  await first.worker.close();
+  const current = () => r.store.db.prepare('SELECT * FROM meta_marketing_capi_switches').get();
+  assert.equal(current()?.state, 'active');
+  assert.equal(first.count(), 1);
+  assert.equal(first.revocations(), 0);
+  const allVersions = r.f.records.get(r.entry.secretArn);
+  assert.deepEqual(allVersions.get(r.entry.versionId).stages, ['AWSPREVIOUS']);
+  assert(allVersions.get(current().candidate_version_id).stages.includes('AWSCURRENT'));
+  const restarted = rotation(r, { autoActivate: true });
+  t.after(() => restarted.worker.close());
+  assert.equal((await r.check()).data.destinationRevision, original.destinationRevision);
+  assert.equal((await r.send(original)).replayed, true);
+  r.provider.receipt = { events_received: 1, messages: ['Fictitious warning'] };
+  assert.equal((await r.send({ ...original, event: webEvent(r.f) })).data.status, 'warning');
+  await restarted.worker.tick({ reconcileOnly: true });
+  assert.equal(current().state, 'active');
+  assert.equal(restarted.revocations(), 0);
+  r.provider.receipt = { events_received: 1 };
+  const replacement = { ...original, event: webEvent(r.f) };
+  assert.equal((await r.send(replacement)).data.status, 'accepted');
+  assert.equal(current().state, 'confirmed');
+  const receiptId = CapiEvent.requestId(replacement);
+  assert.equal(current().receipt_request_id, receiptId);
+  assert.equal(r.store.db.prepare('SELECT state FROM commands WHERE id = ?').get(receiptId).state, 'completed');
+  await restarted.worker.tick({ reconcileOnly: true });
+  await restarted.worker.tick({ reconcileOnly: true });
+  assert.equal(current().state, 'retired');
+  assert.equal(restarted.revocations(), 1);
+  assert.equal(restarted.count(), 0);
+  assert.equal(r.provider.debug.is_valid, false);
+  assert.deepEqual(allVersions.get(current().candidate_version_id).stages, ['AWSCURRENT']);
+  assert(!r.f.snapshot().includes(replacementToken));
+  assert.equal((await r.send(replacement)).replayed, true);
+  assert.equal(r.posted.length, 3);
+});
+
+test('A lost Meta revocation acknowledgement is resolved by inspection without another revocation', async t => {
+  const r = await ready(t, { delivery: true });
+  r.provider.debug.expires_at = Math.floor((r.f.now() + 5 * day) / 1000);
+  r.provider.candidate = { ...r.provider.debug, expires_at: Math.floor((r.f.now() + 60 * day) / 1000) };
+  const { worker, revocations } = rotation(r, { autoActivate: true, failRevocation: true });
+  t.after(() => worker.close());
+  await worker.tick();
+  r.provider.receipt = { events_received: 1 };
+  await r.send(await sample(r));
+  const state = () => r.store.db.prepare('SELECT state FROM meta_marketing_capi_switches').get().state;
+  await worker.tick({ reconcileOnly: true });
+  assert.equal(state(), 'revoking');
+  assert.equal(revocations(), 1);
+  await worker.tick({ reconcileOnly: true });
+  assert.equal(state(), 'retired');
+  assert.equal(revocations(), 1);
+});
+
+test('Owner will not use an unrelated current version or revoke an earlier version during a rollback', async t => {
+  const r = await ready(t, { delivery: true });
+  r.provider.debug.expires_at = Math.floor((r.f.now() + 5 * day) / 1000);
+  r.provider.candidate = { ...r.provider.debug, expires_at: Math.floor((r.f.now() + 60 * day) / 1000) };
+  const stageOnly = rotation(r);
+  await stageOnly.worker.tick();
+  await stageOnly.worker.close();
+  const { worker, revocations, reports } = rotation(r, { autoActivate: true });
+  t.after(() => worker.close());
+  const versions = r.f.records.get(r.entry.secretArn);
+  const foreign = 'f'.repeat(32);
+  versions.set(foreign, { stages: ['AWSCURRENT'], body: r.secretValue.body });
+  r.secretValue.stages = ['AWSPREVIOUS'];
+  await worker.tick({ reconcileOnly: true });
+  assert.equal(reports.at(-1)?.reason, 'secret_version_changed');
+  assert.equal(r.store.db.prepare('SELECT COUNT(*) AS n FROM meta_marketing_capi_switches').get().n, 0);
+  await assert.rejects(r.check(), { code: 'secret_version_changed' });
+  versions.delete(foreign);
+  r.secretValue.stages = ['AWSCURRENT'];
+  await worker.tick({ reconcileOnly: true });
+  r.provider.receipt = { events_received: 1 };
+  await r.send(await sample(r));
+  const row = r.store.db.prepare('SELECT * FROM meta_marketing_capi_switches').get();
+  const promoted = versions.get(row.candidate_version_id);
+  r.secretValue.stages = ['AWSCURRENT'];
+  promoted.stages = promoted.stages.filter(stage => stage !== 'AWSCURRENT').concat('AWSPREVIOUS');
+  await worker.tick({ reconcileOnly: true });
+  assert.equal(revocations(), 0);
+  assert.equal(r.store.db.prepare('SELECT state FROM meta_marketing_capi_switches').get().state, 'confirmed');
 });
 
 test('Owner only accepts explicit exact destinations and a separate environment-specific secret', t => {
@@ -341,7 +456,8 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
   const { allowPort, removePort } = require('./offline-guard.cjs');
   const { main } = require('../src/meta-marketing-oauth-main');
   const { createIntegrationsBrokerClient } = require('../../../src/lib/integrationsBrokerClient');
-  const config = { ...f.config, stateFile: f.filename, capiDestinations, capiRenewalSecretArns: [r.entry.secretArn] };
+  const config = { ...f.config, stateFile: f.filename, capiDestinations,
+    capiRenewalSecretArns: [r.entry.secretArn], capiActivateSecretArns: [r.entry.secretArn] };
   execFileSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', config.tlsKeyFile,
     '-out', config.tlsCertFile, '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', 'subjectAltName=IP:127.0.0.1'], { stdio: 'ignore' });
   fs.chmodSync(config.tlsKeyFile, 0o600);
@@ -353,11 +469,12 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
   allowPort(config.port);
   const file = path.join(f.dir, 'capi-config.json');
   const write = () => fs.writeFileSync(file, JSON.stringify(config), { mode: 0o600 });
-  const renewal = rotation(r);
+  const renewal = rotation(r, { autoActivate: true });
   t.after(() => renewal.worker.close());
   r.provider.debug.expires_at = Math.floor((f.now() + 5 * day) / 1000);
   r.provider.candidate = { ...r.provider.debug, expires_at: Math.floor((f.now() + 60 * day) / 1000) };
-  const options = { http: { ...f.http, withRefreshedCapiToken: renewal.http.withRefreshedCapiToken },
+  const options = { http: { ...f.http, withRefreshedCapiToken: renewal.http.withRefreshedCapiToken,
+    revokePreviousCapiToken: renewal.http.revokePreviousCapiToken },
     capiRequest: request, adsNow: f.now, adsWait: async ms => { f.state.clock += ms; },
     awsFactory: async () => ({ secrets: f.aws, sink: { async write() { return { versionId: 'FICTITIOUS_AUDIT', digest: 'fictitious' }; } }, close() {} }) };
   let app;
@@ -365,10 +482,10 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
     write();
     app = await main(file, options);
     const limit = Date.now() + 2000;
-    while (app.store.db.prepare('SELECT state FROM meta_marketing_capi_rotations').get()?.state !== 'staged' && Date.now() < limit) {
+    while (app.store.db.prepare('SELECT state FROM meta_marketing_capi_switches').get()?.state !== 'active' && Date.now() < limit) {
       await new Promise(resolve => setTimeout(resolve, 10));
     }
-    assert.equal(app.store.db.prepare('SELECT state FROM meta_marketing_capi_rotations').get()?.state, 'staged');
+    assert.equal(app.store.db.prepare('SELECT state FROM meta_marketing_capi_switches').get()?.state, 'active');
     const client = createIntegrationsBrokerClient({ origin: 'https://127.0.0.1:' + config.port,
       audience: f.policy.audience, keyId: 'qa-reader', privateKey: f.reader.privateKey.export({ type: 'pkcs8', format: 'pem' }),
       ca: fs.readFileSync(config.tlsCertFile) });
@@ -384,7 +501,10 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
     await assert.rejects(client.execute(send()), { code: 'scope_denied' });
     assert.equal((await sender.execute(send())).data.eventsReceived, 1);
     await app.close();
+    delete config.capiActivateSecretArns;
+    write();
     app = await main(file, options);
+    assert.equal((await run()).data.destinationRevision, checked.destinationRevision);
     assert.equal((await sender.execute(send())).replayed, true);
     await app.close();
     delete config.capiDestinations;
@@ -393,7 +513,7 @@ test('Owner serves CAPI over signed TLS with separate keys and withdraws access 
     write();
     app = await main(file, options);
     await assert.rejects(run(), { code: 'scope_denied' });
-    assert.equal(calls.length, 8);
+    assert.equal(calls.length, 16);
     assert.equal(renewal.count(), 1);
     assert.equal(r.posted.length, 1);
   } finally {
