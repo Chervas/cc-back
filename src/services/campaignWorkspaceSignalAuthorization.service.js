@@ -81,11 +81,13 @@ function preparedAccount(context, account, events, now) {
 function preparedCapiAccount(context, account, events, now, targets) {
   const { proof, destinations } = capi.deliveryProof(context, targets, events, now);
   const ready = destinations.length > 0;
+  const { retry_at } = capi.projection(proof, targets, now);
   const review = { provider: account.provider, account_id: account.account_id, ready,
     status: ready ? 'ready' : proof?.status === 'checking' ? 'checking' : 'pending',
     checked_at: proof?.checked_at || null,
     expires_at: proof?.checked_at ? new Date(Date.parse(proof.checked_at) + TTL_MS).toISOString() : null,
     error: ready ? null : 'workspace_meta_capi_pending',
+    ...(retry_at ? { retry_at } : {}),
     events: events.map(event => {
       const matching = destinations.filter(row => row.events.includes(event));
       const partialClinics = capi.capiEventOrigin(event) === 'web'

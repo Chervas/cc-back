@@ -16,7 +16,7 @@ const campaignSupportsCapiEvent = (campaign, event) => {
   const origin = capiEventOrigin(event);
   return !!origin && (campaign.destination === origin || campaign.destination === 'mixed');
 };
-const { deliveryEnabled, validEvents, validWebOrigins } = require('./metaWorkspaceCapiBroker.service');
+const { deliveryEnabled, validEvents, validWebOrigins, cooldownDelay } = require('./metaWorkspaceCapiBroker.service');
 const targetReference = row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId,
   ...(row?.sourceKey ? { sourceKey: row.sourceKey } : {}),
 });
@@ -27,6 +27,11 @@ const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && r
   && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
 const hasEligibility = checked => validEvents(checked.eligibleEvents) && validWebOrigins(checked.eligibleWebOrigins);
 const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || hasEligibility(row.checked));
+function retryAt(row, now) {
+  if (row?.check_issue !== 'rate_limited' || row.checked) return null;
+  const until = timestamp(row.retry_at);
+  return until > +now && until - +now <= TTL_MS ? until : null;
+}
 
 function currentProof(context, targets, now) {
   const record = context.setting.signal_preparation?.meta_capi?.[context.accountId];
@@ -48,17 +53,19 @@ function checkIssue(error, target) {
 }
 
 function projection(record, targets, now) {
-  return {
-    status: record?.status || 'unchecked',
-    targets: targets.map(({ clinicId, datasetId, clinicName, blockedReason, webPending }) => {
-      const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
-      const verified = !blockedReason && reusable(row, now);
-      return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
-        ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
-        ...(!verified && !blockedReason && CHECK_ISSUES.has(row?.check_issue) ? { check_issue: row.check_issue } : {}),
-        ...(clinicName ? { clinic_name: clinicName } : {}) };
-    }),
-  };
+  const clinics = targets.map(({ clinicId, datasetId, clinicName, blockedReason, webPending }) => {
+    const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
+    const verified = !blockedReason && reusable(row, now);
+    const resume = !verified && !blockedReason && retryAt(row, now);
+    return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
+      ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
+      ...(!verified && !blockedReason && CHECK_ISSUES.has(row?.check_issue) ? { check_issue: row.check_issue } : {}),
+      ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
+      ...(clinicName ? { clinic_name: clinicName } : {}) };
+  });
+  const pending = clinics.filter(row => !row.verified && !row.blocked_reason);
+  const retry_at = pending.length && pending.every(row => row.retry_at) ? pending.map(row => row.retry_at).sort()[0] : null;
+  return { status: record?.status || 'unchecked', targets: clinics, ...(retry_at ? { retry_at } : {}) };
 }
 
 function deliveryProof(context, targets, events, now) {
@@ -113,8 +120,10 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     const time = now();
     const current = currentProof(context, targets, time);
     if (current?.status === 'checking') fail('workspace_meta_check_busy');
-    if (current?.status === 'checked' && targets.every(target => target.blockedReason
-      || reusable(current.targets.find(row => sameTarget(row, target)), time))) return { context, targets, cached: current };
+    if (current?.status === 'checked' && targets.every(target => {
+      const row = current.targets.find(item => sameTarget(item, target));
+      return target.blockedReason || reusable(row, time) || retryAt(row, time);
+    })) return { context, targets, cached: current };
     const previous = context.setting.signal_preparation?.meta_capi?.[context.accountId];
     const prior = current || (previous?.status === 'checked' && previous.context_fingerprint === context.capiFingerprint
       && Array.isArray(previous.targets) ? previous : null);
@@ -126,6 +135,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   if (started.cached) return { context: started.context, proof: projection(started.cached, started.targets, now()) };
   const checked = [];
   const deadline = +now() + 40000;
+  let pauseUntil = null;
   for (const target of started.targets) {
     await permitted();
     if (target.blockedReason) {
@@ -133,23 +143,27 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       continue;
     }
     const previous = started.prior?.targets.find(row => sameTarget(row, target));
-    if (reusable(previous, now())) {
+    if (reusable(previous, now()) || retryAt(previous, now())) {
       checked.push(previous);
       continue;
     }
     const timeoutMs = Math.min(30000, deadline - +now());
     let result = null;
     let issue = 'check_unavailable';
-    if (timeoutMs > 0 && assureEnabled()) {
+    if (pauseUntil && pauseUntil > +now()) issue = 'rate_limited';
+    else if (timeoutMs > 0 && assureEnabled()) {
       try { result = await broker.check(started.context.brokerContext, target.clinicId, target.datasetId, { timeoutMs }); }
       catch (error) {
         // CAPI credentials and quotas are independent of Ads import. Leave the pixel pending when the check cannot prove access.
         if (error.code === 'meta_broker_scope_changed' || error.code === 'asset_revoked') fail('workspace_meta_check_conflict');
         issue = checkIssue(error, target);
+        const delay = cooldownDelay(error);
+        if (issue === 'rate_limited' && delay) pauseUntil = +now() + delay;
       }
     }
     checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null,
-      ...(!result ? { check_issue: issue } : {}) });
+      ...(!result ? { check_issue: issue } : {}),
+      ...(issue === 'rate_limited' && pauseUntil > +now() ? { retry_at: new Date(pauseUntil).toISOString() } : {}) });
   }
   return models.sequelize.transaction(async transaction => {
     await permitted();

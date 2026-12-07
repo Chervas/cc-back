@@ -56,6 +56,20 @@ test('another status or operation retains its previous scalar error contract',as
   assert.equal(error.retryAfterMs,options.operation?.startsWith('meta.marketing.leads.')||options.operation?.startsWith('meta.marketing.credential.maintenance.')?5001:undefined);
  });
 });
+test('typed Ads and CAPI reads retain only a bounded Owner pause, including scalar quota denials',async t=>{
+ const ads=require('../../../services/integrations-broker/src/meta-marketing-ads-contract').OPERATIONS;
+ const operations=[...Object.values(ads),'meta.marketing.capi.destination.check.v1'];
+ for(const operation of operations)await t.test(operation,async()=>{
+  const valid=await rejected(fixture({headers:{'retry-after':'6'}}),operation);
+  assert.equal(valid.code,'rate_limited'); assert.equal(valid.retryAfterMs,5001);
+  const generic=await rejected(fixture({value:{error:{code:'rate_limited'}}}),operation);
+  assert.equal(generic.code,'rate_limited'); assert.equal(generic.retryAfterMs,undefined);
+  const malformed=await rejected(fixture({headers:{'retry-after':'5'}}),operation);
+  assert.equal(malformed.code,'broker_response_invalid'); assert.equal(malformed.retryAfterMs,undefined);
+ });
+ const write=await rejected(fixture(),'meta.marketing.capi.event.send.v1');
+ assert.deepEqual(Object.keys(write),['code']);
+});
 test('unrelated provider errors are unchanged',async()=>{
  const error=await rejected(fixture({status:502,value:{error:{code:'provider_failed',detail:CANARY}}}));
  assert.equal(error.code,'provider_failed');assert.equal(error.httpStatus,undefined);assert.equal(error.retryAfterMs,undefined);assert(!JSON.stringify(error).includes(CANARY));

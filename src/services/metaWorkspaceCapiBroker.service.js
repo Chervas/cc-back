@@ -8,6 +8,8 @@ const { createConfiguredMetaMarketingClient, forModels: scopeForModels } = requi
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 const fail = code => { throw Object.assign(Error(code), { code }); };
+const cooldowns = new WeakMap();
+const cooldownDelay = error => cooldowns.get(error);
 const exact = (object, keys) => object && Object.getPrototypeOf(object) === Object.prototype
   && Object.keys(object).sort().join(',') === keys;
 const deliveryEnabled = () => workspaceSignalWorkerEnabled('meta_ads')
@@ -34,8 +36,18 @@ function createMetaWorkspaceCapiBroker({ scope, reader, sender, now = Date.now, 
     const budget = deadline - now();
     if (budget <= 0) fail('broker_timeout');
     const requestId = randomUUID();
-    const response = await reader.execute({ requestId, operation: Capi.OPERATION, tenantRef: authority.tenantRef, assetRef: authority.assetRef,
-      connectionRef: authority.connectionRef, payload }, { timeoutMs: budget });
+    let response;
+    try {
+      response = await reader.execute({ requestId, operation: Capi.OPERATION, tenantRef: authority.tenantRef, assetRef: authority.assetRef,
+        connectionRef: authority.connectionRef, payload }, { timeoutMs: budget });
+    } catch (error) {
+      if (error?.code === 'rate_limited' && Number.isSafeInteger(error.retryAfterMs) && error.retryAfterMs > 0 && error.retryAfterMs <= 86400000) {
+        await scope.assertContext(context);
+        if (!enabled()) fail('workspace_meta_capi_pending');
+        cooldowns.set(error, error.retryAfterMs);
+      }
+      throw error;
+    }
     await scope.assertContext(context);
     if (!enabled()) fail('workspace_meta_capi_pending');
     if (now() >= deadline) fail('broker_timeout');
@@ -80,4 +92,4 @@ function forModels(models) {
   return clients.get(models);
 }
 
-module.exports = { createMetaWorkspaceCapiBroker, forModels, deliveryEnabled, validEvents, validWebOrigins };
+module.exports = { createMetaWorkspaceCapiBroker, forModels, deliveryEnabled, validEvents, validWebOrigins, cooldownDelay };

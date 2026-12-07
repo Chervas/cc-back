@@ -8,6 +8,10 @@ const aiLimits = require('../../services/integrations-broker/src/ai-limits');
 const emailLimits = require('../../services/integrations-broker/src/email-limits');
 const publicMediaLimits = require('../../services/integrations-broker/src/public-media-limits');
 const activationLimits = require('../../services/integrations-broker/src/whatsapp-activation-limits');
+const metaCooldownReads = new Set([
+  ...Object.values(require('../../services/integrations-broker/src/meta-marketing-ads-contract').OPERATIONS),
+  'meta.marketing.capi.destination.check.v1',
+]);
 const SAFE_CODES = new Set(['invalid_request', 'invalid_signature', 'scope_denied', 'operation_denied', 'whatsapp_template_not_authorized', 'whatsapp_authorized_phone_unavailable', 'whatsapp_coexistence_profile_unverified', 'connection_blocked', 'asset_revoked',
   'request_replayed', 'idempotency_conflict', 'outcome_unknown', 'rate_limited', 'provider_disabled', 'provider_failed',
   'whatsapp_capacity_concurrency', 'whatsapp_capacity_minute', 'whatsapp_capacity_fairness', 'whatsapp_broker_draining',
@@ -92,7 +96,8 @@ function createIntegrationsBrokerClient({ origin, keyId, privateKey, audience, c
                 if (cooldown) return finish(cooldown);
               }
               if ((command.operation?.startsWith('meta.marketing.credential.maintenance.') ||
-                  command.operation === 'meta.marketing.social.subscribe.v1' || command.operation === 'meta.marketing.social.history.v1') && res.statusCode !== 200) {
+                  command.operation === 'meta.marketing.social.subscribe.v1' || command.operation === 'meta.marketing.social.history.v1' ||
+                  metaCooldownReads.has(command.operation)) && res.statusCode !== 200) {
                 const cooldown=metaMaintenanceCooldownError(value,res.statusCode,res.headers);if(cooldown)return finish(cooldown);
               }
               if(command.operation==='meta.marketing.enrollment.assets.v1'&&res.statusCode!==200){

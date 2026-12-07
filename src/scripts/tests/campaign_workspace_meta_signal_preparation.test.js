@@ -258,6 +258,58 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
 });
 
+test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {
+  const h = harness();
+  h.scope.groupId = 8;
+  h.scope.clinicIds = [1, 2, 3];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 }, { id_clinica: 3, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  const targets = [1, 2, 3].map(clinicId => ({ clinicId, datasetId: String(30 + clinicId) }));
+  const checked = [];
+  const delay = 5400000;
+  const initialTime = +h.state.date;
+  const resume = new Date(initialTime + delay).toISOString();
+  const context = {};
+  const options = { capiEnabled: () => true, recommendDestinations: async () => targets,
+    adsReader: { prepare: async () => context, assert: async () => ({ id: '20', clinicIds: [1, 2, 3] }),
+      read: async () => assert.fail('CAPI quota should not trigger a catalogue call') },
+    capiBroker: createMetaWorkspaceCapiBroker({ enabled: () => true, now: () => +h.state.date,
+      scope: { assertContext: async () => ({ kind: 'ad_account', clinicIds: [1, 2, 3], tenantRef: 'clinic:1',
+        assetRef: 'meta-ad_account:20', connectionRef: 'connection:meta-test' }) },
+      reader: { async execute(command) {
+        const { clinicId, datasetId } = command.payload;
+        checked.push(clinicId);
+        if (clinicId === 2 && +h.state.date === initialTime) throw Object.assign(Error('Sensitive provider response'), { code: 'rate_limited', retryAfterMs: delay });
+        return { requestId: command.requestId, data: { clinicId, datasetId, credentialVerified: true, datasetReadVerified: true,
+          deliveryVerified: false, destinationRevision: '1'.repeat(64), verifiedAt: +h.state.date } };
+      } },
+    }),
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  const waiting = (await run()).capi_access;
+  assert.deepEqual(checked, [1, 2]);
+  assert.equal(waiting.retry_at, resume);
+  assert.deepEqual(waiting.targets.map(row => [row.verified, row.check_issue, row.retry_at]), [
+    [true, undefined, undefined], [false, 'rate_limited', resume], [false, 'rate_limited', resume],
+  ]);
+  assert(!JSON.stringify(waiting).includes('Sensitive provider response'));
+  const version = h.state.setting.version;
+  assert.deepEqual((await h.load(options)).capi_access, waiting);
+  assert.deepEqual((await run()).capi_access, waiting);
+  assert.deepEqual(checked, [1, 2]);
+  assert.equal(h.state.setting.version, version);
+  h.state.date = new Date(resume);
+  assert.equal((await h.load(options)).capi_access.retry_at, undefined);
+  h.state.allowed = false;
+  await assert.rejects(run(), { code: 'marketing_scope_forbidden' });
+  h.state.allowed = true;
+  const complete = (await run()).capi_access;
+  assert.deepEqual(checked, [1, 2, 2, 3]);
+  assert(complete.targets.every(row => row.verified));
+  assert.equal(complete.retry_at, undefined);
+  assert.equal(h.state.setting.activation, null);
+});
+
 test('an authorized existing pixel can be prepared without a configured ID or the Ads pixel catalogue', async () => {
   const h = harness();
   h.models.MetaConnection.findByPk = async id => ({ id, credentials_external: true, broker_app_id: '42' });
