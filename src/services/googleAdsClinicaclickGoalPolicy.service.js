@@ -41,9 +41,10 @@ async function searchGoogleAds({ runtime, query, request = googleAdsRequest, cre
   return Array.isArray(response?.results) ? response.results : [];
 }
 
-async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRequest, credentials = googleLegacyCredentials }) {
+async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRequest, credentials = googleLegacyCredentials,
+  brokerTimeoutMs = 120000 }) {
   const campaignFilter = account.campaign_ids.join(', ');
-  const deadline = Date.now() + 120000; let brokerRows = 0, brokerBytes = 0;
+  const deadline = Date.now() + brokerTimeoutMs; let brokerRows = 0, brokerBytes = 0;
   async function managed(section) {
     try {
       const remaining = deadline - Date.now();
@@ -69,6 +70,10 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       'FROM customer',
     ].join('\n'),
   });
+  if (runtime.deliveryMode === 'broker' && (trackingRows[0]?.customer?.id !== account.customer_id
+    || !trackingRows[0]?.customer?.conversionTrackingSetting?.googleAdsConversionCustomer)) {
+    throw Object.assign(Error('broker_response_invalid'), { code: 'broker_response_invalid' });
+  }
   const conversionActionRows = runtime.deliveryMode === 'broker' ? await managed('actions') : await searchGoogleAds({
     runtime,
     request,

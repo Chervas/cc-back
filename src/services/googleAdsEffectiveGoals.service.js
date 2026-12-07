@@ -7,6 +7,7 @@ const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.
 const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGooglePreparation.service');
 const { existingGoogleMeasurement, mapConversionActionRow, inspectCanonicalConversion, conversionFingerprint } = require('./googleAdsConversionPreparation.service');
 const { safe } = require('./googleAdsBrokerReader.service');
+const { reviewWorkspaceGoal } = require('./googleAdsWorkspaceGoalReview.service');
 const { MAX_TAG_ACTIONS } = require('../../services/integrations-broker/src/google-effective-goals-contract');
 const { isTagTarget } = require('../../services/integrations-broker/src/google-web-tag-target');
 const { areDestinationsCurrent, landingPages, loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
@@ -138,7 +139,7 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
 }
 
 async function addCampaignGoalProposals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
-  loadContext, loadEvidence, assess }) {
+  loadContext, loadEvidence, assess, proposalCampaignId }) {
   if (attribution?.status !== 'checked' || !attribution.conversions.length) return;
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
   const catalogue = new Map(listed.actions.map(action => [action.id, action]));
@@ -147,6 +148,7 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
     return [action.id, conversionFingerprint(action)];
   }));
   const candidates = report.flatMap(goal => {
+    if (proposalCampaignId && goal.campaign_id !== proposalCampaignId) return [];
     const campaign = byCampaign.get(goal.campaign_id);
     if (!campaign || goal.source === 'unavailable') return [];
     const allInactive = goal.actions.length > 0 && goal.actions.every(action => action.status === 'stale_tag');
@@ -189,6 +191,7 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
 }
 
 async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date(), listed, attribution,
+  goalReview, reviewGoal = reviewWorkspaceGoal,
   loadContext = googlePreparationContext,
   loadEvidence = require('./campaignWorkspace.service').loadWebEvidence,
   assess = require('./campaignWorkspacePreparation.service').assessCampaignPreparation,
@@ -234,13 +237,23 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
       return goal.source !== 'unavailable' && gap ? { ...goal, no_conversions: gap } : goal;
     });
     // Older brokers and incomplete website inspections leave only this evidence pending.
-    await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
+    if (!goalReview) await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
     if (listed && attribution) {
       await addCampaignGoalProposals(report, selection, { models, scope, customerId, listed,
-        attribution: await attribution, actions, now, loadContext, loadEvidence, assess }).catch(() => {});
+        attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
+        proposalCampaignId: goalReview?.campaignId }).catch(() => {});
+    }
+    let review;
+    if (goalReview) {
+      const { campaignId, actionId } = goalReview;
+      const goal = report.find(goal => goal.campaign_id === campaignId);
+      review = await reviewGoal({ runtime, campaignId, proposal: goal?.proposal, expectedActionId: actionId,
+        previousActionIds: goal?.actions.map(action => action.id),
+        expectedAction: listed?.actions.find(action => action.id === actionId),
+        previousConfig: configs.find(row => row.campaign.id === campaignId)?.conversionGoalCampaignConfig });
     }
     if (JSON.stringify(campaigns) !== JSON.stringify((await selectedCampaigns(scopeQuery)).campaigns)) return { status: 'unavailable' };
-    return { status: 'checked', campaigns: report };
+    return { status: 'checked', campaigns: report, ...(review ? { goal_change_review: review } : {}) };
   } catch (error) {
     return { status: 'unavailable', reason: safe(error) };
   }

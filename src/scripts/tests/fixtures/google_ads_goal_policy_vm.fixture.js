@@ -38,7 +38,8 @@ function facade(options){
 const customer='1234567890',connection={id:71,googleUserId:'fictitious-goal-subject'};
 function fixture(){
  const state={blocked:null,checks:0,provider:0,checkedRegistries:[]};
- const raw=load('src/services/googleLegacyCredentials.service.js',{sequelize:depRequire('sequelize')});
+ const raw=load('src/services/googleLegacyCredentials.service.js',{sequelize:depRequire('sequelize'),
+  '../lib/googleCutoverAdmission':{application:{run:async (_operation,work)=>work()}}});
  const names=['bindingModel','searchConsoleModel','analyticsModel','propertyRevocationModel','adsModel','adsRevocationModel','enrollmentScopeModel','enrollmentRequestModel'];
  const credentials=raw.createGoogleLegacyCredentials({connectionModel:{findByPk:async id=>({...connection,id})},...Object.fromEntries(names.map(name=>[name,{findOne:async()=>{state.checks++;state.checkedRegistries.push(name);return state.blocked===true||state.blocked===name?{google_user_id:connection.googleUserId}:null;}}]))});
  const client={googleAdsRequest:()=>{throw Error('PROVIDER_NOT_INJECTED');},normalizeCustomerId:value=>String(value||'').replace(/[^0-9]/g,'')};

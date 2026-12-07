@@ -5,6 +5,8 @@ const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 const { readGoogleEffectiveGoals } = require('../../services/googleAdsEffectiveGoals.service');
 const { conversionFingerprint } = require('../../services/googleAdsConversionPreparation.service');
+const { reviewWorkspaceGoal } = require('../../services/googleAdsWorkspaceGoalReview.service');
+const { CANONICAL_ACTIONS } = require('../../../services/integrations-broker/src/google-goal-policy-plan');
 const { preparationRevision } = require('../../lib/intake-campaign-preparation');
 const { CHECK_VERSION, landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
 
@@ -97,6 +99,68 @@ test('builds a proposal from current reception, the technical proof and the attr
   assert.deepEqual(got.campaigns[0].proposal, { event: 'schedule', clinic_id: 12, action_id: '18', count: 3, period });
   assert.equal(got.campaigns[1].proposal, undefined);
   assert(calls.every(call => ['effective_goals', 'conversion_actions'].includes(call.family)));
+});
+
+function reviewFixture() {
+  const { input, schedule } = proposalFixture();
+  const accountRef = `customers/${customer}`;
+  const campaignRef = id => `${accountRef}/campaigns/${id}`;
+  const config = id => ({ campaign_id: id, campaign_status: 'ENABLED', advertising_channel_type: 'SEARCH',
+    campaign_resource_name: campaignRef(id), resource_name: `${accountRef}/conversionGoalCampaignConfigs/${id}`,
+    goal_config_level: 'CUSTOMER', custom_conversion_goal: null });
+  const oldAction = { id: '9', status: 'ENABLED', name: 'Old form', primary_for_goal: true, category: lead.category, origin: lead.origin };
+  const canonical = Object.entries(CANONICAL_ACTIONS).map(([event, definition], i) => {
+    const id = String(20 + i);
+    return { ...schedule, name: definition.name, id, resource_name: ref(id), owner_customer: accountRef, origin: 'WEBSITE',
+      ...(event === 'schedule' ? schedule : {}) };
+  });
+  const snapshot = {
+    conversion_tracking: { customer_id: customer, conversion_customer_id: customer },
+    conversion_actions: [...canonical, oldAction],
+    custom_goals: [], campaign_configs: [config('3'), config('4')],
+    customer_conversion_goals: [lead],
+    campaign_conversion_goals: ['3', '4'].map(id => ({ campaign_id: id, ...lead,
+      resource_name: `${accountRef}/campaignConversionGoals/${id}~${lead.category}~${lead.origin}` })),
+  };
+  const calls = [];
+  const options = { runtime: input.runtime, campaignId: '3', expectedActionId: schedule.id, expectedAction: schedule,
+    proposal: { action_id: schedule.id, event: 'schedule', clinic_id: 12 }, previousActionIds: ['9'],
+    previousConfig: { goalConfigLevel: 'CUSTOMER' }, async fetchSnapshot(params) { calls.push(params); return snapshot; } };
+  return { input, snapshot, options, calls };
+}
+
+test('checking the proposal builds a single-campaign plan with the real policy planner, by reads only', async () => {
+  const { input, options, calls } = reviewFixture();
+  input.goalReview = { campaignId: options.campaignId, actionId: options.expectedActionId };
+  input.reviewGoal = request => reviewWorkspaceGoal({ ...request, fetchSnapshot: options.fetchSnapshot });
+  const result = await readGoogleEffectiveGoals(input);
+  assert.equal(result.goal_change_review.status, 'compatible');
+  assert.match(result.goal_change_review.digest, /^[0-9a-f]{64}$/);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].account, { customer_id: customer, campaign_ids: ['3'] });
+  assert.equal(calls[0].runtime, input.runtime);
+  assert.equal(result.campaigns[1].proposal, undefined);
+});
+
+test('goal review stops on changed evidence, an existing custom goal or an incomplete catalogue', async t => {
+  for (const [label, expected, mutate] of [
+    ['expected action changed', 'changed', ({ options }) => { options.expectedActionId = '19'; }],
+    ['earlier conversion became secondary', 'changed', ({ snapshot }) => { snapshot.conversion_actions.at(-1).primary_for_goal = false; }],
+    ['campaign paused', 'changed', ({ snapshot }) => { snapshot.campaign_configs[0].campaign_status = 'PAUSED'; }],
+    ['another conversion owner', 'unavailable', ({ snapshot }) => { snapshot.conversion_tracking.conversion_customer_id = '9999999999'; }],
+    ['missing purchase action', 'conversion_setup', ({ snapshot }) => { snapshot.conversion_actions.splice(4, 1); }],
+    ['existing custom goal', 'custom_goal', ({ snapshot, options }) => {
+      const resource = `customers/${customer}/customConversionGoals/61`;
+      Object.assign(options.previousConfig, { goalConfigLevel: 'CAMPAIGN', customConversionGoal: resource });
+      Object.assign(snapshot.campaign_configs[0], { goal_config_level: 'CAMPAIGN', custom_conversion_goal: resource });
+    }],
+    ['smart campaign', 'unavailable', ({ snapshot }) => { snapshot.campaign_configs[0].advertising_channel_type = 'SMART'; }],
+    ['provider denied read', 'unavailable', ({ options }) => { options.fetchSnapshot = async () => { throw Error('scope_denied'); }; }],
+  ]) await t.test(label, async () => {
+    const sample = reviewFixture();
+    mutate(sample);
+    assert.deepEqual(await reviewWorkspaceGoal(sample.options), { status: expected });
+  });
 });
 
 test('suppresses proposals on stale proof, an incompatible provider mapping or a moved campaign', async t => {

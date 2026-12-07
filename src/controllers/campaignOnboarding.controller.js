@@ -8401,6 +8401,11 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   if (!req.query.clinic_id && !req.query.group_id) {
     return res.status(400).json({ success: false, error: 'scope_required' });
   }
+  const { goal_review_campaign_id: campaignId, goal_review_action_id: actionId } = req.query;
+  const goalReview = campaignId !== undefined || actionId !== undefined;
+  if (goalReview && ![campaignId, actionId].every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id))) {
+    return res.status(400).json({ success: false, error: 'invalid_goal_review' });
+  }
 
   const scope = await resolveScopeFromInput({
     clinicIdRaw: req.query.clinic_id,
@@ -8443,14 +8448,15 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   }
   const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
   const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.group_id };
-  const attributionRead = req.query.include_attribution === 'true'
+  const attributionRead = goalReview || req.query.include_attribution === 'true'
     ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
       models: db, scope: workspaceScope, runtime, listed: result,
     }) : null;
   const [attribution, effectiveGoals] = await Promise.all([
     attributionRead,
-    req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
+    goalReview || req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
       models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead,
+      ...(goalReview ? { goalReview: { campaignId, actionId } } : {}),
     }) : null,
   ]);
   if ((attribution || effectiveGoals) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
