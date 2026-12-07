@@ -1,0 +1,33 @@
+--- a/bs-appointment.php
++++ b/bs-appointment.php
+@@ -42 +42,2 @@
+-    return $bootstrap . str_replace($tags[0][0], '', $output);
++    require_once __DIR__ . '/bs-diciembre-campanas/cookieyes-default.php';
++    return bs_capilar_cookieyes_default_markup() . "\n" . $bootstrap . str_replace($tags[0][0], '', $output);
+--- a/bs-diciembre-campanas/consentimiento.php
++++ b/bs-diciembre-campanas/consentimiento.php
+@@ -97,0 +98,4 @@
++    if ($host === 'bscapilar.es' && function_exists('cky_is_legacy') && cky_is_legacy()) {
++        require_once __DIR__.'/cookieyes-default.php';
++        $tag = bs_capilar_cookieyes_default_markup()."\n".$tag;
++    }
+--- a/bs-diciembre-campanas/privacy.js
++++ b/bs-diciembre-campanas/privacy.js
+@@ -6 +6,2 @@
+-  const consentOnly = !previewPrefix && /^\/pedir-cita\/?$/.test(location.pathname)
++  const siteConsentOnly = !previewPrefix && document.currentScript?.dataset.bsConsentOnly === 'site';
++  const bookingConsentOnly = !previewPrefix && /^\/pedir-cita\/?$/.test(location.pathname)
+@@ -7,0 +9 @@
++  const consentOnly = siteConsentOnly || bookingConsentOnly;
+@@ -82 +84 @@
+-  consent('default','denied');
++  if (!legacyCookieYes || !window.BSCapilarConsentDefaultApplied) consent('default','denied');
+@@ -84 +86 @@
+-  if (consentOnly) window.gtag('set', 'page_location', location.origin + location.pathname);
++  if (bookingConsentOnly) window.gtag('set', 'page_location', location.origin + location.pathname);
+@@ -88 +90 @@
+-  window.BSReview = Object.freeze({
++  if (!siteConsentOnly) window.BSReview = Object.freeze({
+@@ -217 +219 @@
+-      if (event.target.closest('.wt-cli-accept-btn, .wt-cli-accept-all-btn, .wt-cli-reject-btn, .cli_setting_save_button')) {
++      if (event.target.closest('.wt-cli-accept-btn, .wt-cli-accept-all-btn, .wt-cli-reject-btn, .wt-cli-privacy-btn, .cli_setting_save_button, .cookielawinfo-cookie-delete')) {
