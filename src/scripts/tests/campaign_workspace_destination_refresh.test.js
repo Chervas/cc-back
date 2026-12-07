@@ -555,7 +555,7 @@ test('landings share one legal check per origin and keep prior verified observat
   ]);
   for (const page of pages.slice(0, 2)) {
     assert.deepEqual(await inspectLanding(page, record, { createInspection, legalChecks }), {
-      status: 'verified', contact_actions: { form: false, phone: false, whatsapp: false },
+      status: 'verified', google_web_tags: [], contact_actions: { form: false, phone: false, whatsapp: false },
     });
   }
   assert.deepEqual(fetched, [first, second]);
@@ -566,12 +566,16 @@ test('the inventory lists public contact actions and follows the same-site booki
   const { CHECK_VERSION, landingPages, inspectLanding, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
   const site = 'https://example.test';
   const booking = `${site}/pedir-cita/?tratamiento=facial`;
-  const campaign = { destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
+  const campaign = { provider: 'google_ads', destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
     urls: [`${site}/ads/labios/`, `${site}/ads/ficha/?oferta=17`] };
   const html = `<form><input type="email" autocomplete="username"><input type="password"></form>
     <template><form><input type="email"></form></template><a hidden href="tel:+34966000000">Hidden</a>
     <a href="tel:+34966000001">Llama</a><a href="https://wa.me/34600000000">WhatsApp</a>
-    <a href="/pedir-cita/?tratamiento=facial&amp;utm_source=google">Pide tu cita</a>`;
+    <a href="/pedir-cita/?tratamiento=facial&amp;utm_source=google">Pide tu cita</a>
+    <script>gtag('event', 'conversion', {send_to: 'AW-123456789/Formulario'});</script>
+    <script>// gtag('event', 'conversion', {send_to: 'AW-123456789/Comentada'});</script>
+    <script type="application/json">{"send_to":"AW-123456789/Datos"}</script>
+    <template><script>gtag('event', 'conversion', {send_to: 'AW-123456789/Inerte'});</script></template>`;
   const verified = { installed: true, runtime_compatible: true, consent_mode_detected: true, google_consent_mode_detected: true,
     security_transport: 'same_origin_server_bridge' };
   const landingRecord = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
@@ -602,10 +606,12 @@ test('the inventory lists public contact actions and follows the same-site booki
     assert.deepEqual(page.contactActions, actions);
     assert.equal(page.serverForm, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);
+    assert.deepEqual(page.googleWebTags, [require('node:crypto').createHash('sha256').update('AW-123456789/Formulario').digest('hex')]);
     assert.equal(page.due, false);
   }
   assert.ok(!JSON.stringify(cache).includes('34600000000'));
   assert.ok(!JSON.stringify(cache).includes('/pedir-cita/'));
+  assert.ok(!JSON.stringify(cache).includes('AW-123456789'));
 });
 
 test('only a same-origin signed form can prepare reception without browser interception', async () => {
@@ -651,7 +657,7 @@ test('an unchecked, redirected or throttled booking link never removes the landi
     }, evaluateSnippetHtml: async (_html, url) => url !== page.url && option === 'no_capture' ? { installed: false } : verified,
     verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
     const outcome = await inspectLanding(page, { config: {} }, { createInspection });
-    assert.deepEqual(outcome, { status: 'verified', contact_actions: { form: false, phone: false, whatsapp: false, booking: 'unverified' } });
+    assert.deepEqual(outcome, { status: 'verified', google_web_tags: [], contact_actions: { form: false, phone: false, whatsapp: false, booking: 'unverified' } });
     assert.deepEqual(observed, ['foreign', 'action_parameter'].includes(option) ? [page.url] : [page.url, `${site}/pedir-cita/`]);
   }
 });
@@ -680,7 +686,7 @@ test('a same-page valuation link can reveal a form without treating a telephone 
       consent_mode_detected: true, google_consent_mode_detected: true }),
     verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
     const result = await inspectLanding(page, { config: {} }, { createInspection });
-    assert.deepEqual(result, { status: 'verified', contact_actions: { form: false, phone: true, whatsapp: false,
+    assert.deepEqual(result, { status: 'verified', google_web_tags: [], contact_actions: { form: false, phone: true, whatsapp: false,
       ...(booking ? { booking } : {}) } });
     assert.deepEqual(observed, extraRequest ? [page.url, page.url + '?contactar=1'] : [page.url]);
   }

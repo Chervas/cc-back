@@ -196,7 +196,7 @@ function projectPage(name, raw, payload, account, options) {
     if (name === 'optimization_targets') return optimizationTargets.project(row, payload, account);
     if (name === 'campaign_quality') return campaignQuality.project(row, payload, account);
     if (name === 'campaign_attribution') return attribution.project(row, payload, account);
-    if (name === 'effective_goals') return effectiveGoals.project(row, payload, account);
+    if (name === 'effective_goals') return effectiveGoals.project(row, payload, account, options);
     if (name === 'goal_policy') return goalPolicy.project(row, payload, account);
     if (optimizationEvidence.FAMILIES.includes(name)) return optimizationEvidence.project(name, row, payload, account);
     if (name === 'leads') return leads.project(row, payload, account);

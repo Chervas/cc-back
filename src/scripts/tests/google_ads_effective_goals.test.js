@@ -4,6 +4,8 @@ const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 const { readGoogleEffectiveGoals } = require('../../services/googleAdsEffectiveGoals.service');
+const { preparationRevision } = require('../../lib/intake-campaign-preparation');
+const { CHECK_VERSION, landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
 
 const customer = '1234567890';
 const lead = { category: 'SUBMIT_LEAD_FORM', origin: 'WEBSITE', biddable: true };
@@ -43,7 +45,7 @@ function fixture() {
     now: new Date('2026-12-07T07:15:00Z'),
     async loadInventory() { return { campaigns }; },
   };
-  return { input, data, selection, calls };
+  return { input, data, selection, calls, campaigns };
 }
 
 test('distinguishes inherited and campaign-specific actions, including a secondary action in a custom goal', async () => {
@@ -55,6 +57,46 @@ test('distinguishes inherited and campaign-specific actions, including a seconda
   assert.deepEqual(calls[0].payload.campaignIds, ['3', '4']);
   assert.deepEqual(calls.find(call => call.payload.section === 'campaign_goals').payload.campaignIds, ['4']);
   assert.deepEqual(calls.find(call => call.payload.section === 'custom_goals').payload.customGoalIds, ['61']);
+});
+
+test('only the exact effective website action is compared with fresh landing observations of its own clinic', async () => {
+  const { input, data, calls, campaigns } = fixture();
+  const target = 'a'.repeat(64), anotherTag = 'b'.repeat(64);
+  const urls = ['https://example.test/ads/first/', 'https://example.test/ads/second/', 'https://example.test/ads/third/'];
+  const landing = { destination: 'web', destinationCheckedAt: input.now.toISOString(), destinationComplete: true, urls };
+  Object.assign(campaigns[0], landing);
+  Object.assign(campaigns[1], landing);
+  data.activity.push({ conversionAction: { resourceName: ref('10') }, metrics: { conversionLastReceivedRequestDateTime: '2026-11-06' } });
+  data.web_tags = [
+    { conversionAction: { id: '9', webTagTarget: target } },
+    { conversionAction: { id: '10', webTagTarget: anotherTag } },
+  ];
+  const selectedClinics = [{ id_clinica: 12 }, { id_clinica: 15 }];
+  input.loadInventory = async () => ({ campaigns, selectedClinics, groups: [] });
+  const records = selectedClinics.map((clinic, index) => {
+    const record = { assignment_scope: 'clinic', clinic_id: clinic.id_clinica, domains: ['example.test'], config: {} };
+    const ids = landingPages(landing, { domains: record.domains, observations: {} }, input.now).map(page => page.id);
+    const checked_at = input.now.toISOString();
+    const observed = { status: 'verified', checked_at, version: CHECK_VERSION };
+    record.config.campaign_landing_checks = { revision: preparationRevision(record), observations: index
+      ? { [ids[0]]: { ...observed, google_web_tags: [target] } }
+      : { [ids[0]]: { ...observed, google_web_tags: [target, anotherTag] },
+        [ids[1]]: { ...observed, google_web_tags: [] },
+        [ids[2]]: { ...observed, checked_at: '2026-12-05T00:00:00Z', google_web_tags: [target] } } };
+    return record;
+  });
+  input.models.IntakeConfig = { async findAll() { return records; } };
+  const result = await readGoogleEffectiveGoals(input);
+  assert.deepEqual(result.campaigns.map(goal => goal.actions[0].web_tag), [
+    { expected_pages: 3, checked_pages: 2, matching_pages: 1 },
+    { expected_pages: 3, checked_pages: 1, matching_pages: 0 },
+  ]);
+  assert.deepEqual(calls.find(call => call.payload.section === 'web_tags').payload.actionIds, ['9', '10']);
+  assert.doesNotMatch(JSON.stringify(result), new RegExp(`${target}|${anotherTag}|example.test`));
+  delete data.web_tags;
+  const legacy = await readGoogleEffectiveGoals(input);
+  assert.equal(legacy.status, 'checked');
+  assert(legacy.campaigns.every(goal => !goal.actions.some(action => action.web_tag)));
 });
 
 test('a shared conversion owner, incomplete provider result or moving scope cannot appear as confirmed', async () => {

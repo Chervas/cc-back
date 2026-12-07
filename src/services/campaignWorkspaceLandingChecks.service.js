@@ -2,6 +2,8 @@
 
 const { Op } = require('sequelize');
 const { setTimeout: delay } = require('node:timers/promises');
+const { parseDocument } = require('htmlparser2');
+const { webTagTargets, isTagTargets } = require('../../services/integrations-broker/src/google-web-tag-target');
 const { preparationRevision } = require('../lib/intake-campaign-preparation');
 const { createIntakeSiteInspection } = require('../lib/intake-site-inspection');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
@@ -79,6 +81,25 @@ function publishedContactActions(observation, now) {
     whatsapp: !!(html?.whatsapp || rendered.whatsapp), ...(booking ? { booking } : {}) };
 }
 
+function inlineGoogleTags(html) {
+  const pending = parseDocument(html).children.slice();
+  const targets = new Set();
+  while (pending.length) {
+    const node = pending.pop();
+    if (node.type === 'script') {
+      const { src, type } = node.attribs;
+      if (src !== undefined || !['', 'text/javascript', 'application/javascript', 'module'].includes((type || '').trim().toLowerCase())) continue;
+      const found = webTagTargets(node.children.map(child => child.data || '').join(''));
+      if (found === null) return null;
+      for (const target of found) targets.add(target);
+      if (!isTagTargets([...targets])) return null;
+    } else if (node.type === 'tag' && !['template', 'noscript'].includes(node.name)) {
+      for (const child of node.children) pending.push(child);
+    }
+  }
+  return [...targets].sort();
+}
+
 function landingPages(campaign, installation, now) {
   const pages = new Map();
   for (const raw of campaign.urls || []) {
@@ -93,11 +114,15 @@ function landingPages(campaign, installation, now) {
     const covered = !!domain && installation?.domains.includes(domain);
     const status = !covered ? 'installation_missing' : !valid ? 'pending' : prior.status;
     const contactActions = covered && valid && readableContactObservation(prior) ? publishedContactActions(prior, now) : null;
+    const tagObservation = covered && valid && campaign.provider === 'google_ads'
+      && (prior.google_web_tags === null || isTagTargets(prior.google_web_tags));
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
+      ...(tagObservation && prior.google_web_tags !== null ? { googleWebTags: prior.google_web_tags } : {}),
       ...(covered && valid && prior.version === CHECK_VERSION && prior.server_form === true
         && RESULTS_WITH_RUNTIME.has(prior.status) ? { serverForm: true } : {}),
-      due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION) && age >= RETRY_MS) });
+      due: covered && (!valid || (status !== 'verified' || prior.version !== CHECK_VERSION
+        || campaign.provider === 'google_ads' && !tagObservation) && age >= RETRY_MS) });
   }
   return [...pages.values()];
 }
@@ -208,7 +233,8 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   const texts = recordConfig.texts || {};
   const legalUrls = [texts.legal_url || texts.terms_url, texts.cookies_url, texts.privacy_url];
   const checkLegal = checkedUrl => checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks });
-  const observation = async status => ({ status, ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal).catch(() => null) });
+  const observation = async status => ({ status, google_web_tags: inlineGoogleTags(fetched.html),
+    ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal).catch(() => null) });
   if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
   if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
   const legal = await checkLegal(fetched.finalUrl);
@@ -234,9 +260,10 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     let rateLimit;
     try {
       for (const page of pages.slice(batchStart, batchStart + BATCH_SIZE)) {
-        const { status, contact_actions, server_form } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
+        const { status, contact_actions, server_form, google_web_tags } = await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks });
         if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
         observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
+          ...(google_web_tags === null || isTagTargets(google_web_tags) ? { google_web_tags } : {}),
           ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
       }
     } catch (error) {
