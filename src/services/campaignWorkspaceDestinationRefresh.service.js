@@ -3,7 +3,7 @@
 const { createHash } = require('node:crypto');
 const { Op } = require('sequelize');
 const { workspaceSignalAvailable, workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
-const { reconcileAutomaticSharedAssignments } = require('./campaignWorkspaceSharedAccount.service');
+const { reconcileAutomaticSharedAssignments, setupAssignmentCandidates, campaignKey } = require('./campaignWorkspaceSharedAccount.service');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { freshObservation } = require('./campaignWorkspaceReport.service');
 const google = require('./campaignWorkspaceGoogleDestination.service');
@@ -143,6 +143,11 @@ function loadWebInstallations({ models, inventory, campaigns, now, transaction }
     .filter(clinic => clinics.has(Number(clinic.id_clinica))), groups: inventory.groups || [], transaction });
 }
 
+function pendingSetupAssignments({ models, scope, inventory, setting, now, transaction }) {
+  return setupAssignmentCandidates({ models, scope, campaigns: inventory.campaigns.filter(row => campaignIncluded(row, setting)),
+    clinics: inventory.selectedClinics || [], accounts: inventory.accounts || [], now, transaction });
+}
+
 async function requestSetupChecks({ models, scope, actorId, input, hasAccess, loadInventory = inventoryFor({}),
   enqueue = enqueueFor({}), schedule = id => require('./jobScheduler.service').triggerImmediate(id),
   env = process.env, now = new Date() }) {
@@ -156,9 +161,10 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
     const current = await refreshScope({ models, setting, actorId, hasAccess, transaction });
     if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
     const inventory = await loadInventory({ models, scope, transaction });
+    const assignments = await pendingSetupAssignments({ models, scope, inventory, setting, now, transaction });
     const activeByAccount = new Map();
     for (const campaign of inventory.campaigns) {
-      if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
+      if ((!campaign.assigned && !assignments.has(campaignKey(campaign))) || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
         || !campaignIncluded(campaign, setting)) continue;
       const key = `${campaign.provider}:${campaign.account_id}`;
       if (!activeByAccount.has(key)) activeByAccount.set(key, []);
@@ -172,13 +178,19 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       const key = `${account.provider}:${account.account_id}`;
       const campaigns = activeByAccount.get(key);
       if (!campaigns?.length || !id(account.account_id)) continue;
+      const assignmentCheck = campaigns.some(row => assignments.has(campaignKey(row)));
       const providerCheck = setupProviderEnabled(where, account.provider, account.account_id, env)
-        && campaigns.some(row => needsSetupCheck(row, now, env));
+        && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env)));
       const landingCheck = webCampaigns(campaigns, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
-      if (!providerCheck && !landingCheck) continue;
+      if (!providerCheck && !landingCheck && !assignmentCheck) continue;
       activeByAccount.delete(key);
       // Completed checks keep this key. A change in the active assignments can need new work within the cooldown.
-      const activeRevision = createHash('sha256').update(JSON.stringify(campaigns.map(row => [row.campaign_id, row.clinicId, installations.get(row.clinicId)?.revision]).sort())).digest('hex');
+      const activeRows = campaigns.map(row => {
+        const clinic = assignments.get(campaignKey(row));
+        const revision = [row.campaign_id, row.clinicId, installations.get(row.clinicId)?.revision];
+        return clinic ? [...revision, clinic] : revision;
+      });
+      const activeRevision = createHash('sha256').update(JSON.stringify(activeRows.sort())).digest('hex');
       results.push(await enqueue({ type: JOB_TYPE, origin: SETUP_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
         payload: { schema_version: 1, setting_id: setting.id, provider: account.provider,
           account_id: account.account_id, cycle_at: cycleAt, selection_revision: selection,
@@ -234,18 +246,35 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     if (selected?.length !== 1) fail('workspace_destination_account_not_selected');
     const accountReference = { provider: payload.provider, account_id: payload.account_id };
     let inventory = await loadInventory({ models, scope, accountReference });
-    if (!setup && scope.groupId && inventory.campaigns.some(row => !row.assigned && campaignIncluded(row, setting))) {
-      const group = await models.GrupoClinica.findByPk(scope.groupId, { attributes: ['ads_assignment_mode'], raw: true });
-      if (group?.ads_assignment_mode === 'automatic') {
+    let assigned = 0;
+    if (scope.groupId && inventory.campaigns.some(row => !row.assigned && campaignIncluded(row, setting))) {
+      const automatic = setup ? !payload.after_campaign_id
+        && (await pendingSetupAssignments({ models, scope, inventory, setting, now: instant(deps) })).size > 0
+        : (await models.GrupoClinica.findByPk(scope.groupId, { attributes: ['ads_assignment_mode'], raw: true }))?.ads_assignment_mode === 'automatic';
+      if (automatic) {
         try {
-          const assigned = await reconcileAutomaticSharedAssignments({ models, scope, reference: accountReference, actorId, hasAccess,
-            loadInventory, now: () => instant(deps) });
+          const reconcile = deps.reconcileAssignments || reconcileAutomaticSharedAssignments;
+          assigned = await reconcile({ models, scope, reference: accountReference, actorId, hasAccess,
+            loadInventory, now: () => instant(deps), ...(setup ? { matchesSelection: current => current.preferences?.mode === 'measurement'
+              && selectionDigest(current) === initialSetting } : {}) });
           if (assigned) inventory = await loadInventory({ models, scope, accountReference });
         } catch (error) {
           // No authority to assign across owners. Keep checking the campaigns already attributed to this scope.
           if (!['workspace_shared_account_access_required', 'workspace_assignment_account_forbidden',
             'workspace_account_not_mapped', 'workspace_assignment_already_reviewed'].includes(error?.code)) throw error;
         }
+      }
+    }
+    const assignmentResult = assigned ? { automatically_assigned: assigned } : {};
+    if (setup && assigned) {
+      const remaining = await pendingSetupAssignments({ models, scope, inventory, setting, now: instant(deps) });
+      if (remaining.size) {
+        const remainingHash = createHash('sha256').update(JSON.stringify([...remaining].sort())).digest('hex');
+        await enqueueFor(deps)({ type: JOB_TYPE, origin: SETUP_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
+          payload: { schema_version: 1, setting_id: setting.id, provider: payload.provider, account_id: payload.account_id,
+            cycle_at: payload.cycle_at, selection_revision: payload.selection_revision, ...(landingOnly ? { landing_only: true } : {}) },
+          dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:assign:${remainingHash}` });
+        return { status: 'completed', checked: 0, continued: true, ...assignmentResult };
       }
     }
     const clinicSettings = scope.groupId ? await models.CampaignWorkspaceSetting.findAll({
@@ -265,7 +294,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
         : !setup || needsSetupCheck(row, checkTime, env) || landingPending.has(row.campaign_id))
       && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
       .sort((a, b) => a.campaign_id < b.campaign_id ? -1 : a.campaign_id > b.campaign_id ? 1 : 0);
-    if (!candidates.length) return { status: 'completed', checked: 0, pending_assignment: pendingAssignment };
+    if (!candidates.length) return { status: 'completed', checked: 0, pending_assignment: pendingAssignment, ...assignmentResult };
     const campaign = candidates[0];
     const reference = { account_id: payload.account_id, campaign_id: campaign.campaign_id };
     const identity = { provider: payload.provider, ...reference };
@@ -331,7 +360,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:${campaign.campaign_id}` });
     return { status: 'completed', checked: fresh ? 0 : 1, cached: fresh ? 1 : 0,
       pending_assignment: pendingAssignment, continued: candidates.length > 1, campaign_id: campaign.campaign_id,
-      ...(checkedPages ? { checked_pages: checkedPages } : {}) };
+      ...(checkedPages ? { checked_pages: checkedPages } : {}), ...assignmentResult };
   } catch (error) {
     const code = safeError(error);
     const retryable = /_(rate_limited|unavailable|check_timeout|check_busy|check_conflict)$/.test(code)

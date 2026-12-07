@@ -328,7 +328,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       const now = new Date();
       const owner = settingScope(context.scope);
       const campaigns = (result.campaigns || []).map(({ webCheckPending, ...item }) => ({ ...item, automaticReceptionCheck:
-        (setupProviderEnabled(owner, item.campaign.provider, item.campaign.account_id, process.env)
+        item.automaticAssignment === true || (setupProviderEnabled(owner, item.campaign.provider, item.campaign.account_id, process.env)
           && needsSetupCheck(item.campaign, now, process.env))
           || (webCheckPending === true && /^(ACTIVE|ENABLED)$/i.test(item.campaign.status || '')
             && freshObservation(item.campaign.lastSeenAt, now)) }));

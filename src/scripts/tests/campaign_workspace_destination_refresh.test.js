@@ -88,6 +88,57 @@ function setupHarness(provider = 'google_ads') {
     scope: { groupId: null, clinicIds: [1] }, actorId: 7, schedule: async id => { started.push(id); }, ...overrides }) };
 }
 
+test('opening preparation assigns a group in bounded batches even with provider checks closed', async () => {
+  const h = setupHarness('meta_ads');
+  const { state, deps } = h;
+  const scope = { groupId: 5, clinicIds: [1, 2] };
+  Object.assign(state.setting, { scope_type: 'group', scope_id: 5 });
+  state.members = [{ id_clinica: 1, nombre_clinica: 'Centro', estado_clinica: true },
+    { id_clinica: 2, nombre_clinica: 'Norte', estado_clinica: true }];
+  const eligible = Array.from({ length: 11 }, (_, i) => ({ id: `meta_ads:20:${100 + i}`, campaign_id: String(100 + i),
+    provider: 'meta_ads', account_id: '20', name: '*Norte* | Campaña activa', status: 'ACTIVE', lastSeenAt: NOW.toISOString(), assigned: false }));
+  const excluded = { ...eligible[0], id: 'meta_ads:20:200', campaign_id: '200' };
+  const ambiguous = { ...eligible[0], id: 'meta_ads:20:201', campaign_id: '201', name: '*Norte* | *Centro* | Ambas clínicas' };
+  const assignedBefore = { ...eligible[0], id: 'meta_ads:20:202', campaign_id: '202', assigned: true, clinicId: 1 };
+  state.campaigns = [...eligible, excluded, ambiguous, assignedBefore];
+  const selection = state.setting.accounts[0];
+  selection.include_future = false;
+  selection.campaign_ids = [...eligible, ambiguous, assignedBefore].map(row => row.campaign_id);
+  const original = structuredClone(state.setting);
+  state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+  deps.models.GrupoClinica = { findByPk: async () => ({ ads_assignment_mode: 'automatic', ads_assignment_delimiter: '*' }) };
+  deps.loadInventory = async () => ({ campaigns: state.campaigns, selectedClinics: state.members,
+    accounts: [{ provider: 'meta_ads', id: '20', shared: true }] });
+  deps.reconcileAssignments = async options => {
+    assert.deepEqual(options.scope, scope);
+    assert.deepEqual(options.reference, { provider: 'meta_ads', account_id: '20' });
+    assert.equal(options.actorId, 7);
+    assert.equal(options.matchesSelection(state.setting), true);
+    assert.equal(options.matchesSelection({ ...state.setting, accounts: [] }), false);
+    const batch = eligible.filter(row => !row.assigned).slice(0, 10);
+    for (const row of batch) Object.assign(row, { assigned: true, clinicId: 2 });
+    return batch.length;
+  };
+  const request = () => h.request({ scope, loadInventory: deps.loadInventory });
+  assert.deepEqual(await request(), { success: true, pending: 1 });
+  assert.deepEqual(await request(), { success: true, pending: 1 });
+  assert.deepEqual(h.started, [1]);
+  const [work] = h.jobs.values();
+  assert.equal(work.payload.landing_only, true);
+  assert.deepEqual(await h.run(work.payload, work), { status: 'completed', checked: 0, continued: true, automatically_assigned: 10 });
+  const [next] = state.queued;
+  assert.deepEqual(await h.run(next.payload, { ...next, requested_by: next.requestedBy }),
+    { status: 'completed', checked: 0, pending_assignment: 1, automatically_assigned: 1 });
+  assert.equal(state.queued.length, 1);
+  assert.ok(eligible.every(row => row.clinicId === 2));
+  assert.equal(assignedBefore.clinicId, 1);
+  assert.equal(ambiguous.assigned, false);
+  assert.equal(excluded.assigned, false);
+  assert.deepEqual(state.setting, original);
+  assert.deepEqual(state.calls, []);
+  assert.deepEqual(await request(), { success: true, pending: 0 });
+});
+
 test('a scoped Google pilot refreshes expired destinations only when opening preparation', async () => {
   const h = setupHarness();
   delete h.state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;

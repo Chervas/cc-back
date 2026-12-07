@@ -27,6 +27,25 @@ const query = transaction => ({ raw: true, transaction, ...(transaction ? { lock
 const validId = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
 const active = (row, now) => /^(ACTIVE|ENABLED)$/i.test(row.status) && freshObservation(row.lastSeenAt, now);
 const ids = rows => [...new Set(rows.map(row => Number(row.id_clinica)))].sort((a, b) => a - b);
+const campaignKey = ({ provider, account_id, campaign_id }) => `${provider}:${account_id}:${campaign_id}`;
+
+async function setupAssignmentCandidates({ models, scope, campaigns, clinics, accounts, now, transaction }) {
+  if (!scope.groupId) return new Map();
+  const pending = campaigns.filter(row => !row.assigned && active(row, now) && accounts.some(account => account.provider === row.provider
+    && account.id === row.account_id && account.shared && !account.sharedOutsideScope));
+  if (!pending.length) return new Map();
+  const group = await models.GrupoClinica.findByPk(scope.groupId, {
+    attributes: ['ads_assignment_mode', 'ads_assignment_delimiter'], raw: true, transaction,
+  });
+  if (group?.ads_assignment_mode !== 'automatic') return new Map();
+  const matcher = buildClinicMatcher(assignmentClinics(clinics), { delimiter: group.ads_assignment_delimiter || '**', requireDelimiter: true });
+  const matches = new Map();
+  for (const row of pending) {
+    const clinicId = matcher.matchFromText(row.name, { level: 'campaign' }).match?.clinic.id;
+    if (clinicId) matches.set(campaignKey(row), clinicId);
+  }
+  return matches;
+}
 
 function pendingSharedAssignments(campaigns, setting, now = new Date()) {
   const pending = new Map();
@@ -175,6 +194,7 @@ async function reconcileAutomaticSharedAssignments(options) {
     if (lockAuthority) await lockAuthority(transaction);
     const context = await sharedAccountContext({ ...options, transaction });
     if (!context.automatic?.enabled || !context.setting?.accounts?.length) return 0;
+    if (options.matchesSelection && !options.matchesSelection(context.setting)) fail('workspace_destination_scope_changed');
     const matches = context.campaigns.filter(row => row.automaticClinicId && row.active && !row.assigned
       && campaignIncluded(row, context.setting)).slice(0, 10);
     for (const campaign of matches) await createReviewedAssignment({ models, actorId, campaign, clinicId: campaign.automaticClinicId,
@@ -251,4 +271,5 @@ async function loadSharedAccountRefresh({ input, jobId,
   return jobState(job);
 }
 
-module.exports = { sharedAccountReference, sharedAccountContext, pendingSharedAssignments, loadSharedAccountReview, assignSharedAccountCampaigns, reconcileAutomaticSharedAssignments, requestSharedAccountRefresh, loadSharedAccountRefresh };
+module.exports = { sharedAccountReference, sharedAccountContext, pendingSharedAssignments, setupAssignmentCandidates, campaignKey,
+  loadSharedAccountReview, assignSharedAccountCampaigns, reconcileAutomaticSharedAssignments, requestSharedAccountRefresh, loadSharedAccountRefresh };

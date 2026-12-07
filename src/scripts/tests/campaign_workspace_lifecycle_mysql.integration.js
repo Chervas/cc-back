@@ -25,9 +25,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.LeadAttributionAudit.associate(models);
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
-  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'ClinicMetaAsset', 'SocialAdsEntity',
+  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'GoogleConnectionAssignment', 'ClinicMetaAsset', 'SocialAdsEntity',
     'SocialAdsInsightsDaily', 'MetaSignalDelivery', 'MetaConnectionAssignment', 'MetaMarketingBrokerBinding',
-    'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
+    'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'ExternalCampaignAssignmentAudit', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
     'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget', 'CitaPaciente',
@@ -64,7 +64,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
   const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
   const { resolveWorkspaceSignalRoute } = require('../../services/campaignWorkspaceSignalRouting.service');
-  const { requestSetupChecks, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+  const { requestSetupChecks, runDestinationRefresh, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
   const verifiedSite = (clinicId, host, formCaptureEnabled = true, phoneCaptureEnabled = false, webEventsEnabled = false) => {
@@ -792,6 +792,46 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const dailyClicks = await models.WebClickDaily.findOne({ where: { clinic_id: clinic, page_url: renderUrl, click_type: 'booking_click' } });
     assert.equal(Number(dailyClicks.clicks), 3);
     report.checks.push('booking clicks preserve only the consented account and campaign, stay on the signed site, and never confirm receipt or prepare advertising delivery');
+
+    const assignmentGroup = 17, assignmentAccount = '1029384756';
+    const assignmentScope = { scope: `group:${assignmentGroup}` };
+    partialSignalEvidence = null;
+    await models.GrupoClinica.create({ id_grupo: assignmentGroup, nombre_grupo: 'Revisión automática ficticia',
+      ads_assignment_mode: 'automatic', ads_assignment_delimiter: '*' });
+    for (const [clinicId, name] of [[801, 'Centro ficticio'], [802, 'Norte ficticio']]) {
+      await models.Clinica.create({ id_clinica: clinicId, grupoClinicaId: assignmentGroup, nombre_clinica: name, estado_clinica: true });
+      await models.UsuarioClinica.create({ id_usuario: actor, id_clinica: clinicId, rol_clinica: 'agencia', estado_invitacion: 'aceptada' });
+    }
+    await models.ClinicGoogleAdsAccount.create({ clinicaId: null, grupoClinicaId: assignmentGroup, assignmentScope: 'group',
+      googleConnectionId: 7, customerId: assignmentAccount, descriptiveName: 'Cuenta ficticia de asignación', isActive: true });
+    await models.GoogleConnectionAssignment.create({ scopeKey: assignmentScope.scope, grupoClinicaId: assignmentGroup,
+      assignmentScope: 'group', googleConnectionId: 7, status: 'active' });
+    await models.ExternalCampaignInventory.bulkCreate([
+      ['1701', '*Norte ficticio* | Primera visita'], ['1702', '*Norte ficticio* y *Centro ficticio* | Marca'], ['1703', '*Centro ficticio* | Excluida'],
+    ].map(([id, name]) => ({ provider: 'google_ads', customer_id: assignmentAccount, campaign_id: id,
+      campaign_name: name, status: 'ENABLED', last_seen_at: new Date() })));
+    const selected = [{ provider: 'google_ads', account_id: assignmentAccount, include_future: false, campaign_ids: ['1701', '1702'] }];
+    await ok(request('PUT', '/configuration', { expected_version: 0, accounts: selected }, assignmentScope));
+    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, assignmentScope));
+    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+    const beforeAssignment = await ok(request('GET', '/preparation', undefined, assignmentScope));
+    assert.deepEqual(beforeAssignment.campaigns.map(item => [item.campaign.campaign_id, item.automaticReceptionCheck]), [['1701', true], ['1702', false]]);
+    assert.deepEqual(await ok(request('POST', '/preparation/reception-check', {}, assignmentScope)), { success: true, pending: 1 });
+    const assignmentJob = await models.JobRequest.findByPk(scheduledChecks.at(-1), { raw: true });
+    assert.equal(assignmentJob.payload.landing_only, true);
+    const forbiddenProvider = () => assert.fail('Local assignment cannot use Google Ads');
+    assert.deepEqual(await runDestinationRefresh(assignmentJob.payload, assignmentJob,
+      { models, hasAccess, googleContext: forbiddenProvider, refreshGoogle: forbiddenProvider }),
+    { status: 'completed', checked: 0, pending_assignment: 1, automatically_assigned: 1 });
+    const audited = await models.ExternalCampaignAssignment.findAll({ where: { customer_id: assignmentAccount }, raw: true });
+    assert.deepEqual(audited.map(row => [row.campaign_id, row.clinica_id, row.match_kind]), [['1701', 802, 'exact']]);
+    assert.equal(await models.ExternalCampaignAssignmentAudit.count({ where: { assignment_id: audited[0].id, actor_user_id: actor } }), 1);
+    const afterAssignment = await ok(request('GET', '/preparation', undefined, assignmentScope));
+    assert.deepEqual(afterAssignment.configuration.accounts, selected);
+    assert.equal(afterAssignment.configuration.activation, null);
+    assert.equal(afterAssignment.automaticReceptionCheck, false);
+    assert.deepEqual(await ok(request('POST', '/preparation/reception-check', {}, assignmentScope)), { success: true, pending: 0 });
+    report.checks.push('authenticated preparation assigns and audits exactly one fresh named campaign in MySQL with Google closed; ambiguous and excluded campaigns stay untouched');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

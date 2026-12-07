@@ -211,6 +211,19 @@ test('automatic continuation covers fresh, unambiguous included campaigns and pr
   assert.equal(f.state.assignments[0].clinica_id, 2);
 });
 
+test('an automatic setup job rechecks the selection while holding the assignment locks', async () => {
+  const f = fixture();
+  f.state.mode = 'automatic';
+  f.state.owners = f.state.owners.slice(0, 1);
+  Object.assign(f.state.campaigns[0], { name: '**Norte** | Campaign', status: 'ENABLED', lastSeenAt: '2026-09-11T10:00:00Z' });
+  const options = { ...f.options, reference: { provider: 'google_ads', account_id: '20' } };
+  await assert.rejects(reconcileAutomaticSharedAssignments({ ...options, matchesSelection: setting => setting.version === 2 }),
+    { code: 'workspace_destination_scope_changed' });
+  assert.equal(f.state.assignments.length, 0);
+  assert.equal(await reconcileAutomaticSharedAssignments({ ...options, matchesSelection: setting => setting.version === 1 }), 1);
+  assert.equal(f.state.audits.length, 1);
+});
+
 test('a refresh queues a read for one account and status is tied to both account and scope', async () => {
   const f = fixture();
   let queued = 0;

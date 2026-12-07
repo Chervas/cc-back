@@ -78,6 +78,15 @@ test('configuration returns the two assignment counts without changing the saved
   assert.deepEqual(h.res.body.accounts, [{ ...account, pendingAssignmentCount: 1, pendingAssignmentCountOutsideSelection: 1 }]);
   assert.deepEqual(h.res.body.configuration.accounts, setting.accounts);
 });
+test('preparation exposes the local assignment action even when no destination data has been checked', async () => {
+  const campaign = { provider: 'meta_ads', account_id: '20', campaign_id: '91', assigned: false, status: 'ACTIVE' };
+  const h = harness({ prepare: async () => ({ success: true, campaigns: [
+    { campaign, automaticAssignment: true }, { campaign: { ...campaign, campaign_id: '92' } },
+  ] }) });
+  await h.run('preparation');
+  assert.equal(h.res.body.automaticReceptionCheck, true);
+  assert.deepEqual(h.res.body.campaigns.map(item => item.automaticReceptionCheck), [true, false]);
+});
 test('Google destination check enforces write scope and cached reads expose no private grant', async () => {
   const forbidden = harness({ hasAccess: async input => input.access === 'read', refreshGoogle: () => assert.fail('forbidden check') });
   await forbidden.run('refreshGoogle'); assert.equal(forbidden.res.statusCode, 403);

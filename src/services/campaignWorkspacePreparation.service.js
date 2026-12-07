@@ -6,6 +6,7 @@ const { loadWorkspaceInventory, loadWebEvidence } = require('./campaignWorkspace
 const { settingScope, campaignIncluded, publicSettings } = require('./campaignWorkspaceSettings.service');
 const { resolveModeStateForScope } = require('./campaignMode.service');
 const { assignmentClinics } = require('./campaignWorkspaceAssignment.service');
+const { setupAssignmentCandidates, campaignKey } = require('./campaignWorkspaceSharedAccount.service');
 const { CAPI, signalTarget, loadSignalAuthorizationReview } = require('./campaignWorkspaceSignalAuthorization.service');
 const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 const { accountIncludes } = require('./campaignWorkspaceSignalPolicy.service');
@@ -178,7 +179,10 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   })) };
   const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installations,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
+  const assignments = preferences?.mode === 'measurement' && setting.accounts?.length
+    ? await setupAssignmentCandidates({ models, scope, campaigns, clinics: inventory.selectedClinics, accounts: inventory.accounts || [], now, transaction }) : new Map();
   return { success: true, revision, checkedAt: now.toISOString(), ...body,
+    ...(assignments.size ? { campaigns: checks.map(item => ({ ...item, automaticAssignment: assignments.has(campaignKey(item.campaign)) })) } : {}),
     counts: inactive ? { ...body.counts, inactive } : body.counts };
 }
 
