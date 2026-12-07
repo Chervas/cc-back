@@ -1,6 +1,7 @@
 'use strict';
 
 const crypto = require('node:crypto');
+const { setTimeout: wait } = require('node:timers/promises');
 const { Op } = require('sequelize');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { MAX_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
@@ -12,8 +13,9 @@ const revision = value => crypto.createHash('sha256').update(JSON.stringify(valu
 const query = transaction => ({ raw: true, transaction, ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}) });
 const mappingScopeKey = row => row.assignmentScope === 'group' ? `group:${row.grupoClinicaId}` : `clinic:${row.clinicaId}`;
 const CHECK_LEASE_MS = 120000;
+const ADS_BUSY_DELAY_MS = 3000;
 const CHECK_ERRORS = new Set(['workspace_meta_permissions_required', 'workspace_meta_rate_limited',
-  'workspace_meta_unavailable', 'workspace_meta_check_timeout', 'workspace_meta_identity_mismatch']);
+  'workspace_meta_unavailable', 'workspace_meta_check_timeout', 'workspace_meta_check_busy', 'workspace_meta_identity_mismatch']);
 const retryDates = new WeakMap();
 const destinationRetryAt = error => retryDates.get(error);
 const brokerCooldown = error => require('./metaMarketingAdsReader.service').cooldownDelay(error)
@@ -68,6 +70,7 @@ function providerError(error) {
   const code = Number(error.response?.data?.error?.code);
   return Object.assign(new Error('Meta check failed'), { status: 409,
     code: /^(META_RATE_LIMIT|rate_limited)/.test(error.code || '') || [4, 17, 613].includes(code) ? 'workspace_meta_rate_limited'
+      : error.code === 'oauth_flow_busy' ? 'workspace_meta_check_busy'
       : ['provider_timeout', 'broker_timeout'].includes(error.code) ? 'workspace_meta_check_timeout'
       : ['scope_denied', 'asset_revoked', 'provider_unauthorized', 'credential_revoked', 'meta_ads_sync_disabled'].includes(error.code)
         || [10, 190, 200].includes(code) || [401, 403].includes(error.response?.status)
@@ -230,7 +233,16 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
       const account = await ads.prepare(context.accountAssetId);
       if (revision(await ads.assert(account)) !== context.authorityFingerprint) fail('workspace_meta_permissions_required');
       list = await readCampaignDestinations(reference, async pageToken => {
-        const page = await ads.read(account, 'destinations', { campaignId: reference.campaign_id, pageToken }, budget());
+        const request = { campaignId: reference.campaign_id, pageToken };
+        let page;
+        try { page = await ads.read(account, 'destinations', request, budget()); }
+        catch (error) {
+          // A busy enrollment rejects before dispatch. Retry only this read, within the original time limit.
+          if (error?.code !== 'oauth_flow_busy' || deadline - Date.now() < ADS_BUSY_DELAY_MS + 1000) throw error;
+          await wait(ADS_BUSY_DELAY_MS);
+          if (authorize) await authorize();
+          page = await ads.read(account, 'destinations', request, budget());
+        }
         return { results: page.results, nextCursor: page.nextPageToken };
       });
     } else {

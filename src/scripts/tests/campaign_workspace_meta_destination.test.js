@@ -227,6 +227,34 @@ test('a background check revalidates its workspace actor before I/O and before t
     assert.equal(h.state.calls.length, deniedAt === 1 ? 0 : 2);
   }
 });
+test('a busy Ads enrollment retries the same page once, retaining the first page and rechecking scope', async () => {
+  const { createMetaMarketingAdsReader } = require('../../services/metaMarketingAdsReader.service');
+  const h = harness();
+  const assertAccount = h.reader.assertAccount;
+  let preRetryChecks = 0;
+  const cursor = 'a'.repeat(48);
+  h.reader.assertAccount = async () => ({ ...await assertAccount(), kind: 'ad_account' });
+  const commands = [];
+  const adsReader = createMetaMarketingAdsReader({ enabled: () => true,
+    scope: { prepare: async () => ({}), assertContext: h.reader.assertAccount },
+    client: { execute: async ({ requestId, operation, payload }) => {
+      assert.equal(operation, 'meta.marketing.ads.destinations.read.v1');
+      commands.push({ requestId, ...payload });
+      if (commands.length === 2) throw Object.assign(Error('owner busy'), { code: 'oauth_flow_busy' });
+      if (commands.length === 3) assert.equal(preRetryChecks, 1);
+      return { requestId, data: { results: [{ id: commands.length === 1 ? '10' : '11', account_id: '20', campaign_id: '30',
+        effective_status: 'ACTIVE', destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/'], known: true } }],
+        nextPageToken: commands.length === 1 ? cursor : null, usage: { nextAllowedAt: 0, pauseUntil: 0, usagePct: 0 } } };
+    } },
+  });
+  await h.run({ adsReader, authorize: async ({ transaction } = {}) => { if (!transaction) preRetryChecks++; } });
+  assert.deepEqual(commands.map(({ campaignId, pageToken }) => [campaignId, pageToken]), [['30', null], ['30', cursor], ['30', cursor]]);
+  assert.equal(new Set(commands.map(row => row.requestId)).size, 3);
+  assert.equal(preRetryChecks, 1);
+  assert.equal(h.state.cached.destination_detection.ad_count, 2);
+  assert.equal(h.state.cached.destination_detection.complete, true);
+  assert.equal(h.state.writes.length, 2);
+});
 test('a scoped check persists only destination metadata, with no asset, subscription, signal or advertising mutation', async () => {
   const h = harness(); await h.run();
   assert.equal(h.state.writes.length, 2); const detection = h.state.writes.at(-1).destination_detection;
