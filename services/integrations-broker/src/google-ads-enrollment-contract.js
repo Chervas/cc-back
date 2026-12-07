@@ -11,6 +11,7 @@ const REVOKE_OPERATION = PREFIX + 'revoke.v1';
 const conversionOperations = Object.freeze([
   ...Object.values(require('./google-action-management-contract').OPERATIONS),
   ...Object.values(require('./google-destination-contract').OPERATIONS),
+  'google.ads.effective_goals.read.v1',
   dm.OPERATIONS.validate,
 ]);
 function allowsConversionOperation(binding, assetRef, operation) {

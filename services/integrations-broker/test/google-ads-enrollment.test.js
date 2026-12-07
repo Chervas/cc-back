@@ -96,6 +96,29 @@ function createConversionConfig(f) {
     assetRef, operations: [...Object.values(Action.OPERATIONS), ...Object.values(Destination.OPERATIONS)] });
   return config;
 }
+
+test('effective goals on a shared enrollment require an exact active read grant', async t => {
+  const f = enrollmentFixture(t);
+  const config = createConversionConfig(f);
+  const operation = 'google.ads.effective_goals.read.v1';
+  const scope = config.policy.connections[0].googleAdsEnrollmentScopes[0];
+  scope.readOperations = scope.readOperations.filter(op => op !== operation);
+  const before = f.make(f.store, validateConfig(config).policy).broker;
+  const intent = f.intent();
+  await f.execute('prepare', intent, {}, before);
+  await f.execute('activate', intent, {}, before);
+  const read = (instance, changes = {}) => f.execute(operation, { pageToken: null, section: 'campaign_configs', campaignIds: ['4'] },
+    { assetRef: 'ads:' + NEW, ...changes }, instance, 'read');
+  await assert.rejects(read(before), { code: 'scope_denied' });
+  const withGrant = structuredClone(config);
+  withGrant.policy.grants.at(-1).operations.push(operation);
+  const after = f.make(f.store, validateConfig(withGrant).policy).broker;
+  f.state.response = {};
+  assert.deepEqual((await read(after)).data.results, []);
+  await assert.rejects(read(after, { tenantRef: 'clinic:999' }), { code: 'scope_denied' });
+  await assert.rejects(read(after, { assetRef: 'ads:' + OTHER }), { code: 'scope_denied' });
+});
+
 test('a configured shared enrollment can create a secondary action and authorize its destination only after activation', async t => {
   const f = enrollmentFixture(t);
   const config = validateConfig(createConversionConfig(f));
