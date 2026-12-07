@@ -20,7 +20,7 @@ function createCapiRotation({ store, entries, authorize, secrets, transport, htt
   let running;
 
   async function prepare(declared, signal) {
-    await switches?.advance(declared, signal);
+    await switches?.advance(declared, signal, { checkExpiredPrevious: true });
     if (switches?.isTransitioning(declared)) return;
     const entry = switches?.activeEntry(declared) || declared;
     const key = sourceVersionDigest(entry);

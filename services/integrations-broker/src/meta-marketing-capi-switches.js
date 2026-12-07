@@ -110,6 +110,9 @@ function createCapiSwitches({ store, enabledArns, authorize, secrets, transport,
         const checkPrevious = () => inspect({ token: previousToken, appSecret, allowInvalidToken: true });
         const old = await checkPrevious();
         if (old.invalid) return finish();
+        // A quiet account may never produce a receipt. In this state only
+        // reconcile expiration confirmed by Meta, without asking it to revoke.
+        if (row.state === 'active') return;
         if (old.grantDigest !== row.grant_digest) fail('scope_denied');
         if (row.state === 'revoking') fail('outcome_unknown');
         await http.revokePreviousCapiToken({ binding, entry, token, previousToken, appSecret, signal, beforeDispatch: async () => {
@@ -154,12 +157,12 @@ function createCapiSwitches({ store, enabledArns, authorize, secrets, transport,
       store.db.prepare(`UPDATE meta_marketing_capi_switches SET state='confirmed',receipt_request_id=?
         WHERE sequence=? AND state='active'`).run(requestId, row.sequence);
     },
-    async advance(entry, signal) {
+    async advance(entry, signal, { checkExpiredPrevious = false } = {}) {
       const key = revision(entry);
       if (!enabled.has(entry.secretArn) || readers.has(key) || busy.has(key)) return;
       const row = rowFor(entry);
-      if (row?.state === 'active') return;
-      const retiring = row && ['confirmed', 'revoking'].includes(row.state);
+      if (row?.state === 'active' && !checkExpiredPrevious) return;
+      const retiring = row && ['active', 'confirmed', 'revoking'].includes(row.state);
       if (!retiring && !candidate.get(sourceVersionDigest(activeEntry(entry)))) return;
       busy.add(key);
       try {

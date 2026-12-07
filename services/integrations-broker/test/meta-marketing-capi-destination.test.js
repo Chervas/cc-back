@@ -298,6 +298,27 @@ test('A lost Meta revocation acknowledgement is resolved by inspection without a
   assert.equal(revocations(), 1);
 });
 
+test('A quiet account can reconcile natural expiration without an accepted event or a revocation call', async t => {
+  const r = await ready(t, { delivery: true });
+  r.provider.debug.expires_at = Math.floor((r.f.now() + 5 * day) / 1000);
+  r.provider.candidate = { ...r.provider.debug, expires_at: Math.floor((r.f.now() + 60 * day) / 1000) };
+  const { worker, revocations, count } = rotation(r, { autoActivate: true });
+  t.after(() => worker.close());
+  await worker.tick();
+  const row = () => r.store.db.prepare('SELECT * FROM meta_marketing_capi_switches').get();
+  assert.equal(row().state, 'active');
+  await worker.tick();
+  assert.equal(row().state, 'active');
+  r.provider.debug.is_valid = false;
+  await worker.tick();
+  assert.equal(row().state, 'retired');
+  assert.equal(row().receipt_request_id, null);
+  assert.equal(revocations(), 0);
+  assert.equal(count(), 1);
+  assert.equal(r.posted.length, 0);
+  assert.equal((await r.check()).data.credentialVerified, true);
+});
+
 test('Owner will not use an unrelated current version or revoke an earlier version during a rollback', async t => {
   const r = await ready(t, { delivery: true });
   r.provider.debug.expires_at = Math.floor((r.f.now() + 5 * day) / 1000);
