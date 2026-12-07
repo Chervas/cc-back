@@ -9,6 +9,8 @@ const { freshObservation } = require('./campaignWorkspaceReport.service');
 const google = require('./campaignWorkspaceGoogleDestination.service');
 const meta = require('./campaignWorkspaceMetaDestination.service');
 const { CHECK_VERSION, loadLandingInstallations, pendingLandingChecks, refreshLandingChecks } = require('./campaignWorkspaceLandingChecks.service');
+const { loadNativePageStates, automaticPageTargets } = require('./campaignWorkspaceNativeReception.service');
+const { canAutomaticallyCheckPage, queueAutomaticPageReception } = require('./campaignWorkspaceMetaPage.service');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
@@ -150,7 +152,7 @@ function pendingSetupAssignments({ models, scope, inventory, setting, now, trans
 
 async function requestSetupChecks({ models, scope, actorId, input, hasAccess, loadInventory = inventoryFor({}),
   enqueue = enqueueFor({}), schedule = id => require('./jobScheduler.service').triggerImmediate(id),
-  env = process.env, now = new Date() }) {
+  env = process.env, now = new Date(), metaReader }) {
   if (!input || Object.getPrototypeOf(input) !== Object.prototype || Object.keys(input).length) {
     throw Object.assign(new Error('workspace_reception_check_invalid'), { code: 'workspace_reception_check_invalid', status: 400 });
   }
@@ -170,7 +172,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       if (!activeByAccount.has(key)) activeByAccount.set(key, []);
       activeByAccount.get(key).push(campaign);
     }
-    const installations = await loadWebInstallations({ models, inventory, campaigns: [...activeByAccount.values()].flat(), now, transaction });
+    const active = [...activeByAccount.values()].flat();
+    const installations = await loadWebInstallations({ models, inventory, campaigns: active, now, transaction });
     const selection = selectionDigest(setting);
     const cycleAt = now.toISOString();
     const results = [];
@@ -198,6 +201,29 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
         dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${providerCheck ? 'destinations' : `pages-v${CHECK_VERSION}`}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
       { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
         activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
+    }
+    const nativeCampaigns = active.filter(campaign => canAutomaticallyCheckPage(campaign, now, env));
+    // Read the committed grants without taking enrollment locks beneath the
+    // workspace lock. The Page worker reacquires and validates them before I/O.
+    const pageStates = await loadNativePageStates({ models, scope, campaigns: nativeCampaigns,
+      selectedClinics: inventory.selectedClinics || [], now, reader: metaReader });
+    const checkedPairs = new Set();
+    for (const campaign of nativeCampaigns) {
+      for (const target of automaticPageTargets(campaign, pageStates.get(campaign.id), now, env)) {
+        if (checkedPairs.has(target.fingerprint)) continue;
+        try {
+          const result = target.job ? { job: target.job, created: false } : await queueAutomaticPageReception({
+            models, scope, actorId, campaign, target, loadInventory: async () => inventory, enqueue, transaction, now, env, reader: metaReader,
+          });
+          if (!result) continue;
+          checkedPairs.add(target.fingerprint);
+          results.push(result);
+        } catch (error) {
+          // A changed or unavailable binding can require user review. Keep checking
+          // other pages and never hide database or unexpected queue failures.
+          if (!(scopeErrors.has(error?.code) || /^workspace_meta_/.test(error?.code || ''))) throw error;
+        }
+      }
     }
     return results;
   });

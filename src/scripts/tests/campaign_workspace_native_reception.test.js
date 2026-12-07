@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { nativeForms, loadNativeFormEvidence } = require('../../services/campaignWorkspaceNativeReception.service');
+const { nativeForms, loadNativeFormEvidence, loadNativePageStates, automaticPageTargets } = require('../../services/campaignWorkspaceNativeReception.service');
 const { pageFingerprint } = require('../../services/campaignWorkspaceMetaPage.service');
 
 const now = new Date('2026-09-10T15:00:00Z');
@@ -12,6 +12,7 @@ const receipt = (form = '50', patch = {}) => ({ lead_intake_id: Number(form), 'l
 function harness() {
   const campaign = { id: 'meta_ads:20:30', provider: 'meta_ads', account_id: '20', campaign_id: '30', clinicId: 1,
     assigned: true, destination: 'native', destinationComplete: true, destinationCheckedAt: '2026-09-10T14:00:00Z',
+    status: 'ACTIVE', lastSeenAt: now.toISOString(),
     nativeForms: [{ id: '50', pageId: '40', name: 'Visit', metadataAccessible: true }, { id: '51', pageId: '40', name: 'Contact', metadataAccessible: true }] };
   const state = { campaign, queries: [], audits: [receipt(), receipt('51')],
     pages: [{ id: 8, metaAssetId: '40', metaAssetName: 'Page', assignmentScope: 'group', grupoClinicaId: 28, metaConnectionId: 7 }],
@@ -20,17 +21,20 @@ function harness() {
   const models = { ClinicMetaAsset: { findAll: async ({ where }) => where.assetType === 'facebook_page' ? state.pages : state.accounts },
     MetaConnectionAssignment: { findAll: async () => state.assignments }, MetaConnection: { findAll: async () => state.connections },
     LeadAttributionAudit: { findAll: async query => { state.queries.push(query); return state.audits; } }, LeadIntake: {},
-    JobRequest: { findAll: async () => state.jobs } };
-  state.jobs = [{ id: 3, status: 'completed', payload: { asset_id: 8, account_asset_id: 11 }, result_summary: { proof: {
-    version: 2, app_id: '9', fingerprint: pageFingerprint({ ...state.pages[0], bindingFingerprint: 'bound' }),
+    JobRequest: { findOne: async ({ where }) => state.jobs.find(job =>
+      Object.entries(where.payload).every(([key, value]) => job.payload[key] === value)) || null } };
+  const fingerprint = pageFingerprint({ ...state.pages[0], bindingFingerprint: 'bound' });
+  state.jobs = [{ id: 3, status: 'completed', payload: { asset_id: 8, account_asset_id: 11, fingerprint }, result_summary: { proof: {
+    version: 2, app_id: '9', fingerprint,
     checked_at: '2026-09-10T14:59:00Z', state: 'verified', job_id: 3, page_asset_id: 8, account_asset_id: 11 } } }];
   const reader = { preparePair: async () => ({}), assertPair: async () => {
     if (!state.assignments.length || !state.connections[0]?.expiresAt || !Number.isFinite(+new Date(state.connections[0].expiresAt))
       || +new Date(state.connections[0].expiresAt) < Date.now()) throw Error('unavailable');
     return { page: { appId: '9', clinicIds: [1] }, account: { clinicIds: [1] }, fingerprint: 'bound' };
   } };
-  return { state, read: () => loadNativeFormEvidence({ models, campaigns: [state.campaign],
-    selectedClinics: [{ id_clinica: 1, grupoClinicaId: 28 }], now, reader }) };
+  const options = { models, campaigns: [state.campaign], selectedClinics: [{ id_clinica: 1, grupoClinicaId: 28 }], now, reader };
+  return { state, read: () => loadNativeFormEvidence(options),
+    targets: async env => automaticPageTargets(campaign, (await loadNativePageStates(options)).get(campaign.id), now, env) };
 }
 test('only a versioned exhaustive detector supplies native form IDs; legacy single-form guesses are not proof', () => {
   assert.deepEqual(nativeForms({ kind: 'lead_form', instant_form: { id: '50' } }), []);
@@ -96,6 +100,32 @@ test('native checks never query form evidence for unassigned or non-native campa
 test('duplicate effective page connections are not resolved arbitrarily', async () => {
   const h = harness(); h.state.pages.push({ ...h.state.pages[0], id: 9 });
   assert.equal((await h.read()).get(h.state.campaign.id).reception.ready, false);
+});
+test('only the current page and account proof can affect reception or defer an automatic check', async () => {
+  const h = harness();
+  const env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  const [proof] = h.state.jobs;
+  h.state.jobs.unshift(...Array.from({ length: 1100 }, (_, i) => ({ id: i + 4, status: 'failed',
+    payload: { ...proof.payload, account_asset_id: 99 } })), { ...proof, id: 9999, status: 'failed',
+    payload: { ...proof.payload, fingerprint: 'old-grant' } });
+  assert.equal((await h.read()).get(h.state.campaign.id).reception.ready, true);
+  assert.deepEqual(await h.targets(env), []);
+  h.state.jobs.pop();
+  const [target] = await h.targets(env);
+  assert.equal(target.pageId, '40');
+  assert.equal(target.job, null);
+  assert.equal((await h.targets(env)).length, 1, 'two forms share one page status check');
+  h.state.jobs.unshift({ ...proof, status: 'running' });
+  assert.equal((await h.targets(env))[0].job.status, 'running');
+  h.state.jobs[0].status = 'failed';
+  h.state.jobs[0].error_message = 'workspace_meta_permissions_required';
+  assert.equal((await h.read()).get(h.state.campaign.id).forms[0].state, 'access_required');
+  assert.deepEqual(await h.targets(env), [], 'a recent terminal attempt does not rerun on page reload');
+  h.state.jobs.shift();
+  assert.deepEqual(await h.targets({ ...env, META_APP_ID: '7' }), []);
+  assert.deepEqual(await h.targets({ ...env, META_MARKETING_LEADGEN_ENABLED: 'false' }), []);
+  h.state.campaign.status = 'PAUSED';
+  assert.deepEqual(await h.targets(env), []);
 });
 test('verified setup does not invent a received lead, and missing subscription overrides earlier receipts', async () => {
   const previous = process.env.META_APP_ID; process.env.META_APP_ID = '9';

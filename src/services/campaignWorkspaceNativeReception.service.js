@@ -3,7 +3,7 @@
 const { Op, Sequelize } = require('sequelize');
 const { metaAdvertisingIdentity } = require('./leadAdvertisingIdentity.service');
 const { graphId } = require('./campaignWorkspaceMetaDestination.service');
-const { pageProof } = require('./campaignWorkspaceMetaPage.service');
+const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, canAutomaticallyCheckPage } = require('./campaignWorkspaceMetaPage.service');
 
 const RECEIPT_WINDOW = 7 * 86400000;
 const DESTINATION_WINDOW = 86400000;
@@ -19,10 +19,12 @@ function nativeForms(detection) {
   }));
 }
 
-async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scope = null, now = new Date(), transaction = null, reader }) {
-  const eligible = campaigns.filter(campaign => campaign.provider === 'meta_ads' && campaign.assigned && campaign.nativeForms?.length);
+const nativeCampaigns = campaigns => campaigns.filter(campaign => campaign.provider === 'meta_ads' && campaign.assigned && campaign.nativeForms?.length);
+const usesAccount = (account, campaign) => [campaign.account_id, `act_${campaign.account_id}`].includes(account.metaAssetId);
+
+async function loadNativePageStates({ models, campaigns, selectedClinics, scope = null, now, transaction, reader }) {
+  const eligible = nativeCampaigns(campaigns);
   if (!eligible.length) return new Map();
-  const clinicIds = [...new Set(eligible.map(campaign => campaign.clinicId))];
   const pages = await models.ClinicMetaAsset.findAll({ where: { isActive: true, assetType: 'facebook_page',
     metaAssetId: { [Op.in]: [...new Set(eligible.flatMap(campaign => campaign.nativeForms.map(form => form.pageId).filter(Boolean)))] },
   }, attributes: ['id', 'metaAssetId', 'metaAssetName', 'metaConnectionId', 'assignmentScope', 'clinicaId', 'grupoClinicaId'], raw: true, transaction });
@@ -33,6 +35,11 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
   const pairs = new Map();
   for (const page of pages) for (const account of accounts) {
     if (Number(page.metaConnectionId) !== Number(account.metaConnectionId)) continue;
+    if (!eligible.some(campaign => {
+      const clinic = selectedClinics.find(row => Number(row.id_clinica) === campaign.clinicId);
+      return clinic && usesAccount(account, campaign) && covers(account, clinic) && covers(page, clinic)
+        && campaign.nativeForms.some(form => form.pageId === page.metaAssetId);
+    })) continue;
     try {
       const pair = await source.preparePair(Number(page.id), Number(account.id), { transaction });
       const authority = await source.assertPair(pair, { transaction });
@@ -40,16 +47,49 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
         accountAssetId: Number(account.id) }, account, authority });
     } catch { /* A disabled or revoked capability never proves readiness. */ }
   }
-  // Store proofs in the existing durable job result, never in credential-free
-  // ClinicMetaAsset.additionalData. The newest failure supersedes old success.
-  const jobs = pairs.size ? await models.JobRequest.findAll({ where: { type: 'campaign_meta_page_reception',
-    updated_at: { [Op.gte]: new Date(+now - DESTINATION_WINDOW) } }, attributes: ['id', 'payload', 'status', 'result_summary'],
-    raw: true, transaction, order: [['id', 'DESC']], limit: 1001 }) : [];
-  const latest = new Map();
-  if (jobs.length <= 1000) for (const job of jobs) {
-    const key = `${job.payload?.asset_id}:${job.payload?.account_asset_id}`;
-    if (!latest.has(key)) latest.set(key, job);
+  // An unrelated tenant's job cannot displace this pair's proof. After a
+  // grant change, only jobs for the current fingerprint count.
+  for (const value of pairs.values()) {
+    const fingerprint = pageFingerprint(value.page);
+    value.fingerprint = fingerprint;
+    value.job = await models.JobRequest.findOne({ where: { type: JOB_TYPE,
+      payload: { asset_id: Number(value.page.id), account_asset_id: Number(value.account.id), fingerprint },
+      [Op.or]: [{ updated_at: { [Op.gte]: new Date(+now - DESTINATION_WINDOW) } }, { status: { [Op.in]: ACTIVE_PAGE_JOBS } }],
+    }, attributes: ['id', 'status', 'result_summary', 'error_message'], raw: true, transaction, order: [['id', 'DESC']] });
   }
+  return new Map(eligible.map(campaign => {
+    const clinic = selectedClinics.find(row => Number(row.id_clinica) === campaign.clinicId);
+    const matches = clinic ? [...pairs.values()].filter(value => usesAccount(value.account, campaign) && covers(value.account, clinic)
+      && covers(value.page, clinic) && value.authority.account.clinicIds.includes(campaign.clinicId)
+      && value.authority.page.clinicIds.includes(campaign.clinicId)) : [];
+    const ownerKey = scope?.groupId ? `group:${scope.groupId}` : `clinic:${campaign.clinicId}`;
+    const forms = campaign.nativeForms.map(form => {
+      const pagesForForm = matches.filter(value => value.page.metaAssetId === form.pageId);
+      const preferred = pagesForForm.filter(value => scopeKey(value.page) === ownerKey);
+      const options = preferred.length ? preferred : pagesForForm;
+      return { form, pair: options.length === 1 ? options[0] : null };
+    });
+    return [campaign.id, { forms, accountReady: matches.length > 0 }];
+  }));
+}
+
+function automaticPageTargets(campaign, pageState, now, env = process.env) {
+  if (!pageState || !canAutomaticallyCheckPage(campaign, now, env)) return [];
+  const targets = new Map();
+  for (const { form, pair } of pageState.forms) {
+    if (!form.metadataAccessible || !pair || pair.authority.page.appId !== env.META_APP_ID
+      || (pair.job && !ACTIVE_PAGE_JOBS.includes(pair.job.status))) continue;
+    targets.set(pair.fingerprint, { pageId: form.pageId, fingerprint: pair.fingerprint,
+      accountAssetId: Number(pair.account.id), job: pair.job });
+  }
+  return [...targets.values()];
+}
+
+async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scope = null, now = new Date(), transaction = null, reader }) {
+  const eligible = nativeCampaigns(campaigns);
+  if (!eligible.length) return new Map();
+  const clinicIds = [...new Set(eligible.map(campaign => campaign.clinicId))];
+  const pages = await loadNativePageStates({ models, campaigns: eligible, selectedClinics, scope, now, transaction, reader });
   const since = new Date(+now - RECEIPT_WINDOW);
   // The required CRM join enforces clinic ownership. Never retrieve contact fields or custom form answers.
   const audits = await models.LeadAttributionAudit.findAll({ where: { created_at: { [Op.between]: [since, now] } },
@@ -78,39 +118,33 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
     receipts.set(key, Math.max(receipts.get(key) || 0, received));
   }
   return new Map(eligible.map(campaign => {
-    const clinic = selectedClinics.find(row => Number(row.id_clinica) === campaign.clinicId);
+    const pageState = pages.get(campaign.id);
     const checkPending = !!campaign.destinationCheck?.status;
     const accessRequired = campaign.destinationCheck?.error === 'workspace_meta_permissions_required';
-    const forms = campaign.nativeForms.map(form => {
-      const matches = clinic ? [...pairs.values()].filter(value => value.page.metaAssetId === form.pageId && covers(value.page, clinic)
-        && [campaign.account_id, `act_${campaign.account_id}`].includes(value.account.metaAssetId) && covers(value.account, clinic)
-        && value.authority.page.clinicIds.includes(Number(clinic.id_clinica))) : [];
-      const ownerKey = scope?.groupId ? `group:${scope.groupId}` : `clinic:${campaign.clinicId}`;
-      const preferred = matches.filter(row => scopeKey(row.page) === ownerKey);
-      const candidates = preferred.length ? preferred : matches;
-      const selected = candidates.length === 1 ? candidates[0] : null;
-      const page = selected?.page || null;
-      const job = page && latest.get(`${page.id}:${selected.account.id}`);
+    const forms = pageState.forms.map(({ form, pair }) => {
+      const page = pair?.page;
+      const job = pair?.job;
       const proof = !checkPending && page && job?.status === 'completed'
         && job.result_summary?.proof?.job_id === Number(job.id)
-        && pageProof({ ...page, brokerProof: job.result_summary.proof }, now, selected.authority.page.appId);
+        && pageProof({ ...page, brokerProof: job.result_summary.proof }, now, pair.authority.page.appId);
       const pageWaiting = !!job && job.status !== 'completed';
       const received = receipts.get([campaign.clinicId, campaign.account_id, campaign.campaign_id, form.pageId, form.id].join(':'));
       return { ...form, pageName: page?.metaAssetName || null, connected: !!page, receivedAt: received ? new Date(received).toISOString() : null,
         pageScope: page ? scopeKey(page) : null, canCheckPage: !checkPending && !!page, subscription: proof || null,
-        state: accessRequired || !form.metadataAccessible || proof?.state === 'access_required' ? 'access_required'
+        state: accessRequired || !form.metadataAccessible || proof?.state === 'access_required'
+          || job?.error_message === 'workspace_meta_permissions_required' ? 'access_required'
           : !form.pageId ? 'page_unknown' : !page ? 'page_required' : proof?.state === 'subscription_required' ? 'subscription_required'
           : checkPending || pageWaiting ? 'waiting' : received && proof?.state === 'verified' ? 'receiving'
           : proof?.state === 'verified' ? 'prepared' : 'waiting' };
     });
     const age = +now - +new Date(campaign.destinationCheckedAt);
     const fresh = !checkPending && campaign.destinationComplete === true && Number.isFinite(age) && age >= 0 && age < DESTINATION_WINDOW;
-    const accountReady = clinic && [...pairs.values()].some(value => [campaign.account_id, `act_${campaign.account_id}`].includes(value.account.metaAssetId)
-      && covers(value.account, clinic) && value.authority.account.clinicIds.includes(Number(clinic.id_clinica)));
+    const { accountReady } = pageState;
     const ready = !!accountReady && fresh && forms.length > 0 && forms.every(form => form.state === 'receiving');
     const configured = !!accountReady && fresh && forms.length > 0 && forms.every(form => ['prepared', 'receiving'].includes(form.state));
     const actionRequired = !accountReady || forms.some(form => ['access_required', 'page_required', 'page_unknown', 'subscription_required'].includes(form.state));
-    return [campaign.id, { forms, reception: { checked: true, ready, configured,
+    return [campaign.id, { forms, nativePageCheckPending: automaticPageTargets(campaign, pageState, now).length > 0,
+      reception: { checked: true, ready, configured,
       state: ready ? 'verified' : configured ? 'pending_confirmation' : actionRequired ? 'action_required' : 'unverified',
       checkedAt: ready ? forms.map(form => form.receivedAt).sort()[0] : null,
       detail: accessRequired ? 'Meta ha rechazado el acceso. Revisa la conexión antes de volver a comprobar la recepción.'
@@ -126,4 +160,4 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
   }));
 }
 
-module.exports = { nativeForms, loadNativeFormEvidence };
+module.exports = { nativeForms, loadNativeFormEvidence, loadNativePageStates, automaticPageTargets };

@@ -88,6 +88,46 @@ function setupHarness(provider = 'google_ads') {
     scope: { groupId: null, clinicIds: [1] }, actorId: 7, schedule: async id => { started.push(id); }, ...overrides }) };
 }
 
+test('preparation checks a selected Meta Page once and leaves provider changes and other pages alone', async () => {
+  const h = setupHarness('meta_ads');
+  const { state, deps } = h;
+  state.env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  state.clinicSettings = [state.setting];
+  state.campaigns.forEach((campaign, index) => Object.assign(campaign, { id: `meta_ads:20:${campaign.campaign_id}`,
+    status: 'ACTIVE', destinationComplete: true, destinationCheckedAt: NOW.toISOString(),
+    nativeForms: [{ id: String(60 + index), pageId: index === 2 ? '41' : '40', metadataAccessible: true }] }));
+  Object.assign(state.setting.accounts[0], { include_future: false, campaign_ids: ['30', '31'] });
+  const accountMapping = { id: 11, metaAssetId: 'act_20', metaConnectionId: 7, assignmentScope: 'clinic', clinicaId: 1 };
+  const pageMapping = { ...accountMapping, id: 8, metaAssetId: '40' };
+  const accountState = { id: '20', connectionId: 7, clinicIds: [1] };
+  const pageState = { id: '40', appId: '9', clinicIds: [1] };
+  deps.models.ExternalCampaignInventory = { findAll: async () => [{ destination_detection: { kind: 'lead_form' } }] };
+  deps.models.ClinicMetaAsset = { findAll: async ({ where }) => where.assetType === 'facebook_page' ? [pageMapping] : [accountMapping] };
+  deps.models.JobRequest = { findOne: async ({ where }) => [...h.jobs.values()].find(job =>
+    Object.entries(where.payload).every(([key, value]) => job.payload[key] === value)) || null };
+  const metaReader = {
+    preparePair: async (page, account) => { assert.equal(page, 8); assert.equal(account, 11); return {}; },
+    assertPair: async () => ({ page: pageState, account: accountState, fingerprint: 'granted' }),
+    prepareAccount: async () => ({}), assertAccount: async () => accountState,
+    read: async () => assert.fail('the HTTP request must not contact Meta'),
+  };
+  const request = () => h.request({ env: state.env, metaReader,
+    loadInventory: async () => ({ campaigns: state.campaigns, selectedClinics: state.members }) });
+  assert.deepEqual(await request(), { success: true, pending: 1 });
+  assert.deepEqual(await request(), { success: true, pending: 1 });
+  assert.deepEqual(h.started, [1]);
+  const [work] = h.jobs.values();
+  assert.equal(work.type, 'campaign_meta_page_reception');
+  assert.equal(work.payload.action, 'check');
+  assert.equal(work.payload.automatic, true);
+  assert.equal(work.payload.page_id, '40');
+  assert.equal(work.payload.campaign_id, '30');
+  assert.equal(work.payload.confirmed, undefined);
+  work.status = 'failed';
+  assert.deepEqual(await request(), { success: true, pending: 0 });
+  assert.equal(h.jobs.size, 1);
+});
+
 test('opening preparation assigns a group in bounded batches even with provider checks closed', async () => {
   const h = setupHarness('meta_ads');
   const { state, deps } = h;

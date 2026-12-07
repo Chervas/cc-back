@@ -70,6 +70,25 @@ test('checking an existing page reads only access and subscriptions and preserve
   assert.equal(result.proof.job_id, 3);
   assert.ok(!JSON.stringify(h.state.proofWrites).includes('private'));
 });
+test('an automatic job verifies only an active selected page and cannot enable its subscription', async () => {
+  const h = harness();
+  const now = new Date().toISOString();
+  h.options.env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  h.state.setting = { preferences: { mode: 'measurement' }, accounts: [{ provider: 'meta_ads', account_id: '20', include_future: true }] };
+  Object.assign(h.state.campaign, { status: 'ACTIVE', destinationComplete: true, destinationCheckedAt: now, lastSeenAt: now });
+  h.state.campaign.nativeForms[0].metadataAccessible = true;
+  const result = await h.run({ automatic: true });
+  assert.equal(result.reception, 'subscription_required');
+  assert.deepEqual(h.state.graph.map(row => row.family), ['pageStatus']);
+  await h.run({ automatic: true, action: 'enable', confirmed: true });
+  h.state.campaign.status = 'PAUSED';
+  assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
+  h.state.campaign.status = 'ACTIVE';
+  h.options.env.META_MARKETING_LEADGEN_ENABLED = 'false';
+  assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
+  assert.equal(h.state.graph.length, 1);
+  assert.deepEqual(h.state.posts, []);
+});
 test('enabling keeps Messenger and social subscriptions, verifies leadgen and never edits ads or conversions', async () => {
   const h = harness(); const result = await h.run({ action: 'enable', confirmed: true });
   assert.equal(result.status, 'completed'); assert.equal(result.reception, 'verified');

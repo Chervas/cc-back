@@ -76,11 +76,14 @@ function assessCampaignPreparation(campaign, evidence = {}) {
     title: 'Comprobar el destino', detail: 'Todavía no hemos confirmado dónde llegan los interesados de esta campaña.' };
   if (!campaign.assigned) return { ...base, action: 'assign', reason: 'clinic_required', title: 'Confirmar la clínica',
     detail: 'La cuenta es compartida. Confirma qué clínica debe recibir sus interesados.' };
-  if (campaign.destinationCheckedAt && (campaign.destinationComplete === false || evidence.reception?.state === 'unverified')) return { ...base,
+  const nativeDestination = ['native', 'mixed'].includes(campaign.destination);
+  if (campaign.destinationCheckedAt && (campaign.destinationComplete === false
+    || !nativeDestination && evidence.reception?.state === 'unverified')) return { ...base,
     detail: 'La última comprobación no cubre todos los destinos de esta campaña. Revisa los destinos y formularios detectados.' };
   if (campaign.destination === 'native') return evidence.reception?.checked && evidence.reception.ready
     ? { ...base, ready: true, action: null, reason: null, title: 'Recepción comprobada', detail: evidence.reception.detail }
-    : { ...base, action: 'native', reason: 'native_reception_unverified', title: 'Comprobar el formulario de la plataforma',
+    : { ...base, action: 'native', reason: 'native_reception_unverified',
+      title: evidence.reception?.state === 'pending_confirmation' ? 'Esperando un contacto' : 'Comprobar el formulario del anuncio',
       detail: evidence.reception?.detail || 'Conectar la cuenta publicitaria no confirma el acceso a sus formularios ni la llegada de interesados.' };
   if (!['web', 'mixed'].includes(campaign.destination)) return base;
   if (evidence.privacy?.checked !== true || evidence.privacy.ready !== true) {
@@ -97,7 +100,8 @@ function assessCampaignPreparation(campaign, evidence = {}) {
   if (evidence.webReception?.state === 'action_required') return { ...base, action: 'web',
     reason: 'web_capture_required', title: 'Activar la recepción web', detail: evidence.webReception.detail };
   if (campaign.destination === 'mixed' && evidence.nativeReception?.ready !== true) return { ...base, action: 'native',
-    reason: 'native_reception_unverified', title: 'Comprobar el formulario de la plataforma',
+    reason: 'native_reception_unverified',
+    title: evidence.nativeReception?.state === 'pending_confirmation' ? 'Esperando un contacto' : 'Comprobar el formulario del anuncio',
     detail: evidence.nativeReception?.detail || 'La campaña también utiliza formularios nativos. Falta comprobar su recepción.' };
   if (evidence.reception?.checked !== true || evidence.reception.ready !== true) return { ...base, action: 'web',
     reason: 'web_reception_unverified', title: 'Comprobar si llegan contactos',
@@ -132,6 +136,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const checks = campaigns.map(campaign => {
     const observation = evidence.get(campaign.id);
     return { ...assessCampaignPreparation(campaign, observation), configurationScope: observation?.configurationScope || null,
+      ...(observation?.nativePageCheckPending ? { nativePageCheckPending: true } : {}),
       ...(observation?.webPages?.length ? { webPages: observation.webPages, webCheckPending: observation.webCheckPending } : {}) };
   });
   const assigned = checks.filter(row => row.campaign.assigned);
@@ -174,7 +179,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
-  const approvalBody = { ...body, campaigns: checks.map(({ webPages, ...check }) => ({ ...check,
+  const approvalBody = { ...body, campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, ...check }) => ({ ...check,
     ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution, ...page }) => page) } : {}),
   })) };
   const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installations,

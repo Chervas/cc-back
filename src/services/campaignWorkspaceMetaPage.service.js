@@ -3,9 +3,11 @@
 const { Op } = require('sequelize');
 const { graphId, revision, metaCampaignContext } = require('./campaignWorkspaceMetaDestination.service');
 const { settingScope } = require('./campaignWorkspaceSettings.service');
+const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
 
 const JOB_TYPE = 'campaign_meta_page_reception';
 const MAX_AGE = 86400000;
+const ACTIVE_PAGE_JOBS = ['pending', 'queued', 'running', 'waiting'];
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
 const pageScopeKey = row => row.assignmentScope === 'group' ? `group:${row.grupoClinicaId}` : `clinic:${row.clinicaId}`;
 const pageFingerprint = row => revision({ id: row.id, page: row.metaAssetId, scope: pageScopeKey(row),
@@ -31,9 +33,16 @@ function pageCommand(input) {
   return { ...input };
 }
 
-async function pageContext({ models, scope, input, loadInventory, transaction = null, reader }) {
+function canAutomaticallyCheckPage(campaign, now, env = process.env) {
+  return env.META_MARKETING_LEADGEN_ENABLED === 'true' && !!graphId(env.META_APP_ID)
+    && campaign.provider === 'meta_ads' && campaign.assigned && /^ACTIVE$/i.test(campaign.status || '')
+    && areDestinationsCurrent(campaign, now)
+    && require('./campaignWorkspaceReport.service').freshObservation(campaign.lastSeenAt, now);
+}
+
+async function pageContext({ models, scope, input, loadInventory, transaction = null, reader, discoverRevision = false }) {
   const context = await metaCampaignContext({ models, scope, reference: input, loadInventory, transaction, reader });
-  if (context.revision !== input.revision) fail('workspace_meta_check_conflict');
+  if (!discoverRevision && context.revision !== input.revision) fail('workspace_meta_check_conflict');
   if (!context.campaign.nativeForms?.some(form => form.pageId === input.page_id)) fail('workspace_meta_page_not_in_campaign', 403);
   const clinic = await models.Clinica.findByPk(context.campaign.clinicId, { raw: true, transaction });
   const rows = await models.ClinicMetaAsset.findAll({ where: { assetType: 'facebook_page', metaAssetId: input.page_id, isActive: true,
@@ -93,15 +102,32 @@ async function requestPageReception({ models, scope, actorId, input, loadInvento
   return models.sequelize.transaction(async transaction => {
     const context = await pageContext({ models, scope, input, loadInventory, transaction, reader });
     if (input.action === 'enable') await assertMutation({ models, page: context.page, actorId, transaction });
-    const owner = settingScope(scope);
-    const result = await (enqueue || require('./jobRequests.service').enqueueUniqueJobRequest)({
-      type: JOB_TYPE, payload: { ...input, scope: owner.scope_type === 'group' ? `group:${owner.scope_id}` : String(owner.scope_id),
-        asset_id: context.page.id, account_asset_id: context.accountAssetId, fingerprint: context.fingerprint },
-      dedupeScope: `meta_page_reception:${owner.scope_type}:${owner.scope_id}:${context.page.id}:${context.fingerprint}:${input.action}`,
-      origin: 'campaign_workspace', requestedBy: actorId, priority: 'high', maxAttempts: 3,
-    }, { transaction, JobRequestModel: models.JobRequest, sequelizeInstance: models.sequelize });
+    const result = await enqueuePageReception({ models, scope, actorId, input, context, enqueue, transaction });
     return { success: true, job: publicJob(result.job) };
   });
+}
+
+function enqueuePageReception({ models, scope, actorId, input, context, enqueue, transaction, automatic = false }) {
+  const owner = settingScope(scope);
+  return (enqueue || require('./jobRequests.service').enqueueUniqueJobRequest)({
+    type: JOB_TYPE, payload: { ...input, scope: owner.scope_type === 'group' ? `group:${owner.scope_id}` : String(owner.scope_id),
+      asset_id: Number(context.page.id), account_asset_id: context.accountAssetId, fingerprint: context.fingerprint,
+      ...(automatic ? { automatic: true } : {}) },
+    dedupeScope: `meta_page_reception:${owner.scope_type}:${owner.scope_id}:${context.page.id}:${context.fingerprint}:${input.action}`,
+    origin: 'campaign_workspace', requestedBy: actorId, priority: automatic ? 'normal' : 'high', maxAttempts: automatic ? 2 : 3,
+  }, { transaction, JobRequestModel: models.JobRequest, sequelizeInstance: models.sequelize });
+}
+
+async function queueAutomaticPageReception({ models, scope, actorId, campaign, target, loadInventory, enqueue,
+  transaction, now, env, reader }) {
+  const input = { account_id: campaign.account_id, campaign_id: campaign.campaign_id, page_id: target.pageId, action: 'check' };
+  const context = await pageContext({ models, scope, input, loadInventory, reader, discoverRevision: true });
+  if (context.setting?.preferences?.mode !== 'measurement' || !canAutomaticallyCheckPage(context.campaign, now, env)
+    || !context.campaign.nativeForms.some(form => form.pageId === target.pageId && form.metadataAccessible)
+    || context.fingerprint !== target.fingerprint || context.accountAssetId !== target.accountAssetId
+    || context.page.brokerAppId !== graphId(env.META_APP_ID)) return null;
+  return enqueuePageReception({ models, scope, actorId, input: pageCommand({ ...input, revision: context.revision }),
+    context, enqueue, transaction, automatic: true });
 }
 
 async function getPageReceptionJob({ models, scope, input, jobId, loadInventory, reader }) {
@@ -129,6 +155,7 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
   const resolveScope = overrides.resolveScope || require('../lib/clinicScope').resolveClinicScope;
   const hasAccess = overrides.hasAccess || require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess;
   const reader = overrides.reader || require('./metaMarketingLeadReader.service').forModels(models);
+  const env = overrides.env || process.env;
   const applicationId = overrides.applicationId || appId();
   let context; let input; let revalidate;
   const persist = async state => models.sequelize.transaction(async transaction => {
@@ -140,6 +167,7 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
     input = pageCommand(Object.fromEntries(['account_id', 'campaign_id', 'page_id', 'revision', 'action', 'confirmed']
       .filter(key => payload[key] !== undefined).map(key => [key, payload[key]])));
     if (!applicationId || !/^(group:)?[1-9]\d*$/.test(payload.scope || '') || !job?.requested_by) fail('workspace_meta_job_invalid');
+    if (payload.automatic === true && input.action !== 'check') fail('workspace_meta_job_invalid');
     revalidate = async (transaction = null) => {
       const latestScope = await resolveScope(payload.scope);
       if (!latestScope.isValid || !latestScope.clinicIds?.length || !await hasAccess({ userId: job.requested_by,
@@ -147,6 +175,12 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
       const current = await pageContext({ models, scope: latestScope, input, loadInventory, transaction, reader });
       if (Number(current.page.id) !== Number(payload.asset_id) || current.accountAssetId !== payload.account_asset_id
         || current.fingerprint !== payload.fingerprint) fail('workspace_meta_check_conflict');
+      if (payload.automatic === true && (current.setting?.preferences?.mode !== 'measurement'
+        || !canAutomaticallyCheckPage(current.campaign, new Date(), env)
+        || current.page.brokerAppId !== applicationId
+        || !current.campaign.nativeForms.some(form => form.pageId === input.page_id && form.metadataAccessible))) {
+        fail('workspace_meta_check_conflict');
+      }
       if (input.action === 'enable') await (overrides.assertMutation || assertPageMutation)({
         models, page: current.page, actorId: job.requested_by, transaction, hasAccess,
       });
@@ -174,7 +208,9 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
     const providerCode = Number(error.response?.data?.error?.code);
     const code = error.code?.startsWith('workspace_meta_') ? error.code
       : /^META_RATE_LIMIT/.test(error.code || '') || [4, 17, 613].includes(providerCode) ? 'workspace_meta_rate_limited'
-      : [10, 190, 200].includes(providerCode) ? 'workspace_meta_permissions_required' : 'workspace_meta_unavailable';
+      : ['scope_denied', 'operation_denied', 'asset_revoked', 'connection_blocked', 'provider_unauthorized', 'credential_revoked',
+        'meta_credential_renewal_required'].includes(error.code) || [10, 190, 200].includes(providerCode)
+        ? 'workspace_meta_permissions_required' : 'workspace_meta_unavailable';
     if (context && code === 'workspace_meta_permissions_required') {
       // Failed jobs invalidate the newest readiness proof. No asset metadata
       // or credential-bearing legacy row is changed to record that failure.
@@ -184,5 +220,5 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
   }
 }
 
-module.exports = { JOB_TYPE, pageFingerprint, pageProof, pageCommand, pageContext, inspectPage, assertPageMutation,
-  requestPageReception, getPageReceptionJob, runPageReceptionJob };
+module.exports = { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, pageCommand, pageContext, inspectPage, assertPageMutation,
+  requestPageReception, getPageReceptionJob, runPageReceptionJob, canAutomaticallyCheckPage, queueAutomaticPageReception };
