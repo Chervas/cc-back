@@ -1,10 +1,16 @@
 'use strict';
 
-const { Op } = require('sequelize');
+const { Op, literal } = require('sequelize');
 const { phone } = require('../lib/whatsapp-contact-identity');
 const { normalizePhoneDigits } = require('../lib/phone');
 const { assistantCommercialText } = require('./socialLeadInterestClassification.service');
 const { ACTIVE_APPOINTMENTS } = require('./appointmentLeadLink.service');
+
+const latestFollowupAt = literal(`(SELECT MAX(followup.created_at)
+  FROM LeadAttributionAudits AS followup
+  WHERE followup.lead_intake_id = LeadIntake.id
+    AND JSON_UNQUOTE(JSON_EXTRACT(followup.attribution_steps, '$.action')) = 'inbound_lead_reactivated'
+    AND JSON_UNQUOTE(JSON_EXTRACT(followup.attribution_steps, '$.next_status')) = 'nuevo')`);
 
 function asksToBookAgain(text) {
   if (!assistantCommercialText(text)) return false;
@@ -25,18 +31,23 @@ async function findDiscardedThreadLead(db, thread, transaction) {
   return lead && normalizePhoneDigits(lead.telefono) === contact ? lead : null;
 }
 
-async function discardedAt(db, lead, transaction) {
+async function lastDismissal(db, lead, transaction) {
   // Follow-up notes and subsequent contact can update the lead without setting
   // its status. Compare the inbound timestamp to the actual dismissal.
   const dismissal = await db.LeadAttributionAudit.findOne({
     where: { lead_intake_id: lead.id, [Op.or]: [
-      { 'attribution_steps.action': 'status_update', 'raw_payload.status_lead': 'descartado' },
+      { 'attribution_steps.action': 'status_update', 'raw_payload.status_lead': 'descartado',
+        [Op.and]: literal("COALESCE(JSON_UNQUOTE(JSON_EXTRACT(attribution_steps, '$.previous_status')), '') <> 'descartado'") },
       { 'attribution_steps.action': 'whatsapp_form_decline' },
       { 'attribution_steps.action': 'call_outcome', 'raw_payload.outcome': 'informacion' },
     ] },
-    attributes: ['created_at'], order: [['id', 'DESC']], raw: true, transaction,
+    attributes: ['id', 'created_at'], order: [['id', 'DESC']], raw: true, transaction,
   });
-  return Date.parse(dismissal?.created_at || lead.updated_at);
+  return { id: dismissal?.id || null, at: dismissal?.created_at || lead.updated_at };
+}
+
+async function discardedAt(db, lead, transaction) {
+  return Date.parse((await lastDismissal(db, lead, transaction)).at);
 }
 
 async function reopenDiscardedThreadLead({ db, thread, message, leadId, executionId, at, transaction, recovered = false }) {
@@ -45,7 +56,8 @@ async function reopenDiscardedThreadLead({ db, thread, message, leadId, executio
   const lead = await findDiscardedThreadLead(db, thread, transaction);
   if (!lead) return null;
 
-  const closedAt = await discardedAt(db, lead, transaction);
+  const dismissal = await lastDismissal(db, lead, transaction);
+  const closedAt = Date.parse(dismissal.at);
   if (!Number.isFinite(closedAt) || at <= closedAt) return null;
 
   const appointment = await db.CitaPaciente.findOne({
@@ -58,15 +70,19 @@ async function reopenDiscardedThreadLead({ db, thread, message, leadId, executio
   });
   if (appointment) return null;
 
-  await lead.update({ status_lead: 'info_recibida' }, { transaction });
-  await db.LeadAttributionAudit.create({
+  await lead.update({ status_lead: 'nuevo' }, { transaction });
+  const audit = await db.LeadAttributionAudit.create({
     lead_intake_id: lead.id,
-    raw_payload: { message_id: message.id },
+    created_at: new Date(at),
+    raw_payload: {
+      message_id: message.id,
+      previous_discard: { audit_id: dismissal.id, at: new Date(closedAt), reason: lead.motivo_descarte || null },
+    },
     attribution_steps: { action: 'inbound_lead_reactivated', clinic_id: thread.clinic_id,
-      conversation_id: thread.id, execution_id: executionId, previous_status: 'descartado', next_status: 'info_recibida',
+      conversation_id: thread.id, execution_id: executionId, previous_status: 'descartado', next_status: 'nuevo',
       ...(recovered ? { recovered: true } : {}) },
   }, { transaction });
-  return lead;
+  return { lead, followupId: audit.id };
 }
 
-module.exports = { asksToBookAgain, findDiscardedThreadLead, discardedAt, reopenDiscardedThreadLead };
+module.exports = { asksToBookAgain, findDiscardedThreadLead, discardedAt, reopenDiscardedThreadLead, latestFollowupAt };

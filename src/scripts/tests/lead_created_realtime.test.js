@@ -82,6 +82,16 @@ test('duplicates, archived leads and invalid recipient identifiers never notify 
     assert.equal(publishLeadCreated(result, { getIO: () => assert.fail('must not publish') }), false);
   }
 });
+test('a reopened request can notify the same director again with an opaque follow-up ID', async () => {
+  const packets = [];
+  const io = { to: room => ({ emit: (event, payload) => packets.push({ room, packet: packetFor(event, payload) }) }) };
+  const lead = { id: 7, clinica_id: 66 };
+  assert.equal(await publishLeadDirectorAlert(lead, {
+    io, directorFor: async () => ({ id: 14 }), followupId: 31,
+  }), true);
+  assert.deepEqual(packets[0].packet.body, { type: 'created', lead_id: 7, clinic_id: 66, director_alert: true, followup_id: 31 });
+  assert.equal(packets[0].room, 'user:14');
+});
 test('socket unavailability cannot fail an already committed reception', () => {
   let warnings = 0;
   assert.equal(publishLeadCreated({ lead: { id: 7, clinica_id: 66 } }, {

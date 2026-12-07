@@ -43,6 +43,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     'FlowExecutionLogV2',
     'JobRequest',
     'LeadIntake',
+    'FormSubmissionEvent',
     'CitaPaciente',
     'LeadAssistantSession',
     'LeadAttributionAudit',
@@ -59,6 +60,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   await db.PatientDirectionAssignment.sync();
   db.FlowExecutionV2.associate(db);
   db.LeadAttributionAudit.associate(db);
+  db.FormSubmissionEvent.associate(db);
   db.MarketingCompetitionHeatmapCache = require('../../../models/marketingcompetitionheatmapcache')(
     sql,
     D.DataTypes,
@@ -139,7 +141,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
       resolveWeb: async () => ({ record: { domains: ['clinic.example'] } }),
     }),
     publishLead: async (e) => published.push(e.lead.id),
-    notifyReactivatedLead: lead => reactivated.push(lead.id),
+    notifyReactivatedLead: (lead, followupId) => reactivated.push({ leadId: lead.id, followupId }),
     restrictions: async () => ({}),
     classify: async (entry) => {
       classified++;
@@ -557,7 +559,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   const returned = await engine(newRequest);
   assert.equal(returned.result.outcome, 'linked');
   assert.equal(returned.result.leadId, openAgain.lead.id);
-  assert.equal((await openAgain.lead.reload()).status_lead, 'info_recibida');
+  assert.equal((await openAgain.lead.reload()).status_lead, 'nuevo');
   assert.equal(openAgain.lead.campana_id, 517);
   assert.equal(openAgain.lead.source_detail, 'leadgen_form:501');
   assert.equal(openAgain.lead.asignado_a, 44);
@@ -566,10 +568,27 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(published.length, beforeNewLeadEvents);
   assert.equal(classified, beforeNewClassification);
   await capture.run(returned.execution);
-  assert.deepEqual(reactivated, [openAgain.lead.id]);
-  assert.equal(await db.LeadAttributionAudit.count({ where: {
+  const reopenAudits = await db.LeadAttributionAudit.findAll({ where: {
     lead_intake_id: openAgain.lead.id, 'attribution_steps.action': 'inbound_lead_reactivated',
-  } }), 1);
+  } });
+  assert.equal(reopenAudits.length, 1);
+  const [reopened] = reopenAudits;
+  assert.deepEqual(reactivated, [{ leadId: openAgain.lead.id, followupId: reopened.id }]);
+  assert.equal(reopened.attribution_steps.next_status, 'nuevo');
+  assert.equal(reopened.raw_payload.previous_discard.reason, 'otro: aplazó la consulta');
+  assert.ok(reopened.raw_payload.previous_discard.audit_id);
+  assert.equal(Date.parse(reopened.raw_payload.previous_discard.at), Math.floor(+priorDismissal / 1000) * 1000);
+  const { latestFollowupAt } = require('../../services/inboundLeadReactivation.service');
+  const receivedAt = D.fn('COALESCE', latestFollowupAt, D.col('LeadIntake.created_at'));
+  const inbox = await db.LeadIntake.findAndCountAll({
+    where: { id: openAgain.lead.id,
+      [D.Op.and]: [D.where(receivedAt, { [D.Op.gte]: priorDismissal })] },
+    attributes: ['created_at', [latestFollowupAt, 'followup_received_at']],
+    order: [[receivedAt, 'DESC']], raw: true,
+  });
+  assert.equal(inbox.count, 1);
+  assert.equal(+new Date(inbox.rows[0].followup_received_at), +reopened.created_at);
+  assert.ok(+new Date(inbox.rows[0].created_at) < +priorDismissal);
   const alreadyBooked = await discardedRequest('34600000821', priorDismissal);
   await db.Paciente.create({ id_paciente: 820, clinica_id: 41 });
   await db.CitaPaciente.create({ clinica_id: 41, paciente_id: 820, lead_intake_id: alreadyBooked.lead.id,

@@ -438,9 +438,12 @@ function create({
           }
         }
         if (whatsapp && lead?.status_lead === 'descartado') {
-          lead = await reactivation.reopenDiscardedThreadLead({ db, thread, message, leadId: lead.id,
+          const reopened = await reactivation.reopenDiscardedThreadLead({ db, thread, message, leadId: lead.id,
             executionId: execution.id, at: checked.entry.at, transaction });
-          if (lead && notifyReactivatedLead) transaction.afterCommit(() => notifyReactivatedLead(lead));
+          lead = reopened?.lead || null;
+          if (reopened && notifyReactivatedLead) {
+            transaction.afterCommit(() => notifyReactivatedLead(lead, reopened.followupId));
+          }
         }
         record.leadId = lead?.id || null;
         if (!lead) reason = 'lead_link_requires_review';
@@ -485,9 +488,8 @@ function current() {
     enqueueJob: require('./jobRequests.service').enqueueUniqueJobRequest,
     notifyConversation: (clinicId, packet) =>
       require('./socket.service').emit('message:refresh', packet, [`clinic:${clinicId}`]),
-    notifyReactivatedLead: lead => require('./socket.service').emit('lead:updated', {
-      id: lead.id, clinic_id: lead.clinica_id,
-    }, [`clinic:${lead.clinica_id}`]),
+    notifyReactivatedLead: (lead, followupId) =>
+      require('./leadCreatedRealtime.service').publishLeadCreated({ lead, followupId }),
     resolveDirectOwner: async (clinicId, transaction) => {
       const { destination, ids } = await require('./leadAssistantHandoff.service').recipients(require('../../models'), clinicId, transaction);
       if (!['patient_director', 'designated_staff'].includes(destination) || ids.length !== 1) return null;

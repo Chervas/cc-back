@@ -31,11 +31,13 @@ function packetFor(event, payload) {
     if (!positive(payload.clinic_id)) return null;
     return {
       event,
-      body: { type: 'created', lead_id: Number(resourceId), clinic_id: Number(payload.clinic_id), director_alert: true },
+      body: { type: 'created', lead_id: Number(resourceId), clinic_id: Number(payload.clinic_id), director_alert: true,
+        ...(positive(payload.followup_id) ? { followup_id: Number(payload.followup_id) } : {}) },
       resource: { type: resourceType, id: String(resourceId) },
     };
   }
   const body = project(payload, fields[family]);
+  if (event === 'lead:created' && positive(payload.followup_id)) body.followup_id = Number(payload.followup_id);
   if (event === 'conversation:updated' && positive(payload.lead_assistant_processing_message_id)
       && Number.isSafeInteger(payload.lead_assistant_processing_until) && payload.lead_assistant_processing_until >= 0) {
     body.lead_assistant_processing_message_id = Number(payload.lead_assistant_processing_message_id);

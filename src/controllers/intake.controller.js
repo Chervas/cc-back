@@ -3,7 +3,7 @@ const googleCutoverAdmission = require('../lib/googleCutoverAdmission').applicat
 const crypto = require('crypto');
 const asyncHandler = require('express-async-handler');
 const db = require('../../models');
-const { Op, literal } = db.Sequelize;
+const { Op, literal, fn, col, where: sqlWhere } = db.Sequelize;
 const { resolveClinicTimezone } = require('../lib/availability-calendar');
 
 const LeadIntake = db.LeadIntake;
@@ -39,6 +39,7 @@ const { resolveWorkspaceWebAdIdentity } = require('../services/campaignWorkspace
 const { resolveMetaWebLeadIdentity } = require('../services/leadAdvertisingIdentity.service');
 const { normalizeCallState, leadCallStateWhere, countLeadCallStates, enrichLeadCallState } = require('../services/leadCallState.service');
 const { enrichContactSummary, mergeLeadContactAttempts } = require('../services/leadContactSummary.service');
+const { latestFollowupAt } = require('../services/inboundLeadReactivation.service');
 const {
   normalizeGoogleConsent,
 } = require('../services/googleAdsConversionUpload.service');
@@ -779,6 +780,15 @@ const buildLeadSearchConditions = (search, {
   return conditions;
 };
 
+const leadInboxReceivedAt = fn('COALESCE', latestFollowupAt, col('LeadIntake.created_at'));
+
+function leadDateRange(startDate, endDate) {
+  const range = {};
+  if (startDate) range[Op.gte] = new Date(startDate);
+  if (endDate) range[Op.lte] = new Date(endDate);
+  return range;
+}
+
 const buildLeadStatsWhereFromRequest = async (
   req,
   {
@@ -787,6 +797,7 @@ const buildLeadStatsWhereFromRequest = async (
     scopeCondition = null,
     includeSearch = true,
     forceCreatedAtRange = null,
+    useFollowupDate = false,
   } = {},
 ) => {
   const {
@@ -830,9 +841,9 @@ const buildLeadStatsWhereFromRequest = async (
   if (forceCreatedAtRange) {
     where.created_at = forceCreatedAtRange;
   } else if (startDate || endDate) {
-    where.created_at = {};
-    if (startDate) where.created_at[Op.gte] = new Date(startDate);
-    if (endDate) where.created_at[Op.lte] = new Date(endDate);
+    const range = leadDateRange(startDate, endDate);
+    if (useFollowupDate) appendAndWhere(where, sqlWhere(leadInboxReceivedAt, range));
+    else where.created_at = range;
   }
 
   if (includeSearch && search) {
@@ -6295,9 +6306,7 @@ const buildLeadListPayload = async (query = {}, context = {}) => {
   if (callState) appendAndWhere(where, leadCallStateWhere(callState));
 
   if (startDate || endDate) {
-    where.created_at = {};
-    if (startDate) where.created_at[Op.gte] = new Date(startDate);
-    if (endDate) where.created_at[Op.lte] = new Date(endDate);
+    appendAndWhere(where, sqlWhere(leadInboxReceivedAt, leadDateRange(startDate, endDate)));
   }
 
   if (search) {
@@ -6316,13 +6325,14 @@ const buildLeadListPayload = async (query = {}, context = {}) => {
   const normalizedSortBy = LEAD_LIST_SORT_FIELDS.has(sortBy) ? sortBy : 'created_at';
   const normalizedSortOrder = String(sortOrder || 'DESC').toUpperCase() === 'ASC' ? 'ASC' : 'DESC';
 
-  const order = [[normalizedSortBy, normalizedSortOrder]];
+  const order = [[normalizedSortBy === 'created_at' ? leadInboxReceivedAt : normalizedSortBy, normalizedSortOrder]];
   if (normalizedSortBy !== 'id') {
     order.push(['id', normalizedSortOrder]);
   }
 
   const leads = await LeadIntake.findAndCountAll({
     where,
+    attributes: { include: [[latestFollowupAt, 'followup_received_at']] },
     include: [
       { model: Clinica, as: 'clinica', attributes: ['id_clinica', 'nombre_clinica'] },
       { model: GrupoClinica, as: 'grupoClinica', attributes: ['id_grupo', 'nombre_grupo'] },
@@ -6583,6 +6593,7 @@ exports.getLeadById = asyncHandler(async (req, res) => {
 
   const lead = await LeadIntake.findOne({
     where,
+    attributes: { include: [[latestFollowupAt, 'followup_received_at']] },
     include: [
       { model: Clinica, as: 'clinica', attributes: ['id_clinica', 'nombre_clinica'] },
       { model: GrupoClinica, as: 'grupoClinica', attributes: ['id_grupo', 'nombre_grupo'] },
@@ -6693,9 +6704,10 @@ exports.getLeadActivity = asyncHandler(async (req, res) => {
       where: {
         lead_intake_id: leadId,
         [Op.and]: literal(`(
-          JSON_UNQUOTE(JSON_EXTRACT(attribution_steps, '$.action')) = 'call_outcome'
+          JSON_UNQUOTE(JSON_EXTRACT(attribution_steps, '$.action')) IN ('call_outcome', 'inbound_lead_reactivated', 'whatsapp_form_decline')
           OR (JSON_UNQUOTE(JSON_EXTRACT(attribution_steps, '$.action')) = 'status_update'
-            AND JSON_CONTAINS_PATH(raw_payload, 'one', '$.notas_internas') = 1)
+            AND (JSON_CONTAINS_PATH(raw_payload, 'one', '$.notas_internas') = 1
+              OR JSON_UNQUOTE(JSON_EXTRACT(raw_payload, '$.status_lead')) = 'descartado'))
         )`),
       },
       attributes: ['id', 'created_at', 'attribution_steps', 'raw_payload'],
@@ -6874,8 +6886,33 @@ exports.getLeadActivity = asyncHandler(async (req, res) => {
   const callOutcomeLabels = { citado: 'Cita agendada', informacion: 'Solo pidió información', no_contactado: 'No contesta' };
   for (const audit of contactAudits) {
     const { action, userId } = audit.attribution_steps || {};
-    if (!(parseInteger(userId) > 0)) continue;
     const payload = audit.raw_payload || {};
+    if (action === 'inbound_lead_reactivated') {
+      const newRequest = audit.attribution_steps.next_status === 'nuevo';
+      items.push({
+        id: `lead-reactivated-${audit.id}`, leadId: String(leadId), fecha: audit.created_at,
+        tipo: 'lead_reactivated', titulo: 'Nueva solicitud por WhatsApp',
+        descripcion: newRequest ? 'Descartado → Nuevo' : 'Descartado → Información recibida',
+        icono: 'heroicons_outline:arrow-path', color: 'info', usuarioNombre: 'Sistema',
+        detalles: { previous_discard: payload.previous_discard || null },
+      });
+      continue;
+    }
+
+    const manualDismissal = action === 'status_update' && payload.status_lead === 'descartado'
+      && audit.attribution_steps.previous_status !== 'descartado';
+    const dismissal = manualDismissal || action === 'whatsapp_form_decline';
+    if (dismissal) {
+      items.push({
+        id: `lead-discarded-${audit.id}`, leadId: String(leadId), fecha: audit.created_at,
+        tipo: 'lead_discarded', titulo: 'Lead descartado',
+        icono: 'heroicons_outline:x-circle', color: 'warning',
+        usuarioNombre: contactActorName(userId),
+        detalles: { discard_reason: cleanString(payload.motivo_descarte) || null },
+      });
+    }
+    if (!(parseInteger(userId) > 0)) continue;
+    if (action !== 'call_outcome' && (action !== 'status_update' || !Object.hasOwn(payload, 'notas_internas'))) continue;
     const isCall = action === 'call_outcome';
     const result = isCall ? callOutcomeLabels[payload.outcome] : null;
     if (isCall && !result) continue;
@@ -7062,25 +7099,26 @@ exports.getLeadStats = asyncHandler(async (req, res) => {
   const where = await buildLeadStatsWhereFromRequest(req, {
     clinicIdRaw,
     groupIdRaw,
+    useFollowupDate: true,
   });
   const callState = normalizeCallState(req.query?.call_state);
   if (callState) appendAndWhere(where, leadCallStateWhere(callState));
   const callStateCounts = await countLeadCallStates({ LeadIntake, where });
 
   const { loadReportingPatientContexts, patientContextBreakdown, PATIENT_CONTEXT_EXPLANATION } = require('../services/campaignWorkspace.service');
-  const segmentRows = await LeadIntake.findAll({ where, attributes: ['id', 'clinica_id'], raw: true });
+  const segmentRows = await LeadIntake.findAll({
+    where, attributes: ['id', 'clinica_id', 'status_lead', [latestFollowupAt, 'followup_received_at']], raw: true,
+  });
   const patientContext = patientContextBreakdown(await loadReportingPatientContexts({ models: db, leads: segmentRows }));
-  // Operational counters still include all pending requests; commercial segmentation is explicit.
-  const total = await LeadIntake.count({ where });
-  const nuevos = await LeadIntake.count({ where: { ...where, status_lead: 'nuevo' } });
-  const contactados = await LeadIntake.count({ where: { ...where, status_lead: 'contactado' } });
-  const esperando_info = await LeadIntake.count({ where: { ...where, status_lead: 'esperando_info' } });
-  const info_recibida = await LeadIntake.count({ where: { ...where, status_lead: 'info_recibida' } });
-  const cualificados = await LeadIntake.count({ where: { ...where, status_lead: 'cualificado' } });
-  const citados = await LeadIntake.count({ where: { ...where, status_lead: 'citado' } });
-  const acudio_cita = await LeadIntake.count({ where: { ...where, status_lead: 'acudio_cita' } });
-  const convertidos = await LeadIntake.count({ where: { ...where, status_lead: 'convertido' } });
-  const descartados = await LeadIntake.count({ where: { ...where, status_lead: 'descartado' } });
+  const byStatus = new Map();
+  let reactivados = 0;
+  for (const row of segmentRows) {
+    byStatus.set(row.status_lead, (byStatus.get(row.status_lead) || 0) + 1);
+    if (row.status_lead === 'nuevo' && row.followup_received_at) reactivados++;
+  }
+  const count = status => byStatus.get(status) || 0;
+  const total = segmentRows.length;
+  const convertidos = count('convertido');
 
   const tasa_conversion = total > 0 ? (convertidos / total) * 100 : 0;
   const competitionMode = getLeadCompetitionStatsMode(req);
@@ -7096,15 +7134,16 @@ exports.getLeadStats = asyncHandler(async (req, res) => {
 
   res.status(200).json({
     total,
-    nuevos,
-    contactados,
-    esperando_info,
-    info_recibida,
-    cualificados,
-    citados,
-    acudio_cita,
+    nuevos: count('nuevo'),
+    reactivados,
+    contactados: count('contactado'),
+    esperando_info: count('esperando_info'),
+    info_recibida: count('info_recibida'),
+    cualificados: count('cualificado'),
+    citados: count('citado'),
+    acudio_cita: count('acudio_cita'),
     convertidos,
-    descartados,
+    descartados: count('descartado'),
     tasa_conversion,
     patient_context_breakdown: patientContext,
     patient_context_explanation: PATIENT_CONTEXT_EXPLANATION,
