@@ -48,7 +48,7 @@ test('reads only assigned campaigns in scope and verified conversion action IDs'
   const result = await readGoogleCampaignAttribution(input);
   assert.deepEqual(state.calls, [{ campaignIds: ['3', '4'], actionIds: ['7'], startDate: '2026-11-07', endDate: '2026-12-06' }]);
   assert.deepEqual(result, { status: 'checked', period: { start: '2026-11-07', end: '2026-12-06' },
-    campaigns_checked: 2, conversions: [{ campaign_id: '3', event: 'lead', count: 1.5 }] });
+    campaigns_checked: 2, conversions: [{ campaign_id: '3', clinic_id: 12, action_id: '7', event: 'lead', count: 1.5 }] });
 });
 
 test('distinguishes an empty provider report from a refused or inconsistent read', async () => {

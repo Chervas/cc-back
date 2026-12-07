@@ -48,7 +48,8 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
       || row.segments?.conversionAction !== `customers/${accountId}/conversionActions/${actionId}`
       || seen.has(key) || !Number.isFinite(count)) return { status: 'unavailable' };
     seen.add(key);
-    if (count > 0) conversions.push({ campaign_id: campaignId, event: actionEvents.get(actionId), count });
+    if (count > 0) conversions.push({ campaign_id: campaignId, clinic_id: authorized.get(campaignId),
+      action_id: actionId, event: actionEvents.get(actionId), count });
   }
   return { status: 'checked', period: { start, end }, campaigns_checked: campaignIds.length, conversions };
 }
