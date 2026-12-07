@@ -16,7 +16,7 @@ const campaignSupportsCapiEvent = (campaign, event) => {
   const origin = capiEventOrigin(event);
   return !!origin && (campaign.destination === origin || campaign.destination === 'mixed');
 };
-const { deliveryEnabled, validEvents, validWebOrigins, cooldownDelay } = require('./metaWorkspaceCapiBroker.service');
+const { deliveryEnabled, validEvents, validWebOrigins, cooldownDelay, credentialCurrent } = require('./metaWorkspaceCapiBroker.service');
 const targetReference = row => ({ clinicId: row?.clinicId, datasetId: row?.datasetId,
   ...(row?.sourceKey ? { sourceKey: row.sourceKey } : {}),
 });
@@ -24,7 +24,7 @@ const fields = targets => targets.map(targetReference);
 const sameTarget = (left, right) => left?.clinicId === right.clinicId && left?.datasetId === right.datasetId && left?.sourceKey === right.sourceKey;
 const checkedFor = (row, now) => row?.checked?.datasetReadVerified === true && row.checked.clinicId === row.clinicId
   && graphId(row.checked.datasetId) && (row.datasetId === null || row.checked.datasetId === row.datasetId)
-  && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now;
+  && timestamp(row.checked_at) <= +now && timestamp(row.checked_at) + TTL_MS > +now && credentialCurrent(row.checked, +now);
 const hasEligibility = checked => validEvents(checked.eligibleEvents) && validWebOrigins(checked.eligibleWebOrigins);
 const reusable = (row, now) => checkedFor(row, now) && (!deliveryEnabled() || hasEligibility(row.checked));
 function retryAt(row, now) {
@@ -57,9 +57,10 @@ function projection(record, targets, now) {
     const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
     const verified = !blockedReason && reusable(row, now);
     const resume = !verified && !blockedReason && retryAt(row, now);
+    const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'access_required' : row?.check_issue;
     return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
       ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
-      ...(!verified && !blockedReason && CHECK_ISSUES.has(row?.check_issue) ? { check_issue: row.check_issue } : {}),
+      ...(!verified && !blockedReason && CHECK_ISSUES.has(issue) ? { check_issue: issue } : {}),
       ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
       ...(clinicName ? { clinic_name: clinicName } : {}) };
   });

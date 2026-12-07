@@ -69,6 +69,10 @@ test('Meta review binds fresh Owner eligibility only to the corresponding clinic
   await assert.rejects(route(1, 'lead', null), { code: 'workspace_signal_destination_not_authorized' });
   await assert.rejects(route(2, 'schedule'), { code: 'workspace_signal_destination_not_authorized' });
   await assert.rejects(route(3, 'lead'), { code: 'workspace_signal_destination_not_authorized' });
+  targets[0].checked.credentialExpiresAt = +date + 1000;
+  const afterExpiry = await loadSignalAuthorizationReview({ models, scope, setting, now: new Date(+date + 1000), resolveGrant, loadMetaTargets });
+  assert.deepEqual(afterExpiry.review.accounts[0].events.map(event => [event.event, event.clinic_ids]), [['lead', [2]], ['schedule', []]]);
+  delete targets[0].checked.credentialExpiresAt;
   targets[2].checked.eligibleEvents = ['Lead', 'Schedule'];
   targets[2].checked.eligibleWebOrigins = ['https://three.example'];
   destinations[1].webCampaigns[0].origins = ['https://www.two.example'];

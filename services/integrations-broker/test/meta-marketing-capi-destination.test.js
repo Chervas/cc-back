@@ -132,7 +132,7 @@ test('Owner can pin the Meta app-specific system user ID while keeping the canon
 test('signed read checks the dedicated system credential and exact dataset, persists only safe command and audit', async t => {
   const r = await ready(t);
   const result = await r.check();
-  assert.deepEqual(result.data, { ...payload, credentialVerified: true, datasetReadVerified: true,
+  assert.deepEqual(result.data, { ...payload, credentialExpiresAt: null, credentialVerified: true, datasetReadVerified: true,
     deliveryVerified: false, eligibleEvents: [], eligibleWebOrigins: [], verifiedAt: r.f.now(), destinationRevision: result.data.destinationRevision });
   assert.match(result.data.destinationRevision, /^[a-f0-9]{64}$/);
   assert.deepEqual(r.calls, ['/v24.0/debug_token', '/v24.0/611']);
@@ -142,6 +142,19 @@ test('signed read checks the dedicated system credential and exact dataset, pers
     assert(!state.includes(sensitive));
     assert(!JSON.stringify(result).includes(sensitive));
   }
+});
+
+test('a CAPI destination check expires at the earliest limit reported by Meta', async t => {
+  const r = await ready(t);
+  const seconds = Math.floor(r.f.now() / 1000);
+  r.provider.debug.expires_at = seconds + 3600;
+  assert.equal((await r.check()).data.credentialExpiresAt, (seconds + 3600) * 1000);
+  r.provider.debug.data_access_expires_at = seconds + 1800;
+  assert.equal((await r.check()).data.credentialExpiresAt, (seconds + 1800) * 1000);
+  r.provider.debug.data_access_expires_at = seconds;
+  await assert.rejects(r.check(), { code: 'credential_revoked' });
+  assert.equal(r.calls.at(-1), '/v24.0/debug_token');
+  assert.equal(r.posted.length, 0);
 });
 
 test('wrong clinic, asset, signer or extra inputs fail before Secrets Manager and Graph', async t => {

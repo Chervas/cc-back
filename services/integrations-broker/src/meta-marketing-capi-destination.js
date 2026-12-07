@@ -86,15 +86,20 @@ function createCapiTransport({ request, pacer, now = Date.now } = {}) {
       }
       const dataset = await graph({ action: 'capi_dataset', id: entry.datasetId, token, proof, signal });
       if (dataset.id !== entry.datasetId) fail('scope_denied');
+      const verifiedAt = now();
+      const limits = [credential.expiresAt, credential.dataAccessExpiresAt].filter(value => value !== null);
+      const credentialExpiresAt = limits.length ? Math.min(...limits) : null;
+      if (credentialExpiresAt !== null && credentialExpiresAt <= verifiedAt) fail('credential_revoked');
       return {
         clinicId: entry.clinicId,
+        credentialExpiresAt,
         datasetId: entry.datasetId,
         credentialVerified: true,
         datasetReadVerified: true,
         deliveryVerified: false,
         eligibleEvents: [...(entry.delivery?.events || [])].sort(),
         eligibleWebOrigins: [...(entry.delivery?.webOrigins || [])].sort(),
-        verifiedAt: now(),
+        verifiedAt,
         destinationRevision: revision(entry),
       };
     } finally { appToken.fill(0); }

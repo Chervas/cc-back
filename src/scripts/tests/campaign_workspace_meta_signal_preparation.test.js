@@ -250,12 +250,50 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   }
   data = { ...safe, eligibleEvents: ['Lead'], eligibleWebOrigins: ['https://clinic.example'] };
   assert.deepEqual(await client.check(context, 2, '31'), data);
+  const withEligibility = data;
+  for (const credentialExpiresAt of [null, now + 60000]) {
+    data = { ...withEligibility, credentialExpiresAt };
+    assert.deepEqual(await client.check(context, 2, '31'), data);
+  }
+  for (const credentialExpiresAt of [now, now - 1, '1796001000000']) {
+    data = { ...withEligibility, credentialExpiresAt };
+    await assert.rejects(client.check(context, 2, '31'), { code: 'broker_response_invalid' });
+  }
+  data = withEligibility;
   assert.deepEqual(await client.check(context, 2, null), data);
   assert.deepEqual(calls.at(-1).payload, { clinicId: 2, datasetId: null });
   data = { ...data, datasetId: 'invalid' };
   await assert.rejects(client.check(context, 2, null), { code: 'broker_response_invalid' });
   gate = false;
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
+});
+
+test('a CAPI check stops being reusable when the credential expires and then checks Meta again', async () => {
+  const h = harness();
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  const context = {};
+  const expires = +h.state.date + 60000;
+  let checks = 0;
+  const options = { capiEnabled: () => true, recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }],
+    adsReader: { prepare: async () => context, assert: async () => ({ id: '20', clinicIds: [1] }),
+      read: async () => assert.fail('CAPI destination proof must not depend on the catalogue') },
+    capiBroker: { async check(_, clinicId, datasetId) {
+      checks++;
+      return { clinicId, datasetId, credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
+        destinationRevision: '1'.repeat(64), verifiedAt: +h.state.date, credentialExpiresAt: checks === 1 ? expires : expires + 60000 };
+    } },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  assert.equal((await run()).capi_access.targets[0].verified, true);
+  h.state.date = new Date(expires - 1);
+  assert.equal((await run()).capi_access.targets[0].verified, true);
+  assert.equal(checks, 1);
+  h.state.date = new Date(expires);
+  const [expired] = (await h.load(options)).capi_access.targets;
+  assert.equal(expired.verified, false);
+  assert.equal(expired.check_issue, 'access_required');
+  assert.equal((await run()).capi_access.targets[0].verified, true);
+  assert.equal(checks, 2);
 });
 
 test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {
