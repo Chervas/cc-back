@@ -27,6 +27,26 @@ test('unknown checks and mere authorization never become green', () => {
   assert.ok(result.healthBlocks.every(block => block.tone === 'neutral'));
   assert.equal(result.healthBlocks.find(block => block.id === 'signals').status, 'Sin comprobar');
 });
+test('a saved measurement draft offers the route to activation only for selected campaigns', () => {
+  const google = { ...row('1').campaign, provider: 'google_ads', account_id: '100', campaign_id: '101', clinicId: 1 };
+  const group = { scope_type: 'group', scope_id: 8, accounts: [{ provider: 'google_ads', account_id: '100', campaign_ids: ['101'] }],
+    preferences: { mode: 'measurement', signals: { enabled: true } }, activation: null };
+  const selectedClinics = [{ id_clinica: 1, grupoClinicaId: 8 }];
+  const block = (campaign, settings = [group]) => buildWorkspaceHealth({ rows: [row('1', { campaign })],
+    period: { end: '2026-09-09' } }, new Map(), now, { selectedClinics, settings }).healthBlocks.find(item => item.id === 'signals');
+  const draft = block(google);
+  assert.equal(draft.status, 'Envío por activar');
+  assert.equal(draft.tone, 'neutral');
+  assert.equal(draft.measurementNeedsReview, true);
+  assert.deepEqual(draft.findings, []);
+  assert.equal(draft.checks.find(item => item.label === 'Autorización de envío').value, 'Por activar');
+  assert.equal(draft.checks.find(item => item.label === 'Campañas con envíos revisados').value, '0 de 1');
+  const clinic = { ...group, scope_type: 'clinic', scope_id: 1, preferences: null };
+  for (const neutral of [block({ ...google, campaign_id: '102' }), block({ ...google, paused: true }), block(google, [group, clinic])]) {
+    assert.equal(neutral.status, 'Sin comprobar');
+    assert.equal(neutral.measurementNeedsReview, false);
+  }
+});
 test('conversion health separates saved site authorization, recent delivery and attribution in one block', () => {
   const campaigns = [1, 2].map(clinicId => row(String(clinicId), { campaign: {
     ...row(String(clinicId)).campaign, clinicId, provider: 'meta_ads', account_id: '20', campaign_id: String(30 + clinicId),
@@ -48,7 +68,7 @@ test('conversion health separates saved site authorization, recent delivery and 
   assert.equal(group.measurementNeedsReview, true);
   assert.deepEqual(group.findings, []);
   assert.deepEqual(group.checks.slice(0, 3).map(({ label, value }) => [label, value]), [
-    ['Autorización de envío', '1 de 2 campañas'], ['Envíos revisados', '1 de 2'],
+    ['Autorización de envío', '1 de 2 campañas'], ['Campañas con envíos revisados', '1 de 2'],
     ['Atribución a un anuncio', 'Pendiente de verificar'],
   ]);
   assert.equal(review([campaigns[0]], new Map()).status, 'Sin entregas comprobadas');
@@ -146,6 +166,30 @@ test('a pending or transiently failed Meta check cannot be green but is not evid
     assert.equal(result.healthBlocks.find(block => block.id === 'reception').tone, 'neutral');
     assert.equal(result.findings.length, 0);
   }
+});
+test('a valid Meta pause stays neutral and identifies the next possible check in Madrid', () => {
+  const meta = (id, retryAt, error = 'workspace_meta_rate_limited') => row(id, {
+    campaign: { ...row(id).campaign, provider: 'meta_ads', account_id: '20', destinationCheck: { status: 'failed', error, retryAt } },
+  });
+  const metaOne = meta('1', '2026-09-10T12:15:00Z');
+  const metaTwo = meta('2', '2026-09-10T13:15:00Z');
+  const expired = meta('3', '2026-09-10T09:00:00Z');
+  const malformed = meta('4', '2026-09-12T10:00:00Z');
+  const google = row('5', { campaign: { ...row('5').campaign, provider: 'google_ads' } });
+  const evidence = new Map([['5', { reception: { checked: true, ready: true } }]]);
+  const result = health([metaOne, metaTwo, expired, malformed, google], evidence);
+  const block = result.healthBlocks.find(item => item.id === 'reception');
+  assert.equal(block.status, 'Comprobación aplazada');
+  assert.equal(block.tone, 'neutral');
+  assert.equal(result.affectedCount, 0);
+  assert.equal(result.rows.find(item => item.campaign.id === '5').receptionReady, true);
+  assert.equal(block.checks.find(item => item.label === 'Campañas aplazadas por Meta').value, '2');
+  assert.match(block.checks.find(item => item.label === 'Primera comprobación posible').value, /14:15 \(Madrid\)/);
+  const denied = meta('6', '2026-09-10T12:15:00Z', 'workspace_meta_permissions_required');
+  const mixed = health([metaOne, denied]).healthBlocks.find(item => item.id === 'reception');
+  assert.equal(mixed.tone, 'critical');
+  assert.equal(mixed.checks.find(item => item.label === 'Campañas aplazadas por Meta').value, '1');
+  assert.equal(mixed.findings[0].title, 'Revisa el acceso a Meta');
 });
 test('shared technical failure is one finding affecting two campaigns', () => {
   const check = { privacy: { checked: true, ready: false, detail: 'Expired verification', key: 'intake:5' } };
