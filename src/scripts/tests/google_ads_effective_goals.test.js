@@ -78,17 +78,21 @@ test('only the exact effective website action is compared with fresh landing obs
     const ids = landingPages(landing, { domains: record.domains, observations: {} }, input.now).map(page => page.id);
     const checked_at = input.now.toISOString();
     const observed = { status: 'verified', checked_at, version: CHECK_VERSION };
+    const booking = { page_id: 'c'.repeat(64), google_web_tags: [target] };
     record.config.campaign_landing_checks = { revision: preparationRevision(record), observations: index
       ? { [ids[0]]: { ...observed, google_web_tags: [target] } }
-      : { [ids[0]]: { ...observed, google_web_tags: [target, anotherTag], google_tag_manager_declared: true },
-        [ids[1]]: { ...observed, google_web_tags: [], google_tag_manager_declared: true },
-        [ids[2]]: { ...observed, checked_at: '2026-12-05T00:00:00Z', google_web_tags: [target], google_tag_manager_declared: true } } };
+      : { [ids[0]]: { ...observed, google_web_tags: [target, anotherTag], google_tag_manager_declared: true, google_booking_tags: [booking] },
+        [ids[1]]: { ...observed, google_web_tags: [], google_tag_manager_declared: true,
+          google_booking_tags: [booking, { page_id: 'd'.repeat(64), google_web_tags: [], google_tag_manager_declared: true }] },
+        [ids[2]]: { ...observed, checked_at: '2026-12-05T00:00:00Z', google_web_tags: [target], google_tag_manager_declared: true,
+          google_booking_tags: [{ page_id: 'e'.repeat(64), google_web_tags: [target] }] } } };
     return record;
   });
   input.models.IntakeConfig = { async findAll() { return records; } };
   const result = await readGoogleEffectiveGoals(input);
   assert.deepEqual(result.campaigns.map(goal => goal.actions[0].web_tag), [
-    { expected_pages: 3, checked_pages: 2, matching_pages: 1, tag_manager_unverified_pages: 1 },
+    { expected_pages: 3, checked_pages: 2, matching_pages: 1, tag_manager_unverified_pages: 1,
+      booking_forms: { checked_pages: 2, matching_pages: 1, tag_manager_unverified_pages: 1 } },
     { expected_pages: 3, checked_pages: 1, matching_pages: 0 },
   ]);
   assert.deepEqual(calls.find(call => call.payload.section === 'web_tags').payload.actionIds, ['9', '10']);

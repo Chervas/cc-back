@@ -566,6 +566,8 @@ test('the inventory lists public contact actions and follows the same-site booki
   const { CHECK_VERSION, landingPages, inspectLanding, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
   const site = 'https://example.test';
   const booking = `${site}/pedir-cita/?tratamiento=facial`;
+  const { destinationIdentifier, destinationKey } = require('../../services/campaignWorkspaceReception.service');
+  const bookingTag = require('node:crypto').createHash('sha256').update('AW-123456789/Cita').digest('hex');
   const campaign = { provider: 'google_ads', destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
     urls: [`${site}/ads/labios/`, `${site}/ads/ficha/?oferta=17`] };
   const html = `<form><input type="email" autocomplete="username"><input type="password"></form>
@@ -588,7 +590,9 @@ test('the inventory lists public contact actions and follows the same-site booki
     assert.equal(restrictHost, true);
     if (url === booking) assert.deepEqual(policy, { sameOrigin: site });
     seen.push(url);
-    return { html: url === booking ? '<form method="post" action="/pedir-cita/#solicitud" data-cc-server-intake="true" data-cc-ignore="true"><input type="tel"></form>' : html,
+    return { html: url === booking ? `<form method="post" action="/pedir-cita/#solicitud" data-cc-server-intake="true" data-cc-ignore="true"><input type="tel"></form>
+      <script>gtag('event', 'conversion', {send_to: 'AW-123456789/Cita'});</script>
+      <script src="https://www.googletagmanager.com/gtm.js?id=GTM-BOOK01"></script>` : html,
       finalUrl: url };
   }, evaluateSnippetHtml: async () => verified, verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }) });
   let publishedConfig;
@@ -609,12 +613,15 @@ test('the inventory lists public contact actions and follows the same-site booki
     assert.equal(page.googleTagManagerDeclared, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);
     assert.deepEqual(page.googleWebTags, [require('node:crypto').createHash('sha256').update('AW-123456789/Formulario').digest('hex')]);
+    assert.deepEqual(page.googleBookingTags,
+      [{ id: destinationIdentifier(destinationKey(booking)), tags: [bookingTag], tagManager: true, checkedAt: +NOW }]);
     assert.equal(page.due, false);
   }
   assert.ok(!JSON.stringify(cache).includes('34600000000'));
   assert.ok(!JSON.stringify(cache).includes('/pedir-cita/'));
   assert.ok(!JSON.stringify(cache).includes('AW-123456789'));
   assert.ok(!JSON.stringify(cache).includes('GTM-TEST01'));
+  assert.ok(!JSON.stringify(cache).includes('GTM-BOOK01'));
 });
 
 test('only nonempty Tag Manager declarations on observed landings count', async () => {
@@ -763,6 +770,26 @@ test('a hosting limit saves the verified pages and the retry resumes at the firs
   assert.deepEqual(statuses(), ['verified', 'verified', 'verified']);
 });
 
+test('existing server form evidence stays visible during the Google booking tag refresh', () => {
+  const { landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const domain = 'example.test';
+  const urls = [`https://${domain}/ads/offer/`];
+  const installation = { domains: [domain], observations: {} };
+  const [unobserved] = landingPages({ urls }, installation, NOW);
+  installation.observations[unobserved.id] = {
+    status: 'verified', version: 5, server_form: true,
+    contact_actions: { form: true, phone: false, whatsapp: false }, google_web_tags: [],
+    checked_at: new Date(+NOW - 20 * 60_000).toISOString(),
+  };
+  const [google] = landingPages({ urls, provider: 'google_ads' }, installation, NOW);
+  const [meta] = landingPages({ urls, provider: 'meta_ads' }, installation, NOW);
+  assert.equal(google.serverForm, true);
+  assert.equal(google.due, true);
+  assert.equal(meta.serverForm, true);
+  assert.equal(meta.due, false);
+  assert.equal(meta.googleBookingTags, undefined);
+});
+
 test('a later HTML check retains fresh JavaScript controls without renewing or transferring their evidence', async () => {
   const { CHECK_VERSION, landingPages, refreshLandingChecks, recordRenderedContactActions } = require('../../services/campaignWorkspaceLandingChecks.service');
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');
@@ -774,7 +801,7 @@ test('a later HTML check retains fresh JavaScript controls without renewing or t
   const revision = preparationRevision(record);
   const pageId = landingPages({ urls: [url] }, { domains: [domain], observations: {} }, NOW)[0].id;
   const cache = () => record.config.campaign_landing_checks;
-  assert.equal(CHECK_VERSION, 5);
+  assert.equal(CHECK_VERSION, 6);
   record.config.campaign_landing_checks = { revision, observations: {
     [pageId]: { status: 'consent_unverified', version: 4, server_form: true,
       contact_actions: htmlActions, checked_at: NOW.toISOString(), rendered_actions: { whatsapp: true } },

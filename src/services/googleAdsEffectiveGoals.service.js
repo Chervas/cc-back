@@ -103,22 +103,34 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
     const campaign = landingCampaigns.get(goal.campaign_id);
     return [goal.campaign_id, landingPages(campaign, installations.get(campaign.clinicId), now)];
   }));
-  if (![...campaignPages.values()].some(pages => pages.some(page => page.googleWebTags))) return;
+  if (![...campaignPages.values()].some(pages => pages.some(page => page.googleWebTags || page.googleBookingTags?.length))) return;
   const tags = await read('web_tags', campaigns.map(campaign => campaign.id), { actionIds });
   const targetById = new Map(tags.map(({ conversionAction }) => [conversionAction.id, conversionAction.webTagTarget]));
   for (const goal of review) {
     const pages = campaignPages.get(goal.campaign_id);
     const observed = pages.filter(page => page.googleWebTags);
-    if (!observed.length) continue;
+    const bookingById = new Map();
+    for (const page of pages) {
+      for (const booking of page.googleBookingTags || []) {
+        const previous = bookingById.get(booking.id);
+        if (!previous || booking.checkedAt > previous.checkedAt) bookingById.set(booking.id, booking);
+      }
+    }
+    const bookingPages = [...bookingById.values()];
+    if (!observed.length && !bookingPages.length) continue;
     for (const action of goal.actions.filter(item => needsCheck(item, goal))) {
       const target = targetById.get(action.id);
       if (!isTagTarget(target)) continue;
       const matched = observed.filter(page => page.googleWebTags.includes(target));
       const tagManagerUnverified = observed.filter(page =>
         page.googleTagManagerDeclared && !page.googleWebTags.includes(target)).length;
+      const bookingMatches = bookingPages.filter(page => page.tags.includes(target)).length;
+      const bookingTagManagerUnverified = bookingPages.filter(page => page.tagManager && !page.tags.includes(target)).length;
       action.web_tag = { expected_pages: pages.length, checked_pages: observed.length,
         matching_pages: matched.length,
-        ...(tagManagerUnverified ? { tag_manager_unverified_pages: tagManagerUnverified } : {}) };
+        ...(tagManagerUnverified ? { tag_manager_unverified_pages: tagManagerUnverified } : {}),
+        ...(bookingPages.length ? { booking_forms: { checked_pages: bookingPages.length, matching_pages: bookingMatches,
+          ...(bookingTagManagerUnverified ? { tag_manager_unverified_pages: bookingTagManagerUnverified } : {}) } } : {}) };
     }
   }
 }
