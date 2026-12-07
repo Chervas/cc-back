@@ -291,9 +291,36 @@ test('a CAPI check stops being reusable when the credential expires and then che
   h.state.date = new Date(expires);
   const [expired] = (await h.load(options)).capi_access.targets;
   assert.equal(expired.verified, false);
-  assert.equal(expired.check_issue, 'access_required');
+  assert.equal(expired.check_issue, 'check_unavailable');
+  assert.equal(expired.setup_pending, true);
   assert.equal((await run()).capi_access.targets[0].verified, true);
   assert.equal(checks, 2);
+});
+
+test('a pending CAPI installation keeps reception and does not ask the clinic for Meta permissions', async () => {
+  const h = harness();
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  let issue = 'operation_denied';
+  const options = { capiEnabled: () => true, recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }],
+    adsReader: { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1] }),
+      read: async () => assert.fail('an internal installation does not need the Meta catalogue') },
+    capiBroker: { async check() {
+      if (issue) throw Object.assign(Error('Sensitive internal cause'), { code: issue });
+      return { clinicId: 1, datasetId: '30', datasetReadVerified: true, deliveryVerified: false };
+    } },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  for (const reason of ['operation_denied', 'secret_unavailable', 'credential_revoked', 'secret_version_changed']) {
+    issue = reason;
+    const result = await run();
+    assert.deepEqual(result.capi_access.targets[0], {
+      clinic_id: 1, dataset_id: '30', verified: false, check_issue: 'check_unavailable', setup_pending: true,
+    });
+    assert(!JSON.stringify(result).includes('Sensitive internal cause'));
+    assert.deepEqual((await h.load(options)).capi_access, result.capi_access);
+  }
+  issue = null;
+  assert.equal((await run()).capi_access.targets[0].verified, true);
 });
 
 test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {

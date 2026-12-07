@@ -47,8 +47,9 @@ function currentProof(context, targets, now) {
 function checkIssue(error, target) {
   if (error.code === 'rate_limited') return 'rate_limited';
   if (['scope_denied', 'asset_not_found'].includes(error.code)) return target.datasetId ? 'access_required' : 'pixel_required';
-  if (['provider_unauthorized', 'credential_revoked', 'secret_unavailable', 'secret_version_changed', 'operation_denied',
-    'broker_cohort_disabled', 'meta_credential_renewal_required', 'oauth_identity_mismatch'].includes(error.code)) return 'access_required';
+  if (error.code === 'provider_unauthorized') return 'access_required';
+  if (['credential_revoked', 'secret_unavailable', 'secret_version_changed', 'operation_denied',
+    'broker_cohort_disabled', 'meta_credential_renewal_required', 'oauth_identity_mismatch'].includes(error.code)) return 'setup_pending';
   return 'check_unavailable';
 }
 
@@ -57,10 +58,12 @@ function projection(record, targets, now) {
     const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
     const verified = !blockedReason && reusable(row, now);
     const resume = !verified && !blockedReason && retryAt(row, now);
-    const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'access_required' : row?.check_issue;
+    const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'setup_pending' : row?.check_issue;
+    const pendingIssue = issue === 'setup_pending' ? { check_issue: 'check_unavailable', setup_pending: true }
+      : CHECK_ISSUES.has(issue) ? { check_issue: issue } : {};
     return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
       ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
-      ...(!verified && !blockedReason && CHECK_ISSUES.has(issue) ? { check_issue: issue } : {}),
+      ...(!verified && !blockedReason ? pendingIssue : {}),
       ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
       ...(clinicName ? { clinic_name: clinicName } : {}) };
   });
