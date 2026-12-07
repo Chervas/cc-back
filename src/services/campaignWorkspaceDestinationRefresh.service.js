@@ -11,6 +11,7 @@ const meta = require('./campaignWorkspaceMetaDestination.service');
 const { CHECK_VERSION, loadLandingInstallations, pendingLandingChecks, refreshLandingChecks } = require('./campaignWorkspaceLandingChecks.service');
 const { loadNativePageStates, automaticPageTargets } = require('./campaignWorkspaceNativeReception.service');
 const { canAutomaticallyCheckPage, queueAutomaticPageReception } = require('./campaignWorkspaceMetaPage.service');
+const { createBrokerCooldownWait } = require('../lib/metaLeadBrokerCooldown');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
@@ -128,6 +129,8 @@ function needsAdsDestinationRead(campaign, env) {
 function needsSetupCheck(campaign, now, env = process.env) {
   if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status === 'checking') return false;
   if (!freshObservation(campaign.lastSeenAt, now)) return false;
+  const retryAt = campaign.provider === 'meta_ads' ? Date.parse(campaign.destinationCheck?.retryAt) : NaN;
+  if (Number.isFinite(retryAt)) return retryAt <= +now;
   if (needsAdsDestinationRead(campaign, env)) return true;
   if (campaign.destinationCheck?.status) return false;
   const checkedAt = new Date(campaign.destinationCheckedAt || '').getTime();
@@ -343,6 +346,16 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       const contextFor = payload.provider === 'google_ads' ? deps.googleContext || google.googleDestinationContext : deps.metaContext || meta.metaCampaignContext;
       const context = await contextFor({ models, scope, reference: identity, loadInventory, now: instant(deps) });
       const before = cacheOutcome(context, payload.provider);
+      if (payload.provider === 'meta_ads') {
+        const retryAt = Date.parse(meta.destinationCheck(before.detection).retryAt);
+        const now = +instant(deps);
+        if (retryAt > now) {
+          if (retryAt < +new Date(payload.cycle_at) + DAY_MS) {
+            return { status: 'waiting', nextAllowedAt: new Date(retryAt), reason: 'meta_broker_cooldown' };
+          }
+          fail('workspace_destination_cycle_expired');
+        }
+      }
       // A known permission rejection needs an explicit connection check, not unattended token retries.
       const readerChanged = needsAdsDestinationRead(campaign, env);
       if (!readerChanged && /permissions_required$/.test(before.error || '')) fail(before.error);
@@ -388,6 +401,14 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       pending_assignment: pendingAssignment, continued: candidates.length > 1, campaign_id: campaign.campaign_id,
       ...(checkedPages ? { checked_pages: checkedPages } : {}), ...assignmentResult };
   } catch (error) {
+    const retryAt = payload?.provider === 'meta_ads' && meta.destinationRetryAt(error);
+    if (retryAt) {
+      if (+retryAt >= +new Date(payload.cycle_at) + DAY_MS) {
+        return { status: 'failed', retryable: false, error_message: 'workspace_destination_cycle_expired' };
+      }
+      const now = +instant(deps);
+      if (+retryAt > now) return createBrokerCooldownWait(JOB_TYPE, +retryAt - now, now);
+    }
     const code = safeError(error);
     const retryable = /_(rate_limited|unavailable|check_timeout|check_busy|check_conflict)$/.test(code)
       || code === 'workspace_destination_refresh_failed';

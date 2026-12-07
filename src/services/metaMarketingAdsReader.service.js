@@ -9,6 +9,8 @@ const SAFE = new Set(['broker_cohort_disabled', 'meta_ads_sync_disabled', 'meta_
   'invalid_request', 'secret_unavailable', 'secret_version_changed', 'credential_revoked', 'provider_failed', 'provider_timeout',
   'provider_unauthorized', 'rate_limited', 'oauth_flow_busy', 'audit_unavailable', 'meta_ads_sync_failed', 'meta_ads_persistence_failed', 'meta_credential_renewal_required','meta_business_activation_uncertain']);
 const fail = code => { throw Object.assign(Error(code), { code }); };
+const cooldowns = new WeakMap();
+const cooldownDelay = error => cooldowns.get(error);
 function validateJobFilters(options) {
   for (const key of ['clinicIds', 'groupIds']) {
     const ids = options?.[key];
@@ -60,7 +62,9 @@ function createMetaMarketingAdsReader({ scope, client, enabled = () => process.e
       return structuredClone(response.data);
     } catch (error) {
       if (observed && typeof scope.recordCredentialFailure === 'function') try { await scope.recordCredentialFailure(observed, error); } catch {}
-      throw safeError(error);
+      const failure = safeError(error);
+      if (failure.code === 'rate_limited' && failure.retryAfterMs > 0) cooldowns.set(failure, failure.retryAfterMs);
+      throw failure;
     }
   }
   async function sourceForAsset(mappingId) {
@@ -98,4 +102,4 @@ function forModels(models) {
   if (!instances.has(models)) instances.set(models, createMetaMarketingAdsReader({ scope: metadataForModels(models), client: createConfiguredMetaMarketingClient() }));
   return instances.get(models);
 }
-module.exports = { createMetaMarketingAdsReader, forModels, safeError, validateJobFilters };
+module.exports = { createMetaMarketingAdsReader, forModels, safeError, validateJobFilters, cooldownDelay };

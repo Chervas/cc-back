@@ -3,6 +3,7 @@
 const crypto = require('node:crypto');
 const { Op } = require('sequelize');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
+const { MAX_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
 const { webUrl, inspectCreative, validateDestination } = require('../../services/integrations-broker/src/meta-marketing-ad-destinations');
 
 const graphId = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value) ? value : null;
@@ -13,13 +14,20 @@ const mappingScopeKey = row => row.assignmentScope === 'group' ? `group:${row.gr
 const CHECK_LEASE_MS = 120000;
 const CHECK_ERRORS = new Set(['workspace_meta_permissions_required', 'workspace_meta_rate_limited',
   'workspace_meta_unavailable', 'workspace_meta_check_timeout', 'workspace_meta_identity_mismatch']);
+const retryDates = new WeakMap();
+const destinationRetryAt = error => retryDates.get(error);
+const brokerCooldown = error => require('./metaMarketingAdsReader.service').cooldownDelay(error)
+  || require('./metaMarketingLeadReader.service').cooldownDelay(error);
 const adsDestinationReaderEnabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED === 'true'
   && env.META_MARKETING_ADS_SYNC_ENABLED === 'true';
 
 function destinationCheck(detection) {
   const status = ['checking', 'failed'].includes(detection?.check_status) ? detection.check_status : null;
-  return { status, error: status === 'failed'
-    ? CHECK_ERRORS.has(detection.check_error) ? detection.check_error : 'workspace_meta_unavailable' : null };
+  const error = status === 'failed'
+    ? CHECK_ERRORS.has(detection.check_error) ? detection.check_error : 'workspace_meta_unavailable' : null;
+  const wait = error === 'workspace_meta_rate_limited' && Date.parse(detection.check_retry_at) - Date.parse(detection.check_finished_at);
+  const retryAt = wait > 0 && wait <= MAX_WAIT_MS ? detection.check_retry_at : null;
+  return { status, error, ...(retryAt ? { retryAt } : {}) };
 }
 
 function campaignReference(input, refresh = false) {
@@ -197,11 +205,14 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
     const context = await metaCampaignContext({ models, scope, reference, loadInventory, transaction, now: clock(), reader });
     if (context.revision !== input.revision) fail('workspace_meta_check_conflict');
     const previous = context.cached?.destination_detection;
+    const cachedRetry = destinationCheck(previous).retryAt;
+    if (cachedRetry && Date.parse(cachedRetry) > +clock()) fail('workspace_meta_rate_limited');
     const started = +new Date(previous?.check_started_at);
     if (destinationCheck(previous).status === 'checking' && Number.isFinite(started)
       && started <= +clock() && started + CHECK_LEASE_MS > +clock()) fail('workspace_meta_check_busy');
     const pending = { ...(previous || detectDestinations([], false, clock())), complete: false, read_method: readMethod,
       check_status: 'checking', check_id: runId, check_started_at: clock().toISOString(), check_error: null };
+    delete pending.check_retry_at;
     await saveDetection({ models, context, reference, detection: pending, transaction, now: clock() });
     return { context, pending };
   });
@@ -251,6 +262,7 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
         form.page_id = data.page_id; form.name = typeof data.name === 'string' ? data.name.slice(0, 255) : null;
         form.status = typeof data.status === 'string' ? data.status.slice(0, 32) : null; form.metadata_accessible = true;
       } catch (error) {
+        if (brokerCooldown(error)) throw error;
         if (error.code === 'workspace_meta_identity_mismatch') throw error;
         if (Number(error.response?.data?.error?.code) === 190 || error.response?.status === 401) throw error;
         form.metadata_accessible = false; form.check_error = providerError(error).code;
@@ -259,8 +271,13 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
     }
   } catch (error) {
     failure = providerError(error);
-    detection = { ...pending, check_status: 'failed', check_finished_at: clock().toISOString(),
-      check_error: CHECK_ERRORS.has(failure.code) ? failure.code : 'workspace_meta_unavailable' };
+    const failedAt = clock();
+    const delay = brokerCooldown(error);
+    const retryAt = failure.code === 'workspace_meta_rate_limited' && delay ? new Date(+failedAt + delay) : null;
+    if (retryAt) retryDates.set(failure, retryAt);
+    detection = { ...pending, check_status: 'failed', check_finished_at: failedAt.toISOString(),
+      check_error: CHECK_ERRORS.has(failure.code) ? failure.code : 'workspace_meta_unavailable',
+      ...(retryAt ? { check_retry_at: retryAt.toISOString() } : {}) };
   }
   try { await models.sequelize.transaction(async transaction => {
     if (authorize) await authorize({ transaction });
@@ -278,5 +295,5 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
   return { success: true };
 }
 
-module.exports = { CHECK_LEASE_MS, destinationCheck, graphId, revision, campaignReference, webUrl, creativeDestinations, detectDestinations, graphList,
+module.exports = { CHECK_LEASE_MS, destinationCheck, destinationRetryAt, graphId, revision, campaignReference, webUrl, creativeDestinations, detectDestinations, graphList,
   metaCampaignContext, refreshMetaCampaignDestinations, campaignPagePairs, adsDestinationReaderEnabled };

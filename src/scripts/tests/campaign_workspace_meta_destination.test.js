@@ -157,6 +157,66 @@ test('nightly Meta worker invokes the real scoped detector, saves the cache and 
   assert.equal((await runDestinationRefresh(nextCycle, request, deps)).retryable, false);
   assert.equal(h.state.calls.length, 3, 'a rejected credential is not retried by the nightly worker');
 });
+test('a broker quota pause resumes the same Meta campaign without spending its retry budget', async () => {
+  const { JOB_TYPE, ORIGIN, runDestinationRefresh, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+  const { createMetaMarketingAdsReader } = require('../../services/metaMarketingAdsReader.service');
+  const { retryBudgetProof } = require('../../lib/metaLeadBrokerCooldown');
+  const h = harness();
+  const { state, models } = h;
+  state.setting = { id: '11111111-1111-4111-8111-111111111111', version: 1, scope_type: 'clinic', scope_id: 1,
+    updated_by_user_id: 7, accounts: [{ provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] }] };
+  models.CampaignWorkspaceSetting.findByPk = async () => structuredClone(state.setting);
+  models.Usuario = { findByPk: async () => ({ id_usuario: 7, estado_cuenta: 'activo' }) };
+  models.Clinica.findByPk = async () => ({ id_clinica: 1, estado_clinica: true });
+  const assertAccount = h.reader.assertAccount;
+  h.reader.assertAccount = async () => ({ ...await assertAccount(), kind: 'ad_account' });
+  const delay = 95 * 60000;
+  let calls = 0;
+  const adsReader = createMetaMarketingAdsReader({ enabled: () => true,
+    scope: { prepare: async () => ({}), assertContext: h.reader.assertAccount },
+    client: { execute: async ({ requestId, operation }) => {
+      assert.equal(operation, 'meta.marketing.ads.destinations.read.v1');
+      if (++calls === 1) throw Object.assign(Error('provider quota'), { code: 'rate_limited', retryAfterMs: delay });
+      return { requestId, data: { results: [{ id: '10', account_id: '20', campaign_id: '30',
+        effective_status: 'ACTIVE', destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/'], known: true } }],
+        nextPageToken: null, usage: { nextAllowedAt: 0, pauseUntil: 0, usagePct: 0 } } };
+    } },
+  });
+  const deps = { models, loadInventory: h.loadInventory, hasAccess: async () => true, now: () => state.now,
+    env: { CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED: 'true', CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED: 'true' },
+    refreshMeta: args => refreshMetaCampaignDestinations({ ...args, reader: h.reader, adsReader }),
+    metaContext: args => metaCampaignContext({ ...args, reader: h.reader }) };
+  const payload = { schema_version: 1, setting_id: state.setting.id, provider: 'meta_ads', account_id: '20', cycle_at: now.toISOString() };
+  const job = { id: 8, type: JOB_TYPE, origin: ORIGIN, requested_by: null, attempts: 2, max_attempts: 2 };
+  const run = () => runDestinationRefresh(payload, job, deps);
+  const wait = await run();
+  assert.equal(wait.status, 'waiting');
+  assert.equal(+wait.nextAllowedAt, +now + delay);
+  assert.ok(retryBudgetProof(job, { status: 'waiting', nextRunAt: wait.nextAllowedAt, result: wait }, +now));
+  const cached = state.cached.destination_detection;
+  assert.equal(cached.complete, false);
+  assert.equal(cached.check_retry_at, wait.nextAllowedAt.toISOString());
+  const campaign = { ...state.campaigns[0], destinationReadMethod: 'ads',
+    destinationCheck: { status: 'failed', error: 'workspace_meta_rate_limited', retryAt: cached.check_retry_at } };
+  assert.equal(needsSetupCheck(campaign, now), false);
+  state.now = new Date(+now + 5 * 60000);
+  await assert.rejects(h.run({ adsReader }), /workspace_meta_rate_limited/);
+  const repeat = await run();
+  assert.equal(+repeat.nextAllowedAt, +wait.nextAllowedAt);
+  assert.equal(retryBudgetProof(job, { status: 'waiting', nextRunAt: repeat.nextAllowedAt, result: repeat }, +state.now), null);
+  assert.equal(calls, 1);
+  state.now = wait.nextAllowedAt;
+  assert.equal(needsSetupCheck(campaign, state.now), true);
+  const accounts = state.setting.accounts;
+  state.setting.accounts = [];
+  assert.equal((await run()).error_message, 'workspace_destination_account_not_selected');
+  assert.equal(calls, 1);
+  state.setting.accounts = accounts;
+  assert.equal((await run()).status, 'completed');
+  assert.equal(calls, 2);
+  assert.equal(state.cached.destination_detection.complete, true);
+  assert.equal(state.cached.destination_detection.check_retry_at, undefined);
+});
 test('a background check revalidates its workspace actor before I/O and before the cache commit', async () => {
   for (const deniedAt of [1, 2]) {
     const h = harness(); let checks = 0;

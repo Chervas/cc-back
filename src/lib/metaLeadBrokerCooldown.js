@@ -3,7 +3,7 @@
 // In-process provenance, never a flag accepted from a webhook, queue payload or
 // persisted result_summary. Only a broker cooldown or a locally verified need
 // for renewed credentials may preserve a claim budget. attempts stays monotonic.
-const TYPES = new Set(['campaign_meta_lead_receive', 'campaign_meta_page_reception']);
+const TYPES = new Set(['campaign_meta_lead_receive', 'campaign_meta_page_reception', 'campaign_workspace_destination_check']);
 const waits = new WeakMap();
 const proofs = new WeakMap();
 const MAX_WAIT_MS = 86400000;

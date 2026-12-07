@@ -12,6 +12,7 @@ const SAFE = new Set(['broker_cohort_disabled', 'meta_leads_disabled', 'meta_bro
   'meta_lead_receipt_review_required', 'meta_credential_renewal_required','meta_business_activation_uncertain']);
 const fail = code => { throw Object.assign(Error(code), { code }); };
 const cooldowns = new WeakMap();
+const cooldownDelay = error => cooldowns.get(error);
 function safeError(error) {
   const result = Object.assign(Error(SAFE.has(error?.code) ? error.code : 'broker_response_invalid'), {
     code: SAFE.has(error?.code) ? error.code : 'broker_response_invalid', retryable: false,
@@ -23,7 +24,7 @@ function safeError(error) {
   return result;
 }
 function cooldownWait(error, type, now = Date.now()) {
-  const delay = error && cooldowns.get(error);
+  const delay = cooldownDelay(error);
   return delay ? createBrokerCooldownWait(type, delay, now) : null;
 }
 function createMetaMarketingLeadReader({ scope, client, transactionStates = async () => fail('broker_configuration_invalid'),
@@ -150,4 +151,4 @@ function forModels(models) {
   }));
   return instances.get(models);
 }
-module.exports = { createMetaMarketingLeadReader, forModels, cooldownWait };
+module.exports = { createMetaMarketingLeadReader, forModels, cooldownWait, cooldownDelay };
