@@ -254,5 +254,16 @@ async function main(){return withIsolatedCampaignMysql(async({sql,models,report}
  assert.equal(journalOracle.columns.find(column=>column.COLUMN_NAME==='authority_type').COLUMN_DEFAULT,'optimization');
  report.goalJournalOracle=journalOracle;
  report.workspaceMandateOracle=await oracle('GoogleAdsWorkspaceGoalMandates');
+ const {compare}=require('../../lib/securitySchemaContract');
+ const allTables=require('../../../ops/security/schema-contract.json').tables;
+ const actual={tables:[],columns:[],indexes:[],foreignKeys:[],migrations:[]};
+ const expectedJournalContract={tables:{},migrations:[]};
+ for(const [name,value] of Object.entries({GoogleAdsGoalPolicyJournals:journalOracle,GoogleAdsWorkspaceGoalMandates:report.workspaceMandateOracle})){
+  actual.tables.push({TABLE_NAME:name,ENGINE:value.ENGINE,TABLE_COLLATION:value.TABLE_COLLATION});
+  for(const key of ['columns','indexes','foreignKeys'])actual[key].push(...value[key].map(row=>({TABLE_NAME:name,...row})));
+  expectedJournalContract.tables[name]=allTables[name];
+ }
+ assert.deepEqual(compare(actual,expectedJournalContract),{compatible:true,issues:[],missingMigrations:[]});
+ report.checks.push('workspace_schema_matches_actual_production_comparator');
  });}
 main().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,8 +1,60 @@
 'use strict';
 // Deliberately narrow recovery for one reviewed, interrupted CREATE. This is
 // not a general migration retry mechanism and never executes SQL.
-const { digest } = require('./securitySchemaContract');
+const { digest, compare } = require('./securitySchemaContract');
 const P = require('./rdsSchemaMigrationPolicy');
+
+const GOAL_JOURNALS = Object.freeze({
+  plan: '87aad69da8c9a3608d691f18f1ccca279b9c872ca312b7e8c139a4b1362f29e5',
+  result: '88d63a8846553219c1727cafc7d7c7ca066de713212eabe43fb9414fc066d90f',
+  journal: '0e34d12f704e26714c1b02412e8cf7e6d4388342f84edfe77946eeb7c89da0b8',
+  observed: '87ac9747c7831f74b5b5d19fe1f3479e8e1240d22f4be33c186b1189aa090b06',
+  tables: ['GoogleAdsGoalPolicyJournals', 'GoogleAdsWorkspaceGoalMandates'],
+  migrations: ['20261030090000-create-google-ads-goal-policy-journals.js',
+    '20261207213000-create-google-ads-workspace-goal-mandates.js'],
+});
+
+// Every SQL statement in this exact run was acknowledged. Accept only the
+// corrected index representation after validating the full schema again.
+function validateAcknowledgedGoalJournals({ pending, originalContract, info, observed, identity }) {
+  const { plan, result, journal } = pending;
+  const source = plan.value;
+  const selected = GOAL_JOURNALS.migrations;
+  const fail = 'rds_schema_goal_journal_reconciliation_changed';
+  P.need(plan.reference.sha256 === GOAL_JOURNALS.plan && result.reference.sha256 === GOAL_JOURNALS.result
+    && journal.reference.sha256 === GOAL_JOURNALS.journal && !source.continuation
+    && result.value.status === 'rds_schema_failed_preserve_partial'
+    && result.value.reason === 'rds_schema_postcheck_incompatible' && result.value.writesDispatched === 9
+    && result.value.closure?.physicalCloseObserved === true && result.value.closure.physicalStreamDestroyed === true
+    && result.value.backup?.status === 'available' && result.value.backup.physicalDbId === identity.physicalDbId
+    && digest(source.identity) === digest(identity) && digest(observed) === GOAL_JOURNALS.observed, fail);
+  P.need(P.sha(originalContract) === source.contractDigest && digest(source.toApply) === digest(selected)
+    && digest(source.effectiveContractScope) === digest(info.effectiveContractScope)
+    && source.selected.every(item => !item.alreadyApplied && info.migrations[item.name] === item.sha256), fail);
+
+  const normalized = JSON.parse(originalContract.toString('utf8'));
+  for (const name of GOAL_JOURNALS.tables) {
+    const table = normalized.tables[name];
+    const grouped = new Map();
+    for (const column of table.indexes) {
+      if (!grouped.has(column.INDEX_NAME)) grouped.set(column.INDEX_NAME, []);
+      grouped.get(column.INDEX_NAME).push(column);
+    }
+    table.indexes = [...grouped].map(([indexName, columns]) => ({ name: indexName, columns }));
+  }
+  P.need(digest(normalized) === digest(info.contract) && compare(observed, info.effectiveContract).compatible
+    && selected.every(name => observed.migrations.includes(name)), fail);
+
+  const requests = journal.value.filter(row => row.event === 'statement_request');
+  const acknowledgements = journal.value.filter(row => row.event === 'statement_ack');
+  P.need(requests.length === 9 && acknowledgements.length === requests.length
+    && requests.every((req, i) => acknowledgements[i].sqlSha256 === req.sqlSha256
+      && acknowledgements[i].migration === req.migration && acknowledgements[i].kind === req.kind
+      && acknowledgements[i].warnings === 0 && (req.kind !== 'sequelize_meta' || acknowledgements[i].affectedRows === 1))
+    && journal.value.at(-1)?.event === 'terminal' && journal.value.at(-1).accepted === false, fail);
+  return { completed: selected, afterDigest: digest(observed), acceptedAcknowledgements: acknowledgements.length,
+    effectiveContractDigest: info.effectiveContractDigest, sourceRevision: info.revision, databaseWrites: 0 };
+}
 const SUPPORTED = Object.freeze({ migration: '20261024190000-create-clinic-supplies.js', table: 'ClinicSuppliers',
   migrationSha256: '170da760689aa986f7b46ab3937fe06d776d9ac513c4fadcf478c37fec542e6a',
   sqlSha256: '37ef9ad22f006b17e49d8fdf0f84a00043da30448d9a9d33f744f8f7220c5877' });
@@ -383,5 +435,6 @@ async function validate({ source, originalPlan, observed, identity, result, jour
     ...(delegated ? { originalDiagnostics } : {}) };
 }
 module.exports = { SUPPORTED, DELEGATED, GBP, ZERO, GBP_OPERATOR_UPGRADE, ZERO_OPERATOR_UPGRADE,
+  GOAL_JOURNALS, validateAcknowledgedGoalJournals,
   BS_ACKED, BS_ACKED_OPERATOR_UPGRADE, isBsAcknowledged, acknowledgedMonthDefinition, validateAcknowledgedMonth,
   isGbp, validateZeroWrite, assertOriginalRequirements, gbpDefinition, definition, validate };

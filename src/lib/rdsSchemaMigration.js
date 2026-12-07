@@ -4,6 +4,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const { randomUUID } = require('node:crypto');
 const { EventEmitter } = require('node:events');
+const { execFileSync } = require('node:child_process');
 const { snapshot, digest, compare } = require('./securitySchemaContract');
 const P = require('./rdsSchemaMigrationPolicy');
 const T = require('./rdsSchemaMigrationTransport');
@@ -62,6 +63,25 @@ function createStore(root = STATE, owner = 0) {
         'rds_schema_reconciliation_claim_binding');
       const journal = readPrivate(runDirectory + '/journal.jsonl', owner, bytes => bytes.toString().trim().split('\n').map(JSON.parse));
       return { active, result, plan, journal };
+    },
+    acknowledgeGoalJournals(runDirectory, pending, acceptance, closure) {
+      const current = this.pending(runDirectory);
+      const references = ['active', 'result', 'plan', 'journal'];
+      P.need(references.every(key => digest(current[key].reference) === digest(pending[key].reference))
+        && current.plan.reference.sha256 === R.GOAL_JOURNALS.plan && closure.physicalCloseObserved === true
+        && closure.physicalStreamDestroyed === true, 'rds_schema_reconciliation_active_mismatch');
+      const value = { status: 'rds_schema_goal_journals_verified', ...acceptance,
+        originalPlanRef: current.plan.reference, originalResultRef: current.result.reference,
+        originalJournalRef: current.journal.reference, closure };
+      const file = path.join(runDirectory, 'acknowledged-verification.json');
+      const reference = fs.existsSync(file) ? readPrivate(file, owner) : { value, reference: writePrivate(file, value) };
+      P.need(digest(reference.value) === digest(value), 'rds_schema_reconciliation_claim_binding');
+      const active = readPrivate(path.join(root, 'active.json'), owner);
+      P.need(digest(active.reference) === digest(current.active.reference), 'rds_schema_reconciliation_active_mismatch');
+      fs.unlinkSync(path.join(root, 'active.json'));
+      const directory = fs.openSync(root, fs.constants.O_RDONLY);
+      try { fs.fsyncSync(directory); } finally { fs.closeSync(directory); }
+      return { ...value, verificationRef: reference.reference };
     },
     ancestor(pending) {
       const descriptor = pending.plan.value.continuation;
@@ -283,15 +303,29 @@ function createRunner({ sourceInfo, awsFactory = T.createAws, connect = T.connec
       P.need(operatorUid() === 0, 'rds_schema_root_required');
       const store = storeFactory(), pending = store.pending(runDirectory);
       const selected = pending.plan.value.selected.map(row => row.name), info = infoFor(source, selected);
-      const { admin } = await open(pending.plan.value.awsProfile); let plan; let closure;
+      const acknowledged = pending.plan.reference.sha256 === R.GOAL_JOURNALS.plan;
+      const { admin } = await open(pending.plan.value.awsProfile); let plan; let closure; let acceptance;
       try {
         const lock = await admin.query("SELECT GET_LOCK('clinicaclick_rds_schema_release',0) AS acquired");
         P.need(String(lock[0]?.acquired) === '1', 'rds_schema_migration_busy');
         const before = await schemaSnapshot(admin);
-        const state = await continuationState({ source, info, store, runDirectory, before, identity: admin.identity });
-        plan = P.buildPlan({ info, before, identity: admin.identity, selected: state.selected, moduleFiles: state.moduleFiles,
-          profile: pending.plan.value.awsProfile, at: now(), continuation: state.descriptor });
+        if (acknowledged) {
+          P.need(!out && /^[0-9a-f]{40}$/.test(pending.plan.value.sourceRevision), 'rds_schema_reconciliation_plan_binding');
+          const originalContract = execFileSync('git', ['-c', 'safe.directory=' + source, '-C', source, 'show',
+            pending.plan.value.sourceRevision + ':ops/security/schema-contract.json'], { maxBuffer: 8 * 1024 * 1024 });
+          acceptance = R.validateAcknowledgedGoalJournals({ pending, originalContract, info, observed: before, identity: admin.identity });
+        } else {
+          const state = await continuationState({ source, info, store, runDirectory, before, identity: admin.identity });
+          plan = P.buildPlan({ info, before, identity: admin.identity, selected: state.selected, moduleFiles: state.moduleFiles,
+            profile: pending.plan.value.awsProfile, at: now(), continuation: state.descriptor });
+        }
       } finally { closure = await admin.close(); }
+      if (acceptance) {
+        const fresh = infoFor(source, selected);
+        P.need(fresh.revision === acceptance.sourceRevision && fresh.effectiveContractDigest === acceptance.effectiveContractDigest,
+          'rds_schema_plan_stale');
+        return store.acknowledgeGoalJournals(runDirectory, pending, acceptance, closure);
+      }
       fence(source, selected, plan);
       const dir = out ? path.dirname(out) : '/home/ubuntu/qa-evidence/rds-schema-continuation-' + randomUUID();
       privateDirectory(dir, fileOwner); const planRef = writePrivate(out || dir + '/plan.json', plan);
