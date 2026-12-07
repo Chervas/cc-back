@@ -150,6 +150,7 @@ function landingPages(campaign, installation, now) {
     const currentVersion = prior?.version === CHECK_VERSION || campaign.provider !== 'google_ads' && prior?.version === SERVER_FORM_VERSION;
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
+      ...(status === 'consent_unverified' && prior.consent_cache_stale === true ? { consentCacheStale: true } : {}),
       ...(tagObservation && prior.google_web_tags !== null ? { googleWebTags: prior.google_web_tags } : {}),
       ...(tagObservation && prior.google_tag_manager_declared === true ? { googleTagManagerDeclared: true } : {}),
       ...(bookingTags ? { googleBookingTags: bookingTags } : {}),
@@ -283,7 +284,11 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
     ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal, trackBookingTags,
       RESULTS_WITH_RUNTIME.has(status) ? checkForm : undefined).catch(() => null) });
   if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
-  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
+  if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) {
+    const result = await observation('consent_unverified');
+    const newerRevision = await inspect.findCachedConsentRevision(fetched.finalUrl, evidence);
+    return newerRevision ? { ...result, consent_cache_stale: true } : result;
+  }
   const legal = await checkLegal(fetched.finalUrl);
   return observation(legal.legal_urls_detected ? 'verified' : 'legal_unverified');
 }
@@ -318,10 +323,11 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     let rateLimit;
     try {
       for (const page of pages.slice(batchStart, batchStart + BATCH_SIZE)) {
-        const { status, contact_actions, server_form, google_web_tags, google_tag_manager_declared, google_booking_tags, form_probe } =
+        const { status, contact_actions, consent_cache_stale, server_form, google_web_tags, google_tag_manager_declared, google_booking_tags, form_probe } =
           await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks, checkForm, trackBookingTags: campaign.provider === 'google_ads' });
         if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
         observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
+          ...(status === 'consent_unverified' && consent_cache_stale === true ? { consent_cache_stale: true } : {}),
           ...(google_web_tags === null || isTagTargets(google_web_tags) ? { google_web_tags } : {}),
           ...(google_tag_manager_declared === true ? { google_tag_manager_declared } : {}),
           ...(verifiedBookingTags(google_booking_tags) ? { google_booking_tags } : {}),

@@ -5575,7 +5575,7 @@ exports.verifySnippetInstalled = asyncHandler(async (req, res) => {
   }
   const uniqueCandidates = Array.from(new Set(candidates));
 
-  const { fetchFirstHtml, evaluateSnippetHtml, verifyConfiguredLegalPages, withCacheBust, isClinicaClickAssetHost } =
+  const { fetchFirstHtml, evaluateSnippetHtml, verifyConfiguredLegalPages, withCacheBust, findCachedConsentRevision, isClinicaClickAssetHost } =
     createIntakeSiteInspection({ domain, record, recordConfig, allowlist, expectedAttr, expectedId });
 
   const storedEvidence = await readStoredWebEvidence({
@@ -5608,6 +5608,18 @@ exports.verifySnippetInstalled = asyncHandler(async (req, res) => {
     primaryEvaluation.checked_url || primaryFetch.finalUrl
   );
   if (primaryEvaluation.installed) {
+    const bypassCheckedUrl = await findCachedConsentRevision(primaryFetch.finalUrl, primaryEvaluation);
+    if (bypassCheckedUrl) {
+      return res.json({
+        ...primaryEvaluation,
+        ...legalPageVerification,
+        diagnostics,
+        cache_stale: true,
+        cache_stale_reason: 'consent',
+        bypass_checked_url: bypassCheckedUrl,
+        details: 'La página pública sirve una versión anterior del aviso de cookies. Limpia la caché de la web y vuelve a comprobarla.',
+      });
+    }
     const configHash = buildVerificationConfigHash({
       scopeType: scope,
       scopeId: expectedId,

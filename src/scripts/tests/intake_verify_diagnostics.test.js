@@ -17,10 +17,11 @@ const loader = '<script src="https://crm.clinicaclick.com/assets/loader.js" data
 
 // Execute the actual route body with all I/O supplied as doubles. Never import
 // the controller's application graph (DB, workers, providers).
-async function verify({ html = loader, bypassHtml, allowed = true, query = {}, failHttp = false, recent = false } = {}) {
+async function verify({ html = loader, bypassHtml, bypassRedirect, allowed = true, query = {}, failHttp = false, recent = false, features } = {}) {
   let reads = 0;
   const requests = [];
-  const record = { group_id: 5, assignment_scope: 'group', domains: ['example.test', 'other.test'], hmac_key: 'private-test-key', config: { locations: [{ id: 19 }, { id: 56 }] } };
+  const record = { group_id: 5, assignment_scope: 'group', domains: ['example.test', 'other.test'], hmac_key: 'private-test-key',
+    config: { features, locations: [{ id: 19 }, { id: 56 }] } };
   const Op = { in: Symbol('in'), between: Symbol('between'), or: Symbol('or') };
   const db = {
     WebWordpressInstallation: { findAll: async () => { reads++; return [{ siteUrl: 'https://example.test', status: 'connected', pluginVersion: '2.0.0-alpha.11', lastSeenAt: new Date() }]; } },
@@ -54,6 +55,7 @@ async function verify({ html = loader, bypassHtml, allowed = true, query = {}, f
       if (failHttp) throw new Error('offline fixture');
       if (parsed.pathname.endsWith('loader.js')) return { status: 200, data: "var RUNTIME_VERSION='3.4.9'; var RUNTIME_FILE='intake.js';" };
       if (parsed.pathname.endsWith('intake.js')) return { status: 200, data: "// ClinicaClick Intake Snippet v3.4.9\nconsent_mode_enabled; consent_provider; external_cmp_provider; cmplz_has_consent; cmplz_set_consent; gtag('consent', 'default', {});" };
+      if (bypassRedirect && parsed.searchParams.has('cc_cache_bust')) return { status: 302, headers: { location: bypassRedirect } };
       return { status: 200, data: parsed.searchParams.has('cc_cache_bust') ? (bypassHtml ?? html) : html };
     } },
   };
@@ -92,6 +94,42 @@ test('route cache bypass never upgrades normal page diagnostics', async () => {
   assert.equal(body.diagnostics.installation.loader_visible, false);
   assert.equal(body.diagnostics.runtime.status, 'unverified');
   assert.equal(body.verification_attestation, undefined);
+});
+
+const consentFeatures = { consent_mode_enabled: true, consent_provider: 'clinicaclick' };
+const consentLoader = loader.replace(' data-group-id', ' data-consent-mode-enabled="true" data-consent-provider="clinicaclick" data-group-id');
+const consentHtml = `<script data-clinicaclick-consent-bootstrap="1">window.ClinicaClickConsentBootstrap = true;
+  gtag('consent', 'default', { ad_storage: 'denied', ad_user_data: 'denied' });</script>${consentLoader}`;
+
+test('only the uncached version of the exact landing has consent, without an attestation', async () => {
+  const url = 'https://example.test/pedir-cita/?tratamiento=facial';
+  const { body, requests } = await verify({ query: { url }, features: consentFeatures, bypassHtml: consentHtml });
+  assert.equal(body.installed, true);
+  assert.equal(body.runtime_compatible, true);
+  assert.equal(body.consent_mode_detected, false);
+  assert.equal(body.google_consent_mode_detected, false);
+  assert.equal(body.cache_stale_reason, 'consent');
+  assert.equal(body.verification_attestation, undefined);
+  const bust = new URL(body.bypass_checked_url);
+  assert.equal(bust.searchParams.get('tratamiento'), 'facial');
+  bust.searchParams.delete('cc_cache_bust');
+  assert.equal(bust.href, url);
+  assert.equal(requests.filter(value => new URL(value).searchParams.has('cc_cache_bust')).length, 1);
+});
+
+test('consent cache diagnostics require proof on the same URL with the same scope', async () => {
+  for (const options of [{ bypassRedirect: '/otra/' }, { bypassHtml: consentHtml.replace('data-group-id="5"', 'data-group-id="9"') }, {}]) {
+    const { body, requests } = await verify({ features: consentFeatures, ...options });
+    assert.equal(body.cache_stale, undefined);
+    assert.equal(body.consent_mode_detected, false);
+    assert(!requests.includes('https://example.test/otra/'));
+  }
+  for (const options of [{ bypassHtml: consentHtml }, { html: consentHtml, features: consentFeatures }]) {
+    const { body, requests } = await verify(options);
+    assert.equal(body.cache_stale, undefined);
+    assert.equal(body.verification_attestation, 'test-proof');
+    assert(requests.every(value => !new URL(value).searchParams.has('cc_cache_bust')));
+  }
 });
 
 test('route unreachable retains independent plugin and activity evidence', async () => {

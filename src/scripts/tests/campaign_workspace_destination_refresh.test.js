@@ -770,7 +770,7 @@ test('a hosting limit saves the verified pages and the retry resumes at the firs
   assert.deepEqual(statuses(), ['verified', 'verified', 'verified']);
 });
 
-test('a signed form proof can be shown independently of consent checks and reception', async () => {
+test('a signed form proof can be shown with cached consent independently of reception', async () => {
   const { landingPages, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');
   const record = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
@@ -785,11 +785,12 @@ test('a signed form proof can be shown independently of consent checks and recep
   const statuses = ['verified', 'consent_unverified', 'capture_missing'];
   assert.equal(await refreshLandingChecks({ models, campaign, installation: installation(), authorize: async () => {},
     now: () => NOW, inspect: async page => ({ status: statuses[campaign.urls.indexOf(page.url)],
-      server_form: true, form_probe: 'verified' }) }), 3);
+      consent_cache_stale: true, server_form: true, form_probe: 'verified' }) }), 3);
   const pages = landingPages(campaign, installation(), NOW);
   assert.equal(pages[0].formProbe, 'verified');
   assert.equal(pages[1].formProbe, 'verified');
   assert.equal(pages[1].status, 'consent_unverified');
+  assert.deepEqual(pages.map(page => page.consentCacheStale), [undefined, true, undefined]);
   assert.equal(pages[2].formProbe, undefined);
   assert(pages.every(page => page.received === undefined));
   assert(landingPages(campaign, installation(), new Date(+NOW + 86400000)).every(page => page.formProbe === undefined));

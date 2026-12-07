@@ -307,7 +307,9 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const allPagesHaveCapture = pages.every(page => page.serverForm || receipt?.receivedKeys?.includes(page.id));
     const configured = ready && (capture?.forms || capture?.phone || allPagesHaveCapture);
     const detectedForm = pages.some(page => page.contactActions?.form || page.contactActions?.booking === 'form_detected');
-    const privacyDetail = detectedForm
+    const privacyDetail = pages.some(page => page.consentCacheStale)
+      ? 'El aviso de cookies de alguna página sigue en una versión anterior. Limpia la caché de esa web y comprueba la página.'
+      : detectedForm
       ? 'El formulario está detectado. Revisa el aviso de privacidad de las páginas señaladas.'
       : 'Revisa el aviso de privacidad de las páginas señaladas.';
     const key = record ? `intake:${record.id}` : campaign.id;
@@ -331,8 +333,9 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       configurationScope: record ? { scope_type: record.assignment_scope, scope_id: Number(record.assignment_scope === 'group' ? record.group_id : record.clinic_id) } : null,
       installationRevision: record ? [Number(record.id), revision] : null,
       webCheckPending: pendingLandingChecks(campaign, installation, now),
-      webPages: pages.map(({ url, id, status, contactActions, formProbe }) => ({
+      webPages: pages.map(({ url, id, status, contactActions, consentCacheStale, formProbe }) => ({
         url, status, ...(contactActions ? { contactActions } : {}), received: receipt?.receivedKeys?.includes(id) === true,
+        ...(consentCacheStale ? { consentCacheStale } : {}),
         ...(formProbe ? { formProbe } : {}),
         attributed: receipt?.attributedKeys?.includes(id) === true,
       })),

@@ -61,7 +61,7 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
   const configuredConsentProvider = String(recordFeatures.consent_provider || '').trim().toLowerCase();
   const configuredExternalCmpProvider = String(recordFeatures.external_cmp_provider || '').trim().toLowerCase();
 
-  const fetchSafeHtml = async (initialUrl, bypassCache = false, restrictHost = false, sameOrigin = null) => {
+  const fetchSafeHtml = async (initialUrl, bypassCache, restrictHost, { sameOrigin, followRedirects = true } = {}) => {
     let currentUrl = initialUrl;
     for (let redirectCount = 0; redirectCount <= 5; redirectCount += 1) {
       if (sameOrigin && new URL(currentUrl).origin !== sameOrigin) throw new Error('La redirección salió del origen de la página');
@@ -94,6 +94,7 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
           validateStatus: (status) => status >= 200 && status < 400
         });
         if (resp.status >= 300 && resp.status < 400) {
+          if (!followRedirects) throw new Error('La comprobación requiere la URL exacta');
           const location = String(resp.headers?.location || '').trim();
           if (!location || redirectCount === 5) {
             throw new Error('La web devolvió demasiadas redirecciones o una redirección inválida');
@@ -113,12 +114,12 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
     throw new Error('La web superó el límite de redirecciones');
   };
 
-  const fetchFirstHtml = async (urls, bypassCache = false, restrictHost = false, { sameOrigin = null } = {}) => {
+  const fetchFirstHtml = async (urls, bypassCache = false, restrictHost = false, { sameOrigin = null, followRedirects = true } = {}) => {
     let lastError = null;
 
     for (const url of urls) {
       try {
-        return await fetchSafeHtml(url, bypassCache, restrictHost, sameOrigin);
+        return await fetchSafeHtml(url, bypassCache, restrictHost, { sameOrigin, followRedirects });
       } catch (e) {
         lastError = e;
       }
@@ -422,7 +423,24 @@ function createIntakeSiteInspection({ domain, record, recordConfig, allowlist, e
     return { installed: true, checked_url: checkedUrl, ...detectedRuntime, ...externalCookieNoticeInfo, consent_mode_detected: consentModeDetected };
   };
 
-  return { fetchFirstHtml, evaluateSnippetHtml, verifyConfiguredLegalPages, withCacheBust, isClinicaClickAssetHost };
+  const findCachedConsentRevision = async (checkedUrl, evidence) => {
+    if (!configuredConsentEnabled || evidence.installed !== true || evidence.runtime_compatible !== true
+      || evidence.security_transport !== 'same_origin_server_bridge'
+      || (evidence.consent_mode_detected && evidence.google_consent_mode_detected)) return null;
+
+    const page = new URL(checkedUrl);
+    if (page.protocol !== 'https:' || page.searchParams.has('cc_cache_bust')) return null;
+    page.hash = '';
+    const bypassUrl = withCacheBust(page.href);
+    const bypass = await fetchFirstHtml([bypassUrl], true, true, { sameOrigin: page.origin, followRedirects: false });
+    if (!bypass.html || bypass.finalUrl !== bypassUrl) return null;
+    const fresh = await evaluateSnippetHtml(bypass.html, bypass.finalUrl);
+    return fresh.installed && fresh.runtime_compatible && fresh.security_transport === evidence.security_transport
+      && fresh.consent_mode_detected && fresh.google_consent_mode_detected ? bypass.finalUrl : null;
+  };
+
+  return { fetchFirstHtml, evaluateSnippetHtml, verifyConfiguredLegalPages, withCacheBust,
+    findCachedConsentRevision, isClinicaClickAssetHost };
 }
 
 module.exports = { createIntakeSiteInspection, normalizeDomain, stripWww, isDomainAllowed };
