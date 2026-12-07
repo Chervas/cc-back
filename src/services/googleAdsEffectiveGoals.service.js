@@ -188,6 +188,7 @@ async function addCampaignGoalProposals(report, selection, { models, scope, cust
         count: result.count, period: attribution.period };
     }
   }
+  return { settingId: current.setting.id, settingVersion: current.setting.version, fingerprint: current.fingerprint };
 }
 
 async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date(), listed, attribution,
@@ -238,21 +239,24 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     });
     // Older brokers and incomplete website inspections leave only this evidence pending.
     if (!goalReview) await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
+    let revision;
     if (listed && attribution) {
-      await addCampaignGoalProposals(report, selection, { models, scope, customerId, listed,
+      revision = await addCampaignGoalProposals(report, selection, { models, scope, customerId, listed,
         attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
         proposalCampaignId: goalReview?.campaignId }).catch(() => {});
     }
-    let review;
+    let review, candidate, goal;
     if (goalReview) {
       const { campaignId, actionId } = goalReview;
-      const goal = report.find(goal => goal.campaign_id === campaignId);
+      goal = report.find(goal => goal.campaign_id === campaignId);
       review = await reviewGoal({ runtime, campaignId, proposal: goal?.proposal, expectedActionId: actionId,
         previousActionIds: goal?.actions.map(action => action.id),
         expectedAction: listed?.actions.find(action => action.id === actionId),
-        previousConfig: configs.find(row => row.campaign.id === campaignId)?.conversionGoalCampaignConfig });
+        previousConfig: configs.find(row => row.campaign.id === campaignId)?.conversionGoalCampaignConfig,
+        capturePlan: value => { candidate = value; } });
     }
     if (JSON.stringify(campaigns) !== JSON.stringify((await selectedCampaigns(scopeQuery)).campaigns)) return { status: 'unavailable' };
+    if (review?.status === 'compatible' && candidate && revision) goalReview.capturePlan?.({ ...candidate, proposal: goal.proposal, revision });
     return { status: 'checked', campaigns: report, ...(review ? { goal_change_review: review } : {}) };
   } catch (error) {
     return { status: 'unavailable', reason: safe(error) };

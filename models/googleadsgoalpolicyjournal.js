@@ -1,6 +1,6 @@
 'use strict';
 module.exports=(sequelize,D)=>sequelize.define('GoogleAdsGoalPolicyJournal',{
- id:{type:D.CHAR(36),primaryKey:true,allowNull:false},policy_id:{type:D.BIGINT.UNSIGNED,allowNull:false},
+ id:{type:D.CHAR(36),primaryKey:true,allowNull:false},policy_id:{type:D.BIGINT.UNSIGNED,allowNull:true},
  intake_config_id:{type:D.INTEGER,allowNull:false},customer_id:{type:D.CHAR(10),allowNull:false},
  scope_key:{type:D.CHAR(64),allowNull:false},active_lock_key:{type:D.CHAR(64),allowNull:true},
  plan_digest:{type:D.CHAR(64),allowNull:false},scope_digest:{type:D.CHAR(64),allowNull:false},

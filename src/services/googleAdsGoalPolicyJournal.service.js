@@ -37,7 +37,8 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
  return{
   async assert(context){await authority(context);return true;},
   async context(input){
-   if(!input||!Number.isSafeInteger(input.policyId)||input.policyId<1||!Number.isSafeInteger(input.intakeConfigId)||input.intakeConfigId<1
+   if(!input||!(input.policyId===null ? input.workspace : Number.isSafeInteger(input.policyId)&&input.policyId>0)
+    ||!Number.isSafeInteger(input.intakeConfigId)||input.intakeConfigId<1
     ||!input.account||!/^[0-9]{10}$/.test(input.account.customer_id||'')||!sha(input.planDigest))fail('GOAL_POLICY_JOURNAL_CONTEXT_INVALID');
    const source=structuredClone(input),a=await verifyAuthority(source,{});
    if(!a||!sha(a.scopeDigest)||!sha(a.mandateDigest)||!Number.isSafeInteger(a.policyVersion)||!uuid(a.leaseToken))fail('GOAL_POLICY_JOURNAL_AUTHORITY_INVALID');
@@ -46,13 +47,18 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
   async begin(context){
    const id=randomUUID();return tx(async transaction=>{
     const captured=await authority(context,transaction),input=captured.input,a=captured.authority;
+    if(input.policyId===null&&a.ownedGoalResourceName!==input.account.owned_custom_goal_resource_name)
+     fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
     const lock=hash({family:'goal_policy',customerId:input.account.customer_id});
     const active=await Journal.findOne({where:{active_lock_key:lock},transaction,lock:transaction.LOCK.UPDATE});
     if(active)fail('GOAL_POLICY_JOURNAL_UNRESOLVED',plain(active).id);
+    if(input.policyId===null&&await Journal.findOne({where:{customer_id:input.account.customer_id,lease_token:a.leaseToken},transaction}))
+     fail('GOAL_POLICY_WORKSPACE_CONFIRMATION_USED');
     // No TTL cleanup. A full retained history closes before any provider call.
     if(await Journal.count({where:{customer_id:input.account.customer_id},transaction})>=MAX_HISTORY)fail('GOAL_POLICY_JOURNAL_FULL');
     const commands=Object.fromEntries(KEYS.map(key=>[key,{requestId:key==='prepare'?id:randomUUID(),state:'reserved',payloadSha256:null,responseSha256:null}]));
-    const journal=bounded({schema:1,commands,observed:null,ownership:null,account:input.account});
+    const journal=bounded({schema:1,commands,observed:null,ownership:null,account:input.account,
+     ...(input.policyId===null?{workspace:{...input.workspace,actorUserId:input.actorUserId,scope:input.scope}}:{})});
     await Journal.create({id,policy_id:input.policyId,intake_config_id:input.intakeConfigId,customer_id:input.account.customer_id,
      scope_key:hash({scope:input.scope,customerId:input.account.customer_id,strategyRef:input.account.strategy_ref,campaignIds:input.account.campaign_ids}),
      active_lock_key:lock,plan_digest:input.planDigest,scope_digest:a.scopeDigest,mandate_digest:a.mandateDigest,policy_version:a.policyVersion,lease_token:a.leaseToken,
@@ -96,6 +102,14 @@ function createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwn
       if(safe?.outcome)j.commands[key].outcome=safe.outcome;}
      await update(row,{state:'unknown',journal:j},transaction);
     }
+   },id);
+  },
+  async abandonBeforeGoal(id){
+   await tx(async transaction=>{
+    const row=await locked(id,transaction),r=plain(row);
+    if(r.policy_id!==null||KEYS.slice(1).some(key=>r.journal.commands[key].state!=='reserved'))
+     fail('GOAL_POLICY_JOURNAL_OUTCOME_UNKNOWN',id);
+    await update(row,{state:'abandoned',active_lock_key:null},transaction);
    },id);
   },
   async ownership(context,id,expected){

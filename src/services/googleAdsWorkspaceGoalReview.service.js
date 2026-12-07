@@ -7,7 +7,7 @@ const {
 const { conversionFingerprint } = require('./googleAdsConversionPreparation.service');
 
 async function reviewWorkspaceGoal({ runtime, campaignId, proposal, expectedActionId, expectedAction, previousConfig,
-  previousActionIds,
+  previousActionIds, capturePlan,
   fetchSnapshot = input => require('./googleAdsClinicaclickGoalPolicy.service').fetchGoalPolicySnapshot(input) }) {
   if (!proposal || proposal.action_id !== expectedActionId || !expectedAction
     || !['qualified_lead', 'schedule'].includes(proposal.event)) return { status: 'changed' };
@@ -50,6 +50,7 @@ async function reviewWorkspaceGoal({ runtime, campaignId, proposal, expectedActi
     assertSafePlanOperations(account, plan);
     const [target] = plan.desired_custom_goal.conversion_actions;
     if (target !== actionResourceName(customerId, expectedActionId)) return { status: 'changed' };
+    capturePlan?.({ account, plan, actionFingerprint: conversionFingerprint(currentAction) });
     return { status: 'compatible', digest: plan.plan_digest };
   } catch {
     return { status: 'unavailable' };

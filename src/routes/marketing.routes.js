@@ -319,6 +319,10 @@ router.post('/managed-campaigns/:id/request-changes', managedCampaignsController
 
 // Google Ads onboarding helpers
 router.get('/google-ads/conversion-actions', campaignOnboardingController.listGoogleAdsConversionActions);
+router.post('/google-ads/campaign-goal-confirmation', webRateLimit({ operation: 'google_campaign_goal_confirmation', limit: 6,
+  windowMs: 60 * 1000 }), campaignOnboardingController.confirmWorkspaceGoogleGoal);
+router.get('/google-ads/campaign-goal-confirmation/:requestId', webRateLimit({ operation: 'google_campaign_goal_status', limit: 30,
+  windowMs: 60 * 1000 }), campaignOnboardingController.workspaceGoogleGoalStatus);
 router.post('/google-ads/conversion-actions/ensure', campaignOnboardingController.ensureGoogleAdsConversionActions);
 router.use('/google-ads/conversion-action-plans', webRateLimit({ operation: 'google_conversion_action_plans', limit: 30,
   windowMs: 60 * 1000 }), require('./googleAdsActionPlans.routes').createRouter());

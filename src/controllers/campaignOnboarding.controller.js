@@ -8447,7 +8447,8 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       message: 'No se han podido consultar las conversiones de Google. No se ha cambiado ninguna accion.' });
   }
   const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
-  const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.group_id };
+  const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.assignment_scope === 'group' ? scope.group_id : null };
+  let candidate;
   const attributionRead = goalReview || req.query.include_attribution === 'true'
     ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
       models: db, scope: workspaceScope, runtime, listed: result,
@@ -8456,9 +8457,16 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     attributionRead,
     goalReview || req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
       models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead,
-      ...(goalReview ? { goalReview: { campaignId, actionId } } : {}),
+      ...(goalReview ? { goalReview: { campaignId, actionId, capturePlan: value => { candidate = value; } } } : {}),
     }) : null,
   ]);
+  if (candidate) {
+    const { workspaceGoalConfirmationEnabled, workspaceGoalBinding } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
+    if (workspaceGoalConfirmationEnabled() && await hasMarketingClinicScopeAccess({ userId, clinicIds: scope.clinic_ids, access: 'write' })) {
+      const binding = await workspaceGoalBinding({ models: db, scope: workspaceScope, account: candidate.account }).catch(() => null);
+      if (binding) effectiveGoals.goal_change_review.can_confirm = true;
+    }
+  }
   if ((attribution || effectiveGoals) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
   return res.json({
     success: true,
@@ -8474,6 +8482,89 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       destinations_enabled: runtime.deliveryMode === 'broker' && destinationsEnabled(customerId),
       enabled: runtime.deliveryMode !== 'broker' || actionsEnabled(customerId) }
   });
+});
+
+exports.confirmWorkspaceGoogleGoal = asyncHandler(async (req, res) => {
+  const { confirmWorkspaceGoal, workspaceGoalConfirmationEnabled } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
+  const { googleConversionRequestContext } = require('../lib/googleConversionRequestContext');
+  const { goalPolicyFailureSummary } = require('../lib/googleAdsGoalPolicyFailure');
+  const body = req.body;
+  res.set('Cache-Control', 'private, no-store');
+  const scopeFields = ['clinic_id', 'group_id'].filter(key => Object.hasOwn(body || {}, key));
+  const keys = [...scopeFields, 'customer_id', 'campaign_id', 'action_id', 'digest', 'request_id', 'confirmed'];
+  if (!body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(req.query || {}).length || scopeFields.length !== 1
+    || keys.length !== Object.keys(body).length || keys.some(key => !Object.hasOwn(body, key))
+    || !Number.isSafeInteger(body[scopeFields[0]]) || body[scopeFields[0]] < 1 || body.confirmed !== true
+    || ![body.campaign_id, body.action_id].every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id))
+    || typeof body.customer_id !== 'string' || !/^[0-9]{10}$/.test(body.customer_id) || body.customer_id === '0000000000'
+    || typeof body.digest !== 'string' || !/^[0-9a-f]{64}$/.test(body.digest)
+    || typeof body.request_id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(body.request_id)) {
+    return res.status(400).json({ success: false, error: 'invalid_goal_confirmation' });
+  }
+  if (!workspaceGoalConfirmationEnabled()) return res.status(409).json({ success: false, error: 'goal_policy_workspace_unavailable' });
+
+  const sessions = require('../services/accessSession.service');
+  try {
+    const input = { customerId: body.customer_id, scope: { clinicId: body.clinic_id || null, groupId: body.group_id || null,
+      assignmentScope: body.group_id ? 'group' : 'clinic' } };
+    const { actor, runtime, beforeExecute: hasScope } = await googleConversionRequestContext(req, input,
+      { models: db, sessions, resolveRuntime: resolveScopedGoogleAdsRuntime, sessionError: 'goal_policy_workspace_session_required' });
+    const beforeExecute = async () => {
+      const claims = await sessions.verify(sessions.bearer(req.headers.authorization)).catch(() => null);
+      return Number(claims?.userId) === actor.userId && claims.jti === actor.sessionRef && await hasScope();
+    };
+    const scope = await resolveScopeFromInput({ clinicIdRaw: input.scope.clinicId, groupIdRaw: input.scope.groupId,
+      assignmentScopeRaw: input.scope.assignmentScope });
+    const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.assignment_scope === 'group' ? scope.group_id : null };
+    const listed = await (await onboardingBrokerForScope({ runtime, userId: actor.userId, scope })).list({ includeAllTypes: true });
+    const attribution = require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
+      models: db, scope: workspaceScope, runtime, listed,
+    });
+    let fresh;
+    await require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
+      models: db, scope: workspaceScope, runtime, listed, attribution,
+      goalReview: { campaignId: body.campaign_id, actionId: body.action_id, capturePlan: value => { fresh = value; } },
+    });
+    const result = await confirmWorkspaceGoal({ models: db, scope: workspaceScope, actor, runtime, fresh,
+      requestedDigest: body.digest, requestId: body.request_id, beforeExecute });
+    return res.json({ success: true, outcome: result.outcome, campaign_id: body.campaign_id, verified: result.verification?.healthy === true });
+  } catch (error) {
+    const code = String(error.code || '').toLowerCase();
+    const failure = goalPolicyFailureSummary(error);
+    if (failure?.journalId && code !== 'goal_policy_journal_unresolved') {
+      return res.status(409).json({ success: false, error: 'goal_policy_workspace_outcome_pending', reference: failure.journalId });
+    }
+    if (code === 'goal_policy_workspace_session_required') return res.status(401).json({ success: false, error: code });
+    if (code === 'scope_denied') return res.status(403).json({ success: false, error: code });
+    return res.status(409).json({ success: false, error: /^(goal_policy_workspace_[a-z_]+|goal_policy_journal_unresolved)$/.test(code)
+      ? code : 'goal_policy_workspace_unavailable' });
+  }
+});
+
+exports.workspaceGoogleGoalStatus = asyncHandler(async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  const { workspaceGoalConfirmationEnabled } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
+  const userId = getUserId(req);
+  if (!userId) return res.status(401).json({ success: false, error: 'unauthenticated' });
+  const { clinic_id: clinicId, group_id: groupId, customer_id: customerId } = req.query;
+  const target = [clinicId, groupId].filter(id => id !== undefined);
+  if (target.length !== 1 || typeof target[0] !== 'string' || !/^[1-9][0-9]{0,9}$/.test(target[0])
+    || typeof customerId !== 'string' || !/^[0-9]{10}$/.test(customerId)
+    || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(req.params.requestId)) {
+    return res.status(400).json({ success: false, error: 'invalid_goal_confirmation' });
+  }
+  if (!workspaceGoalConfirmationEnabled()) return res.status(409).json({ success: false, error: 'goal_policy_workspace_unavailable' });
+  const scope = await resolveScopeFromInput({ clinicIdRaw: clinicId, groupIdRaw: groupId });
+  if (!(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'write'))) return;
+  const rows = await db.GoogleAdsGoalPolicyJournal.findAll({ where: { policy_id: null, customer_id: customerId,
+    lease_token: req.params.requestId }, attributes: ['id', 'state', 'journal'], raw: true, useMaster: true, limit: 2 });
+  const row = rows.length === 1 ? rows[0] : null;
+  const context = row?.journal?.workspace;
+  if (!(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'write'))) return;
+  if (!context || context.actorUserId !== Number(userId) || context.scope?.group_id !== (scope.assignment_scope === 'group' ? scope.group_id : null)
+    || context.scope?.clinic_id !== scope.clinic_id) return res.json({ success: true, outcome: 'pending' });
+  const outcome = row.state === 'complete' ? 'applied' : row.state === 'abandoned' ? 'not_applied' : 'pending';
+  return res.json({ success: true, outcome, campaign_id: context.campaignId, ...(outcome === 'pending' ? { reference: row.id } : {}) });
 });
 
 exports.validateGoogleDataManagerConversion = asyncHandler(async (req, res) => {

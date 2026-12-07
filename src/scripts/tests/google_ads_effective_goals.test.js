@@ -82,7 +82,7 @@ function proposalFixture() {
   input.attribution = Promise.resolve({ status: 'checked', period, conversions: [attribution] });
   input.loadContext = async () => {
     return { events: ['schedule'], accountId: customer, fingerprint: state.fingerprint, brokerGrant: state.brokerGrant,
-      setting: { version: state.version, signal_preparation: { google_ads: { [customer]: proof } } } };
+      setting: { id: 'fixture-setting', version: state.version, signal_preparation: { google_ads: { [customer]: proof } } } };
   };
   input.loadEvidence = async ({ campaigns: selected }) => {
     assert.deepEqual(selected.map(row => row.id), [target.id]);
@@ -131,11 +131,14 @@ function reviewFixture() {
 
 test('checking the proposal builds a single-campaign plan with the real policy planner, by reads only', async () => {
   const { input, options, calls } = reviewFixture();
-  input.goalReview = { campaignId: options.campaignId, actionId: options.expectedActionId };
+  let candidate;
+  input.goalReview = { campaignId: options.campaignId, actionId: options.expectedActionId, capturePlan: value => { candidate = value; } };
   input.reviewGoal = request => reviewWorkspaceGoal({ ...request, fetchSnapshot: options.fetchSnapshot });
   const result = await readGoogleEffectiveGoals(input);
   assert.equal(result.goal_change_review.status, 'compatible');
   assert.match(result.goal_change_review.digest, /^[0-9a-f]{64}$/);
+  assert.deepEqual(candidate.revision, { settingId: 'fixture-setting', settingVersion: 1, fingerprint: 'fixture-grant' });
+  assert.deepEqual(Object.keys(result.goal_change_review), ['status', 'digest']);
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].account, { customer_id: customer, campaign_ids: ['3'] });
   assert.equal(calls[0].runtime, input.runtime);

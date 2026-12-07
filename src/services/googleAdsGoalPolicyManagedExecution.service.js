@@ -43,8 +43,13 @@ function createGoalPolicyAuthority({models,managed,guided,now=Date.now}){
     customers:policy.customerIds,campaigns:policy.campaignIds,account:expected,bindingDigest:input.bindingDigest||null}),mandateDigest:hash(mandate),policyVersion:Number(policy.version),leaseToken:lease.token,ownedGoalResourceName};
  };
 }
-function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,enabled=()=>process.env.GOOGLE_ADS_GOAL_POLICY_BROKER_ENABLED==='true',now=Date.now}){
- const verifyAuthority=createGoalPolicyAuthority({models,managed,guided,now});
+function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,workspaceAuthority,enabled=()=>process.env.GOOGLE_ADS_GOAL_POLICY_BROKER_ENABLED==='true',now=Date.now}){
+ const verifyOptimization=createGoalPolicyAuthority({models,managed,guided,now});
+ const verifyAuthority=(input,options)=>{
+  if(input.policyId!==null)return verifyOptimization(input,options);
+  if(typeof workspaceAuthority!=='function')fail('GOAL_POLICY_JOURNAL_MODE_INVALID');
+  return workspaceAuthority(input,options);
+ };
  const repository=createGoogleAdsGoalPolicyJournal({models,verifyAuthority,persistGoalOwnership:managed.persistGoalOwnership,now:()=>new Date(now())});
  return{
   async execute({runtime,scope,configuredAccounts,expectedDigest,confirmExternalMutation,context,previewGoalPolicy,beforeExternalMutation}){
@@ -57,7 +62,8 @@ function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,enabled
    const plan=preview.accounts[0].plan;P.assertSafePlanOperations(account,plan);
    const bindingDigest=hash(await runtime.broker.assert(runtime.account,runtime.brokerContext));
    const input={bindingDigest,policyId:context.policyId,intakeConfigId:context.intakeConfigId,actorUserId:context.actorUserId,
-    leaseToken:context.leaseToken,account,scope,planDigest:plan.plan_digest};
+    leaseToken:context.leaseToken,account,scope,planDigest:plan.plan_digest,
+    ...(context.policyId===null?{workspace:context.workspace}:{})};
    const token=await repository.context(input),created=await repository.begin(token);let key='prepare',proof,ownershipReceipt,lastKnownOutcome=null;
    // API ownership is minted only by the real repository's own commit+readback.
    // It never accepts an HTTP consumer's ownership object or external live TX.
@@ -96,6 +102,12 @@ function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,enabled
     return{outcome:plan.changed?'applied':'unchanged',external_mutation_count:observed.phases.reduce((n,p)=>n+p.knownMutationCount,0),
      created_custom_goal_resource_name:observed.phases[0].resources[0],verification:{healthy:true},goal_policy_journal_id:created.id,broker_plan_id:created.id};
    }catch(error){
+    if(context.policyId===null){
+     // Preparing the broker plan only reads Google. If all mutating phases
+     // are still reserved, another explicit confirmation may start later.
+     const abandoned=await repository.abandonBeforeGoal(created.id).then(()=>true,()=>false);
+     if(abandoned)throw Object.assign(Error('GOAL_POLICY_WORKSPACE_NOT_APPLIED'),{code:'GOAL_POLICY_WORKSPACE_NOT_APPLIED',httpStatus:409});
+    }
     let outcome=goalPolicyFailureSummary(failure('GOAL_POLICY_MANUAL_RECOVERY_REQUIRED',created.id,error?.goalPolicyOutcome))?.outcome||lastKnownOutcome;
     if(outcome&&!outcome.ownGoalResourceName&&lastKnownOutcome?.ownGoalResourceName)outcome={...outcome,ownGoalResourceName:lastKnownOutcome.ownGoalResourceName};
     // A previous phase's factual ACK remains useful to the caller, but must not
@@ -111,7 +123,8 @@ const instances=new WeakMap();
 function forModels(models){
  if(process.env.GOOGLE_ADS_GOAL_POLICY_BROKER_ENABLED!=='true')fail('GOAL_POLICY_BROKER_APPLY_UNAVAILABLE');
  if(!instances.has(models))instances.set(models,createGoogleAdsGoalPolicyManagedExecutor({models,
-  managed:require('./managedCampaignOptimizationPolicy.service'),guided:require('./guidedCampaignOptimizationPolicy.service')}));
+  managed:require('./managedCampaignOptimizationPolicy.service'),guided:require('./guidedCampaignOptimizationPolicy.service'),
+  workspaceAuthority:require('./googleAdsWorkspaceGoalConfirmation.service').createWorkspaceGoalAuthority({models})}));
  return instances.get(models);
 }
 module.exports={createGoalPolicyAuthority,createGoogleAdsGoalPolicyManagedExecutor,forModels};
