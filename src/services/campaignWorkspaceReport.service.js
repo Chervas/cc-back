@@ -76,6 +76,16 @@ function googleClickBidding(identity, detection, now) {
     && observed !== null && +now - observed < DAY && detection.bidding_strategy_type === 'TARGET_SPEND';
 }
 
+function metaDestinationCoverage(detection, now) {
+  if (detection?.source !== 'workspace_meta_graph' || detection.version !== 1 || detection.complete !== false
+    || detection.check_status || !Number.isSafeInteger(detection.unknown_ad_count) || detection.unknown_ad_count < 1) return {};
+  const age = +now - +new Date(detection.checked_at);
+  if (!Number.isFinite(age) || age < 0 || age >= DAY) return {};
+  const pendingAds = Array.isArray(detection.unknown_ad_ids)
+    ? [...new Set(detection.unknown_ad_ids.filter(value => typeof value === 'string' && /^[1-9]\d{0,29}$/.test(value)))].slice(0, 20) : [];
+  return { metaUnknownAdCount: detection.unknown_ad_count, metaUnknownAdIds: pendingAds };
+}
+
 // Reviewed assignments win. A shared account never implicitly belongs to every clinic mapped to it.
 function visibleCampaigns({ scope, mappings, assignments, inventory, now = new Date() }) {
   const clinics = new Set(scope.clinicIds.map(Number));
@@ -125,6 +135,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
       ...(identity.provider === 'google_ads' && assignedClinic && googleClickBidding(identity, detection, now) ? { googleMaximizesClicks: true } : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
+      ...(identity.provider === 'meta_ads' && assignedClinic ? metaDestinationCoverage(detection, now) : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
       urls: (Array.isArray(detection?.urls) ? detection.urls : []).filter(url => {
         try { const parsed = new URL(url); return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch (_) { return false; }

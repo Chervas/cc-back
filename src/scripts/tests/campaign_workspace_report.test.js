@@ -143,6 +143,22 @@ test('reviewed owner beats an exclusive account mapping and archival hides the c
   assert.deepEqual(visible({ assignments: [{ ...identity, clinica_id: 2, status: 'active' }] }), []);
   assert.deepEqual(visible({ assignments: [{ ...identity, clinica_id: 1, status: 'archived' }] }), []);
 });
+test('only an assigned Meta campaign with a fresh check exposes pending ad references', () => {
+  const read = ({ detection = {}, scope = { clinicIds: [1], groupId: null }, clinicId = 1 } = {}) => visible({
+    now, scope, mappings: [{ provider: 'meta_ads', accountId: '20', clinicId, groupId: clinicId ? null : 5 }],
+    inventory: [{ provider: 'meta_ads', customer_id: '20', campaign_id: '30', status: 'ACTIVE', destination_detection: {
+      source: 'workspace_meta_graph', version: 1, kind: 'unknown', checked_at: now.toISOString(), complete: false,
+      unknown_ad_count: 2, unknown_ad_ids: ['101', '/../90', '102', '101'], ...detection,
+    } }],
+  })[0];
+  assert.equal(read().metaUnknownAdCount, 2);
+  assert.deepEqual(read().metaUnknownAdIds, ['101', '102']);
+  assert.equal(read().destinationComplete, false);
+  for (const detection of [{ checked_at: '2026-09-09T10:00:00Z' }, { check_status: 'failed' }, { complete: true }]) {
+    assert.equal(read({ detection }).metaUnknownAdIds, undefined);
+  }
+  assert.equal(read({ scope: { clinicIds: [1, 2], groupId: 5 }, clinicId: null }).metaUnknownAdCount, undefined);
+});
 test('conflicting duplicate assignments fail closed', () => {
   assert.deepEqual(visible({ assignments: [{ ...identity, clinica_id: 1, status: 'active' }, { ...identity, clinica_id: 2, status: 'active' }] }), []);
 });

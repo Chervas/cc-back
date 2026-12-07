@@ -47,7 +47,21 @@ test('all forms need a real receipt linked to the same clinic, account, campaign
   assert.equal(h.state.queries[0].include[0].required, true);
   assert.deepEqual(h.state.queries[0].include[0].attributes, ['clinica_id']);
   const columns = h.state.queries[0].attributes.map(value => typeof value === 'string' ? value : value[1]);
-  assert.deepEqual(columns, ['lead_intake_id', 'identity', 'received_at']);
+  assert.deepEqual(columns, ['lead_intake_id', 'identity', 'received_at', 'historical_recovery']);
+});
+test('historical recovery remains visible without proving automatic reception, even with a second audit of the same lead', async () => {
+  const h = harness();
+  h.state.audits = [receipt('50', { historical_recovery: { source: 'accepted_receipt' } }), receipt(), receipt('51')];
+  const partial = (await h.read()).get(h.state.campaign.id);
+  assert.equal(partial.reception.ready, false);
+  assert.equal(partial.reception.configured, true);
+  assert.match(partial.reception.detail, /Ya hay interesados recuperados/);
+  assert.equal(partial.forms[0].state, 'prepared');
+  assert.equal(partial.forms[0].receivedAt, null);
+  assert.equal(partial.forms[0].recoveredAt, '2026-09-10T12:00:00.000Z');
+  assert.equal(partial.forms[1].state, 'receiving');
+  h.state.audits.push(receipt('50', { lead_intake_id: 80, received_at: '2026-09-10T12:30:00Z' }));
+  assert.equal((await h.read()).get(h.state.campaign.id).reception.ready, true);
 });
 test('expired, revoked, wrong-group or missing page/account authorization cannot appear ready', async () => {
   for (const mutate of [h => { h.state.assignments = []; }, h => { h.state.connections[0].expiresAt = '2020-01-01'; },

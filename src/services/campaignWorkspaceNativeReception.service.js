@@ -94,12 +94,16 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
   // The required CRM join enforces clinic ownership. Never retrieve contact fields or custom form answers.
   const audits = await models.LeadAttributionAudit.findAll({ where: { created_at: { [Op.between]: [since, now] } },
     attributes: ['lead_intake_id', [Sequelize.json('attribution_steps.advertising_identity'), 'identity'],
-      [Sequelize.json('attribution_steps.meta_native_received_at'), 'received_at']],
+      [Sequelize.json('attribution_steps.meta_native_received_at'), 'received_at'],
+      [Sequelize.json('attribution_steps.meta_historical_recovery'), 'historical_recovery']],
     include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id'],
       where: { clinica_id: { [Op.in]: clinicIds }, external_source: 'meta_leadgen' } }], raw: true, transaction });
   const receipts = new Map();
+  const recoveries = new Map();
   const identitiesByLead = new Map();
+  const recoveredLeads = new Set();
   for (const audit of audits) {
+    if (audit.historical_recovery != null && audit.lead_intake_id) recoveredLeads.add(String(audit.lead_intake_id));
     const identity = metaAdvertisingIdentity(audit.identity, Number(audit['leadIntake.clinica_id']));
     if (!identity || !audit.lead_intake_id) continue;
     const key = String(audit.lead_intake_id);
@@ -115,7 +119,8 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
     const received = +new Date(audit.received_at);
     if (!identity || !Number.isFinite(received) || received > +now || received < +since) continue;
     const key = [clinicId, identity.account_id, identity.campaign_id, identity.page_id, identity.form_id].join(':');
-    receipts.set(key, Math.max(receipts.get(key) || 0, received));
+    const observations = recoveredLeads.has(String(audit.lead_intake_id)) ? recoveries : receipts;
+    observations.set(key, Math.max(observations.get(key) || 0, received));
   }
   return new Map(eligible.map(campaign => {
     const pageState = pages.get(campaign.id);
@@ -128,8 +133,10 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
         && job.result_summary?.proof?.job_id === Number(job.id)
         && pageProof({ ...page, brokerProof: job.result_summary.proof }, now, pair.authority.page.appId);
       const pageWaiting = !!job && job.status !== 'completed';
-      const received = receipts.get([campaign.clinicId, campaign.account_id, campaign.campaign_id, form.pageId, form.id].join(':'));
+      const key = [campaign.clinicId, campaign.account_id, campaign.campaign_id, form.pageId, form.id].join(':');
+      const received = receipts.get(key), recovered = recoveries.get(key);
       return { ...form, pageName: page?.metaAssetName || null, connected: !!page, receivedAt: received ? new Date(received).toISOString() : null,
+        ...(recovered ? { recoveredAt: new Date(recovered).toISOString() } : {}),
         pageScope: page ? scopeKey(page) : null, canCheckPage: !checkPending && !!page, subscription: proof || null,
         state: accessRequired || !form.metadataAccessible || proof?.state === 'access_required'
           || job?.error_message === 'workspace_meta_permissions_required' ? 'access_required'
@@ -153,6 +160,8 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
         : forms.some(form => form.state === 'access_required') ? 'Meta no ha permitido comprobar todos los formularios. Revisa los permisos de la conexión.'
         : forms.some(form => !form.connected) ? 'Hay formularios cuya página no está conectada para recibir interesados.'
         : forms.some(form => form.state === 'subscription_required') ? 'Falta habilitar el envío de formularios de esta página a ClinicaClick.'
+        : configured && !ready && forms.some(form => form.recoveredAt && !form.receivedAt)
+          ? 'Ya hay interesados recuperados. La recepción automática se confirmará cuando llegue un interesado nuevo de cada formulario pendiente.'
         : forms.every(form => ['prepared', 'receiving'].includes(form.state)) && !ready ? 'La conexión está preparada. La recepción se confirmará cuando llegue un interesado de cada formulario.'
         : !ready ? 'Falta confirmar una recepción reciente de cada formulario en Interesados (leads).'
         : 'Se han recibido interesados de todos los formularios anunciados durante los últimos siete días.',

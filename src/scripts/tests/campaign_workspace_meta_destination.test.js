@@ -49,7 +49,11 @@ test('video, template and carousel CTA form references are detected and deduplic
 test('every ad matters: mixed, unknown, missing, or incompletely paginated creatives never become fully prepared', () => {
   const web = ad('11', { creative: { link_url: 'https://clinic.example/landing' } });
   assert.equal(detectDestinations([ad(), web], true, now).kind, 'mixed');
-  assert.equal(detectDestinations([ad(), ad('11', { creative: {} })], true, now).complete, false);
+  const partial = detectDestinations([ad(), ad('11', { creative: {} })], true, now);
+  assert.equal(partial.complete, false);
+  assert.equal(partial.unknown_ad_count, 1);
+  assert.deepEqual(partial.unknown_ad_ids, ['11']);
+  assert.equal(detectDestinations([ad(), ad('11', { creative: {} })], false, now).unknown_ad_ids, undefined);
   assert.equal(detectDestinations([ad()], false, now).kind, 'unknown');
   assert.equal(detectDestinations([], true, now).complete, false);
 });

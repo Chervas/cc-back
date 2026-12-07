@@ -46,22 +46,23 @@ function creativeDestinations(ad) {
 }
 
 function detectDestinations(ads, complete, now = new Date()) {
-  const forms = new Map(); const urls = new Set(); let unknown = 0;
+  const forms = new Map(); const urls = new Set(); const unknown = new Set();
   for (const ad of ads) {
     const found = creativeDestinations(ad);
-    if (!found.known) unknown++;
+    if (!found.known) unknown.add(ad.id);
     found.urls.forEach(url => urls.add(url));
     for (const form of found.forms) {
       const old = forms.get(form.form_id);
-      if (old && old.page_id && form.page_id && old.page_id !== form.page_id) { unknown++; continue; }
+      if (old && old.page_id && form.page_id && old.page_id !== form.page_id) { unknown.add(ad.id); continue; }
       forms.set(form.form_id, { ...form, page_id: form.page_id || old?.page_id || null,
         ad_ids: [...new Set([...(old?.ad_ids || []), ...form.ad_ids])] });
     }
   }
-  const checked = complete && ads.length > 0 && unknown === 0;
+  const checked = complete && ads.length > 0 && unknown.size === 0;
   return { version: 1, source: 'workspace_meta_graph', kind: checked
     ? forms.size && urls.size ? 'mixed' : forms.size ? 'lead_form' : 'web' : 'unknown',
-  complete: checked, checked_at: now.toISOString(), ad_count: ads.length, unknown_ad_count: unknown,
+  complete: checked, checked_at: now.toISOString(), ad_count: ads.length, unknown_ad_count: unknown.size,
+  ...(complete && unknown.size ? { unknown_ad_ids: [...unknown].filter(graphId).slice(0, 20) } : {}),
   forms: [...forms.values()], urls: [...urls] };
 }
 
