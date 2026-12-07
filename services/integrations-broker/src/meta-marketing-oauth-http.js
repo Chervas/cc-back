@@ -5,7 +5,7 @@ const { BrokerError, fail } = require('./errors'), { tokenText } = require('./wh
 const C = require('./meta-marketing-oauth-contract'), M = require('./meta-marketing-contract');
 function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 8000, now = () => Date.now(),pacer,agencyBootstrap } = {}) {
   if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 10000) fail('invalid_request');
-  async function exchange(params, signal) {
+  async function exchange(params, signal, { version = M.GRAPH_VERSION, beforeDispatch, requireExpiry } = {}) {
     if (signal.aborted) fail('provider_timeout');
     const pacing=require('./meta-marketing-graph-pacing').scoped({pacer,request,now},params.client_id);
     return pacing.run(signal,()=>new Promise((resolve, reject) => {
@@ -17,8 +17,9 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
       const abort = () => { finish(new BrokerError('provider_timeout')); response?.destroy(); req?.destroy(); };
       timer = setTimeout(abort, timeoutMs); timer.unref?.();
       try {
+        beforeDispatch?.();
         req = pacing.request({ protocol: 'https:', hostname: 'graph.facebook.com', port: 443, method: 'GET',
-          path: `/${M.GRAPH_VERSION}/oauth/access_token?${new URLSearchParams(params)}`, agent: false,
+          path: `/${version}/oauth/access_token?${new URLSearchParams(params)}`, agent: false,
           rejectUnauthorized: true, minVersion: 'TLSv1.2', headers: { accept: 'application/json', 'accept-encoding': 'identity' } }, res => {
           response = res;
           if (settled) { res.destroy(); return; }
@@ -38,6 +39,7 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
               if(pacer&&[4,17,32,613].includes(value?.error?.code))fail('rate_limited');
               if (!value || value.error || !tokenText(value.access_token) || value.token_type !== undefined && value.token_type.toLowerCase?.() !== 'bearer') fail('oauth_credentials_incomplete');
               const expiries = [value.expires_in, value.expires].filter(v => v !== undefined);
+              if (requireExpiry && (value.token_type !== 'bearer' || !Number.isSafeInteger(value.expires_in))) fail('oauth_credentials_incomplete');
               if (expiries.some(v => !Number.isSafeInteger(v) || v <= 0 || v > 366 * 86400)) fail('oauth_credentials_incomplete');
               finish(null, { token: Buffer.from(value.access_token), expiresAt: expiries.length ? now() + Math.min(...expiries) * 1000 : null });
               delete value.access_token;
@@ -47,10 +49,29 @@ function createMetaMarketingOAuthHttp({ request = https.request, timeoutMs = 800
         });
         req.on('error', () => finish(new BrokerError('provider_failed'))); signal.addEventListener('abort', abort, { once: true });
         if (signal.aborted || settled) abort(); else req.end();
-      } catch { finish(new BrokerError('provider_failed')); req?.destroy(); }
+      } catch (error) { finish(error instanceof BrokerError ? error : new BrokerError('provider_failed')); req?.destroy(); }
     }));
   }
   return {
+    async withRefreshedCapiToken({ binding, entry, token, appSecret, signal, beforeDispatch }, work) {
+      const owner = K.bindingFor(binding);
+      if (entry.appId !== owner.appId || typeof beforeDispatch !== 'function' || typeof work !== 'function'
+        || !(signal instanceof AbortSignal) || !Buffer.isBuffer(token) || !tokenText(token.toString('utf8'))
+        || !Buffer.isBuffer(appSecret) || !/^[a-f0-9]{32}$/.test(appSecret.toString('ascii'))) fail('invalid_request');
+      let candidate;
+      try {
+        candidate = await exchange({ client_id: entry.appId, client_secret: appSecret.toString('ascii'),
+          grant_type: 'fb_exchange_token', fb_exchange_token: token.toString('utf8'), set_token_expires_in_60_days: 'true' },
+        signal, { version: K.graphVersion(binding), beforeDispatch, requireExpiry: true });
+        if (signal.aborted) fail('provider_timeout');
+        if (candidate.token.equals(token) || candidate.expiresAt === null
+          || candidate.expiresAt <= now() || candidate.expiresAt > now() + 61 * 86400000) fail('oauth_credentials_incomplete');
+        const result = await work(candidate.token, candidate.expiresAt);
+        if (JSON.stringify(result)?.includes(candidate.token.toString('utf8'))) fail('provider_failed');
+        return result;
+      } catch (error) { throw require('./meta-marketing-graph-pacing').safeError(error); }
+      finally { candidate?.token.fill(0); }
+    },
     verifyBusiness:input=>require('./meta-marketing-agency-contract').isBinding(input.binding)?require('./meta-marketing-agency-http').createMetaMarketingAgencyHttp({request,timeoutMs,now,pacer,bootstrap:agencyBootstrap}).verifyPages(input):Promise.resolve(true),
     discover: require('./meta-marketing-discovery-http').createMetaMarketingDiscoveryHttp({ request, timeoutMs, now,pacer }),
     readCandidate: require('./meta-marketing-candidate-read-http').createMetaMarketingCandidateReadHttp({ request, timeoutMs, now,pacer }),

@@ -132,6 +132,21 @@ function createMetaMarketingOAuthSecrets({ client, accountId, prefix, kmsKeyArn 
   return {
     encode: envelope,
     withApplication: (binding, work, signal) => application(binding, work, signal, true),
+    async putCapiRotationCandidate(entry, versionId, token, signal) {
+      if (!entry.secretArn.startsWith(base + 'capi/') || !C.uuid(versionId) || entry.versionId === versionId
+        || !Buffer.isBuffer(token) || !tokenText(token.toString('utf8'))) fail('invalid_request');
+      const stage = 'CC_CAPI_' + versionId.replaceAll('-', '');
+      const SecretString = JSON.stringify({ version: 1, kind: 'meta-marketing-capi', appId: entry.appId,
+        subjectId: entry.subjectId, datasetId: entry.datasetId, token: token.toString('utf8') });
+      try {
+        await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+        await client.send(new PutSecretValueCommand({ SecretId: entry.secretArn, ClientRequestToken: versionId,
+          SecretString, VersionStages: [stage] }), { abortSignal: signal });
+        const saved = await read(entry.secretArn, versionId, stage, signal, [...RETENTION_VISIBILITY_DELAYS]);
+        if (saved.SecretString !== SecretString || saved.VersionStages.includes('AWSCURRENT')) fail('secret_version_changed');
+        await verifyStage(entry.secretArn, entry.versionId, 'AWSCURRENT', signal);
+      } catch (error) { throw cleanError(error); }
+    },
     async withCapiCredential(binding, entry, work, signal) {
       let token;
       const wipe = () => token?.fill(0);

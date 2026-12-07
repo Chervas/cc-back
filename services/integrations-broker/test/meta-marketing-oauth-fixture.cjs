@@ -64,10 +64,12 @@ function fixture(t, { discovery = false, enrollment = false, renewal = false, le
       const v = versions.get(input.VersionId); if (!v || input.VersionStage && !v.stages.includes(input.VersionStage)) throw Error('FICTITIOUS_MISSING_VERSION');
       result = { ARN: input.SecretId, VersionId: input.VersionId, VersionStages: [...v.stages], SecretString: v.body };
     } else if (name === 'PutSecretValueCommand') {
-      state.puts++; assert.notEqual(input.SecretId, binding.clientSecretArn); assert.deepEqual(input.VersionStages, ['AWSPENDING']); assert(C.uuid(input.ClientRequestToken));
+      state.puts++; assert.notEqual(input.SecretId, binding.clientSecretArn); assert(C.uuid(input.ClientRequestToken));
+      const stage = input.SecretId.includes('/capi/') ? 'CC_CAPI_' + input.ClientRequestToken.replaceAll('-', '') : 'AWSPENDING';
+      assert.deepEqual(input.VersionStages, [stage]);
       if (state.failPut) throw Error('FICTITIOUS_WRITE_FAILED');
       if (versions.has(input.ClientRequestToken)) assert.equal(versions.get(input.ClientRequestToken).body, input.SecretString);
-      else { for (const v of versions.values()) v.stages = v.stages.filter(s => s !== 'AWSPENDING'); versions.set(input.ClientRequestToken, { body: input.SecretString, stages: ['AWSPENDING'] }); }
+      else { for (const v of versions.values()) v.stages = v.stages.filter(s => s !== stage); versions.set(input.ClientRequestToken, { body: input.SecretString, stages: [stage] }); }
       if (state.losePut) { state.losePut = false; throw Error('FICTITIOUS_ACK_LOST'); }
       result = { ARN: input.SecretId, VersionId: input.ClientRequestToken, VersionStages: [...versions.get(input.ClientRequestToken).stages] };
     } else if(name==='UpdateSecretVersionStageCommand'){

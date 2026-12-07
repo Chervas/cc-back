@@ -69,7 +69,7 @@ function select(settings, request, binding, now = Date.now()) {
 }
 
 function createCapiTransport({ request, pacer, now = Date.now } = {}) {
-  return async ({ binding, entry, token, appSecret, signal, authorize, assertCurrent, event, markDispatched }) => {
+  return async ({ binding, entry, token, appSecret, signal, authorize, assertCurrent, event, markDispatched, inspectForRenewal }) => {
     const graph = createMetaMarketingHttp({ request, pacer, now, authorize, appId: entry.appId,
       graphVersion: bindingFor(binding).graphVersion || GRAPH_VERSION, beforePost: assertCurrent, onPost: markDispatched });
     const appToken = Buffer.concat([Buffer.from(entry.appId + '|'), appSecret]);
@@ -90,6 +90,13 @@ function createCapiTransport({ request, pacer, now = Date.now } = {}) {
       const limits = [credential.expiresAt, credential.dataAccessExpiresAt].filter(value => value !== null);
       const credentialExpiresAt = limits.length ? Math.min(...limits) : null;
       if (credentialExpiresAt !== null && credentialExpiresAt <= verifiedAt) fail('credential_revoked');
+      if (inspectForRenewal) {
+        const scopes = [...debug.data.scopes].sort();
+        const targets = (debug.data.granular_scopes || []).map(({ scope, target_ids }) =>
+          [scope, target_ids ? [...target_ids].sort() : null]).sort(([a], [b]) => a.localeCompare(b));
+        return { credentialExpiresAt, tokenExpiresAt: credential.expiresAt,
+          grantDigest: createHash('sha256').update(canonical([scopes, targets])).digest('hex') };
+      }
       return {
         clinicId: entry.clinicId,
         credentialExpiresAt,

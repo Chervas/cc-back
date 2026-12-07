@@ -60,6 +60,12 @@ function validateConfig(config) {
     fields.push('capiDestinations');Capi.config(config.capiDestinations,config.environment,ACCOUNT);
     if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');
   }
+  if (config && Object.hasOwn(config, 'capiRenewalSecretArns')) {
+    fields.push('capiRenewalSecretArns');
+    const targets = config.capiRenewalSecretArns;
+    if (!Array.isArray(targets) || !targets.length || new Set(targets).size !== targets.length
+      || targets.some(arn => !config.capiDestinations?.destinations.some(entry => entry.secretArn === arn && entry.delivery))) fail('invalid_request');
+  }
   if (config && Object.hasOwn(config,'leadAds')) {fields.push('leadAds');L.config(config.leadAds);if(config.assetEnrollment!==true||config.standby===true)fail('invalid_request');}
   if (config && Object.hasOwn(config,'socialInboxAdvancedChannels')) {
     fields.push('socialInboxAdvancedChannels');
@@ -161,6 +167,7 @@ function validateConfig(config) {
 async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest,leadsRequest,capiRequest,adsNow=Date.now,adsWait}={}) {
   const config=validateConfig(JSON.parse(privateFile(filename))),cert=privateFile(config.tlsCertFile,65536),key=privateFile(config.tlsKeyFile,65536);
   const store=new BrokerStore(config.stateFile);let aws,oauth,enrollment,renewal,instagram,business,maintenance,server,timer,draining,adsHttp,leadsHttp,cursorKey;
+  let capiRotation, capiRotationTimer;
   try {
     if(!config.credentialRenewal&&store.db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta_marketing_credential_renewals'").get()
       &&store.db.prepare('SELECT 1 FROM meta_marketing_credential_renewals LIMIT 1').get())fail('invalid_request');
@@ -201,10 +208,16 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
         ...(config.admission.adsReadScopeKeys?{admissionAdsReadScopeKeys:config.admission.adsReadScopeKeys}:{})}:{})});
     if(config.credentialRenewal)renewal=createMetaMarketingCredentialRenewal({store,epochs:credentialEpochs,enrollment,oauth,secrets,http,environment:config.environment,socialInbox:config.socialInbox,socialInboxAdvancedChannels:config.socialInboxAdvancedChannels,
       ...(admission?{resolvePolicy:(request,principal,base)=>admission.resolve(request,principal,base)}:{})});
-    const resolveInstagramBinding=ref=>config.policy.connections.find(value=>value.connectionRef===ref)||admission?.resolveBinding(ref);
+    const resolveOwnerBinding=ref=>config.policy.connections.find(value=>value.connectionRef===ref)||admission?.resolveBinding(ref);
+    if (config.capiRenewalSecretArns) {
+      const entries = config.capiDestinations.destinations.filter(entry => config.capiRenewalSecretArns.includes(entry.secretArn));
+      capiRotation = require('./meta-marketing-capi-rotation').createCapiRotation({ store, entries,
+        authorize: entry => enrollment.capiRotationAuthority(entry, config.policy, resolveOwnerBinding), secrets, http, transport: capiTransport,
+        now: adsNow, report: result => process.stdout.write(JSON.stringify({ event: 'meta_marketing_capi_rotation', ...result }) + '\n') });
+    }
     const instagramTargets=config.instagramExtension?Instagram.targets(config.instagramExtension,config.environment,ACCOUNT):[];
     const resolveInstagramPolicy=(request,principal,base)=>{
-      const binding=resolveInstagramBinding(request.connectionRef);
+      const binding=resolveOwnerBinding(request.connectionRef);
       const scopeKey=binding&&C.bindingFor(binding).scopeKey;
       const settings=instagramTargets.find(target=>target.scopeKey===scopeKey)||(config.instagramSelfService&&{scopeKey});
       if(!settings||!binding)fail('scope_denied');
@@ -219,7 +232,7 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
         store,client:aws.secrets,environment:config.environment,account:ACCOUNT,limit:config.instagramSelfService.maxSlots});
       const readCandidate=require('./meta-marketing-instagram-candidate-read-http').createMetaMarketingInstagramCandidateReadHttp({pacer,now:adsNow,...(oauthRequest?{request:oauthRequest}:{})});
       instagram=require('./meta-marketing-instagram-extension').createInstagramExtension({store,enrollment,oauth,secrets,
-        settings:instagramTargets,autoSlot,environment:config.environment,readCandidate,resolveBinding:resolveInstagramBinding,resolvePolicy:resolveInstagramPolicy,now:adsNow});
+        settings:instagramTargets,autoSlot,environment:config.environment,readCandidate,resolveBinding:resolveOwnerBinding,resolvePolicy:resolveInstagramPolicy,now:adsNow});
     }
     if(businessConfigs(config).length||config.userCredentialHealth){const businessHttp=businessConfigs(config).length?require('./meta-marketing-business-issuer-http').createIssuerHttp({pacer,now:adsNow,...(oauthRequest?{request:oauthRequest}:{})}):null;
       if(businessConfigs(config).length)business=require('./meta-marketing-business').createMetaMarketingBusiness({store,epochs:credentialEpochs,enrollment,oauth,secrets,http,environment:config.environment,config:businessRegistry(config)});
@@ -250,9 +263,15 @@ async function main(filename,{awsFactory=connectAws,http,oauthRequest,adsRequest
     await new Promise((resolve,reject)=>{server.once('error',reject);server.listen(config.port,config.listenAddress,resolve);});
     const tick=()=>{if(!draining)draining=drainAudit(store,aws.sink,{limit:20}).catch(()=>null).finally(()=>{draining=null;});};
     tick();timer=setInterval(tick,1000);timer.unref();let closing;
-    const close=()=>closing||=(async()=>{clearInterval(timer);maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth.close();await new Promise(resolve=>{server.close(resolve);server.closeIdleConnections?.();});await draining;aws.close();key.fill(0);cursorKey?.fill(0);store.close();})();
+    if (capiRotation) {
+      const rotate = () => capiRotation.tick();
+      capiRotationTimer = setInterval(rotate, 86400000);
+      capiRotationTimer.unref();
+      rotate();
+    }
+    const close=()=>closing||=(async()=>{clearInterval(timer);clearInterval(capiRotationTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth.close();await new Promise(resolve=>{server.close(resolve);server.closeIdleConnections?.();});await draining;aws.close();key.fill(0);cursorKey?.fill(0);store.close();})();
     return {server,store,broker,close};
-  } catch(error) {clearInterval(timer);maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth?.close();server?.close();aws?.close();key.fill(0);cursorKey?.fill(0);store.close();throw error;}
+  } catch(error) {clearInterval(timer);clearInterval(capiRotationTimer);await capiRotation?.close();maintenance?.close();business?.close();instagram?.close();renewal?.close();enrollment?.close();oauth?.close();server?.close();aws?.close();key.fill(0);cursorKey?.fill(0);store.close();throw error;}
 }
 if(require.main===module)main(process.argv[2]).then(runtime=>{
   const stop=()=>runtime.close().catch(()=>{process.exitCode=1;});process.once('SIGTERM',stop);process.once('SIGINT',stop);

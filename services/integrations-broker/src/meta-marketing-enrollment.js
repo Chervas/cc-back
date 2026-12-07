@@ -535,6 +535,29 @@ function createMetaMarketingEnrollment({store,secrets,http,environment,socialInb
   }
   operations[M.REVOKE]={provider:C.PROVIDER,control:'revoke_asset',validate:payload=>M.validate(M.REVOKE,payload),onRevoked:request=>abortAsset(request.assetRef)};
   return {operations,resolve,abortFlow,
+    capiRotationAuthority(entry, policy, resolveBinding) {
+      const owner = get('SELECT enrollment FROM meta_marketing_enrollment_assets WHERE asset=?', entry.assetRef);
+      const row = owner && rowFor(owner.enrollment);
+      const principal = policy.principals.find(value => value.id === roles.reader && value.enabled === true);
+      if (closed || !row || !principal) fail('scope_denied');
+      const binding = resolveBinding(row.connection);
+      if (!binding) fail('scope_denied');
+      const authorityPolicy = { ...policy, connections: [binding] };
+      const request = { operation: Capi.OPERATION, tenantRef: row.tenant, connectionRef: row.connection,
+        assetRef: entry.assetRef, payload: { clinicId: entry.clinicId, datasetId: entry.datasetId } };
+      store.assertAssetActive(request);
+      const connection = store.connection(row.connection, now());
+      const current = assetOwner(request, principal, authorityPolicy);
+      if (current.capiEntry !== entry) fail('scope_denied');
+      return { binding: current.binding, revision: connection.revision, enrollmentId: current.row.id,
+        audit(candidateId, state) {
+          if (store.backlog().pending >= policy.maxBacklog) fail('audit_unavailable');
+          const staged = state === 'staged';
+          store.appendAudit(eventFor({ ...request, requestId: candidateId }, principal, authorityPolicy,
+            staged ? 'integration.completed' : 'integration.requested', staged ? 'success' : 'accepted',
+            staged ? 'meta_capi_renewal_staged' : 'meta_capi_renewal_requested', now()));
+        } };
+    },
     providerLifecycleAuthority,
     connectionAuthority(connectionRef,policy){
       const sources=policy.connections.filter(b=>b.connectionRef===connectionRef);
