@@ -1,0 +1,100 @@
+--- a/form.php
++++ b/form.php
+@@ -181,7 +181,2 @@
+-function bs_appointment_send(array $clinic, array $fields, string $event_id, array $ad_context = []): bool
+-{
+-    $destination = bs_appointment_destination($clinic);
+-    if (!$destination) {
+-        return false;
+-    }
+-
++function bs_appointment_body(array $clinic, array $fields, string $event_id, array $ad_context = []): string|false
++{
+@@ -215 +210 @@
+-    $body = wp_json_encode([
++    return wp_json_encode([
+@@ -247,0 +243,15 @@
++}
++
++function bs_appointment_sign_body(string $body, string $key): string
++{
++    return hash_hmac('sha256', $body, $key);
++}
++
++function bs_appointment_send(array $clinic, array $fields, string $event_id, array $ad_context = []): bool
++{
++    $destination = bs_appointment_destination($clinic);
++    if (!$destination) {
++        return false;
++    }
++
++    $body = bs_appointment_body($clinic, $fields, $event_id, $ad_context);
+@@ -256 +266 @@
+-            'X-CC-Signature' => hash_hmac('sha256', $body, $destination['key']),
++            'X-CC-Signature' => bs_appointment_sign_body($body, $destination['key']),
+@@ -274,0 +285,30 @@
++function bs_appointment_validate_fields(array $post, array $clinic): array
++{
++    $values = [
++        'name' => bs_appointment_value($post, 'full_name', 100),
++        'phone' => bs_appointment_value($post, 'phone', 32),
++        'email' => bs_appointment_value($post, 'email', 254),
++        'interest' => bs_appointment_value($post, 'interest', 32),
++        'call_time' => bs_appointment_value($post, 'call_time', 120),
++        'privacy' => bs_appointment_value($post, 'privacy', 10),
++    ];
++    $errors = [];
++    $phone = bs_appointment_phone($values['phone']);
++    if ($values['name'] === '') {
++        $errors['full_name'] = 'Escribe tu nombre.';
++    }
++    if ($phone === '') {
++        $errors['phone'] = 'Escribe un número de teléfono válido.';
++    }
++    if (!is_email($values['email'])) {
++        $errors['email'] = 'Escribe un correo electrónico válido.';
++    }
++    if ($values['interest'] !== '' && !isset($clinic['interests'][$values['interest']])) {
++        $errors['interest'] = 'Elige una de las opciones de consulta.';
++    }
++    if ($values['privacy'] !== '1') {
++        $errors['privacy'] = 'Acepta la política de privacidad para que podamos gestionar tu solicitud.';
++    }
++    return [$values, $phone, $errors];
++}
++
+@@ -320,8 +360 @@
+-    $values = [
+-        'name' => bs_appointment_value($_POST, 'full_name', 100),
+-        'phone' => bs_appointment_value($_POST, 'phone', 32),
+-        'email' => bs_appointment_value($_POST, 'email', 254),
+-        'interest' => bs_appointment_value($_POST, 'interest', 32),
+-        'call_time' => bs_appointment_value($_POST, 'call_time', 120),
+-        'privacy' => bs_appointment_value($_POST, 'privacy', 10),
+-    ];
++    [$values, $phone, $state['errors']] = bs_appointment_validate_fields($_POST, $clinic);
+@@ -329,16 +361,0 @@
+-    $phone = bs_appointment_phone($values['phone']);
+-    if ($values['name'] === '') {
+-        $state['errors']['full_name'] = 'Escribe tu nombre.';
+-    }
+-    if ($phone === '') {
+-        $state['errors']['phone'] = 'Escribe un número de teléfono válido.';
+-    }
+-    if (!is_email($values['email'])) {
+-        $state['errors']['email'] = 'Escribe un correo electrónico válido.';
+-    }
+-    if ($values['interest'] !== '' && !isset($clinic['interests'][$values['interest']])) {
+-        $state['errors']['interest'] = 'Elige una de las opciones de consulta.';
+-    }
+-    if ($values['privacy'] !== '1') {
+-        $state['errors']['privacy'] = 'Acepta la política de privacidad para que podamos gestionar tu solicitud.';
+-    }
+--- a/page.php
++++ b/page.php
+@@ -5,0 +6,2 @@
++require_once __DIR__ . '/form-probe.php';
++bs_appointment_form_probe($clinic);
+@@ -82 +84 @@
+-                <form id="bs-cita-solicitud" method="post" action="<?= esc_url(home_url('/pedir-cita/') . '#solicitud') ?>" data-cc-server-intake="true" data-cc-ignore="true"<?php if ($clinic['id'] === 66) : ?> data-cc-server-cmp="cookieyes"<?php endif; ?>>
++                <form id="bs-cita-solicitud" method="post" action="<?= esc_url(home_url('/pedir-cita/') . '#solicitud') ?>" data-cc-server-intake="true" data-cc-server-probe="bs-pedir-cita" data-cc-ignore="true"<?php if ($clinic['id'] === 66) : ?> data-cc-server-cmp="cookieyes"<?php endif; ?>>

@@ -770,24 +770,27 @@ test('a hosting limit saves the verified pages and the retry resumes at the firs
   assert.deepEqual(statuses(), ['verified', 'verified', 'verified']);
 });
 
-test('only verified pages can show a form proof, independently of reception', async () => {
+test('a signed form proof can be shown independently of consent checks and reception', async () => {
   const { landingPages, refreshLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');
   const record = { id: 8, assignment_scope: 'clinic', clinic_id: 1, domains: ['example.test'], config: {} };
   const campaign = { destination: 'web', destinationCheckedAt: NOW.toISOString(), destinationComplete: true,
-    urls: ['https://example.test/ads/primera/', 'https://example.test/ads/segunda/'] };
+    urls: ['https://example.test/ads/primera/', 'https://example.test/ads/segunda/', 'https://example.test/ads/tercera/'] };
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   const models = { sequelize: { transaction: run => run(transaction) }, IntakeConfig: {
     findByPk: async () => record, update: async ({ config }) => { record.config = config; },
   } };
   const installation = () => ({ record, domains: record.domains, revision: preparationRevision(record),
     observations: record.config.campaign_landing_checks?.observations || {} });
+  const statuses = ['verified', 'consent_unverified', 'capture_missing'];
   assert.equal(await refreshLandingChecks({ models, campaign, installation: installation(), authorize: async () => {},
-    now: () => NOW, inspect: async page => ({ status: page.url === campaign.urls[0] ? 'verified' : 'consent_unverified',
-      server_form: true, form_probe: 'verified' }) }), 2);
+    now: () => NOW, inspect: async page => ({ status: statuses[campaign.urls.indexOf(page.url)],
+      server_form: true, form_probe: 'verified' }) }), 3);
   const pages = landingPages(campaign, installation(), NOW);
   assert.equal(pages[0].formProbe, 'verified');
-  assert.equal(pages[1].formProbe, undefined);
+  assert.equal(pages[1].formProbe, 'verified');
+  assert.equal(pages[1].status, 'consent_unverified');
+  assert.equal(pages[2].formProbe, undefined);
   assert(pages.every(page => page.received === undefined));
   assert(landingPages(campaign, installation(), new Date(+NOW + 86400000)).every(page => page.formProbe === undefined));
 });
@@ -823,7 +826,7 @@ test('a later HTML check retains fresh JavaScript controls without renewing or t
   const revision = preparationRevision(record);
   const pageId = landingPages({ urls: [url] }, { domains: [domain], observations: {} }, NOW)[0].id;
   const cache = () => record.config.campaign_landing_checks;
-  assert.equal(CHECK_VERSION, 6);
+  assert.equal(CHECK_VERSION, 7);
   record.config.campaign_landing_checks = { revision, observations: {
     [pageId]: { status: 'consent_unverified', version: 4, server_form: true,
       contact_actions: htmlActions, checked_at: NOW.toISOString(), rendered_actions: { whatsapp: true } },

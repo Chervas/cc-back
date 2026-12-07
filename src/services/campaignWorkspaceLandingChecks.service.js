@@ -15,7 +15,8 @@ const { probePublishedForm } = require('./campaignWorkspaceFormProbe.service');
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const CHECK_VERSION = 6;
+const CHECK_VERSION = 7;
+const BOOKING_TAG_VERSION = 6;
 const SERVER_FORM_VERSION = 5;
 const LEGACY_CONTACT_VERSION = 4;
 const HTML_REQUEST_INTERVAL_MS = 850;
@@ -59,7 +60,7 @@ function areDestinationsCurrent(campaign, now) {
 }
 
 function readableContactObservation(observation) {
-  return [LEGACY_CONTACT_VERSION, SERVER_FORM_VERSION, CHECK_VERSION].includes(observation?.version);
+  return [LEGACY_CONTACT_VERSION, SERVER_FORM_VERSION, BOOKING_TAG_VERSION, CHECK_VERSION].includes(observation?.version);
 }
 
 function currentRenderedActions(observation, now) {
@@ -142,7 +143,7 @@ function landingPages(campaign, installation, now) {
     const contactActions = covered && valid && readableContactObservation(prior) ? publishedContactActions(prior, now) : null;
     const tagObservation = covered && valid && campaign.provider === 'google_ads'
       && (prior.google_web_tags === null || isTagTargets(prior.google_web_tags));
-    const bookingTags = covered && valid && campaign.provider === 'google_ads' && prior.version === CHECK_VERSION
+    const bookingTags = covered && valid && campaign.provider === 'google_ads' && [BOOKING_TAG_VERSION, CHECK_VERSION].includes(prior.version)
       && verifiedBookingTags(prior.google_booking_tags) ? prior.google_booking_tags.map(row => ({
         id: row.page_id, tags: row.google_web_tags, tagManager: row.google_tag_manager_declared === true, checkedAt: +new Date(prior.checked_at),
       })) : null;
@@ -152,8 +153,8 @@ function landingPages(campaign, installation, now) {
       ...(tagObservation && prior.google_web_tags !== null ? { googleWebTags: prior.google_web_tags } : {}),
       ...(tagObservation && prior.google_tag_manager_declared === true ? { googleTagManagerDeclared: true } : {}),
       ...(bookingTags ? { googleBookingTags: bookingTags } : {}),
-      ...(covered && status === 'verified' && FORM_PROBE_RESULTS.includes(prior?.form_probe) ? { formProbe: prior.form_probe } : {}),
-      ...(covered && valid && [SERVER_FORM_VERSION, CHECK_VERSION].includes(prior.version) && prior.server_form === true
+      ...(RESULTS_WITH_RUNTIME.has(status) && FORM_PROBE_RESULTS.includes(prior?.form_probe) ? { formProbe: prior.form_probe } : {}),
+      ...(covered && valid && [SERVER_FORM_VERSION, BOOKING_TAG_VERSION, CHECK_VERSION].includes(prior.version) && prior.server_form === true
         && RESULTS_WITH_RUNTIME.has(prior.status) ? { serverForm: true } : {}),
       due: covered && (!valid || (status !== 'verified' || !currentVersion
         || campaign.provider === 'google_ads' && !tagObservation) && age >= RETRY_MS) });
@@ -243,10 +244,11 @@ async function inspectBookingTarget(target, inspect, bookingChecks, checkLegal, 
   const evidence = await inspect.evaluateSnippetHtml(page.html, page.finalUrl);
   if (evidence.installed !== true || evidence.runtime_compatible !== true) return null;
   const tags = trackBookingTags ? googleTagDeclarations(page.html) : undefined;
-  if (!serverForm || evidence.security_transport !== 'same_origin_server_bridge'
-    || !evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return { serverForm: false, tags };
-  const legal = (await checkLegal(page.finalUrl)).legal_urls_detected === true;
-  return { serverForm: legal, tags, ...(legal && checkForm ? { formProbe: await checkForm(page) } : {}) };
+  if (!serverForm || evidence.security_transport !== 'same_origin_server_bridge') return { serverForm: false, tags };
+  const formProbe = await checkForm?.(page);
+  const ready = evidence.consent_mode_detected && evidence.google_consent_mode_detected
+    && (await checkLegal(page.finalUrl)).legal_urls_detected === true;
+  return { serverForm: ready === true, tags, formProbe };
 }
 
 async function checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks }) {
@@ -279,7 +281,7 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   const checkLegal = checkedUrl => checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks });
   const observation = async status => ({ status, ...googleTagDeclarations(fetched.html),
     ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal, trackBookingTags,
-      status === 'verified' ? checkForm : undefined).catch(() => null) });
+      RESULTS_WITH_RUNTIME.has(status) ? checkForm : undefined).catch(() => null) });
   if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
   if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) return observation('consent_unverified');
   const legal = await checkLegal(fetched.finalUrl);
@@ -323,7 +325,7 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
           ...(google_web_tags === null || isTagTargets(google_web_tags) ? { google_web_tags } : {}),
           ...(google_tag_manager_declared === true ? { google_tag_manager_declared } : {}),
           ...(verifiedBookingTags(google_booking_tags) ? { google_booking_tags } : {}),
-          ...(status === 'verified' && FORM_PROBE_RESULTS.includes(form_probe) ? { form_probe } : {}),
+          ...(RESULTS_WITH_RUNTIME.has(status) && FORM_PROBE_RESULTS.includes(form_probe) ? { form_probe } : {}),
           ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
       }
     } catch (error) {

@@ -118,12 +118,24 @@ function bookingForm(html, pageUrl) {
   return contactForms(htmlElements(parseDocument(html)), new URL(pageUrl));
 }
 
-function nativeFormProbeIdentity(html, pageUrl) {
+function publishedFormProbe(html, pageUrl) {
   const page = new URL(pageUrl);
   const forms = htmlElements(parseDocument(html)).filter(node => isContactForm(node)
-    && node.attribs['data-cc-native-intake'] === 'true' && isServerForm(node, page));
+    && isServerForm(node, page) && (node.attribs['data-cc-native-intake'] === 'true'
+      || /^[a-z0-9][a-z0-9_-]{2,63}$/.test(node.attribs['data-cc-server-probe'] || '')));
   if (forms.length !== 1) return null;
-  const controls = htmlElements(forms[0]);
+  const [form] = forms;
+  const controls = htmlElements(form);
+  const interest = controls.find(node => node.name === 'select' && node.attribs.name === 'interest');
+  const options = interest ? htmlElements(interest).filter(node => node.name === 'option'
+    && !Object.hasOwn(node.attribs, 'disabled') && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(node.attribs.value || '')) : [];
+  const choice = options.find(node => Object.hasOwn(node.attribs, 'selected')) || options[0];
+  const input = choice ? { interest: choice.attribs.value } : {};
+  const endpoint = new URL(form.attribs.action, page);
+  endpoint.hash = '';
+  if (form.attribs['data-cc-native-intake'] !== 'true') {
+    return { endpoint: endpoint.href, claim: { ...input, server_form_id: form.attribs['data-cc-server-probe'] } };
+  }
   const fields = controls.filter(node => node.name === 'input' && node.attribs.type === 'hidden');
   const identity = {};
   const uuid = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
@@ -133,10 +145,7 @@ function nativeFormProbeIdentity(html, pageUrl) {
     if (values.length !== 1 || typeof values[0] !== 'string' || !pattern.test(values[0])) return null;
     identity[name] = values[0];
   }
-  const interest = controls.find(node => node.name === 'select' && node.attribs.name === 'interest');
-  const choice = interest && htmlElements(interest).find(node => node.name === 'option'
-    && !Object.hasOwn(node.attribs, 'disabled') && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(node.attribs.value || ''));
-  return { ...identity, ...(choice ? { interest: choice.attribs.value } : {}) };
+  return { endpoint: endpoint.href, claim: { ...identity, ...input } };
 }
 
-module.exports = { scanContactActions, bookingForm, nativeFormProbeIdentity };
+module.exports = { scanContactActions, bookingForm, publishedFormProbe };
