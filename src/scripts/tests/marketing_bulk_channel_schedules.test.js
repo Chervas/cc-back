@@ -234,3 +234,46 @@ for (const scenario of [
     if (scenario.whatsappStatus) assert.equal(f.list.criteria.dispatch.job_id, 66);
   });
 }
+
+test('a manual WhatsApp stop on a mixed campaign resumes only the pending WhatsApp batch when email is complete', async t => {
+  const at = dates(), f = await create(t, bundle(at.whatsapp, null));
+  await bulk.prepareCampaign(scope, f.list.id, {}, 3);
+  f.list.status = 'paused';
+  Object.assign(f.list.criteria.dispatch, { status: 'cancelled', paused_reason: 'cancelled_by_user', cancel_requested: true, job_id: 65 });
+  f.list.email_dispatch = { status: 'completed', job_id: 55 };
+  t.mock.method(email, 'resumeDispatch', () => assert.fail('completed email must not be resumed'));
+  const result = await bulk.resumeCampaignDispatch(scope, f.list.id, {}, 3);
+  assert.equal(result.dispatch.status, 'scheduled');
+  assert.equal(f.queued.length, 1);
+  assert.notEqual(f.queued[0].type, email.JOB_TYPE);
+  assert.equal(f.list.criteria.dispatch.cancel_requested, false);
+  assert.deepEqual(f.list.email_dispatch, { status: 'completed', job_id: 55 });
+  t.mock.method(db.JobRequest, 'findByPk', async id => ({ id, status: 'waiting' }));
+  await bulk.resumeCampaignDispatch(scope, f.list.id, {}, 3);
+  assert.equal(f.queued.length, 1, 'a repeated click must not enqueue a second batch');
+});
+
+test('manual stop with an administrative cancellation cannot resume WhatsApp', async t => {
+  const f = await create(t, bundle(null, null));
+  await bulk.prepareCampaign(scope, f.list.id, {}, 3);
+  f.list.status = 'paused';
+  Object.assign(f.list.criteria.dispatch, { status: 'cancelled', paused_reason: 'cancelled_by_user', admin_resolution: { decision: 'cancelled' } });
+  f.list.email_dispatch = { status: 'completed' };
+  await assert.rejects(bulk.resumeCampaignDispatch(scope, f.list.id, {}, 3), /cancelado esta cola tras revisarla/);
+  assert.equal(f.queued.length, 0);
+});
+
+test('a manual WhatsApp stop with no pending items leaves completed email alone; a genuinely paused email can still resume', async t => {
+  const f = await create(t, bundle(null, null));
+  await bulk.prepareCampaign(scope, f.list.id, {}, 3);
+  f.list.status = 'paused';
+  Object.assign(f.list.criteria.dispatch, { status: 'cancelled', paused_reason: 'cancelled_by_user', cancel_requested: true });
+  f.setItems([]);
+  f.list.email_dispatch = { status: 'completed', job_id: 55 };
+  await assert.rejects(bulk.resumeCampaignDispatch(scope, f.list.id, {}, 3), /No quedan contactos pendientes/);
+  assert.equal(f.queued.length, 0);
+  f.list.email_dispatch.status = 'paused';
+  await bulk.resumeCampaignDispatch(scope, f.list.id, {}, 3);
+  assert.deepEqual(f.queued.map(job => job.type), [email.JOB_TYPE]);
+  assert.equal(f.list.criteria.dispatch.status, 'cancelled');
+});

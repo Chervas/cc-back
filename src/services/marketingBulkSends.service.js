@@ -734,6 +734,8 @@ function computeCounters(items) {
   const total = items.length;
   const readyTotal = items.filter((item) => item.status === 'ready').length;
   const selectedReady = items.filter((item) => item.status === 'ready' && item.selected !== false).length;
+  const whatsappItems = items.filter(item => item.status === 'ready' && item.selected !== false && item.selected !== 0
+    && item.dispatch_status !== 'skipped');
   const excluded = items.filter((item) => String(item.status || '').startsWith('excluded')).length;
   const sent = items.filter((item) => item.sent_at || ['sent', 'delivered', 'read', 'replied'].includes(String(item.dispatch_status || '').toLowerCase())).length;
   const delivered = items.filter((item) => item.delivered_at || item.read_at || ['delivered', 'read', 'replied'].includes(String(item.dispatch_status || '').toLowerCase())).length;
@@ -752,6 +754,8 @@ function computeCounters(items) {
   }
   return {
     total,
+    whatsapp_pending: whatsappItems.filter(item => item.dispatch_status == null || item.dispatch_status === 'pending').length,
+    whatsapp_to_send: whatsappItems.length,
     ready: selectedReady,
     ready_total: readyTotal,
     selected: selectedReady,
@@ -782,6 +786,11 @@ function shouldMaterializeStatus(item, mappedStatus) {
   if (mappedStatus === 'delivered') return !item.delivered_at && statusRank(item.dispatch_status) < statusRank('delivered');
   if (mappedStatus === 'read') return !item.read_at && statusRank(item.dispatch_status) < statusRank('read');
   return false;
+}
+
+function isManuallyStoppedWhatsapp(dispatch) {
+  // The legacy “pause” action stops its worker with this specific cancellation reason.
+  return dispatch.status === 'cancelled' && dispatch.paused_reason === 'cancelled_by_user';
 }
 
 function liveDispatchJobId(list) {
@@ -840,18 +849,44 @@ async function reconcileDispatchJobState(list, dependencies = {}) {
   });
 }
 
+async function projectManualStopCounters(lists) {
+  // Older saved counters include permanently skipped contacts in “ready”. Read the
+  // selected page's missing counts together, without updating a paused campaign.
+  const missing = lists.filter(list => isManuallyStoppedWhatsapp(getDispatchConfig(list))
+    && (list.counters?.whatsapp_pending == null || getDispatchItemFilter(getDispatchConfig(list))));
+  if (!missing.length) return lists;
+  const scopes = missing.map(list => {
+    const filter = getDispatchItemFilter(getDispatchConfig(list));
+    if (filter?.type !== 'import_batch') return { list_id: list.id };
+    return { list_id: list.id, [Op.and]: Sequelize.where(
+      Sequelize.literal("TRIM(JSON_UNQUOTE(JSON_EXTRACT(custom_fields, '$.lote_importacion')))"), filter.import_batch_id) };
+  });
+  const counts = await MarketingPatientListItem.findAll({
+    where: { status: 'ready', selected: true, [Op.or]: scopes,
+      [Op.and]: Sequelize.literal("COALESCE(JSON_EXTRACT(custom_fields, '$.test_sample') = CAST('true' AS JSON), 0) = 0") },
+    attributes: ['list_id',
+      [Sequelize.literal("SUM(CASE WHEN dispatch_status IS NULL OR dispatch_status = 'pending' THEN 1 ELSE 0 END)"), 'whatsapp_pending'],
+      [Sequelize.literal("COUNT(*) - SUM(CASE WHEN dispatch_status = 'skipped' THEN 1 ELSE 0 END)"), 'whatsapp_to_send']],
+    group: ['list_id'], raw: true,
+  });
+  const byId = new Map(missing.map(list => [Number(list.id), { whatsapp_pending: 0, whatsapp_to_send: 0 }]));
+  for (const row of counts) byId.set(Number(row.list_id), { whatsapp_pending: Number(row.whatsapp_pending), whatsapp_to_send: Number(row.whatsapp_to_send) });
+  return lists.map(list => byId.has(Number(list.id))
+    ? { ...(list.get ? list.get({ plain: true }) : list), counters: { ...list.counters, ...byId.get(Number(list.id)) } } : list);
+}
+
 async function projectDispatchJobs(lists) {
   const ids = [...new Set(lists.map(liveDispatchJobId).filter(Boolean))];
-  if (!ids.length) return lists;
+  if (!ids.length) return projectManualStopCounters(lists);
   const jobs = await JobRequest.findAll({
     where: { id: { [Op.in]: ids }, status: { [Op.in]: ['failed', 'cancelled'] } },
     attributes: ['id', 'status', 'error_message', 'completed_at', 'updated_at'], raw: true,
   });
   const byId = new Map(jobs.map(job => [Number(job.id), job]));
-  return lists.map(list => {
+  return projectManualStopCounters(lists.map(list => {
     const patch = terminalDispatchProjection(list, byId.get(liveDispatchJobId(list)));
     return patch ? { ...(list.get ? list.get({ plain: true }) : list), ...patch } : list;
-  });
+  }));
 }
 
 async function reconcileListMessageState(list, scope = {}) {
@@ -8742,7 +8777,8 @@ function getDispatchProgress(list, counters = null, accountQuality = null) {
   const currentCounters = counters || list?.counters || {};
   const sent = Number(currentCounters.sent || 0);
   const ready = Number(currentCounters.ready || currentCounters.selected || 0);
-  const totalToSend = Math.max(sent, ready);
+  const stoppedCounts = isManuallyStoppedWhatsapp(config) && currentCounters.whatsapp_pending != null;
+  const totalToSend = stoppedCounts ? Number(currentCounters.whatsapp_to_send) : Math.max(sent, ready);
   const read = Number(currentCounters.read || 0);
   const optOut = Number(currentCounters.opt_out || currentCounters.exclusion_reasons?.opt_out || 0);
   const readRate = sent > 0 ? read / sent : null;
@@ -8764,6 +8800,7 @@ function getDispatchProgress(list, counters = null, accountQuality = null) {
     ...config,
     status,
     can_resume_identity_conflict: canResumeIdentityConflict(config),
+    ...(stoppedCounts ? { pending_send: Number(currentCounters.whatsapp_pending) } : {}),
     job_id: config.job_id || null,
     sent,
     delivered: Number(currentCounters.delivered || 0),
@@ -10167,6 +10204,7 @@ async function getDispatchStatus(scope, campaignId, options = {}) {
     : null;
   const progress = getDispatchProgress(reloaded, counters, accountQuality);
   const campaign = serializeCampaign(reloaded);
+  if (isManuallyStoppedWhatsapp(dispatch)) campaign.dispatch = progress;
   if (campaign.email_dispatch) {
     campaign.email_dispatch = await marketingEmailDispatchService.getEmailDispatchProgress(reloaded);
   }
@@ -10793,8 +10831,14 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
     };
   }
   const dispatch = getDispatchConfig(list);
-  if (['completed', 'cancelled', 'archived', 'failed'].includes(String(dispatch.status || '').toLowerCase())
-    && channels.includes('email')) {
+  const filter = getDispatchItemFilter(dispatch);
+  const manuallyStopped = isManuallyStoppedWhatsapp(dispatch);
+  const stoppedRemaining = manuallyStopped && channels.includes('email')
+    ? await countDispatchRemainingItems(list.id, filter) : null;
+  const resumeEmailOnly = manuallyStopped
+    ? stoppedRemaining === 0 && ['paused', 'cancelled', 'failed', 'queued', 'scheduled', 'sending', 'waiting_next_batch', 'awaiting_delivery'].includes(list.email_dispatch?.status)
+    : ['completed', 'cancelled', 'archived', 'failed'].includes(String(dispatch.status || '').toLowerCase());
+  if (resumeEmailOnly && channels.includes('email')) {
     const emailDispatch = await marketingEmailDispatchService.resumeDispatch(list, { userId, canReviewQuality: canReviewEmailQuality });
     if (!['queued', 'scheduled', 'sending', 'waiting_next_batch', 'awaiting_delivery'].includes(String(emailDispatch.status || '').toLowerCase())) {
       const err = new Error('Esta cola ya no tiene envíos pendientes que reanudar.');
@@ -10812,7 +10856,6 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   const welcomeMessage = list.criteria?.welcome_message && typeof list.criteria.welcome_message === 'object'
     ? list.criteria.welcome_message
     : {};
-  const filter = getDispatchItemFilter(dispatch);
   const dispatchStatus = String(dispatch.status || '').toLowerCase();
   const adminDecision = String(dispatch.admin_resolution?.decision || '').toLowerCase();
   if (
@@ -10868,7 +10911,7 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
     err.status = 409;
     throw err;
   }
-  const remaining = await countDispatchRemainingItems(list.id, filter);
+  const remaining = stoppedRemaining ?? await countDispatchRemainingItems(list.id, filter);
   if (remaining <= 0) {
     const err = new Error('No quedan contactos pendientes de envío.');
     err.status = 409;

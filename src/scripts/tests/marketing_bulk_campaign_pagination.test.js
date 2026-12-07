@@ -214,3 +214,29 @@ test('paginated HTTP requires read access to the whole resolved scope and forwar
   assert.equal(allowed.statusCode, 200); assert.equal(allowed.body.pagination.page, 2); assert.equal(allowed.body.pagination.total, 60);
   assert.equal(options[0].offset, 25); assert.equal(options[0].limit, 25); assert.equal(allowed.body.scope.groupId, 8);
 });
+
+test('legacy manually stopped queues show actual WhatsApp pending in one scoped read, including zero and import batches', async t => {
+  const stopped = (id, dispatch = {}) => row(id, 'campaign', { status: 'paused', clinica_id: 21,
+    criteria: { record_kind: 'campaign', dispatch: { status: 'cancelled', paused_reason: 'cancelled_by_user', ...dispatch } },
+    counters: { total: 17, ready: 12, selected: 12, sent: 3, failed: 1 } });
+  repository(t, [stopped(1), stopped(2, { filter: { type: 'import_batch', import_batch_id: 'batch-2' } }),
+    stopped(3, { paused_reason: 'other' }), row(4, 'campaign', { clinica_id: 99 })]);
+  const query = t.mock.method(db.MarketingPatientListItem, 'findAll', async options => {
+    assert.deepEqual(options.where[Op.or].map(entry => entry.list_id), [2, 1]);
+    assert.equal(options.where.status, 'ready'); assert.equal(options.where.selected, true);
+    assert.ok(options.where[Op.or][0][Op.and]); assert.deepEqual(options.group, ['list_id']);
+    return [{ list_id: 1, whatsapp_pending: '2', whatsapp_to_send: '6' }];
+  });
+  const result = await bulk.listCampaigns(clinic, { context: 'mass_sends', record_kind: 'campaign', page: '1', page_size: '10' });
+  assert.equal(query.mock.callCount(), 1);
+  const get = id => result.items.find(item => item.id === id).dispatch;
+  assert.equal(get(1).pending_send, 2); assert.equal(get(1).total_to_send, 6);
+  assert.equal(get(2).pending_send, 0); assert.equal(get(3).pending_send, undefined);
+});
+
+test('saved WhatsApp counts do not count excluded, skipped, previously sent, failed or in-flight items as pending', () => {
+  const item = (dispatch_status, extra = {}) => ({ status: 'ready', selected: true, dispatch_status, ...extra });
+  const counts = bulk.__testing.computeCounters([item(null), item('pending'), item('skipped'), item('sent'), item('failed'), item('queued'),
+    item(null, { selected: false }), item(null, { status: 'excluded_manual' }), item(null, { custom_fields: { test_sample: true } })]);
+  assert.equal(counts.whatsapp_pending, 2); assert.equal(counts.whatsapp_to_send, 5);
+});
