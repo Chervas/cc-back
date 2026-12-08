@@ -153,8 +153,12 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.waitForFunction(() => {
       const rows = [...document.querySelectorAll('.preparation-campaign .landing-contact-actions')];
       if (!rows.length) return false;
+      const campaignList = rows[0].closest('.reception-campaigns');
+      if (campaignList) campaignList.open = true;
       for (const row of rows) row.closest('.preparation-campaign').open = true;
-      rows[0].closest('li').scrollIntoView({ block: 'center', behavior: 'instant' });
+      const destinations = rows.map(row => row.closest('li'));
+      const target = destinations.find(row => row.textContent.includes('Campaña de origen por confirmar')) || destinations[0];
+      target.scrollIntoView({ block: 'center', behavior: 'instant' });
       return true;
     });
     check('the action inventory renders inside its page row at the tested width', await page.$$eval('.landing-contact-actions', rows =>
