@@ -114,7 +114,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
               reason: active ? 'web_reception_unverified' : 'web_whatsapp_capture_required',
               title: active ? 'Comprobar si llegan contactos' : 'Activar captación por WhatsApp',
               detail: active ? 'La captación está preparada.' : 'La página enlaza a un WhatsApp de la clínica.',
-              webPages: campaign.webPages.map(page => ({ ...page, received: false, attributed: false })) });
+              webPages: campaign.webPages.map(page => ({ ...page, received: false, attributed: false,
+                reception: active ? 'awaiting_contact' : 'whatsapp_capture_required' })) });
             data = JSON.stringify(preparation);
           }
           result.requests.push({ method, path: url.pathname, scope: url.searchParams.get('scope'), status: response.status });
@@ -356,6 +357,11 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       button.closest('.preparation-campaign').open = true;
       button.scrollIntoView({ block: 'center', behavior: 'instant' });
     });
+    check('the WhatsApp landing gives the exact next action before activation', await page.$eval(whatsappAction, button => {
+      const state = button.closest('.preparation-campaign').querySelector('.landing-checks');
+      return state.innerText.includes('Falta activar la captación por WhatsApp')
+        && !state.innerText.includes('Esperando un contacto') && !state.querySelector('.landing-verified');
+    }));
     await capture('captacion-whatsapp');
     await page.locator(whatsappAction).click();
     await page.waitForSelector(dialog, { visible: true });
@@ -371,7 +377,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.locator(`${dialog} button::-p-text(Activar captación)`).click();
     await page.waitForSelector(whatsappAction, { hidden: true });
     await page.waitForFunction(() => [...document.querySelectorAll('.preparation-campaign')].some(row =>
-      row.textContent.includes('Sede ficticia 82') && row.textContent.includes('Esperando un contacto')));
+      row.textContent.includes('Sede ficticia 82') && row.querySelector('.landing-checks')?.textContent.includes('Esperando un contacto')));
     check('an explicit confirmation enables WhatsApp for only the assigned clinic', whatsappWrites.length === 1
       && Object.keys(whatsappWrites[0]).length === 1 && whatsappWrites[0].active === true);
     assert.deepEqual(result.errors, []);

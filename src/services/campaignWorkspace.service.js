@@ -306,11 +306,15 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const destinationsVerified = areDestinationsCurrent(campaign, now);
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
-    const remainingPages = pages.filter(page => !page.serverForm && !receipt?.receivedKeys?.includes(page.id));
-    const otherCapture = capture?.forms || capture?.phone || !remainingPages.length;
+    const received = new Set(receipt?.receivedKeys || []);
+    const standardCapture = ({ serverForm, contactActions }) => serverForm
+      || (capture?.forms && (!contactActions || contactActions.form || contactActions.booking === 'form_detected'))
+      || (capture?.phone && (!contactActions || contactActions.phone));
+    const remainingPages = pages.filter(page => !received.has(page.id) && !standardCapture(page));
+    const needsCapture = new Set(remainingPages.map(page => page.id));
     let whatsappCanCover = false;
     let whatsappActive = false;
-    if (ready && !otherCapture && remainingPages.every(page => page.whatsappDestinationKeys?.length)) {
+    if (ready && remainingPages.length && remainingPages.every(page => page.whatsappDestinationKeys?.length)) {
       const clinicId = campaign.clinicId;
       if (!whatsappByClinic.has(clinicId)) {
         const clinic = selectedClinics.find(row => Number(row.id_clinica) === clinicId);
@@ -320,7 +324,7 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       whatsappCanCover = !!setup && remainingPages.every(page => page.whatsappDestinationKeys.some(key => setup.keys.has(key)));
       whatsappActive = whatsappCanCover && setup.active;
     }
-    const configured = ready && (otherCapture || whatsappActive);
+    const configured = ready && (!needsCapture.size || whatsappActive);
     const detectedForm = pages.some(page => page.contactActions?.form || page.contactActions?.booking === 'form_detected');
     const privacyDetail = pages.some(page => page.consentCacheStale)
       ? 'El aviso de cookies de alguna página sigue en una versión anterior. Limpia la caché de esa web y comprueba la página.'
@@ -351,12 +355,13 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       configurationScope: record ? { scope_type: record.assignment_scope, scope_id: Number(record.assignment_scope === 'group' ? record.group_id : record.clinic_id) } : null,
       installationRevision: record ? [Number(record.id), revision] : null,
       webCheckPending: pendingLandingChecks(campaign, installation, now),
-      webPages: pages.map(({ url, id, status, contactActions, consentCacheStale, formProbe }) => ({
-        url, status, ...(contactActions ? { contactActions } : {}), received: receipt?.receivedKeys?.includes(id) === true,
-        ...(consentCacheStale ? { consentCacheStale } : {}),
-        ...(formProbe ? { formProbe } : {}),
-        attributed: receipt?.attributedKeys?.includes(id) === true,
-      })),
+      webPages: pages.map(({ url, id, status, contactActions, consentCacheStale, formProbe }) => {
+        const reception = !needsCapture.has(id) || whatsappActive ? 'awaiting_contact'
+          : whatsappCanCover ? 'whatsapp_capture_required' : 'web_capture_required';
+        return { url, status, ...(contactActions ? { contactActions } : {}), received: received.has(id),
+          ...(ready && !received.has(id) ? { reception } : {}), ...(consentCacheStale ? { consentCacheStale } : {}),
+          ...(formProbe ? { formProbe } : {}), attributed: receipt?.attributedKeys?.includes(id) === true };
+      }),
       privacy: { checked: true, ready, detail, key },
       // Setup and a received lead are separate evidence; mixed campaigns need both channels.
       webReception,
