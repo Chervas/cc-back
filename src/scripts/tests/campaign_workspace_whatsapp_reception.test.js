@@ -3,7 +3,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 require('./fixtures/campaign_offline_runtime.cjs');
-const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception } = require('../../services/campaignWorkspaceWhatsappReception.service');
+const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution } = require('../../services/campaignWorkspaceWhatsappReception.service');
+const { destinationIdentifier } = require('../../services/campaignWorkspaceReception.service');
 
 const page = 'https://clinic.example/ads/ficha?oferta=primera';
 const actualRef = 'abcdef123456';
@@ -76,6 +77,20 @@ test('only an explicitly consented website click can follow a new WhatsApp conta
   const meta = fixture('meta_ads');
   meta.origin.metadata.campaign_web_origin.google_click_consent = clickConsent;
   assert.equal((await meta.run()).fields.consentimiento_canal, undefined);
+});
+
+test('a signed WhatsApp reference with no identified campaign proves only the page received a contact', async () => {
+  const org = fixture();
+  delete org.origin.google_ads_customer_id;
+  delete org.origin.google_ads_campaign_id;
+  delete org.origin.gclid;
+  const receipt = await org.run();
+  assert.deepEqual(receipt, { originId: 1, page, fields: {} });
+  assert.deepEqual(receiptAttribution(receipt), {
+    web_contact_receipt: 'whatsapp_web', web_whatsapp_origin_kind: 'page', web_whatsapp_destination: destinationIdentifier(page),
+  });
+  org.origin.page_url = 'https://other.invalid/ads/ficha?oferta=primera';
+  assert.equal(await org.run(), null);
 });
 
 test('an expired or conflicting reference cannot label a lead or move it to another clinic', async () => {

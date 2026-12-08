@@ -77,6 +77,7 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     models.LeadAttributionAudit && clinicIds.length ? models.LeadAttributionAudit.findAll({
       where: { 'attribution_steps.web_contact_receipt': 'whatsapp_web', created_at: withinWindow },
       attributes: ['created_at', [json('attribution_steps.web_whatsapp_campaign'), 'campaign'],
+        [json('attribution_steps.web_whatsapp_origin_kind'), 'origin_kind'],
         [json('attribution_steps.web_whatsapp_destination'), 'destination']],
       include: [{ model: models.LeadIntake, as: 'leadIntake', required: true, attributes: ['clinica_id', 'page_url', 'source', 'source_detail'],
         where: { clinica_id: { [Op.in]: clinicIds }, archived_at: null } }],
@@ -157,6 +158,10 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     let attribution = row.campaign;
     if (typeof attribution === 'string') {
       try { attribution = JSON.parse(attribution); } catch { continue; }
+    }
+    if (!attribution && row.origin_kind === 'page') {
+      recordReceipt(row['leadIntake.clinica_id'], row.destination, row.created_at);
+      continue;
     }
     let destination = row.destination;
     if (destination == null && ['google_ads', 'meta_ads'].includes(row['leadIntake.source'])

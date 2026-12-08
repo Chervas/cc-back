@@ -700,6 +700,33 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(secondWorkspace.get(secondCampaign.id).ready, true);
   report.checks.push('A second advertising reference proves reception on an open chat once, keeping the lead, its original campaign and its consent.');
 
+  const organicPage = 'https://clinic.example/ads/ficha?oferta=tercera';
+  const organicOrigin = await db.WhatsAppWebOrigin.create({ ref: 'a0b1c2d3e4fa', clinic_id: 41, page_url: organicPage,
+    createdAt: new Date(timestamp - 20000), expires_at: new Date(timestamp + 30000),
+    metadata: { campaign_web_origin: { version: 1, record_id: 7, meta: null } } });
+  const organicChat = await contact('whatsapp', '+34600000833');
+  const organicReply = await inbound(organicChat, 'INFO\n\n[cc_ref:a0b1c2d3e4fa]');
+  const { result: organicResult, execution: organicExecution } = await engine(organicReply);
+  const organicLead = await db.LeadIntake.findByPk(organicResult.leadId);
+  assert.equal(organicLead.source, 'whatsapp');
+  assert.equal(organicLead.google_ads_campaign_id, null);
+  assert.equal(organicLead.consentimiento_canal, null);
+  assert.equal((await organicOrigin.reload()).used_message_id, organicReply.message.id);
+  await capture.run(organicExecution);
+  assert.equal(await db.LeadAttributionAudit.count({ where: { lead_intake_id: organicLead.id,
+    'attribution_steps.web_whatsapp_origin_kind': 'page' } }), 1);
+  const organicCampaign = { ...webCampaign, id: 'google_ads:5369171649:102', campaign_id: '102', urls: [organicPage] };
+  const wrongClinic = { ...organicCampaign, clinicId: 42, id: 'g:42' };
+  const wrongOffer = { ...organicCampaign, urls: [organicPage.replace('tercera', 'cuarta')], id: 'g:wrong' };
+  const organicWorkspace = await require('../../services/campaignWorkspaceReception.service').loadWebReceiptEvidence({ models: db,
+    campaigns: [organicCampaign, wrongClinic, wrongOffer], captureByClinic: new Map() });
+  assert.equal(organicWorkspace.get(organicCampaign.id).ready, true);
+  assert.deepEqual(organicWorkspace.get(organicCampaign.id).attributedKeys, []);
+  assert.equal(organicWorkspace.get(wrongClinic.id).ready, false);
+  assert.equal(organicWorkspace.get(wrongOffer.id).ready, false);
+  assert.equal(await db.JobRequest.count({ where: { type: require('../../services/campaignWorkspaceWebSignalJob.service').JOB_TYPE } }), 0);
+  report.checks.push('A fresh WhatsApp reference without an ad confirms the exact page and clinic once, without an advertising identity or conversion.');
+
   const rolloutKey = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
   const previousRollout = process.env[rolloutKey];
   process.env[rolloutKey] = `clinic:41:google_ads:${webCampaign.account_id}`;

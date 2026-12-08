@@ -342,7 +342,7 @@ function create({
         && webWhatsapp.webReference(message)
         ? await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
           occurredAt: entry.at, transaction }) : null;
-      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt
+      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt?.campaign
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
         : null);
       if (campaign?.commercial && !campaign.excluded && decisions.eligibleChoice(decision, entry.text, campaign.offerText)

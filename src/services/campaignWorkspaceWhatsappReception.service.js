@@ -57,10 +57,7 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
     || (origin.used_message_id && Number(origin.used_message_id) !== Number(message.id))) return null;
   const google = id(origin.google_ads_customer_id) && id(origin.google_ads_campaign_id)
     ? { account_id: origin.google_ads_customer_id, campaign_id: origin.google_ads_campaign_id } : null;
-  if (!!google === !!proof.meta) return null;
-  const scope = { clinicIds: [clinicId], groupId: null };
-  const candidate = google ? { ...google, provider: 'google_ads' }
-    : { ...proof.meta, provider: 'meta_ads' };
+  if (google && proof.meta) return null;
   const page = destinationKey(origin.page_url);
   if (!page || !page.startsWith('https://')) return null;
   const clinic = await models.Clinica.findByPk(clinicId, { raw: true, transaction });
@@ -68,21 +65,24 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
   let web, identity;
   try {
     web = await resolveWeb({ models, clinic, recordId: proof.record_id, transaction });
-    if (!google) identity = await resolveMeta({ models, clinicId, clinic, recordId: proof.record_id,
+    if (proof.meta) identity = await resolveMeta({ models, clinicId, clinic, recordId: proof.record_id,
       attribution: proof.meta, eventSourceUrl: page, webRecords: web.records, transaction });
   } catch (error) {
     if (/^workspace_(?:signal_|meta_web_)/.test(error.code || '')) return null;
     throw error;
   }
-  if ((!google && !identity) || !canonicalizeIntakeDomains(web.record.domains).includes(canonicalizeIntakeDomain(new URL(page).hostname))) return null;
-  const exact = identity || candidate;
-  const inventory = await loadInventory({ models, scope, accountReference: exact, transaction });
+  if ((proof.meta && !identity) || !canonicalizeIntakeDomains(web.record.domains).includes(canonicalizeIntakeDomain(new URL(page).hostname))) return null;
+  // A signed reference can prove the page received a message without identifying an ad.
+  if (!google && !proof.meta) return { originId: origin.id, page, fields: {} };
+  const exact = identity || { ...google, provider: 'google_ads' };
+  const inventory = await loadInventory({ models, scope: { clinicIds: [clinicId], groupId: null },
+    accountReference: exact, transaction });
   const campaign = inventory.campaigns.find(row => row.provider === exact.provider && row.account_id === exact.account_id
     && row.campaign_id === exact.campaign_id && row.clinicId === clinicId && row.assigned && !row.paused);
   if (!campaign?.destinationComplete || !campaign.urls.some(url => destinationKey(url) === page)) return null;
   const consent = google && selectClickId(origin) && googleClickMeasurementGranted(proof.google_click_consent)
     ? proof.google_click_consent : null;
-  return { originId: origin.id, recordId: proof.record_id, identity,
+  return { originId: origin.id, recordId: proof.record_id, identity, page,
     campaign: { provider: exact.provider, account_id: exact.account_id, campaign_id: exact.campaign_id },
     fields: { source: exact.provider, channel: 'paid', page_url: page,
       ...(google ? { google_ads_customer_id: google.account_id, google_ads_campaign_id: google.campaign_id,
@@ -93,8 +93,8 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
 function receiptAttribution(receipt) {
   return {
     web_contact_receipt: RECEIPT,
-    web_whatsapp_campaign: receipt.campaign,
-    web_whatsapp_destination: destinationIdentifier(receipt.fields.page_url),
+    ...(receipt.campaign ? { web_whatsapp_campaign: receipt.campaign } : { web_whatsapp_origin_kind: 'page' }),
+    web_whatsapp_destination: destinationIdentifier(receipt.page),
   };
 }
 
