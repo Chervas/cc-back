@@ -134,7 +134,7 @@ async function loadWhatsappLandingSetup({ models, clinic, now, transaction }) {
     .map(([number]) => destinationIdentifier(number)));
   if (!keys.size) return null;
   const flow = await captureConfig.current(models, clinicId, 'whatsapp', transaction);
-  return { keys, active: captureConfig.effective(flow, +now) };
+  return { keys, active: !!flow?.trigger_config && captureConfig.effective(flow, +now) };
 }
 
 module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution,

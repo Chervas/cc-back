@@ -941,10 +941,15 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(action.ready, false);
     assert(!JSON.stringify(action).includes(whatsappNumber));
     const { save: saveCapture } = require('../../services/inboundLeadCaptureConfig.service');
-    await saveCapture(models, clinic, 'whatsapp', actor, true);
+    const savedCapture = await saveCapture(models, clinic, 'whatsapp', actor, true);
     const waiting = await whatsappEvidence();
     assert.equal(waiting.webReception.state, 'pending_confirmation');
     assert.equal(waiting.webReception.ready, false);
+    const captureFlow = await models.AutomationFlowTemplateV2.findByPk(savedCapture.template_id);
+    const trigger = captureFlow.trigger_config;
+    await captureFlow.update({ trigger_config: null });
+    assert.equal((await whatsappEvidence()).webReception.state, 'action_required');
+    await captureFlow.update({ trigger_config: trigger });
     await whatsappAsset.update({ assignmentScope: 'group', clinicaId: null, grupoClinicaId: group });
     assert.equal((await whatsappEvidence()).webReception.state, 'action_required');
     await models.WhatsappChannelBinding.create({ asset_id: whatsappAsset.id, clinic_id: clinic, role: 'secondary' });
