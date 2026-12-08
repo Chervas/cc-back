@@ -150,9 +150,12 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
           && (fullReception ? hasStatus(otherPage, 'Contacto recibido en la web') && hasStatus(otherPage, 'Atribución por comprobar')
             : hasStatus(otherPage, 'Esperando un contacto'));
       }, fullReception));
-    await page.$$eval('.landing-contact-actions', rows => {
-      for (const row of rows) row.closest('details').open = true;
+    await page.waitForFunction(() => {
+      const rows = [...document.querySelectorAll('.preparation-campaign .landing-contact-actions')];
+      if (!rows.length) return false;
+      for (const row of rows) row.closest('.preparation-campaign').open = true;
       rows[0].closest('li').scrollIntoView({ block: 'center', behavior: 'instant' });
+      return true;
     });
     check('the action inventory renders inside its page row at the tested width', await page.$$eval('.landing-contact-actions', rows =>
       rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
