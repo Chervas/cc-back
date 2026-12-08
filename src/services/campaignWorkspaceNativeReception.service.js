@@ -4,6 +4,7 @@ const { Op, Sequelize } = require('sequelize');
 const { metaAdvertisingIdentity } = require('./leadAdvertisingIdentity.service');
 const { graphId } = require('./campaignWorkspaceMetaDestination.service');
 const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, canAutomaticallyCheckPage } = require('./campaignWorkspaceMetaPage.service');
+const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
 
 const RECEIPT_WINDOW = 7 * 86400000;
 const DESTINATION_WINDOW = 86400000;
@@ -144,8 +145,7 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
           : checkPending || pageWaiting ? 'waiting' : received && proof?.state === 'verified' ? 'receiving'
           : proof?.state === 'verified' ? 'prepared' : 'waiting' };
     });
-    const age = +now - +new Date(campaign.destinationCheckedAt);
-    const fresh = !checkPending && campaign.destinationComplete === true && Number.isFinite(age) && age >= 0 && age < DESTINATION_WINDOW;
+    const fresh = areDestinationsCurrent(campaign, now);
     const { accountReady } = pageState;
     const ready = !!accountReady && fresh && forms.length > 0 && forms.every(form => form.state === 'receiving');
     const configured = !!accountReady && fresh && forms.length > 0 && forms.every(form => ['prepared', 'receiving'].includes(form.state));

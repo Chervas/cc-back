@@ -3,7 +3,7 @@
 const { Op } = require('sequelize');
 const { graphId, revision, metaCampaignContext } = require('./campaignWorkspaceMetaDestination.service');
 const { settingScope } = require('./campaignWorkspaceSettings.service');
-const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
+const { hasCurrentDestinationObservation } = require('./campaignWorkspaceLandingChecks.service');
 
 const JOB_TYPE = 'campaign_meta_page_reception';
 const MAX_AGE = 86400000;
@@ -36,7 +36,8 @@ function pageCommand(input) {
 function canAutomaticallyCheckPage(campaign, now, env = process.env) {
   return env.META_MARKETING_LEADGEN_ENABLED === 'true' && !!graphId(env.META_APP_ID)
     && campaign.provider === 'meta_ads' && campaign.assigned && /^ACTIVE$/i.test(campaign.status || '')
-    && areDestinationsCurrent(campaign, now)
+    && hasCurrentDestinationObservation(campaign, now)
+    && campaign.nativeForms?.some(form => form.metadataAccessible === true && graphId(form.pageId))
     && require('./campaignWorkspaceReport.service').freshObservation(campaign.lastSeenAt, now);
 }
 

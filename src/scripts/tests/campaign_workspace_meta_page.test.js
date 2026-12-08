@@ -75,7 +75,7 @@ test('an automatic job verifies only an active selected page and cannot enable i
   const now = new Date().toISOString();
   h.options.env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
   h.state.setting = { preferences: { mode: 'measurement' }, accounts: [{ provider: 'meta_ads', account_id: '20', include_future: true }] };
-  Object.assign(h.state.campaign, { status: 'ACTIVE', destinationComplete: true, destinationCheckedAt: now, lastSeenAt: now });
+  Object.assign(h.state.campaign, { status: 'ACTIVE', destinationComplete: false, destinationCheckedAt: now, lastSeenAt: now });
   h.state.campaign.nativeForms[0].metadataAccessible = true;
   const result = await h.run({ automatic: true });
   assert.equal(result.reception, 'subscription_required');
@@ -84,6 +84,12 @@ test('an automatic job verifies only an active selected page and cannot enable i
   h.state.campaign.status = 'PAUSED';
   assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
   h.state.campaign.status = 'ACTIVE';
+  h.state.campaign.destinationCheck = { status: 'failed' };
+  assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
+  delete h.state.campaign.destinationCheck;
+  h.state.campaign.nativeForms[0].metadataAccessible = false;
+  assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
+  h.state.campaign.nativeForms[0].metadataAccessible = true;
   h.options.env.META_MARKETING_LEADGEN_ENABLED = 'false';
   assert.equal((await h.run({ automatic: true })).error_message, 'workspace_meta_check_conflict');
   assert.equal(h.state.graph.length, 1);

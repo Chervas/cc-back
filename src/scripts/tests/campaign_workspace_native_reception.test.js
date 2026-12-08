@@ -76,6 +76,27 @@ test('stale and incomplete destination inventories remain pending even when one 
     const h = harness(); Object.assign(h.state.campaign, patch); assert.equal((await h.read()).get(h.state.campaign.id).reception.ready, false);
   }
 });
+test('known Meta forms can have their page checked without treating an incomplete campaign as ready', async () => {
+  const h = harness();
+  h.state.jobs = [];
+  const env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  const campaign = h.state.campaign;
+  Object.assign(campaign, { destination: 'unknown', destinationComplete: false });
+  assert.equal((await h.targets(env)).length, 1);
+  const { reception } = (await h.read()).get(campaign.id);
+  assert.equal(reception.ready, false);
+  assert.equal(reception.configured, false);
+  const checkedAt = campaign.destinationCheckedAt;
+  for (const date of ['2099-01-01', '2026-09-01', 'invalid', null]) {
+    campaign.destinationCheckedAt = date;
+    assert.deepEqual(await h.targets(env), []);
+  }
+  campaign.destinationCheckedAt = checkedAt;
+  campaign.destinationCheck = { status: 'checking' };
+  assert.deepEqual(await h.targets(env), []);
+  campaign.destinationCheck = { status: 'failed' };
+  assert.deepEqual(await h.targets(env), []);
+});
 test('old, future, unverified or foreign-clinic evidence never promotes native reception', async () => {
   for (const patch of [{ received_at: '2026-09-01T12:00:00Z' }, { received_at: '2099-01-01' },
     { 'leadIntake.clinica_id': 999 }, { identity: { ...receipt().identity, verified_by: 'browser' } },

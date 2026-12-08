@@ -53,10 +53,13 @@ async function loadLandingInstallations({ models, selectedClinics, groups, trans
   return new Map(selectedClinics.map(clinic => [Number(clinic.id_clinica), landingInstallation(clinic, records)]));
 }
 
-function areDestinationsCurrent(campaign, now) {
+function hasCurrentDestinationObservation(campaign, now) {
   const age = +now - +new Date(campaign.destinationCheckedAt);
-  return !!campaign.destinationCheckedAt && campaign.destinationComplete === true && !campaign.destinationCheck?.status
-    && age >= 0 && age < DAY_MS;
+  return !!campaign.destinationCheckedAt && !campaign.destinationCheck?.status && age >= 0 && age < DAY_MS;
+}
+
+function areDestinationsCurrent(campaign, now) {
+  return campaign.destinationComplete === true && hasCurrentDestinationObservation(campaign, now);
 }
 
 function readableContactObservation(observation) {
@@ -367,5 +370,5 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
   return checked;
 }
 
-module.exports = { CHECK_VERSION, loadLandingInstallations, areDestinationsCurrent, landingPages, pendingLandingChecks,
+module.exports = { CHECK_VERSION, loadLandingInstallations, areDestinationsCurrent, hasCurrentDestinationObservation, landingPages, pendingLandingChecks,
   refreshLandingChecks, inspectLanding, recordRenderedContactActions };

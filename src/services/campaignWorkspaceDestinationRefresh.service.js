@@ -142,6 +142,32 @@ function webCampaigns(campaigns, now) {
     && campaign.urls?.length && freshObservation(campaign.lastSeenAt, now));
 }
 
+async function queueKnownMetaPages({ models, scope, actorId, inventory, campaigns, now, env, reader, enqueue, transaction }) {
+  const nativeCampaigns = campaigns.filter(campaign => canAutomaticallyCheckPage(campaign, now, env));
+  if (!nativeCampaigns.length) return [];
+  // Read committed grants here. The Page worker reacquires them before I/O.
+  const states = await loadNativePageStates({ models, scope, campaigns: nativeCampaigns,
+    selectedClinics: inventory.selectedClinics || [], now, reader });
+  const checkedPairs = new Set();
+  const results = [];
+  for (const campaign of nativeCampaigns) {
+    for (const target of automaticPageTargets(campaign, states.get(campaign.id), now, env)) {
+      if (checkedPairs.has(target.fingerprint)) continue;
+      try {
+        const result = target.job ? { job: target.job, created: false } : await queueAutomaticPageReception({
+          models, scope, actorId, campaign, target, loadInventory: async () => inventory, enqueue, transaction, now, env, reader,
+        });
+        if (!result) continue;
+        checkedPairs.add(target.fingerprint);
+        results.push(result);
+      } catch (error) {
+        if (!(scopeErrors.has(error?.code) || /^workspace_meta_/.test(error?.code || ''))) throw error;
+      }
+    }
+  }
+  return results;
+}
+
 function loadWebInstallations({ models, inventory, campaigns, now, transaction }) {
   const clinics = new Set(webCampaigns(campaigns, now).map(campaign => campaign.clinicId));
   return loadLandingInstallations({ models, selectedClinics: (inventory.selectedClinics || [])
@@ -205,29 +231,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
         activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
     }
-    const nativeCampaigns = active.filter(campaign => canAutomaticallyCheckPage(campaign, now, env));
-    // Read the committed grants without taking enrollment locks beneath the
-    // workspace lock. The Page worker reacquires and validates them before I/O.
-    const pageStates = await loadNativePageStates({ models, scope, campaigns: nativeCampaigns,
-      selectedClinics: inventory.selectedClinics || [], now, reader: metaReader });
-    const checkedPairs = new Set();
-    for (const campaign of nativeCampaigns) {
-      for (const target of automaticPageTargets(campaign, pageStates.get(campaign.id), now, env)) {
-        if (checkedPairs.has(target.fingerprint)) continue;
-        try {
-          const result = target.job ? { job: target.job, created: false } : await queueAutomaticPageReception({
-            models, scope, actorId, campaign, target, loadInventory: async () => inventory, enqueue, transaction, now, env, reader: metaReader,
-          });
-          if (!result) continue;
-          checkedPairs.add(target.fingerprint);
-          results.push(result);
-        } catch (error) {
-          // A changed or unavailable binding can require user review. Keep checking
-          // other pages and never hide database or unexpected queue failures.
-          if (!(scopeErrors.has(error?.code) || /^workspace_meta_/.test(error?.code || ''))) throw error;
-        }
-      }
-    }
+    results.push(...await queueKnownMetaPages({ models, scope, actorId, inventory, campaigns: active,
+      now, env, reader: metaReader, enqueue, transaction }));
     return results;
   });
   for (const result of queue) {
@@ -377,16 +382,23 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       }
     }
     let checkedPages = 0;
+    let queuedMetaPages = 0;
     if (/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')) {
       const currentInventory = fresh ? inventory : await loadInventory({ models, scope, accountReference });
-      const current = webCampaigns(currentInventory.campaigns, instant(deps)).find(row =>
+      const current = currentInventory.campaigns.find(row =>
         row.provider === payload.provider && row.account_id === payload.account_id
         && row.campaign_id === campaign.campaign_id && row.clinicId === campaign.clinicId);
-      if (current) {
+      if (current && webCampaigns([current], instant(deps)).length) {
         const latestInstallations = await loadWebInstallations({ models, inventory: currentInventory, campaigns: [current], now: instant(deps) });
         const checkLandings = deps.refreshLandings || refreshLandingChecks;
         checkedPages = await checkLandings({ models, campaign: current, installation: latestInstallations.get(current.clinicId),
           authorize, now: () => instant(deps) });
+      }
+      if (current?.provider === 'meta_ads' && setting.preferences?.mode === 'measurement') {
+        await authorize();
+        const pageChecks = await queueKnownMetaPages({ models, scope, actorId, inventory: currentInventory, campaigns: [current],
+          now: instant(deps), env, reader: deps.metaReader, enqueue: enqueueFor(deps) });
+        queuedMetaPages = pageChecks.filter(result => result.created).length;
       }
     }
     await authorize();
@@ -399,7 +411,8 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:${campaign.campaign_id}` });
     return { status: 'completed', checked: fresh ? 0 : 1, cached: fresh ? 1 : 0,
       pending_assignment: pendingAssignment, continued: candidates.length > 1, campaign_id: campaign.campaign_id,
-      ...(checkedPages ? { checked_pages: checkedPages } : {}), ...assignmentResult };
+      ...(checkedPages ? { checked_pages: checkedPages } : {}),
+      ...(queuedMetaPages ? { queued_meta_page_checks: queuedMetaPages } : {}), ...assignmentResult };
   } catch (error) {
     const retryAt = payload?.provider === 'meta_ads' && meta.destinationRetryAt(error);
     if (retryAt) {
