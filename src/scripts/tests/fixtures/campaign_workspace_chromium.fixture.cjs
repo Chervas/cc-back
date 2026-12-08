@@ -146,7 +146,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
         const hasStatus = (label, status) => rows.some(row => row.textContent.trim() === label
           && row.closest('li').textContent.includes(status));
         const otherPage = 'Teléfono · WhatsApp · Enlace de cita pendiente de comprobar';
-        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto atribuido a esta campaña')
+        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto atribuido en ClinicaClick')
           && (fullReception ? hasStatus(otherPage, 'Contacto recibido en la web') && hasStatus(otherPage, 'Atribución por comprobar')
             : hasStatus(otherPage, 'Esperando un contacto'));
       }, fullReception));
