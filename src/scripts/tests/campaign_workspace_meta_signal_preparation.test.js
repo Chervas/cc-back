@@ -20,9 +20,13 @@ function harness() {
   };
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   state.setting.update = async (values, options) => { assert.equal(options.transaction, transaction); Object.assign(state.setting, values); };
-  const models = { sequelize: { transaction: async fn => {
+  const models = { sequelize: { transaction: async (options, fn) => {
+    if (typeof options === 'function') fn = options;
+    else assert.equal(options.isolationLevel, 'REPEATABLE READ');
     const { update, ...values } = state.setting; const before = structuredClone(values); const audits = state.audits.length;
+    state.inTransaction = true;
     try { return await fn(transaction); } catch (error) { Object.assign(state.setting, before); state.audits.length = audits; throw error; }
+    finally { state.inTransaction = false; }
   } },
   Clinica: { findByPk: async () => state.clinics[0], findAll: async () => state.clinics },
   GrupoClinica: { findByPk: async () => ({ id: 8 }) },
@@ -381,11 +385,29 @@ test('an authorized existing pixel can be prepared without a configured ID or th
   const brokerContext = {};
   const targets = [{ clinicId: 1, datasetId: null, clinicName: 'Centro' }];
   const checks = [];
+  let fenced = false;
+  const findSetting = h.models.CampaignWorkspaceSetting.findOne;
+  h.models.CampaignWorkspaceSetting.findOne = async options => {
+    if (h.state.inTransaction) {
+      assert.equal(fenced, true, 'the admitted account must be fenced before locking workspace settings');
+      fenced = false;
+    }
+    return findSetting(options);
+  };
   const options = {
     capiEnabled: () => true,
     recommendDestinations: async ({ includeLabels }) => { assert.equal(includeLabels, true); return targets; },
     adsReader: {
-      prepare: async () => brokerContext, assert: async () => ({ id: '20', clinicIds: [1] }),
+      prepare: async () => {
+        assert.ok(!h.state.inTransaction, 'prepare must not open another transaction under workspace locks');
+        return brokerContext;
+      },
+      assert: async (context, options) => {
+        assert.equal(context, brokerContext);
+        assert.equal(Boolean(options?.transaction), Boolean(h.state.inTransaction));
+        if (options?.transaction) fenced = true;
+        return { id: '20', clinicIds: [1] };
+      },
       read: async () => assert.fail('CAPI destination proof must not depend on the catalogue'),
     },
     capiBroker: { check: async (context, clinicId, datasetId) => {

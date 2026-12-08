@@ -111,7 +111,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         run_id: runId, provider_mutation: false,
       } }, { transaction });
   };
-  const started = await models.sequelize.transaction(async transaction => {
+  const started = await models.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
     await permitted();
     const context = await loadContext(transaction);
     if (!context.catalogueOnly || !assureEnabled()) fail('workspace_meta_capi_pending');
@@ -169,7 +169,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       ...(!result ? { check_issue: issue } : {}),
       ...(issue === 'rate_limited' && pauseUntil > +now() ? { retry_at: new Date(pauseUntil).toISOString() } : {}) });
   }
-  return models.sequelize.transaction(async transaction => {
+  return models.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
     await permitted();
     if (!assureEnabled()) fail('workspace_meta_capi_pending');
     const context = await loadContext(transaction);

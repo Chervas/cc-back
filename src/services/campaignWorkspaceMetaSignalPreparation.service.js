@@ -29,7 +29,11 @@ function checkInput(input, write = false) {
 }
 
 async function metaSignalPreparationContext({ models, scope, accountId, now = new Date(), transaction = null, signalEvents = null,
-  catalogueOnly = false, adsReader }) {
+  catalogueOnly = false, adsReader, preparedBroker = null }) {
+  // Fence the admitted account before acquiring workspace locks. Preparing it
+  // from inside this transaction would open a second connection for the same rows.
+  const brokerAuthority = preparedBroker
+    ? await preparedBroker.reader.assert(preparedBroker.brokerContext, { transaction }) : null;
   const owner = settingScope(scope); const query = options(transaction);
   const ownerRow = await (scope.groupId ? models.GrupoClinica : models.Clinica).findByPk(owner.scope_id, query);
   if (!ownerRow) fail('scope_not_found', 404);
@@ -63,17 +67,20 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     const preferred = brokerMappings.filter(row => scopeKey(row) === `${owner.scope_type}:${owner.scope_id}`);
     const eligible = preferred.length ? preferred : brokerMappings;
     if (eligible.length !== 1) fail('workspace_meta_connection_ambiguous');
-    const reader = adsReader || require('./metaMarketingAdsReader.service').forModels(models);
-    const brokerContext = await reader.prepare(Number(eligible[0].id));
-    const authority = await reader.assert(brokerContext);
+    const mappingId = Number(eligible[0].id);
+    if (preparedBroker && preparedBroker.mappingId !== mappingId) fail('workspace_meta_check_conflict');
+    const reader = preparedBroker?.reader || adsReader || require('./metaMarketingAdsReader.service').forModels(models);
+    const brokerContext = preparedBroker?.brokerContext || await reader.prepare(mappingId);
+    const authority = brokerAuthority || await reader.assert(brokerContext);
     if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
     if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
     const connectionId = Number(eligible[0].metaConnectionId);
-    return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, catalogueOnly: true,
-      grantFingerprint: revision([owner, Number(eligible[0].id), authority]),
+    return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, mappingId, catalogueOnly: true,
+      grantFingerprint: revision([owner, mappingId, authority]),
       capiFingerprint: revision([authority, setting.preferences, setting.accounts]),
       fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
   }
+  if (preparedBroker) fail('workspace_meta_check_conflict');
   const assignments = mappings.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
     scopeKey: { [Op.in]: mappings.map(scopeKey) } }, ...query }) : [];
   const authorized = mappings.filter(row => assignments.some(assignment => assignment.scopeKey === scopeKey(row)
@@ -270,12 +277,13 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
   const recommendFor = (context, transaction) => recommend({ models, scope, accountId: input.account_id,
     connectionId: context.connectionId, setting: context.setting, now: now(), transaction });
   if (capiEnabled()) {
-    const loadContext = transaction => metaSignalPreparationContext({ models, scope, accountId: input.account_id,
-      now: now(), catalogueOnly: true, adsReader, transaction });
+    const loadContext = (transaction, preparedBroker) => metaSignalPreparationContext({ models, scope, accountId: input.account_id,
+      now: now(), catalogueOnly: true, adsReader, transaction, preparedBroker });
     await permitted();
     const context = await loadContext(null);
     if (context.catalogueOnly) {
-      const { context: result, proof } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext,
+      const { context: result, proof } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted,
+        loadContext: transaction => loadContext(transaction, context),
         loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
           connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }),
         assureEnabled: capiEnabled, broker: capiBroker, now });
