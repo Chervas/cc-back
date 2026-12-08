@@ -49,6 +49,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     let attemptedPixelWrites = 0;
     let whatsappScenario = false;
     const whatsappWrites = [];
+    let attributionScenario = 'checked';
+    let attributionReads = 0;
     page.on('request', async request => {
       const url = new URL(request.url()), method = request.method();
       if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
@@ -58,6 +60,24 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       const read = method === 'GET' && [workspace, workspace + '/configuration', workspace + '/preparation'].includes(url.pathname);
       const write = method === 'PUT' && url.pathname === workspace + '/activation';
       try {
+        if (method === 'GET' && url.pathname === '/api/marketing/google-ads/conversion-actions') {
+          attributionReads++;
+          const account = expected.signals.accounts.find(row => row.provider === 'google_ads')?.account_id;
+          assert.equal(url.searchParams.get('customer_id'), account);
+          assert.equal(url.searchParams.get('group_id'), String(group));
+          assert.equal(url.searchParams.get('include_attribution'), 'true');
+          assert.equal(url.searchParams.has('include_effective_goals'), false);
+          if (attributionScenario === 'unavailable') {
+            return await request.respond({ status: 403, contentType: 'application/json', body: '{"success":false,"error":"scope_denied"}' });
+          }
+          const conversions = attributionScenario === 'empty' ? [] : [
+            { campaign_id: '3000', clinic_id: attributionScenario === 'changed' ? clinics[1] : clinics[0], event: 'lead', count: 2 },
+            { campaign_id: '3000', clinic_id: clinics[0], event: 'schedule', count: 1 },
+            { campaign_id: '99999', clinic_id: clinics[0], event: 'lead', count: 999 },
+          ];
+          return await respond({ success: true, customer_id: account, attribution: { status: 'checked',
+            period: { start: '2026-10-10', end: '2026-11-08' }, campaigns_checked: 3, conversions } });
+        }
         if (read || write) {
           const response = await fetch(localApi + url.pathname + url.search, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
             headers: { authorization: request.headers().authorization || '', ...(write ? { 'content-type': 'application/json' } : {}) },
@@ -239,6 +259,40 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     }));
     await page.$eval('[data-health-block="signals"]', block => block.scrollIntoView({ block: 'center' }));
     await capture('salud');
+    const attributionPanel = '[data-qa="health-google-attribution"]';
+    const openAttribution = async () => {
+      await page.locator('[data-health-block="signals"] footer button').click();
+      await page.waitForSelector(attributionPanel + ' summary', { visible: true });
+      await page.locator(attributionPanel + ' summary').click();
+    };
+    check('viewing Health does not request Google attribution', attributionReads === 0);
+    await openAttribution();
+    await page.waitForSelector(attributionPanel + ' dl', { visible: true });
+    check('Google totals include exact campaigns from this scope, with their own dates', await page.$eval(attributionPanel, panel =>
+      panel.innerText.includes('10/10/2026') && panel.innerText.includes('08/11/2026')
+      && panel.querySelector('dl div:first-child dd').innerText.trim() === '2'
+      && panel.querySelector('dl div:last-child dd').innerText.trim() === '1' && !panel.innerText.includes('999')));
+    await capture('atribucion-google');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(attributionPanel, { hidden: true });
+    attributionScenario = 'empty';
+    await openAttribution();
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Google no ha registrado conversiones'), {}, attributionPanel);
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(attributionPanel, { hidden: true });
+    attributionScenario = 'unavailable';
+    await openAttribution();
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Falta acceso'), {}, attributionPanel);
+    check('lack of access is shown as unavailable and never as zero', await page.$eval(attributionPanel, panel =>
+      !panel.innerText.includes('Google no ha registrado conversiones') && !panel.querySelector('dl, button')));
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(attributionPanel, { hidden: true });
+    attributionScenario = 'changed';
+    await openAttribution();
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('No se pudo consultar'), {}, attributionPanel);
+    check('a changed campaign clinic discards the attribution response', attributionReads === 4 && await page.$eval(attributionPanel, panel => !panel.querySelector('dl')));
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(attributionPanel, { hidden: true });
     previewMeta = true;
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector(details + ' [data-provider="meta_ads"]');

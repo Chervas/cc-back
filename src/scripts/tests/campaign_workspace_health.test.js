@@ -47,7 +47,7 @@ test('a saved measurement draft offers the route to activation only for selected
     assert.equal(neutral.measurementNeedsReview, false);
   }
 });
-test('conversion health separates saved site authorization, recent delivery and attribution in one block', () => {
+test('conversion health reports authorization and recent delivery without inferring attribution', () => {
   const campaigns = [1, 2].map(clinicId => row(String(clinicId), { campaign: {
     ...row(String(clinicId)).campaign, clinicId, provider: 'meta_ads', account_id: '20', campaign_id: String(30 + clinicId),
   } }));
@@ -67,13 +67,12 @@ test('conversion health separates saved site authorization, recent delivery and 
   assert.equal(group.tone, 'neutral');
   assert.equal(group.measurementNeedsReview, true);
   assert.deepEqual(group.findings, []);
-  assert.deepEqual(group.checks.slice(0, 3).map(({ label, value }) => [label, value]), [
+  assert.deepEqual(group.checks.slice(0, 2).map(({ label, value }) => [label, value]), [
     ['Autorización de envío', '1 de 2 campañas'], ['Campañas con envíos revisados', '1 de 2'],
-    ['Atribución a un anuncio', 'Pendiente de verificar'],
   ]);
   assert.equal(review([campaigns[0]], new Map()).status, 'Sin entregas comprobadas');
   assert.equal(review([campaigns[0]], recent).status, 'Entrega comprobada');
-  assert.equal(review([campaigns[0]], new Map()).checks.find(item => item.label === 'Atribución a un anuncio').value, 'Sin comprobar');
+  assert.equal(group.checks.some(item => item.label.includes('Atribución')), false);
   const clinic = structuredClone(setting);
   Object.assign(clinic, { scope_type: 'clinic', scope_id: 1 });
   clinic.activation.signals.authorization.destinations[0].clinic_destinations[0].dataset_id = '51';

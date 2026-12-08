@@ -248,10 +248,8 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
           { label: 'Primera comprobación posible', value: `${receptionRetryTime.format(firstReceptionRetry)} (Madrid)`, tone: 'neutral' },
         ] : []),
         { label: conversionBlock ? 'Campañas con envíos revisados' : 'Cobertura', value: `${evaluated.size} de ${total.size}`, tone: missing || !total.size ? 'neutral' : 'good' },
-        ...(conversionBlock ? [
-          { label: 'Atribución a un anuncio', value: confirmedReceipts ? 'Pendiente de verificar' : 'Sin comprobar', tone: 'neutral' },
-          ...(signalSetup.partial ? [{ label: 'Campañas con autorización parcial', value: String(signalSetup.partial), tone: 'neutral' }] : []),
-        ] : []),
+        ...(conversionBlock && signalSetup.partial
+          ? [{ label: 'Campañas con autorización parcial', value: String(signalSetup.partial), tone: 'neutral' }] : []),
         ...(pending.size ? [{ label: 'Pendientes de recibir', value: String(pending.size), tone: 'neutral' }] : []),
         ...(id === 'signals' && checks.length ? [
           ...[['meta_ads', 'Meta'], ['google_ads', 'Google']].filter(([provider]) => checks.some(row => row.provider === provider))
