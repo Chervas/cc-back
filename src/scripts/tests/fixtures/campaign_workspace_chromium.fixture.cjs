@@ -88,6 +88,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             const campaign = preparation.campaigns.find(row => row.campaign.clinicId === clinics[1] && row.webPages?.length);
             assert.ok(campaign);
             const active = whatsappWrites.length === 1;
+            if (campaign.ready) preparation.counts.ready--;
+            preparation.receptionReady = false;
             Object.assign(campaign, { ready: false, action: active ? 'web' : 'whatsapp',
               reason: active ? 'web_reception_unverified' : 'web_whatsapp_capture_required',
               title: active ? 'Comprobar si llegan contactos' : 'Activar captación por WhatsApp',
@@ -310,7 +312,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.waitForSelector(dialog, { hidden: true });
     check('dismissing the dialog makes no change to lead capture', whatsappWrites.length === 0);
     await page.locator(whatsappAction).click();
-    await page.waitForSelector(dialog, { visible: true });
+    await page.waitForSelector(`${dialog}.mdc-dialog--open:not(.mdc-dialog--opening)`, { visible: true });
     await capture('confirmar-captacion-whatsapp');
     await page.locator(`${dialog} button::-p-text(Activar captación)`).click();
     await page.waitForSelector(whatsappAction, { hidden: true });
