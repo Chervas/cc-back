@@ -2721,21 +2721,6 @@ async function syncAdAccountMetrics(asset, accessToken, startDate, endDate, opti
             throw e;
         }
 
-        // La moneda de gasto pertenece a la cuenta, incluida la creada por el alta nueva.
-        // Si el proveedor no responde, se conserva la sincronización de métricas.
-        if (!/^[A-Z]{3}$/.test(asset.additionalData?.currency || '') && adsSource.readAccountCurrency) {
-            const currency = await adsSource.readAccountCurrency().catch(() => null);
-            if (/^[A-Z]{3}$/.test(currency || '')) {
-                await ClinicMetaAsset.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
-                    await adsSource.assert({ transaction });
-                    const mapping = await ClinicMetaAsset.findByPk(asset.id, { transaction, lock: transaction.LOCK.UPDATE });
-                    if (!mapping || mapping.assetType !== 'ad_account' || mapping.metaAssetId !== asset.metaAssetId
-                        || /^[A-Z]{3}$/.test(mapping.additionalData?.currency || '')) return;
-                    await mapping.update({ additionalData: { ...mapping.additionalData, currency } }, { transaction });
-                });
-            }
-        }
-
         // 3.bis) Agregados diarios por adset (tabla auxiliar)
         try {
             await adsSource.assert();
