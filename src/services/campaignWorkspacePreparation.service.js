@@ -193,7 +193,8 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
   const approvalBody = { ...body, campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, ...check }) => ({ ...check,
-    ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution, ...page }) => page) } : {}),
+    ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution,
+      formCaptureDisabled: _captureDiagnostic, ...page }) => page) } : {}),
   })) };
   const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installations,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');

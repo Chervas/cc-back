@@ -210,6 +210,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(preparation.campaigns[0].reason, 'web_capture_required');
     assert.deepEqual(preparation.campaigns[0].webPages[0].contactActions,
       { form: false, phone: true, whatsapp: true, booking: 'form_detected' });
+    assert.equal(preparation.campaigns[0].webPages[0].formCaptureDisabled, true);
+    assert.match(preparation.campaigns[0].detail, /formularios detectados con la captura de ClinicaClick desactivada/);
     assert.equal(preparation.campaigns[0].webPages[0].received, false);
     report.checks.push('a home-page check leaves the ad URL pending; its own check exposes disabled capture and a new site signature invalidates the observations');
     await site.update({ config: record.config, hmac_key: record.hmac_key });
@@ -218,6 +220,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       contact_actions: { form: false, phone: false, whatsapp: false, booking: 'form_detected' } }));
     preparation = await ok(request('GET', '/preparation'));
     assert.equal(preparation.receptionReady, false); assert.equal(preparation.campaigns[0].reason, 'web_reception_unverified');
+    assert.equal(preparation.campaigns[0].webPages[0].formCaptureDisabled, undefined);
     const premature = await request('PUT', '/activation', activation(preparation));
     assert.equal(premature.status, 409); assert.equal(premature.body.error, 'workspace_reception_pending');
     report.checks.push('a verified server-side booking path with both browser switches off is prepared; actual receipt is required before activation');

@@ -314,6 +314,8 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
     const received = new Set(receipt?.receivedKeys || []);
+    const formCaptureDisabled = ({ serverForm, contactActions }) => capture?.forms === false && !serverForm
+      && (contactActions?.form === true || contactActions?.booking === 'form_detected');
     const standardCapture = ({ serverForm, contactActions }) => serverForm
       || (capture?.forms && (!contactActions || contactActions.form || contactActions.booking === 'form_detected'))
       || (capture?.phone && (!contactActions || contactActions.phone));
@@ -351,7 +353,8 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
         ...(whatsappCanCover ? { whatsappCaptureRequired: true } : {}),
         detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail
           : whatsappCanCover ? 'La página enlaza a un WhatsApp de la clínica. Activa la captación para que las solicitudes de información lleguen a Interesados.'
-            : 'Activa la captura de formularios o el modal de llamada en esta web.',
+            : remainingPages.some(formCaptureDisabled) ? 'Hay formularios detectados con la captura de ClinicaClick desactivada.'
+              : 'Activa la captura de formularios o el modal de llamada en esta web.',
         key: !destinationsVerified ? campaign.id : key }
       : { ...receipt, checked: true, ready: receipt?.ready === true, configured: true,
         state: receipt?.ready ? 'verified' : 'pending_confirmation',
@@ -362,11 +365,13 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       configurationScope: record ? { scope_type: record.assignment_scope, scope_id: Number(record.assignment_scope === 'group' ? record.group_id : record.clinic_id) } : null,
       installationRevision: record ? [Number(record.id), revision] : null,
       webCheckPending: pendingLandingChecks(campaign, installation, now),
-      webPages: pages.map(({ url, id, status, contactActions, consentCacheStale, formProbe }) => {
+      webPages: pages.map(page => {
+        const { url, id, status, contactActions, consentCacheStale, formProbe } = page;
         const reception = !needsCapture.has(id) || whatsappActive ? 'awaiting_contact'
           : whatsappCanCover ? 'whatsapp_capture_required' : 'web_capture_required';
         return { url, status, ...(contactActions ? { contactActions } : {}), received: received.has(id),
           ...(ready && !received.has(id) ? { reception } : {}), ...(consentCacheStale ? { consentCacheStale } : {}),
+          ...(formCaptureDisabled(page) ? { formCaptureDisabled: true } : {}),
           ...(formProbe ? { formProbe } : {}), attributed: receipt?.attributedKeys?.includes(id) === true };
       }),
       privacy: { checked: true, ready, detail, key },
