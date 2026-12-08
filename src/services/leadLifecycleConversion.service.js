@@ -58,6 +58,11 @@ async function maybeUploadLeadLifecycleConversion(input = {}) {
     }
   } catch { meta = { queued: false, reason: 'meta_crm_unavailable' }; }
   if (meta.reason === 'meta_crm_unavailable') logger.warn?.('CRM signal queue unavailable: meta_crm_unavailable');
+  // The provider receipt identifies the form. A Google account configured for
+  // the clinic is not a Google origin for a lead from a native Meta form.
+  if (lead?.external_source === 'meta_leadgen') {
+    return { sent: false, reason: 'google_not_applicable_meta_form', meta };
+  }
   try {
     if (isGoogleWebLead(lead)) {
       const committed = input.lead?.[COMMITTED_GOOGLE_SIGNALS];

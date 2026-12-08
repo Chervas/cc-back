@@ -471,6 +471,22 @@ test('dispatcher queues Meta independently and preserves the Google result and p
   assert.equal((await maybeUploadLeadLifecycleConversion(original)).sent, true);
 });
 
+test('a native Meta receipt, including an organic form, never falls back to clinic Google conversion actions', async () => {
+  for (const source of ['meta_ads', null]) {
+    const lead = { id: 123, clinica_id: 1, source, external_source: 'meta_leadgen', gclid: 'old-click-id' };
+    let metaCalls = 0;
+    const result = await maybeUploadLeadLifecycleConversion({ lead, eventName: 'schedule', eventId: 'appointment-456',
+      dependencies: {
+        enqueueMeta: async ({ leadId }) => { assert.equal(leadId, lead.id); metaCalls++; return { queued: false, reason: 'meta_crm_consent_required' }; },
+        enqueueGoogleWeb: () => assert.fail('A native Meta form is not a website lead'),
+        google: () => assert.fail('The configured Google account is not proof of lead source'),
+      } });
+    assert.equal(metaCalls, 1);
+    assert.deepEqual(result, { sent: false, reason: 'google_not_applicable_meta_form',
+      meta: { queued: false, reason: 'meta_crm_consent_required' } });
+  }
+});
+
 test('canonical qualification and booking hooks use the dispatcher; Purchase and reception stay independent', () => {
   const service = name => fs.readFileSync(path.join(__dirname, '../../services', name), 'utf8');
   assert.match(service('leadQualificationMilestone.service.js'), /require\('\.\/leadLifecycleConversion\.service'\)/);

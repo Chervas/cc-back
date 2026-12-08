@@ -193,6 +193,21 @@ test('link, lead status, qualification and Schedule share one transaction', asyn
   assert.deepEqual(h.state.external, ['google', 'google']);
 });
 
+test('a native Meta booking commits its two Meta jobs without trying legacy Google after commit', async () => {
+  const h = harness();
+  h.state.committed.lead.external_source = 'meta_leadgen';
+  await h.link();
+  assert.equal(h.state.committed.appointment.lead_intake_id, 1);
+  assert.deepEqual(h.state.committed.jobs.map(row => row.eventId), ['lead-1-qualified', 'appointment-3']);
+  for (const id of ['lead-1-qualified', 'appointment-3']) {
+    const delivery = await h.googleHook(id);
+    assert.equal(delivery.sent, false);
+    assert.equal(delivery.reason, 'google_not_applicable_meta_form');
+    assert.equal(delivery.meta.queued, true);
+  }
+  assert.deepEqual(h.state.external, []);
+});
+
 test('if Schedule cannot be queued, qualification, appointment link and lead update all roll back', async () => {
   const h = harness(); h.state.failEvent = 'schedule';
   await assert.rejects(h.link(), /queue unavailable/);
