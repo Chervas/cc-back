@@ -2,6 +2,7 @@
 // Typed, metadata-authorized Ads reads. Credentials remain in the broker.
 const { randomUUID } = require('node:crypto');
 const A = require('../../services/integrations-broker/src/meta-marketing-ads-contract');
+const { ASSET } = require('../../services/integrations-broker/src/meta-marketing-contract');
 const { createConfiguredMetaMarketingClient, forModels: metadataForModels } = require('./metaMarketingBrokerReader.service');
 const { BROKER_BUSY_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
 const SAFE = new Set(['broker_cohort_disabled', 'meta_ads_sync_disabled', 'meta_broker_binding_invalid',
@@ -74,6 +75,10 @@ function createMetaMarketingAdsReader({ scope, client, enabled = () => process.e
     let usage = { usagePct: 0, nextAllowedAt: 0, pauseUntil: 0 };
     return Object.freeze({
       assert: options => assert(context, options),
+      async readAccountCurrency() {
+        const account = await scope.read(context, ASSET, { authorize: () => assert(context), timeoutMs: 5000 });
+        return account.currency;
+      },
       async readPage(family, payload) { const page = await read(context, family, payload); usage = page.usage; return page; },
       async *pages(family, range = {}) {
         const seen = new Set(); let pageToken = null;

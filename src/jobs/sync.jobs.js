@@ -1185,7 +1185,7 @@ class MetaSyncJobs {
     try {
       let activeAdAccounts = await ClinicMetaAsset.findAll({
         where: { isActive: true, assetType: 'ad_account' },
-        attributes: ['id', 'metaConnectionId', 'assetType', 'metaAssetId', 'metaAssetName', 'assignmentScope', 'clinicaId', 'grupoClinicaId', 'isActive'],
+        attributes: ['id', 'metaConnectionId', 'assetType', 'metaAssetId', 'metaAssetName', 'assignmentScope', 'clinicaId', 'grupoClinicaId', 'isActive', 'additionalData'],
         include: [{ model: Clinica, as: 'clinica', attributes: ['id_clinica', 'nombre_clinica', 'grupoClinicaId'] }]
       });
 
@@ -1372,7 +1372,7 @@ class MetaSyncJobs {
     try {
       let activeAdAccounts = await ClinicMetaAsset.findAll({
         where: { isActive: true, assetType: 'ad_account' },
-        attributes: ['id', 'metaConnectionId', 'assetType', 'metaAssetId', 'metaAssetName', 'assignmentScope', 'clinicaId', 'grupoClinicaId', 'isActive'],
+        attributes: ['id', 'metaConnectionId', 'assetType', 'metaAssetId', 'metaAssetName', 'assignmentScope', 'clinicaId', 'grupoClinicaId', 'isActive', 'additionalData'],
         include: [{ model: Clinica, as: 'clinica', attributes: ['id_clinica', 'nombre_clinica', 'grupoClinicaId'] }]
       });
 
