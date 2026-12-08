@@ -1,6 +1,7 @@
 'use strict';
 
-const { normalizeGoogleCampaignId } = require('../lib/google-lead-routing');
+const { Op } = require('sequelize');
+const { normalizeGoogleCampaignId, normalizeGoogleCustomerId } = require('../lib/google-lead-routing');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
 
@@ -16,14 +17,41 @@ function canRecoverAccount({ clinicId, campaignId, click, consent }) {
     && adStorage !== 'DENIED' && (normalizeGoogleConsent(consent) === 'GRANTED' || marketing && adStorage === 'GRANTED');
 }
 
-async function findGoogleCampaignAccount({ models, groupId, ...attribution }) {
-  if (!canRecoverAccount(attribution)) return null;
-  const { clinicId, campaignId } = attribution;
+async function findExclusiveGoogleCampaignAccount({ models, clinicId, campaignId }) {
+  const { accountAliases } = require('./campaignWorkspaceReport.service');
+  const links = await models.ClinicGoogleAdsAccount.findAll({
+    where: { assignmentScope: 'clinic', clinicaId: clinicId, isActive: true },
+    attributes: ['customerId'], raw: true,
+  });
+  const customerIds = [...new Set(links.map(link => normalizeGoogleCustomerId(link.customerId))
+    .filter(id => CUSTOMER_ID.test(id || '')).flatMap(id => accountAliases('google_ads', id)))];
+  if (!customerIds.length) return null;
+  const [inventory, otherInventory] = await models.ExternalCampaignInventory.findAll({
+    where: { provider: 'google_ads', campaign_id: campaignId, customer_id: { [Op.in]: customerIds } },
+    attributes: ['customer_id', 'status'], raw: true, limit: 2,
+  });
+  if (!inventory || otherInventory || !['ENABLED', 'PAUSED'].includes(inventory.status)) return null;
+  const customerId = normalizeGoogleCustomerId(inventory.customer_id);
+  const aliases = accountAliases('google_ads', customerId);
+  const review = await models.ExternalCampaignAssignment.findOne({
+    where: { provider: 'google_ads', customer_id: { [Op.in]: aliases }, campaign_id: campaignId },
+    attributes: ['id'], raw: true,
+  });
+  if (review) return null;
 
+  const owners = await models.ClinicGoogleAdsAccount.findAll({
+    where: { customerId: { [Op.in]: aliases }, isActive: true }, attributes: ['assignmentScope', 'clinicaId'], raw: true,
+  });
+  return owners.length > 0 && owners.every(owner => owner.assignmentScope === 'clinic' && Number(owner.clinicaId) === clinicId)
+    ? customerId : null;
+}
+
+async function findConfiguredGoogleCampaignAccount({ models, groupId, clinicId, campaignId }) {
   const rows = await models.ExternalCampaignAssignment.findAll({
     where: { provider: 'google_ads', campaign_id: campaignId, clinica_id: clinicId, status: 'active' },
     attributes: ['customer_id', 'grupo_clinica_id'], raw: true, limit: 2,
   });
+  if (!rows.length) return findExclusiveGoogleCampaignAccount({ models, clinicId, campaignId });
   if (rows.length !== 1) return null;
   const assignment = rows[0];
   if (!CUSTOMER_ID.test(assignment.customer_id || '')
@@ -39,9 +67,14 @@ async function findGoogleCampaignAccount({ models, groupId, ...attribution }) {
   return authorized ? assignment.customer_id : null;
 }
 
-async function recoverSignedWebGoogleAccount({ models, authentication, config, pageUrl, ...attribution }) {
-  if (!SIGNED_SITE.has(authentication) || !canRecoverAccount(attribution)) return null;
-  const { clinicId } = attribution;
+async function findGoogleCampaignAccount(input) {
+  if (!canRecoverAccount(input)) return null;
+  return findConfiguredGoogleCampaignAccount(input);
+}
+
+async function findSignedSiteGoogleAccount({ models, authentication, config, pageUrl, clinicId, campaignId }) {
+  if (!SIGNED_SITE.has(authentication) || !Number.isSafeInteger(clinicId) || clinicId <= 0
+    || !normalizeGoogleCampaignId(campaignId)) return null;
   const groupScoped = config?.assignment_scope === 'group';
   if (groupScoped ? !Number(config.group_id) : Number(config?.clinic_id) !== clinicId) return null;
   let page;
@@ -54,7 +87,7 @@ async function recoverSignedWebGoogleAccount({ models, authentication, config, p
     if (!clinic) return null;
     const groupId = Number(clinic.grupoClinicaId) || null;
     if (groupScoped && Number(config.group_id) !== groupId) return null;
-    return await findGoogleCampaignAccount({ models, groupId, ...attribution });
+    return await findConfiguredGoogleCampaignAccount({ models, groupId, clinicId, campaignId });
   } catch {
     // Account attribution is optional. Database errors cannot reject a real contact.
     console.warn('intake_google_campaign_account_unavailable');
@@ -62,4 +95,16 @@ async function recoverSignedWebGoogleAccount({ models, authentication, config, p
   }
 }
 
-module.exports = { findGoogleCampaignAccount, recoverSignedWebGoogleAccount };
+async function recoverSignedWebGoogleAccount(input) {
+  if (!canRecoverAccount(input)) return null;
+  return findSignedSiteGoogleAccount(input);
+}
+
+async function recoverSignedWebBookingCampaignAccount(input) {
+  if (input.consent?.marketing !== true
+    || (input.consent?.analytics !== true && input.consent?.analytics_storage !== 'granted')) return null;
+  // Booking clicks keep campaign context for first-party analytics without a click ID.
+  return findSignedSiteGoogleAccount(input);
+}
+
+module.exports = { findGoogleCampaignAccount, recoverSignedWebGoogleAccount, recoverSignedWebBookingCampaignAccount };

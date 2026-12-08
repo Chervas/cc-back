@@ -886,6 +886,39 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await origins[0].reload()).google_ads_customer_id, account);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     report.checks.push('signed web events, contacts and WhatsApp references recover the exact clinic campaign account with click consent; invalid signature, missing consent and replay cannot add or change ownership');
+
+    const exclusiveCampaignId = '597402';
+    await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account,
+      campaign_id: exclusiveCampaignId, campaign_name: 'Campaña ficticia de una clínica', status: 'ENABLED' });
+    const exclusivePage = `${renderUrl}&gad_campaignid=${exclusiveCampaignId}`;
+    const exclusiveContact = { ...autoContact, event_id: 'single-clinic-contact', page_url: exclusivePage,
+      lead_data: { nombre: 'Otro contacto ficticio', telefono: '34600000041' } };
+    const savedExclusive = await submit(exclusiveContact, renderedSite.hmac_key);
+    assert.equal(savedExclusive.status, 201, JSON.stringify(savedExclusive.body));
+    const exclusiveLead = await models.LeadIntake.findByPk(savedExclusive.body.id);
+    assert.equal(exclusiveLead.google_ads_customer_id, account);
+    assert.equal(exclusiveLead.google_ads_campaign_id, exclusiveCampaignId);
+    assert.equal(await models.ExternalCampaignAssignment.count({ where: { campaign_id: exclusiveCampaignId } }), 0);
+
+    for (const [eventId, campaignId, consent, providerFields, expected] of [
+      ['booking-assigned-account', autoCampaignId, allowMarketing, {}, account],
+      ['booking-exclusive-account', exclusiveCampaignId, allowMarketing, {}, account],
+      ['booking-no-marketing-account', exclusiveCampaignId, { analytics_storage: 'granted' }, {}, null],
+      ['booking-ambiguous-account', exclusiveCampaignId, allowMarketing,
+        { cc_meta_account_id: metaWebAccount, cc_meta_campaign_id: metaWebCampaign }, null],
+    ]) {
+      await submitClick(eventId, { ...providerFields, consent, google_ads_customer_id: undefined, google_ads_campaign_id: campaignId });
+      const observed = await models.WebEvent.findOne({ where: { event_id: eventId } });
+      assert.equal(observed.google_ads_customer_id, expected);
+      assert.equal(observed.google_ads_campaign_id, expected ? campaignId : null);
+      assert.equal(observed.gclid, null);
+      assert.equal(Boolean(observed.consent_ad_user_data), false);
+      assert.equal(observed.metadata?.email, undefined);
+    }
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB } }), 0);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    assert.equal(await models.MetaSignalDelivery.count(), metaDeliveriesBeforeClicks);
+    report.checks.push('a single-clinic account needs no manual review; signed booking clicks keep internal campaign context without an advertising identifier or dispatch');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

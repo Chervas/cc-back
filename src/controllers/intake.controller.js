@@ -127,7 +127,7 @@ const {
   resolveGoogleAdsCampaignId,
   resolveGoogleLeadRoute,
 } = require('../lib/google-lead-routing');
-const { recoverSignedWebGoogleAccount } = require('../services/webGoogleCampaignAccount.service');
+const { recoverSignedWebGoogleAccount, recoverSignedWebBookingCampaignAccount } = require('../services/webGoogleCampaignAccount.service');
 const { deriveLeadConsentMetadata } = require('../lib/intake-lead-consent');
 const {
   extractGoogleTagId,
@@ -6111,10 +6111,18 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
     if (customerId) custom_data.google_ads_customer_id = customerId;
   }
 
+  let webEventBody = body;
+  if (bookingClick && body.google_ads_campaign_id && !body.google_ads_customer_id
+    && !body.cc_meta_account_id && !body.cc_meta_campaign_id) {
+    const customerId = await recoverSignedWebBookingCampaignAccount({ models: db, authentication: intakeAuthentication.source,
+      config: cfg, clinicId: cfg?.clinic_id || clinicIdParsed, pageUrl: eventSourceUrl, campaignId: body.google_ads_campaign_id,
+      consent: body.consent });
+    if (customerId) webEventBody = { ...body, google_ads_customer_id: customerId };
+  }
   try {
     const observation = await webEventsService.recordWebEvent({
       req,
-      body,
+      body: webEventBody,
       cfgRecord: consentRecord,
       clinicId: cfg?.clinic_id || clinicIdParsed || null,
       groupId: cfg?.group_id || groupIdParsed || null,
