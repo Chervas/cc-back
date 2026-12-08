@@ -33,12 +33,15 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
   const destinations = [];
   const approved = new Map((authorization?.destinations || []).map(row => [accountKey(row), row]));
   const verified = verifiedCampaigns(checks);
+  const testedGoogleCampaigns = restrictToVerified && events.includes('lead')
+    ? checks.filter(row => row.googleFormTestVerified).map(({ campaign }) => campaign) : [];
   for (const account of accounts || []) {
     const key = accountKey(account);
     const destination = approved.get(key);
     const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events, campaign.campaign_id)
       && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
-    const candidates = verified.filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id));
+    const tested = testedGoogleCampaigns.filter(campaign => accountKey(campaign) === key && hasEvent(campaign, 'lead'));
+    const candidates = [...verified, ...tested].filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id));
     const matched = candidates.filter(campaign => !events.length || events.some(event => hasEvent(campaign, event)));
     if (!matched.length) continue;
     const campaignIds = [...new Set(matched.map(row => row.campaign_id))].sort();
@@ -107,7 +110,11 @@ function assessCampaignPreparation(campaign, evidence = {}) {
     detail: evidence.nativeReception?.detail || 'La campaña también utiliza formularios nativos. Falta comprobar su recepción.' };
   if (evidence.reception?.checked !== true || evidence.reception.ready !== true) return { ...base, action: 'web',
     reason: 'web_reception_unverified', title: 'Comprobar si llegan contactos',
-    detail: evidence.reception?.detail || 'Falta comprobar que los contactos de cada página de los anuncios aparecen en Interesados.' };
+    detail: evidence.reception?.detail || 'Falta comprobar que los contactos de cada página de los anuncios aparecen en Interesados.',
+    ...(campaign.provider === 'google_ads' && campaign.destination === 'web' && campaign.status === 'ENABLED'
+      && !campaign.paused && campaign.destinationComplete === true && evidence.webReception?.configured === true
+      && evidence.webPages?.length && evidence.webPages.every(page => page.status === 'verified' && (page.received || page.formProbe === 'verified'))
+      ? { googleFormTestVerified: true } : {}) };
   return { ...base, ready: true, action: null, reason: null, title: 'Recepción comprobada', detail: evidence.reception.detail };
 }
 
@@ -147,12 +154,15 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const optimizationReview = await loadOptimizationReview({ models, scope, setting, campaigns, now, transaction, loadInventory: async () => inventory });
   const receptionReady = ready.length > 0 && ready.length === checks.length;
   let signalCoverage = null;
+  let googleTested = 0;
   const preferences = setting?.preferences;
   const events = preferences?.mode === 'measurement' && preferences.signals?.enabled ? preferences.signals.events : [];
-  if (events.length && ready.length) {
+  if (events.length) {
     const authorization = signalReview.readyAuthorization || signalReview.authorization;
     const plan = verifiedMeasurementPlan({ accounts: setting.accounts, checks, events,
       authorization, restrictToVerified: !receptionReady });
+    const matched = new Set(plan.campaigns.map(campaign => campaign.id));
+    googleTested = checks.filter(row => row.googleFormTestVerified && matched.has(row.campaign.id)).length;
     if (!receptionReady || authorization?.destinations?.length && (plan.campaigns.length !== ready.length
       || plan.accounts.length !== authorization.destinations.length)) {
       signalCoverage = { campaignRefs: plan.campaigns.map(campaign => campaign.id),
@@ -160,8 +170,9 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
         wouldRemoveActiveCampaigns: losesActiveCampaignCoverage(setting.activation, setting.accounts, plan.accounts) };
     }
   }
-  const partialReception = preferences?.mode === 'measurement' && !receptionReady && ready.length
-    ? { ready: ready.length, pending: checks.length - ready.length, signals: signalCoverage } : null;
+  const partialReception = preferences?.mode === 'measurement' && !receptionReady && (ready.length || googleTested)
+    ? { ready: ready.length, pending: checks.length - ready.length, signals: signalCoverage,
+      ...(googleTested ? { googleTested } : {}) } : null;
   const body = {
     configuration: publicSettings(setting, scope),
     existing: currentMode ? { mode: currentMode, label: MODE_LABELS[currentMode] } : null,

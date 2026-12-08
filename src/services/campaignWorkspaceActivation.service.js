@@ -95,8 +95,10 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     const preparation = await loadPreparation({ models, scope, transaction, now: now() });
     if (preparation.revision !== input.preparation_revision) fail('workspace_preparation_changed');
     const partialReception = input.mode === 'measurement' && !preparation.receptionReady;
-    if (!preparation.selectionConfirmed || !preparation.receptionReady
-      && (!partialReception || !verifiedCampaigns(preparation.campaigns).length)) fail('workspace_reception_pending');
+    if (!preparation.selectionConfirmed || !preparation.receptionReady && (!partialReception
+      || !verifiedCampaigns(preparation.campaigns).length && !(input.signals.enabled && preparation.partialReception?.googleTested))) {
+      fail('workspace_reception_pending');
+    }
     const previousWorkspaceOptimization = setting.activation?.schema_version === 2 && setting.activation.mode === 'optimize'
       && setting.activation.status === 'active' && (!record || record.config?.campaigns?.workspace_policy?.setting_id === setting.id
         && record.config.campaigns.active_mode === CAMPAIGN_MODES.MEASURE);

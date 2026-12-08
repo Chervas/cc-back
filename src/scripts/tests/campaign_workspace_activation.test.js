@@ -344,6 +344,21 @@ test('partial reception cannot authorize conversions without identifying the rev
   assert.equal(f.setting.activation, null);
 });
 
+test('passing a Google form test authorizes only the confirmed campaign, with real reception still pending', async () => {
+  const f = partialCampaignFixture();
+  const first = f.preparation.campaigns[0];
+  first.ready = false;
+  first.googleFormTestVerified = true;
+  f.preparation.partialReception = { ready: 0, pending: 2, googleTested: 1,
+    signals: { campaignRefs: [first.campaign.id], accounts: f.input.signals.accounts } };
+  const received = [];
+  f.options.resolveRoute = async args => { received.push(args.campaignId); return { destinationId: '10' }; };
+  const result = await f.run();
+  assert.equal(result.configuration.activation.partial_reception, true);
+  assert.deepEqual(f.setting.activation.account_authorizations.map(row => [row.campaign_ids, row.include_future]), [[['7'], false]]);
+  assert.deepEqual(received, ['7', '7']);
+});
+
 test('the same Meta account only activates verified campaigns even when all campaigns can receive leads', async () => {
   const f = signalFixture();
   const meta = { provider: 'meta_ads', account_id: '456' };

@@ -112,6 +112,31 @@ test('unassigned campaigns remain pending without blocking explicitly covered ca
   assert.equal(result.receptionReady, false);
   assert.deepEqual(result.partialReception, { ready: 1, pending: 1, signals: null });
 });
+
+test('a verified Google web form can start measuring before its first real contact', async () => {
+  const f = fixture();
+  const tested = { ...campaign, status: 'ENABLED', destinationComplete: true };
+  const pending = { ...tested, id: 'google_ads:123:8', campaign_id: '8' };
+  f.state.campaigns = [tested, pending];
+  f.state.setting.preferences = { mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] } };
+  const webReception = { configured: true, checked: true, ready: false, state: 'pending_confirmation' };
+  const page = { url: campaign.urls[0], status: 'verified', received: false, formProbe: 'verified' };
+  const observation = { privacy: readyEvidence.privacy, reception: webReception, webReception, webPages: [page] };
+  f.state.evidence = new Map([[tested.id, observation], [pending.id, { ...observation, webPages: [{ ...page, formProbe: 'pending' }] }]]);
+  const account = { provider: 'google_ads', account_id: '123' };
+  const destination = { ...account, events: [{ event: 'lead', destination_id: '10' }, { event: 'schedule', destination_id: '11' }] };
+  const prepared = await f.read({ loadSignalReview: async () => ({ review: { enabled: true, ready: true }, authorization: { destinations: [destination] } }) });
+  assert.equal(prepared.receptionReady, false);
+  assert.equal(prepared.counts.ready, 0);
+  assert.equal(prepared.campaigns[0].ready, false);
+  assert.equal(prepared.campaigns[0].googleFormTestVerified, true);
+  assert.equal(prepared.campaigns[1].googleFormTestVerified, undefined);
+  assert.deepEqual(prepared.partialReception, { ready: 0, pending: 2, googleTested: 1,
+    signals: { campaignRefs: [tested.id], accounts: [account], wouldRemoveActiveCampaigns: false } });
+  assert.equal((await f.read()).partialReception, undefined);
+  assert.equal(assessCampaignPreparation({ ...tested, provider: 'meta_ads' }, observation).googleFormTestVerified, undefined);
+  assert.equal(assessCampaignPreparation(tested, { ...observation, webPages: [page, { ...page, status: 'pending' }] }).googleFormTestVerified, undefined);
+});
 test('a verified Meta campaign can only authorize the events for its type of reception', () => {
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const base = { ...account, assigned: true, clinicId: 1, paused: false };
