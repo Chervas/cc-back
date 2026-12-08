@@ -25,7 +25,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   models.LeadAttributionAudit.associate(models);
   models.FlowExecutionV2.associate(models);
   models.GrupoClinica.hasMany(models.Clinica, { foreignKey: 'grupoClinicaId', as: 'clinicas' });
-  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'GoogleConnectionAssignment', 'ClinicMetaAsset', 'SocialAdsEntity',
+  const tables = ['GrupoClinica', 'Clinica', 'Usuario', 'UsuarioClinica', 'ClinicGoogleAdsAccount', 'GoogleConnectionAssignment', 'ClinicMetaAsset', 'WhatsappChannelBinding', 'SocialAdsEntity',
     'SocialAdsInsightsDaily', 'MetaSignalDelivery', 'MetaConnectionAssignment', 'MetaMarketingBrokerBinding',
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'ExternalCampaignAssignmentAudit', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
@@ -919,6 +919,41 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     assert.equal(await models.MetaSignalDelivery.count(), metaDeliveriesBeforeClicks);
     report.checks.push('a single-clinic account needs no manual review; signed booking clicks keep internal campaign context without an advertising identifier or dispatch');
+
+    const whatsappSite = verifiedSite(clinic, domain, false, false, true);
+    await site.update({ config: whatsappSite.config, hmac_key: whatsappSite.hmac_key });
+    const whatsappUrl = `https://${domain}/ads/solo-whatsapp/`;
+    const whatsappNumber = '34600000070';
+    const { destinationIdentifier } = require('../../services/campaignWorkspaceReception.service');
+    await observePage(clinic, whatsappUrl, async () => ({ status: 'verified',
+      contact_actions: { form: false, phone: false, whatsapp: true }, whatsapp_destination_keys: [destinationIdentifier(whatsappNumber)] }));
+    const whatsappCampaign = { ...renderedCampaign, destinationCheckedAt: new Date().toISOString(), urls: [whatsappUrl] };
+    const whatsappEvidence = async () => (await loadWebEvidence({ models, campaigns: [whatsappCampaign],
+      selectedClinics: [{ id_clinica: clinic, grupoClinicaId: group }], groups: [group],
+      scope: { clinicIds: [clinic] }, now: new Date() })).get(whatsappCampaign.id);
+    const { assessCampaignPreparation } = require('../../services/campaignWorkspacePreparation.service');
+    assert.equal(assessCampaignPreparation(whatsappCampaign, await whatsappEvidence()).action, 'web');
+    const whatsappAsset = await models.ClinicMetaAsset.create({ clinicaId: clinic, assignmentScope: 'clinic',
+      metaConnectionId: 2, assetType: 'whatsapp_phone_number', isActive: true, metaAssetId: '7912',
+      additionalData: { displayPhoneNumber: whatsappNumber, channel_role: 'secondary' } });
+    const action = assessCampaignPreparation(whatsappCampaign, await whatsappEvidence());
+    assert.equal(action.action, 'whatsapp');
+    assert.equal(action.ready, false);
+    assert(!JSON.stringify(action).includes(whatsappNumber));
+    const { save: saveCapture } = require('../../services/inboundLeadCaptureConfig.service');
+    await saveCapture(models, clinic, 'whatsapp', actor, true);
+    const waiting = await whatsappEvidence();
+    assert.equal(waiting.webReception.state, 'pending_confirmation');
+    assert.equal(waiting.webReception.ready, false);
+    await whatsappAsset.update({ assignmentScope: 'group', clinicaId: null, grupoClinicaId: group });
+    assert.equal((await whatsappEvidence()).webReception.state, 'action_required');
+    await models.WhatsappChannelBinding.create({ asset_id: whatsappAsset.id, clinic_id: clinic, role: 'secondary' });
+    assert.equal((await whatsappEvidence()).webReception.state, 'pending_confirmation');
+    await models.WhatsappChannelBinding.create({ asset_id: whatsappAsset.id, clinic_id: 71, role: 'secondary' });
+    assert.equal((await whatsappEvidence()).webReception.state, 'action_required');
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    assert.equal(await models.MetaSignalDelivery.count(), metaDeliveriesBeforeClicks);
+    report.checks.push('only an exact unambiguous WhatsApp receiver can prepare a landing before its first confirmed contact');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

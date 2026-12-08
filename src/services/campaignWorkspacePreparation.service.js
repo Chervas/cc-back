@@ -97,6 +97,8 @@ function assessCampaignPreparation(campaign, evidence = {}) {
     return { ...base, action: 'check_web', reason: 'web_landing_check_required',
       title: pending ? 'Páginas por comprobar' : privacy ? 'Revisar el aviso de privacidad' : 'Revisar las páginas del anuncio', detail };
   }
+  if (evidence.webReception?.whatsappCaptureRequired) return { ...base, action: 'whatsapp',
+    reason: 'web_whatsapp_capture_required', title: 'Activar captación por WhatsApp', detail: evidence.webReception.detail };
   if (evidence.webReception?.state === 'action_required') return { ...base, action: 'web',
     reason: 'web_capture_required', title: 'Activar la recepción web', detail: evidence.webReception.detail };
   if (campaign.destination === 'mixed' && evidence.nativeReception?.ready !== true) return { ...base, action: 'native',

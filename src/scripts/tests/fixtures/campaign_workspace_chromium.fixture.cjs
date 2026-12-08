@@ -47,6 +47,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     let catalogueScenario = null;
     let configuration;
     let attemptedPixelWrites = 0;
+    let whatsappScenario = false;
+    const whatsappWrites = [];
     page.on('request', async request => {
       const url = new URL(request.url()), method = request.method();
       if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
@@ -81,6 +83,18 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             coverage.campaignRefs.push(affected.campaign.id);
             data = JSON.stringify(preparation);
           }
+          if (whatsappScenario && response.ok && url.pathname === workspace + '/preparation') {
+            const preparation = JSON.parse(data);
+            const campaign = preparation.campaigns.find(row => row.campaign.clinicId === clinics[1] && row.webPages?.length);
+            assert.ok(campaign);
+            const active = whatsappWrites.length === 1;
+            Object.assign(campaign, { ready: false, action: active ? 'web' : 'whatsapp',
+              reason: active ? 'web_reception_unverified' : 'web_whatsapp_capture_required',
+              title: active ? 'Comprobar si llegan contactos' : 'Activar captación por WhatsApp',
+              detail: active ? 'La captación está preparada.' : 'La página enlaza a un WhatsApp de la clínica.',
+              webPages: campaign.webPages.map(page => ({ ...page, received: false, attributed: false })) });
+            data = JSON.stringify(preparation);
+          }
           result.requests.push({ method, path: url.pathname, scope: url.searchParams.get('scope'), status: response.status });
           if (!response.ok) result.errors.push(`${method} ${url.pathname}: ${response.status} ${JSON.parse(data).error || ''}`);
           if (write) updates.push(JSON.parse(request.postData()));
@@ -108,6 +122,10 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
           }
           result.errors.push(`Unexpected workspace route ${method} ${url.pathname}`);
           return await request.abort('blockedbyclient');
+        }
+        if (whatsappScenario && method === 'PUT' && url.pathname === `/api/intake/lead-capture/${clinics[1]}/whatsapp`) {
+          whatsappWrites.push(JSON.parse(request.postData()));
+          return await respond({ channel: 'whatsapp', active: true });
         }
         if (method !== 'GET') return await request.abort('blockedbyclient');
         if (url.pathname === '/api/auth/me' || /^\/api\/users\/\d+$/.test(url.pathname)) return await respond({ success: true, user, ...user });
@@ -271,6 +289,35 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       && panel.innerText.includes('seguir recibiendo interesados') && !panel.querySelector('button.mat-primary')));
     check('viewing both cases performs no pixel mutations', attemptedPixelWrites === 0);
     await capture('permiso-envio-meta');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(dialog, { hidden: true });
+    whatsappScenario = true;
+    await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
+    const whatsappAction = 'button::-p-text(Activar captación por WhatsApp)';
+    await page.waitForSelector(whatsappAction);
+    await page.$eval(whatsappAction, button => {
+      button.closest('.reception-campaigns').open = true;
+      button.closest('.preparation-campaign').open = true;
+      button.scrollIntoView({ block: 'center', behavior: 'instant' });
+    });
+    await capture('captacion-whatsapp');
+    await page.locator(whatsappAction).click();
+    await page.waitForSelector(dialog, { visible: true });
+    check('the confirmation explains that WhatsApp capture applies to the whole selected clinic',
+      await page.$eval(dialog, panel => panel.innerText.includes('Sede ficticia 82')
+        && panel.innerText.includes('conversaciones que empiecen fuera del anuncio')));
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(dialog, { hidden: true });
+    check('dismissing the dialog makes no change to lead capture', whatsappWrites.length === 0);
+    await page.locator(whatsappAction).click();
+    await page.waitForSelector(dialog, { visible: true });
+    await capture('confirmar-captacion-whatsapp');
+    await page.locator(`${dialog} button::-p-text(Activar captación)`).click();
+    await page.waitForSelector(whatsappAction, { hidden: true });
+    await page.waitForFunction(() => [...document.querySelectorAll('.preparation-campaign')].some(row =>
+      row.textContent.includes('Sede ficticia 82') && row.textContent.includes('Esperando un contacto')));
+    check('an explicit confirmation enables WhatsApp for only the assigned clinic', whatsappWrites.length === 1
+      && Object.keys(whatsappWrites[0]).length === 1 && whatsappWrites[0].active === true);
     assert.deepEqual(result.errors, []);
   } catch (error) {
     result.errors.push(error.message);

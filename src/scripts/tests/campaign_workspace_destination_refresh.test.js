@@ -653,6 +653,8 @@ test('the inventory lists public contact actions and follows the same-site booki
   const cache = publishedConfig.campaign_landing_checks.observations;
   for (const page of landingPages(campaign, { ...installation, observations: cache }, NOW)) {
     assert.deepEqual(page.contactActions, actions);
+    assert.deepEqual(page.whatsappDestinationKeys, [destinationIdentifier('34600000000')]);
+    assert(!JSON.stringify(cache[page.id]).includes('34600000000'));
     assert.equal(page.serverForm, true);
     assert.equal(page.googleTagManagerDeclared, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);

@@ -3,6 +3,7 @@
 const { parseDocument } = require('htmlparser2');
 const { publicHttpUrl } = require('./safeHttpTarget');
 const { webMeasurementUrl, destinationKey } = require('../services/campaignWorkspaceReception.service');
+const { normalizePhoneDigits } = require('./phone');
 
 const BOOKING_PATH = /(?:^|\/)(?:pedir-cita|pide-cita|solicitar-cita|reservar-cita|pedir-hora|reservar-hora|cita-online|book-appointment|booking)(?:\/|$)/i;
 const BOOKING_LABEL = /\b(?:(?:pide|pedir|solicita|solicitar|reserva|reservar|agenda|agendar|concertar)\s+(?:(?:tu|mi|una)\s+)?(?:cita|hora|valoraci[oó]n|primera visita)|formulario\s+de\s+valoraci[oó]n|book\s+(?:(?:an|your)\s+)?appointment)\b/i;
@@ -70,6 +71,7 @@ function scanContactActions(html, checkedUrl) {
   const elements = htmlElements(parseDocument(html));
   const { form, serverForm } = contactForms(elements, current);
   const bookingTargets = new Set();
+  const whatsappNumbers = new Set();
   let booking = false;
   let inlineBooking = false;
   let uncheckedBooking = false;
@@ -87,6 +89,12 @@ function scanContactActions(html, checkedUrl) {
     try { url = new URL(href, current); } catch { continue; }
     if (url.protocol === 'whatsapp:' || ['https:', 'http:'].includes(url.protocol) && WHATSAPP.test(url.hostname)) {
       whatsapp = true;
+      const pathNumber = url.hostname.replace(/^www\./i, '') === 'wa.me' ? url.pathname.slice(1).replace(/\/$/, '') : '';
+      const candidate = url.searchParams.get('phone') || pathNumber;
+      if (!url.username && !url.password && /^(?:\+|00)?[1-9][0-9\s().-]{7,20}$/.test(candidate)) {
+        const number = normalizePhoneDigits(candidate);
+        if (number) whatsappNumbers.add(number);
+      }
       continue;
     }
     if (!['https:', 'http:'].includes(url.protocol) || (!BOOKING_PATH.test(url.pathname)
@@ -111,7 +119,8 @@ function scanContactActions(html, checkedUrl) {
       else uncheckedBooking = true;
     }
   }
-  return { form, serverForm, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets: [...bookingTargets] };
+  return { form, serverForm, phone, whatsapp, booking, inlineBooking, uncheckedBooking,
+    bookingTargets: [...bookingTargets], whatsappNumbers: [...whatsappNumbers] };
 }
 
 function bookingForm(html, pageUrl) {

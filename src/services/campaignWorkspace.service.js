@@ -9,6 +9,7 @@ const { loadLandingInstallations, areDestinationsCurrent, landingPages, pendingL
 const { buildWorkspaceHealth } = require('./campaignWorkspaceHealth.service');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
 const { loadWebReceiptEvidence, combineReceptionEvidence } = require('./campaignWorkspaceReception.service');
+const { loadWhatsappLandingSetup } = require('./campaignWorkspaceWhatsappReception.service');
 const { loadBudgetCampaignAttribution } = require('./campaignEconomicAttribution.service');
 const { attachLeadAdvertisingIdentities } = require('./leadAdvertisingIdentity.service');
 const { loadNativeFormEvidence } = require('./campaignWorkspaceNativeReception.service');
@@ -294,6 +295,7 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
   const receipts = await loadWebReceiptEvidence({ models, campaigns, captureByClinic, now, transaction });
   const evidence = await loadNativeFormEvidence({ models, campaigns, selectedClinics, scope, now, transaction });
   for (const [id, value] of await loadGoogleNativeEvidence({ models, campaigns, selectedClinics, scope, now, transaction })) evidence.set(id, value);
+  const whatsappByClinic = new Map();
   for (const campaign of campaigns) {
     if (!campaign.assigned || !['web', 'mixed'].includes(campaign.destination)) continue;
     const installation = installations.get(campaign.clinicId);
@@ -304,8 +306,21 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     const destinationsVerified = areDestinationsCurrent(campaign, now);
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
-    const allPagesHaveCapture = pages.every(page => page.serverForm || receipt?.receivedKeys?.includes(page.id));
-    const configured = ready && (capture?.forms || capture?.phone || allPagesHaveCapture);
+    const remainingPages = pages.filter(page => !page.serverForm && !receipt?.receivedKeys?.includes(page.id));
+    const otherCapture = capture?.forms || capture?.phone || !remainingPages.length;
+    let whatsappCanCover = false;
+    let whatsappActive = false;
+    if (ready && !otherCapture && remainingPages.every(page => page.whatsappDestinationKeys?.length)) {
+      const clinicId = campaign.clinicId;
+      if (!whatsappByClinic.has(clinicId)) {
+        const clinic = selectedClinics.find(row => Number(row.id_clinica) === clinicId);
+        whatsappByClinic.set(clinicId, clinic ? await loadWhatsappLandingSetup({ models, clinic, now, transaction }) : null);
+      }
+      const setup = whatsappByClinic.get(clinicId);
+      whatsappCanCover = !!setup && remainingPages.every(page => page.whatsappDestinationKeys.some(key => setup.keys.has(key)));
+      whatsappActive = whatsappCanCover && setup.active;
+    }
+    const configured = ready && (otherCapture || whatsappActive);
     const detectedForm = pages.some(page => page.contactActions?.form || page.contactActions?.booking === 'form_detected');
     const privacyDetail = pages.some(page => page.consentCacheStale)
       ? 'El aviso de cookies de alguna página sigue en una versión anterior. Limpia la caché de esa web y comprueba la página.'
@@ -322,7 +337,10 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
           : 'Falta comprobar algunas páginas de tus anuncios.';
     const webReception = !configured
       ? { checked: true, ready: false, configured: false, state: !destinationsVerified ? 'unverified' : 'action_required',
-        detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail : 'Activa la captura de formularios o el modal de llamada en esta web.',
+        ...(whatsappCanCover ? { whatsappCaptureRequired: true } : {}),
+        detail: !destinationsVerified ? 'Falta completar la comprobación de todos los destinos anunciados.' : !ready ? detail
+          : whatsappCanCover ? 'La página enlaza a un WhatsApp de la clínica. Activa la captación para que las solicitudes de información lleguen a Interesados.'
+            : 'Activa la captura de formularios o el modal de llamada en esta web.',
         key: !destinationsVerified ? campaign.id : key }
       : { ...receipt, checked: true, ready: receipt?.ready === true, configured: true,
         state: receipt?.ready ? 'verified' : 'pending_confirmation',

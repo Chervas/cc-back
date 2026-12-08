@@ -1,10 +1,14 @@
 'use strict';
 
+const { Op } = require('sequelize');
 const { extractMetaWebAttribution } = require('../lib/meta-web-attribution');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
+const { normalizePhoneDigits } = require('../lib/phone');
+const { resolvePublicWhatsapp } = require('../lib/intakePublicWhatsapp');
+const captureConfig = require('./inboundLeadCaptureConfig.service');
 
 const RECEIPT = 'whatsapp_web';
 const PROOF = 'campaign_web_origin';
@@ -98,4 +102,40 @@ function receiptAttribution(receipt) {
   };
 }
 
-module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution };
+async function loadWhatsappLandingSetup({ models, clinic, now, transaction }) {
+  const clinicId = Number(clinic.id_clinica);
+  const groupId = Number(clinic.grupoClinicaId);
+  const assets = await models.ClinicMetaAsset.findAll({
+    where: { assetType: 'whatsapp_phone_number', isActive: true, [Op.or]: [
+      { assignmentScope: 'clinic', clinicaId: clinicId },
+      ...(groupId > 0 ? [{ assignmentScope: 'group', grupoClinicaId: groupId }] : []),
+    ] }, attributes: ['id', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'assetType', 'isActive', 'metaAssetName', 'additionalData'],
+    raw: true, transaction,
+  });
+  if (!assets.length) return null;
+  const bindings = await models.WhatsappChannelBinding.findAll({
+    where: { asset_id: { [Op.in]: assets.map(asset => asset.id) }, is_active: true },
+    attributes: ['clinic_id', 'asset_id', 'role', 'is_active'], raw: true, transaction,
+  });
+  const { whatsapp_capture_aliases: aliases } = resolvePublicWhatsapp({ clinic, assets, bindings });
+  const destinations = new Map();
+  for (const asset of assets) {
+    const number = normalizePhoneDigits(asset.additionalData?.displayPhoneNumber
+      || asset.additionalData?.display_phone_number || asset.metaAssetName);
+    if (!number || !aliases.includes(number)) continue;
+    const owners = new Set(bindings.filter(binding => Number(binding.asset_id) === Number(asset.id)).map(binding => Number(binding.clinic_id)));
+    const routed = asset.assignmentScope === 'clinic' ? !owners.size || (owners.size === 1 && owners.has(clinicId))
+      : owners.size === 1 && owners.has(clinicId);
+    const matches = destinations.get(number) || [];
+    matches.push(routed);
+    destinations.set(number, matches);
+  }
+  const keys = new Set([...destinations].filter(([, matches]) => matches.length === 1 && matches[0])
+    .map(([number]) => destinationIdentifier(number)));
+  if (!keys.size) return null;
+  const flow = await captureConfig.current(models, clinicId, 'whatsapp', transaction);
+  return { keys, active: captureConfig.effective(flow, +now) };
+}
+
+module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution,
+  loadWhatsappLandingSetup };
