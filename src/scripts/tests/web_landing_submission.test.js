@@ -686,6 +686,37 @@ test('no usa el fallback legacy si la campaña no pertenece al target exacto de 
   );
 });
 
+test('resuelve la campaña automática con consentimiento y conserva la recepción si no puede atribuirla', async () => {
+  const state = fixture();
+  state.headers.referer = 'https://landing.example.test/implantes/?gclid=fictitious-click&gad_campaignid=21316904358';
+  const assignment = { id: 90, provider: 'google_ads', customer_id: '1851215478', campaign_id: '21316904358',
+    grupo_clinica_id: 7, clinica_id: 66, status: 'active' };
+  state.models.ExternalCampaignAssignment.findAll = async () => [assignment];
+  state.models.ExternalCampaignAssignment.findOne = async () => assignment;
+  state.models.ClinicGoogleAdsAccount.findAll = async () => [{
+    assignmentScope: 'group', grupoClinicaId: 7, customerId: '1851215478', isActive: true,
+  }];
+  const submit = (body) => prepareWebLandingSubmission({ body, headers: state.headers, models: state.models });
+  const unattributed = await submit({ ...state.body, _cc_ad_user_data: 'denied' });
+  assert.equal(unattributed.payload.google_ads_customer_id, undefined);
+  assert.equal(unattributed.payload.google_ads_campaign_id, undefined);
+  assert.equal(unattributed.payload.consent.ad_user_data, 'denied');
+  const nativeForm = await submit({ ...state.body, _cc_ad_user_data: 'denied', _cc_attr_cc_gads_campaign_id: '21316904358' });
+  assert.equal(nativeForm.payload.google_ads_campaign_id, undefined);
+  assert.equal(nativeForm.payload.telefono, state.body.phone);
+
+  const attributed = await submit({ ...state.body, _cc_ad_user_data: 'granted' });
+  assert.equal(attributed.payload.google_ads_customer_id, '1851215478');
+  assert.equal(attributed.payload.google_ads_campaign_id, '21316904358');
+  assert.equal(attributed.payload.consent.ad_user_data, 'granted');
+  assert.equal(new URL(attributed.payload.page_url).searchParams.get('cc_gads_campaign_id'), '21316904358');
+
+  state.models.ExternalCampaignAssignment.findAll = async () => [];
+  const unresolved = await submit({ ...state.body, _cc_ad_user_data: 'granted' });
+  assert.equal(unresolved.payload.google_ads_customer_id, undefined);
+  assert.equal(unresolved.payload.telefono, state.body.phone);
+});
+
 test('rechaza IDs Google incompletos, no canónicos o ajenos a la clínica', async () => {
   const incomplete = fixture();
   incomplete.headers.referer = 'https://landing.example.test/implantes/?cc_gads_customer_id=1851215478';

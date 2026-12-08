@@ -9,6 +9,7 @@ const {
   attachWebLandingInternalContext,
   findWebArtifactMetadataByPk,
 } = require('./webArtifactMetadata.service');
+const { findGoogleCampaignAccount } = require('./webGoogleCampaignAccount.service');
 
 const UUID_V4 = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const SAFE_FORM_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{2,63}$/;
@@ -400,7 +401,7 @@ async function resolveLegacyAssignmentStrategy({
 }
 
 async function resolveAuthorizedGoogleAttribution({ body, clinicId, groupId, projectId, models }) {
-  const customerId = googleIdentifier(
+  let customerId = googleIdentifier(
     body,
     ['google_ads_customer_id', 'cc_gads_customer_id'],
     GOOGLE_CUSTOMER_ID,
@@ -413,6 +414,10 @@ async function resolveAuthorizedGoogleAttribution({ body, clinicId, groupId, pro
     'google_ads_campaign_id'
   );
   if (!customerId && !campaignId) return null;
+  if (!customerId && campaignId) {
+    customerId = await findGoogleCampaignAccount({ models, clinicId, groupId, campaignId,
+      click: { ...body.attribution, ...body }, consent: body.consent });
+  }
   if (!customerId || !campaignId) {
     throw new WebLandingAttributionError(
       'web_landing_google_attribution_incomplete',
@@ -618,7 +623,7 @@ async function resolvePublicationArtifact({
   return candidates.length === 1 ? candidates[0] : null;
 }
 
-async function resolveWebLandingAttribution({ body = {}, models = db, now = new Date() } = {}) {
+async function resolveWebLandingAttribution({ body = {}, googleAutoCampaignId = null, models = db, now = new Date() } = {}) {
   const externalSource = String(body.external_source || '').trim().toLowerCase();
   const hasWebIds = ['web_project_id', 'web_revision_id', 'web_page_id', 'web_form_id']
     .some((field) => body[field] !== undefined && body[field] !== null && body[field] !== '');
@@ -743,13 +748,19 @@ async function resolveWebLandingAttribution({ body = {}, models = db, now = new 
     throw new WebLandingAttributionError('web_landing_clinic_scope_mismatch', 'La clínica no pertenece al alcance publicado.', 409);
   }
   if (publication.scopeType === 'clinic') groupId = Number(clinic.grupoClinicaId) || null;
-  const googleAttribution = await resolveAuthorizedGoogleAttribution({
-    body,
-    clinicId,
-    groupId,
-    projectId,
-    models,
-  });
+  const googleScope = { clinicId, groupId, projectId, models };
+  let googleAttribution = await resolveAuthorizedGoogleAttribution({ body, ...googleScope });
+  if (!googleAttribution && googleAutoCampaignId) {
+    try {
+      googleAttribution = await resolveAuthorizedGoogleAttribution({
+        body: { ...body, google_ads_campaign_id: googleAutoCampaignId }, ...googleScope,
+      });
+    } catch (error) {
+      // Google may append its campaign ID to any destination. Always accept the
+      // contact if this optional identity cannot be tied to the publication.
+      if (!(error instanceof WebLandingAttributionError)) console.warn('intake_google_campaign_account_unavailable');
+    }
+  }
   return attachWebLandingInternalContext({
     project_id: projectId,
     revision_id: revisionId,

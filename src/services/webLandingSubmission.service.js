@@ -308,6 +308,13 @@ async function prepareWebLandingSubmission({
     ...attributionFromBody(body),
     ...attributionFromUrl(pageUrl),
   };
+  const autoCampaignValues = pageUrl.searchParams.getAll('gad_campaignid');
+  let googleAutoCampaignId = null;
+  if (!queryAttribution.google_ads_customer_id) {
+    googleAutoCampaignId = queryAttribution.google_ads_campaign_id
+      || (autoCampaignValues.length === 1 ? canonicalAttributionValue('google_ads_campaign_id', autoCampaignValues[0]) : null);
+    delete queryAttribution.google_ads_campaign_id;
+  }
   const artifactInputHash = scalar(body, 'web_artifact_input_hash', 64, { required: true }).toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(artifactInputHash)) {
     throw new WebLandingSubmissionError(
@@ -327,9 +334,18 @@ async function prepareWebLandingSubmission({
       page_url: pageUrl.toString(),
       google_ads_customer_id: queryAttribution.google_ads_customer_id,
       google_ads_campaign_id: queryAttribution.google_ads_campaign_id,
+      gclid: queryAttribution.gclid,
+      gbraid: queryAttribution.gbraid,
+      wbraid: queryAttribution.wbraid,
+      consent: { ad_user_data: adUserData },
     },
+    googleAutoCampaignId,
     models,
   });
+  if (attribution.google_ads_customer_id) {
+    queryAttribution.google_ads_customer_id = attribution.google_ads_customer_id;
+    queryAttribution.google_ads_campaign_id = attribution.google_ads_campaign_id;
+  }
   assertRequiredFormFields(attribution.form_fields, {
     first_name: firstName,
     last_name: lastName,

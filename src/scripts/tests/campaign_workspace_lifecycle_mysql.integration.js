@@ -31,7 +31,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
     'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget', 'CitaPaciente',
-    'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation',
+    'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation', 'WhatsAppWebOrigin',
     'AutomationFlowTemplateV2', 'FlowExecutionV2'];
   await sql.query('ALTER DATABASE campaign_optimization_qa CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
   for (const name of tables) {
@@ -103,7 +103,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         resolveRoute: partialSignalEvidence.resolveRoute }
       : options),
     requestReception: options => requestSetupChecks({ ...options, schedule: async jobId => { scheduledChecks.push(jobId); } }) });
-  const { ingestLead, receiveIntakeEvent } = require('../../controllers/intake.controller');
+  const { ingestLead, receiveIntakeEvent, registerWhatsappOrigin } = require('../../controllers/intake.controller');
   const { loadCampaignWorkspace, loadWebEvidence } = require('../../services/campaignWorkspace.service');
   const { JOB_TYPE: WEB_SIGNAL_JOB } = require('../../services/campaignWorkspaceWebSignalJob.service');
   const express = require('express'), asyncHandler = require('express-async-handler'), jwt = require('jsonwebtoken');
@@ -111,6 +111,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const app = express(); app.use(express.json({ verify: (req, res, body) => { req.rawBody = body; } }));
   app.post('/api/intake/leads', ingestLead);
   app.post('/api/intake/events', receiveIntakeEvent);
+  app.post('/api/intake/whatsapp-origin', registerWhatsappOrigin);
   app.use((req, res, next) => {
     try { req.userData = jwt.verify((req.headers.authorization || '').replace(/^Bearer /, ''), secret, { algorithms: ['HS256'] }); next(); }
     catch { res.status(401).json({ error: 'qa_authentication_required' }); }
@@ -133,7 +134,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const request = (method, suffix, body, { scope = String(clinic), authenticated = true, intake = false, signingKey = null } = {}) => new Promise((resolve, reject) => {
     const data = body === undefined ? null : JSON.stringify(body); report.requests++;
     const req = http.request({ host: '127.0.0.1', port: server.address().port, agent, method,
-      path: intake === 'events' ? '/api/intake/events' : intake ? '/api/intake/leads' : `${base}${suffix}?${new URLSearchParams({ scope })}`,
+      path: intake ? `/api/intake/${intake === true ? 'leads' : intake}` : `${base}${suffix}?${new URLSearchParams({ scope })}`,
       headers: { ...(authenticated ? { authorization: `Bearer ${token}` } : {}),
         ...(signingKey ? { 'x-cc-signature': createHmac('sha256', signingKey).update(data).digest('hex') } : {}),
         ...(data === null ? {} : { 'content-type': 'application/json', 'content-length': Buffer.byteLength(data) }) } }, res => {
@@ -844,6 +845,42 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(afterAssignment.automaticReceptionCheck, false);
     assert.deepEqual(await ok(request('POST', '/preparation/reception-check', {}, assignmentScope)), { success: true, pending: 0 });
     report.checks.push('authenticated preparation assigns and audits exactly one fresh named campaign in MySQL with Google closed; ambiguous and excluded campaigns stay untouched');
+
+    const autoCampaignId = '597401';
+    const autoCampaign = await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account,
+      campaign_id: autoCampaignId, campaign_name: 'Campaña ficticia con etiquetado automático', status: 'ENABLED', last_seen_at: new Date() });
+    await models.ExternalCampaignAssignment.create({ inventory_id: autoCampaign.id, provider: 'google_ads', customer_id: account,
+      campaign_id: autoCampaignId, clinica_id: clinic, grupo_clinica_id: group, status: 'active' });
+    const autoPage = `${renderUrl}&gad_campaignid=${autoCampaignId}`;
+    const clickConsent = { analytics_storage: 'granted', marketing: true, ad_storage: 'granted', ad_user_data: 'denied' };
+    const autoEvent = { ...renderedEvent, event_id: 'auto-google-site-event', page_url: autoPage, gclid: 'ficticio', consent: clickConsent };
+    await acceptRendered(autoEvent);
+    const event = await models.WebEvent.findOne({ where: { event_id: autoEvent.event_id } });
+    assert.equal(event.google_ads_customer_id, account);
+    assert.equal(event.google_ads_campaign_id, autoCampaignId);
+    assert.equal(Boolean(event.consent_ad_user_data), false);
+
+    const autoContact = { ...phoneContact, event_id: 'auto-google-contact', page_url: autoPage, gclid: 'ficticio',
+      consent: clickConsent, lead_data: { nombre: 'Otro contacto ficticio', telefono: '34600000039' } };
+    const savedContact = await submit(autoContact, renderedSite.hmac_key);
+    assert.equal(savedContact.status, 201, JSON.stringify(savedContact.body));
+    const autoLead = await models.LeadIntake.findByPk(savedContact.body.id);
+    assert.equal(autoLead.google_ads_customer_id, account);
+    assert.equal(autoLead.google_ads_campaign_id, autoCampaignId);
+
+    const sendOrigin = (body, signingKey = renderedSite.hmac_key) => request('POST', '', body,
+      { intake: 'whatsapp-origin', authenticated: false, signingKey });
+    const origin = { ref: 'a5974010', clinic_id: clinic, domain, page_url: autoPage, gclid: 'ficticio', consent: clickConsent };
+    assert.equal((await sendOrigin(origin, 'wrong-key')).status, 401);
+    assert.equal((await sendOrigin(origin)).status, 200);
+    assert.equal((await sendOrigin({ ...origin, ref: 'a5974011', consent: { analytics_storage: 'granted' } })).status, 200);
+    const origins = await models.WhatsAppWebOrigin.findAll({ where: { ref: [origin.ref, 'a5974011'] }, order: [['ref', 'ASC']] });
+    assert.deepEqual(origins.map(row => row.google_ads_customer_id), [account, null]);
+    assert.equal(origins[0].google_ads_campaign_id, autoCampaignId);
+    assert.equal((await sendOrigin({ ...origin, consent: null })).body.created, false);
+    assert.equal((await origins[0].reload()).google_ads_customer_id, account);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    report.checks.push('signed web events, contacts and WhatsApp references recover the exact clinic campaign account with click consent; invalid signature, missing consent and replay cannot add or change ownership');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

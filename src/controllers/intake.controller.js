@@ -123,9 +123,11 @@ const {
 } = require('../lib/intake-page-clinic');
 const { matchClinicByContactPhone } = require('../lib/intake-clinic-phone-routing');
 const {
+  extractGoogleLeadIdentity,
   resolveGoogleAdsCampaignId,
   resolveGoogleLeadRoute,
 } = require('../lib/google-lead-routing');
+const { recoverSignedWebGoogleAccount } = require('../services/webGoogleCampaignAccount.service');
 const { deriveLeadConsentMetadata } = require('../lib/intake-lead-consent');
 const {
   extractGoogleTagId,
@@ -3399,7 +3401,7 @@ exports.ingestLead = asyncHandler(async (req, res) => {
   // Una landing publicada nunca puede persistir IDs de Google elegidos por el
   // navegador. El resolver ya los ha contrastado contra la cuenta y la
   // asignación de campaña autorizadas para la clínica canónica.
-  const googleAdsCustomerIdValue = webLandingAttribution
+  const suppliedGoogleCustomerId = webLandingAttribution
     ? (webLandingAttribution.google_ads_customer_id || null)
     : coalesce(
         attribution.ccGadsCustomerId,
@@ -3441,6 +3443,11 @@ exports.ingestLead = asyncHandler(async (req, res) => {
   const leadTelefono = coalesce(leadData.telefono, formLeadData.telefono, telefono);
   const leadNotas = sanitizeLeadNoteText(webLandingInterestNote(coalesce(leadData.notas, notas), webLandingInterest));
   const consentValue = coalesce(req.body?.consent, consentimiento_canal);
+  const googleAdsCustomerIdValue = suppliedGoogleCustomerId || (!webLandingAttribution && googleAdsCampaignIdValue
+    && !extractGoogleLeadIdentity(body).customerId
+    ? await recoverSignedWebGoogleAccount({ models: db, authentication: intakeAuthentication.source, config: cfg,
+      clinicId: clinicaIdParsed, pageUrl: pageUrlValue || landingUrlValue, campaignId: googleAdsCampaignIdValue,
+      click: { gclid: gclidValue, gbraid: gbraidValue, wbraid: wbraidValue }, consent: consentValue }) : null);
   const derivedConsentMetadata = deriveLeadConsentMetadata(consentValue);
   const isCompletedChatbotLead = isCompletedChatbotLeadRequest(body);
   const isDirectQuickChatSummary = isQuickChatSummaryRequest(body);
@@ -5826,6 +5833,11 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
   const ttlDays = Math.max(1, parseInteger(process.env.WHATSAPP_WEB_ORIGIN_TTL_DAYS) || 7);
   const expiresAt = new Date(Date.now() + ttlDays * 24 * 60 * 60 * 1000);
   const { workspaceWhatsappOriginMetadata } = require('../services/campaignWorkspaceWhatsappReception.service');
+  const googleCustomerId = truncateString(body.google_ads_customer_id || body.cc_gads_customer_id, 32)
+    || (googleAdsCampaignId && !extractGoogleLeadIdentity(body).customerId ? await recoverSignedWebGoogleAccount({ models: db,
+      authentication: intakeAuthentication.source, config: cfg, clinicId: clinicIdParsed, pageUrl,
+      campaignId: googleAdsCampaignId, click: { gclid: body.gclid, gbraid: body.gbraid || body.gBraid, wbraid: body.wbraid || body.wBraid },
+      consent: body.consent }) : null);
   const payload = {
     ref,
     clinic_id: clinicIdParsed,
@@ -5842,7 +5854,7 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
     gbraid: truncateString(body.gbraid || body.gBraid, 255),
     wbraid: truncateString(body.wbraid || body.wBraid, 255),
     ga_client_id: truncateString(body.ga_client_id || body.gaClientId || body.client_id, 191),
-    google_ads_customer_id: truncateString(body.google_ads_customer_id || body.cc_gads_customer_id, 32),
+    google_ads_customer_id: googleCustomerId,
     google_ads_campaign_id: googleAdsCampaignId,
     fbclid: truncateString(body.fbclid, 128),
     ttclid: truncateString(body.ttclid, 128),
@@ -6090,6 +6102,13 @@ exports.receiveIntakeEvent = asyncHandler(async (req, res) => {
   if (bookingClick && (!analyticsConsent || !signedSite || cfg?.config?.features?.webevents_enabled !== true
     || !domain || normalizeDomain(getHostnameFromUrl(eventSourceUrl || '')) !== normalizeDomain(domain))) {
     return res.json({ success: true });
+  }
+  if (!bookingClick && googleAdsCampaignId
+    && !extractGoogleLeadIdentity({ ...body, custom_data, event_data: eventDataFromBody }).customerId) {
+    const customerId = await recoverSignedWebGoogleAccount({ models: db, authentication: intakeAuthentication.source,
+      config: cfg, clinicId: cfg?.clinic_id || clinicIdParsed, pageUrl: eventSourceUrl, campaignId: googleAdsCampaignId,
+      click: custom_data, consent: body.consent || custom_data.consent || eventDataFromBody.consent });
+    if (customerId) custom_data.google_ads_customer_id = customerId;
   }
 
   try {

@@ -1,0 +1,8 @@
+--- a/bs-diciembre-campanas/privacy.js
++++ b/bs-diciembre-campanas/privacy.js
+@@ -17,4 +17,5 @@
+   const valid = (name, value) => {
+     if (!value || value.length > 200 || /[<>&@/:?#\x00-\x1f]/.test(value)) return false;
++    if (name === 'gad_campaignid') return /^[1-9]\d{0,19}$/.test(value);
+     if (name === 'cc_gads_customer_id') return value === '5369171649';
+     if (/^cc_gads_(campaign|adgroup|ad)_id$/.test(name)) return /^\d{1,20}$/.test(value);
