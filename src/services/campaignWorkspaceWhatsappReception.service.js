@@ -4,6 +4,7 @@ const { extractMetaWebAttribution } = require('../lib/meta-web-attribution');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
+const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
 
 const RECEIPT = 'whatsapp_web';
 const PROOF = 'campaign_web_origin';
@@ -29,6 +30,14 @@ function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl
     metadata[PROOF] = { version: 1, record_id: Number(config.id),
       meta: extractMetaWebAttribution({ cc_meta_account_id: body.cc_meta_account_id,
         cc_meta_campaign_id: body.cc_meta_campaign_id, page_url: pageUrl }) };
+    const features = config.config?.features;
+    if (features?.consent_mode_enabled === true && (features.consent_provider || 'clinicaclick') === 'clinicaclick'
+      && selectClickId(body) && googleClickMeasurementGranted(body.consent)) {
+      // The reference can cross devices. Only preserve consent to measure the original click.
+      metadata[PROOF].google_click_consent = { version: 'consent_mode_v2', consent_provider: 'clinicaclick',
+        marketing: true, ad_storage: 'granted', google_ads_click_measurement: 'granted', google_ads_user_data: 'denied',
+        ad_user_data: 'denied', ad_personalization: 'denied' };
+    }
   }
   return Object.keys(metadata).length ? metadata : null;
 }
@@ -71,10 +80,14 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
   const campaign = inventory.campaigns.find(row => row.provider === exact.provider && row.account_id === exact.account_id
     && row.campaign_id === exact.campaign_id && row.clinicId === clinicId && row.assigned && !row.paused);
   if (!campaign?.destinationComplete || !campaign.urls.some(url => destinationKey(url) === page)) return null;
-  return { originId: origin.id, identity, campaign: { provider: exact.provider, account_id: exact.account_id, campaign_id: exact.campaign_id },
+  const consent = google && selectClickId(origin) && googleClickMeasurementGranted(proof.google_click_consent)
+    ? proof.google_click_consent : null;
+  return { originId: origin.id, recordId: proof.record_id, identity,
+    campaign: { provider: exact.provider, account_id: exact.account_id, campaign_id: exact.campaign_id },
     fields: { source: exact.provider, channel: 'paid', page_url: page,
       ...(google ? { google_ads_customer_id: google.account_id, google_ads_campaign_id: google.campaign_id,
-        gclid: origin.gclid, gbraid: origin.gbraid, wbraid: origin.wbraid } : { fbclid: origin.fbclid }) } };
+        gclid: origin.gclid, gbraid: origin.gbraid, wbraid: origin.wbraid,
+        ...(consent ? { consentimiento_canal: consent } : {}) } : { fbclid: origin.fbclid }) } };
 }
 
 function receiptAttribution(receipt) {

@@ -17,6 +17,8 @@ const { enqueueInboundExecution } = require('./leadAssistantExecution.service');
 const formResponses = require('./leadFormWhatsappChoice.service');
 const reactivation = require('./inboundLeadReactivation.service');
 const webWhatsapp = require('./campaignWorkspaceWhatsappReception.service');
+const webSignals = require('./campaignWorkspaceWebSignalJob.service');
+const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 function whatsappEntry(claim, message, thread) {
   const meta = message.metadata || {};
@@ -449,6 +451,11 @@ function create({
         if (!lead) reason = 'lead_link_requires_review';
         else record.outcome = created ? 'created' : 'linked';
         if (lead && webReceipt && !campaign) {
+          if (created && webReceipt.fields.consentimiento_canal && workspaceSignalWorkerEnabled('google_ads')) {
+            const plan = await webSignals.prepareWebSignals({ models: db, lead, recordId: webReceipt.recordId,
+              eventName: 'Contact', transaction });
+            await webSignals.persistWebSignalJobs(lead, plan, { transaction });
+          }
           if (!created) {
             // Prove reception for this message without reattributing the open lead.
             await db.LeadAttributionAudit.create({

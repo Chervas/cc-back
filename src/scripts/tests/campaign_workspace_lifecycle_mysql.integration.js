@@ -852,7 +852,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     await models.ExternalCampaignAssignment.create({ inventory_id: autoCampaign.id, provider: 'google_ads', customer_id: account,
       campaign_id: autoCampaignId, clinica_id: clinic, grupo_clinica_id: group, status: 'active' });
     const autoPage = `${renderUrl}&gad_campaignid=${autoCampaignId}`;
-    const clickConsent = { analytics_storage: 'granted', marketing: true, ad_storage: 'granted', ad_user_data: 'denied' };
+    const clickConsent = { version: 'consent_mode_v2', consent_provider: 'clinicaclick', analytics_storage: 'granted',
+      marketing: true, ad_storage: 'granted', ad_user_data: 'denied', google_ads_user_data: 'denied',
+      google_ads_click_measurement: 'granted' };
     const autoEvent = { ...renderedEvent, event_id: 'auto-google-site-event', page_url: autoPage, gclid: 'ficticio', consent: clickConsent };
     await acceptRendered(autoEvent);
     const event = await models.WebEvent.findOne({ where: { event_id: autoEvent.event_id } });
@@ -877,6 +879,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const origins = await models.WhatsAppWebOrigin.findAll({ where: { ref: [origin.ref, 'a5974011'] }, order: [['ref', 'ASC']] });
     assert.deepEqual(origins.map(row => row.google_ads_customer_id), [account, null]);
     assert.equal(origins[0].google_ads_campaign_id, autoCampaignId);
+    assert.equal(origins[0].metadata.campaign_web_origin.google_click_consent.google_ads_click_measurement, 'granted');
+    assert.equal(origins[0].metadata.campaign_web_origin.google_click_consent.ad_user_data, 'denied');
+    assert.equal(origins[1].metadata.campaign_web_origin.google_click_consent, undefined);
     assert.equal((await sendOrigin({ ...origin, consent: null })).body.created, false);
     assert.equal((await origins[0].reload()).google_ads_customer_id, account);
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);

@@ -105,11 +105,12 @@ function expectedDenial(error) {
   return /^(?:(?:workspace_|meta_broker_)[a-z0-9_]{1,70}|meta_ads_sync_disabled|broker_cohort_disabled|scope_denied|asset_revoked|meta_credential_renewal_required)$/.test(error?.code || '');
 }
 
-async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventName, loadScope = loadSignalRoutingScope }) {
+async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventName, transaction = null,
+  loadScope = loadSignalRoutingScope }) {
   const clinicId = Number(lead.clinica_id);
   if (!positive(clinicId)) return null;
   let scope;
-  try { scope = await loadScope({ models, clinicId }); }
+  try { scope = await loadScope({ models, clinicId, transaction }); }
   catch { return { requests: [], reviewFailed: true }; }
   if (!scope.settings.some(row => row.activation && row.activation.schema_version !== 1)) return null;
   const plan = { requests: [], reviewFailed: false };

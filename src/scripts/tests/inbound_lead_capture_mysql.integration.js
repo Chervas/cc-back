@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const { randomUUID } = require('node:crypto');
 const D = require('sequelize');
 const { withIsolatedCampaignMysql } = require('./fixtures/isolated_campaign_mysql.fixture');
 
@@ -11,7 +12,8 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   db.Sequelize = D;
   db.Clinica = sql.define(
     'Clinica',
-    { id_clinica: { type: D.INTEGER, primaryKey: true }, grupoClinicaId: D.INTEGER, nombre_clinica: D.STRING },
+    { id_clinica: { type: D.INTEGER, primaryKey: true }, grupoClinicaId: D.INTEGER, nombre_clinica: D.STRING,
+      estado_clinica: { type: D.BOOLEAN, defaultValue: true } },
     { tableName: 'Clinicas', timestamps: false },
   );
   await db.Clinica.sync();
@@ -52,6 +54,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     'AutomationInboundMessageClaim',
     'SocialInboxReceipt',
     'WhatsAppWebOrigin',
+    'CampaignWorkspaceSetting',
   ]) {
     db[name] = require('../../../models/' + name.toLowerCase())(sql, D.DataTypes);
     await db[name].sync();
@@ -696,6 +699,52 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
     campaigns: [secondCampaign], captureByClinic: new Map() });
   assert.equal(secondWorkspace.get(secondCampaign.id).ready, true);
   report.checks.push('A second advertising reference proves reception on an open chat once, keeping the lead, its original campaign and its consent.');
+
+  const rolloutKey = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const previousRollout = process.env[rolloutKey];
+  process.env[rolloutKey] = `clinic:41:google_ads:${webCampaign.account_id}`;
+  try {
+    const account = { provider: 'google_ads', account_id: webCampaign.account_id, include_future: false, campaign_ids: ['100'] };
+    await db.CampaignWorkspaceSetting.create({ id: randomUUID(), scope_type: 'clinic', scope_id: 41, version: 1, updated_by_user_id: 44,
+      accounts: [account], activation: {
+      schema_version: 2, mode: 'measurement', status: 'active', account_authorizations: [account],
+      signals: { enabled: true, events: ['contact'], authorization: { schema_version: 1, clinic_ids: [41],
+        destinations: [{ ...account, connection_id: 3, grant_fingerprint: 'd'.repeat(64),
+          events: [{ event: 'contact', destination_id: '52' }] }] } },
+    } });
+    const clickConsent = { version: 'consent_mode_v2', consent_provider: 'clinicaclick', marketing: true,
+      ad_storage: 'granted', google_ads_click_measurement: 'granted', google_ads_user_data: 'denied',
+      ad_user_data: 'denied', ad_personalization: 'denied' };
+    const createReference = (ref) => db.WhatsAppWebOrigin.create({ ref, clinic_id: 41, page_url: announcedPage,
+      google_ads_customer_id: webCampaign.account_id, google_ads_campaign_id: webCampaign.campaign_id,
+      gclid: 'fictitious-consented-click', createdAt: new Date(timestamp - 20000), expires_at: new Date(timestamp + 30000),
+      metadata: { campaign_web_origin: { version: 1, record_id: 7, meta: null, google_click_consent: clickConsent } } });
+    const consentedOrigin = await createReference('a0b1c2d3e4f7');
+    const consentedChat = await contact('whatsapp', '+34600000830');
+    const reply = await inbound(consentedChat, 'INFO\n\n[cc_ref:a0b1c2d3e4f7]');
+    const { result: captureResult, execution: consentedExecution } = await engine(reply);
+    const consentedLead = await db.LeadIntake.findByPk(captureResult.leadId);
+    assert.deepEqual(consentedLead.consentimiento_canal, clickConsent);
+    assert.equal((await consentedOrigin.reload()).used_message_id, reply.message.id);
+    const where = { type: 'campaign_web_signal', 'payload.lead_id': consentedLead.id };
+    const job = await db.JobRequest.findOne({ where });
+    assert.equal(job.payload.provider, 'google_ads');
+    assert.equal(job.payload.record_id, 7);
+    assert.equal(job.payload.event_name, 'Contact');
+    assert.doesNotMatch(JSON.stringify(job.payload), /fictitious-consented-click|600000830|granted|clinic.example/);
+    await capture.run(consentedExecution);
+    assert.equal(await db.JobRequest.count({ where }), 1);
+
+    await createReference('a0b1c2d3e4f8');
+    const repeatChat = await inbound(await webChat.reload(), 'INFO\n\n[cc_ref:a0b1c2d3e4f8]');
+    assert.equal((await engine(repeatChat)).result.leadId, linked.id);
+    assert.equal((await linked.reload()).consentimiento_canal, null);
+    assert.equal(await db.JobRequest.count({ where: { type: 'campaign_web_signal', 'payload.lead_id': linked.id } }), 0);
+  } finally {
+    if (previousRollout === undefined) delete process.env[rolloutKey];
+    else process.env[rolloutKey] = previousRollout;
+  }
+  report.checks.push('A new consented website WhatsApp contact records click-only permission and one Google job; old leads and repeated receipts keep their original permission.');
 }).catch((e) => {
   console.error(e);
   process.exitCode = 1;

@@ -9,6 +9,9 @@ const page = 'https://clinic.example/ads/ficha?oferta=primera';
 const actualRef = 'abcdef123456';
 const at = new Date('2026-12-05T16:00:00Z').getTime();
 const transaction = { LOCK: { UPDATE: 'UPDATE' } };
+const clickConsent = { version: 'consent_mode_v2', consent_provider: 'clinicaclick', marketing: true,
+  ad_storage: 'granted', google_ads_click_measurement: 'granted', google_ads_user_data: 'denied',
+  ad_user_data: 'denied', ad_personalization: 'denied' };
 
 function fixture(provider = 'google_ads') {
   const isGoogle = provider === 'google_ads';
@@ -51,6 +54,28 @@ test('a fresh provider text from the announced page can certify a Google or Meta
   assert.equal(meta.fields.source, 'meta_ads');
   assert.equal(meta.identity.account_id, '22');
   assert.equal(meta.campaign.campaign_id, '100');
+});
+
+test('only an explicitly consented website click can follow a new WhatsApp contact into Google measurement', async () => {
+  const config = { id: 3, config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' } } };
+  const metadata = (body, authentication = 'intake_config_hmac', intakeConfig = config) =>
+    workspaceWhatsappOriginMetadata({ body, config: intakeConfig, authentication, pageUrl: page });
+  const input = { gclid: 'fictitious', consent: { ...clickConsent, whatsapp: 'granted', email: 'fictitious@example.invalid' } };
+  const allowed = fixture();
+  allowed.origin.metadata = metadata(input);
+  const receipt = await allowed.run();
+  assert.equal(receipt.recordId, 3);
+  assert.deepEqual(receipt.fields.consentimiento_canal, clickConsent);
+
+  const absent = [metadata({ consent: clickConsent }), metadata(input, 'server_hmac'),
+    metadata(input, 'intake_config_hmac', { id: 3 }), metadata({ ...input, consent: { whatsapp: true, marketing: true } }),
+    metadata({ ...input, consent: { ...clickConsent, ad_user_data: 'granted' } })];
+  assert(absent.every(value => !value?.campaign_web_origin?.google_click_consent));
+  allowed.origin.gclid = null;
+  assert.equal((await allowed.run()).fields.consentimiento_canal, undefined);
+  const meta = fixture('meta_ads');
+  meta.origin.metadata.campaign_web_origin.google_click_consent = clickConsent;
+  assert.equal((await meta.run()).fields.consentimiento_canal, undefined);
 });
 
 test('an expired or conflicting reference cannot label a lead or move it to another clinic', async () => {
