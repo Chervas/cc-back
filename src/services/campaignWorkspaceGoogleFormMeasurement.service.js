@@ -39,8 +39,9 @@ async function readGoogleFormMeasurement({ models, scope, runtime, listed, campa
       readAttribution(attributionInput).catch(() => null),
     ]);
     const delivery = deliveryRows?.get(campaign.id);
-    if (delivery?.checked && delivery.received > 0) {
-      result.delivery = { processed: delivery.processed, received: delivery.received };
+    if (delivery?.checked && (delivery.received > 0 || delivery.failed > 0)) {
+      result.delivery = { processed: delivery.processed, received: delivery.received,
+        ...(delivery.failed > 0 ? { failed: delivery.failed } : {}) };
     }
     if (attributed?.status === 'checked' && attributed.campaigns_checked === 1) {
       const hits = attributed.conversions;

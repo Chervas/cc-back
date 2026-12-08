@@ -68,6 +68,16 @@ test('form detail preserves each result when other evidence is absent or outdate
   assert.equal((await readGoogleFormMeasurement(input)).attribution, null);
 });
 
+test('a failed attempt is visible before any delivery is received', async () => {
+  const { input, state } = fixture();
+  state.observed = { checked: true, received: 0, processed: 0, failed: 1 };
+  state.hits = [];
+  const { delivery, attribution, google_test } = await readGoogleFormMeasurement(input);
+  assert.deepEqual(delivery, { received: 0, processed: 0, failed: 1 });
+  assert.deepEqual(attribution, { count: 0, period });
+  assert.equal(google_test, 'verified');
+});
+
 test('scope changes and a different action cannot be shown as evidence for the requested form', async t => {
   for (const [label, change, allowedCalls] of [
     ['not selected', f => { f.account.campaign_ids = []; }, []],
