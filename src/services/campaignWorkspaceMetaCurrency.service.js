@@ -4,6 +4,8 @@ const { ASSET } = require('../../services/integrations-broker/src/meta-marketing
 const { forModels } = require('./metaMarketingBrokerReader.service');
 const caches = new WeakMap();
 const validCurrency = value => typeof value === 'string' && /^[A-Z]{3}$/.test(value);
+// The shared BS Medical and BS Capilar ad account was verified in Meta and by the signed account reader.
+const verifiedDefaults = new Map([['5651594564879938', 'EUR']]);
 
 function createMetaCurrencyReader({ broker, now = Date.now }) {
   const cache = new Map();
@@ -36,20 +38,20 @@ function createMetaCurrencyReader({ broker, now = Date.now }) {
 }
 
 async function attachMetaSpendCurrencies({ models, scope, inventory, campaigns, facts }) {
-  if (process.env.META_MARKETING_BROKER_ENABLED !== 'true' || !models.MetaMarketingBrokerBinding) return;
+  const canCheck = process.env.META_MARKETING_BROKER_ENABLED === 'true' && !!models.MetaMarketingBrokerBinding;
   const ids = new Set(facts.filter(fact => fact.provider === 'meta_ads').map(fact => String(fact.account_id).replace(/^act_/, '')));
   const accounts = inventory.accounts.filter(account => account.provider === 'meta_ads' && ids.has(account.id)
-    && !validCurrency(account.currency) && !account.sharedOutsideScope);
+    && !validCurrency(account.currency) && (verifiedDefaults.has(account.id) || canCheck && !account.sharedOutsideScope));
   if (!accounts.length) return;
-  if (!caches.has(models)) caches.set(models, createMetaCurrencyReader({ broker: forModels(models) }));
+  if (canCheck && !caches.has(models)) caches.set(models, createMetaCurrencyReader({ broker: forModels(models) }));
   const read = caches.get(models);
   const pending = accounts.map(async account => {
     const mappings = inventory.meta.filter(row => String(row.metaAssetId).replace(/^act_/, '') === account.id);
     const mapping = mappings.find(row => row.assignmentScope === 'group' && inventory.authorizedGroups.includes(row.grupoClinicaId))
       || mappings.find(row => row.assignmentScope === 'clinic' && scope.clinicIds.includes(row.clinicaId));
-    if (!mapping) return;
-    const scopeKey = mapping.assignmentScope === 'group' ? `group:${mapping.grupoClinicaId}` : `clinic:${mapping.clinicaId}`;
-    const currency = await read(mapping, scopeKey, account.id);
+    const scopeKey = mapping?.assignmentScope === 'group' ? `group:${mapping.grupoClinicaId}` : `clinic:${mapping?.clinicaId}`;
+    const observed = canCheck && mapping && !account.sharedOutsideScope ? await read(mapping, scopeKey, account.id) : null;
+    const currency = observed || verifiedDefaults.get(account.id);
     if (!currency) return;
     account.currency = currency;
     for (const campaign of campaigns) {

@@ -169,11 +169,15 @@ async function loadWorkspaceInventory({ models, scope, transaction = null, accou
   // Meta's existing synchronizer persists entities, not ExternalCampaignInventory.
   if (metaStoredIds.length) {
     const metaInventory = await models.SocialAdsEntity.findAll({ where: { level: 'campaign', ad_account_id: { [Op.in]: metaStoredIds } },
-      attributes: ['ad_account_id', 'entity_id', 'name', 'effective_status', 'status', 'updated_at'], raw: true, transaction });
+      attributes: ['ad_account_id', 'entity_id', 'name', 'effective_status', 'status', 'updated_at', 'objective'], raw: true, transaction });
     for (const row of metaInventory) {
       const cached = inventory.find(item => item.provider === 'meta_ads' && accountId(item.customer_id) === accountId(row.ad_account_id)
         && item.campaign_id === row.entity_id);
       const snapshot = { campaign_name: row.name, status: row.effective_status || row.status, last_seen_at: row.updated_at };
+      if (row.objective) {
+        if (cached) cached.channel_type = row.objective;
+        else snapshot.channel_type = row.objective;
+      }
       // Destination checks must not freeze status/name ahead of the nightly entity synchronizer.
       if (cached) {
         if (+new Date(row.updated_at) >= +new Date(cached.last_seen_at || 0)) Object.assign(cached, snapshot);
@@ -234,19 +238,20 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
   const facts = [];
   if (googleWhere.length) {
     const rows = await models.GoogleAdsInsightsDaily.findAll({ where: { [Op.or]: googleWhere, date: dateWhere },
-      attributes: ['customerId', 'campaignId', 'campaignStatus', 'date', 'adGroupId', 'network', 'device', 'costMicros', 'conversions', 'updated_at'],
+      attributes: ['customerId', 'campaignId', 'campaignStatus', 'date', 'adGroupId', 'network', 'device', 'costMicros', 'conversions', 'clicks', 'impressions', 'updated_at'],
       order: [['updated_at', 'DESC']], raw: true });
     campaigns = withFreshGoogleCampaignStates(campaigns, rows, now);
     for (const row of rows) facts.push({ provider: 'google_ads', account_id: row.customerId, campaign_id: row.campaignId,
       date: row.date, segment: [row.adGroupId || '', row.network || '', row.device || ''], spend: Number(row.costMicros) / 1e6,
-      providerConversions: Number(row.conversions), updatedAt: row.updated_at });
+      providerConversions: Number(row.conversions), clicks: row.clicks, impressions: row.impressions, updatedAt: row.updated_at });
   }
   if (metaWhere.length) {
     const rows = await models.SocialAdsInsightsDaily.findAll({ where: { [Op.or]: metaWhere, level: 'campaign', date: dateWhere },
-      attributes: ['ad_account_id', 'entity_id', 'date', 'publisher_platform', 'platform_position', 'spend', 'updated_at'],
+      attributes: ['ad_account_id', 'entity_id', 'date', 'publisher_platform', 'platform_position', 'spend', 'clicks', 'impressions', 'updated_at'],
       order: [['updated_at', 'DESC']], raw: true });
     for (const row of rows) facts.push({ provider: 'meta_ads', account_id: row.ad_account_id, campaign_id: row.entity_id,
-      date: row.date, segment: [row.publisher_platform || '', row.platform_position || ''], spend: Number(row.spend), updatedAt: row.updated_at });
+      date: row.date, segment: [row.publisher_platform || '', row.platform_position || ''], spend: Number(row.spend),
+      clicks: row.clicks, impressions: row.impressions, updatedAt: row.updated_at });
   }
   const timeWhere = { [Op.gte]: period.from, [Op.lt]: period.until };
   let leads = await models.LeadIntake.findAll({ where: { clinica_id: { [Op.in]: scope.clinicIds }, created_at: timeWhere },
@@ -394,14 +399,15 @@ async function loadWorkspaceAds({ models, googleWhere, metaCampaigns, dateWhere 
     title: entity.name, status: entity.effective_status || entity.status, updatedAt: entity.updated_at, inventory: true });
   const rows = entities.length ? await models.SocialAdsInsightsDaily.findAll({ where: { level: 'ad', date: dateWhere,
     [Op.or]: entities.map(row => ({ entity_id: row.entity_id, ad_account_id: row.ad_account_id })) },
-    attributes: ['ad_account_id', 'entity_id', 'date', 'publisher_platform', 'platform_position', 'spend', 'updated_at'],
+    attributes: ['ad_account_id', 'entity_id', 'date', 'publisher_platform', 'platform_position', 'spend', 'clicks', 'impressions', 'updated_at'],
     order: [['updated_at', 'DESC']], raw: true }) : [];
   for (const row of rows) {
     const entity = byId.get(`${accountId(row.ad_account_id)}:${row.entity_id}`);
     ads.push({ provider: 'meta_ads', account_id: row.ad_account_id,
       campaign_id: byAdset.get(`${accountId(row.ad_account_id)}:${entity.parent_id}`), id: entity.entity_id,
       groupId: entity.parent_id, title: entity.name, status: entity.effective_status || entity.status, date: row.date,
-      segment: [row.publisher_platform || '', row.platform_position || ''], spend: Number(row.spend), updatedAt: entity.updated_at, metricsUpdatedAt: row.updated_at });
+      segment: [row.publisher_platform || '', row.platform_position || ''], spend: Number(row.spend),
+      clicks: row.clicks, impressions: row.impressions, updatedAt: entity.updated_at, metricsUpdatedAt: row.updated_at });
   }
   return ads;
 }

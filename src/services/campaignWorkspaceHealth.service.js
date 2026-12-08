@@ -124,8 +124,8 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
     if (eligible && fresh) {
       coverage.get('no-leads').evaluated.add(row.campaign.id);
       if (row.coverage.recentSpend > 0 && row.coverage.recentLeads === 0) add(row, 'no-leads',
-        'Hay inversión sin nuevos leads', `${money(row.coverage.recentSpend, row.campaign.currency)} invertidos y ningún nuevo interesado atribuido en los dos últimos días completos.`,
-        'Comprueba el formulario y la entrega de los anuncios. La ausencia de leads no demuestra por sí sola un fallo técnico.');
+        'Inversión sin interesados en 2 días', `${money(row.coverage.recentSpend, row.campaign.currency)} invertidos y 0 interesados atribuidos en los últimos dos días completos.`,
+        'Comprueba que los anuncios publiquen y que el formulario llegue a Interesados.');
     }
     if (eligible && fresh && ['stable', 'attention'].includes(row.performance)) {
       coverage.get('cost').evaluated.add(row.campaign.id);
@@ -215,7 +215,7 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
           : `Quedan conversiones por autorizar en ${signalSetup.partial} campañas.`;
       } else if (signalSetup.awaiting_activation) {
         status = 'Envío por activar';
-        summary = 'En Preparación puedes ver qué falta para enviar conversiones a tus plataformas.';
+        summary = 'Revisa qué resultados enviará ClinicaClick y activa el envío.';
       } else if (signalSetup.reception_only === total.size && !evaluated.size) {
         status = 'Solo recepción';
         summary = 'La configuración guarda la recepción de interesados en ClinicaClick.';
@@ -236,6 +236,8 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
         : !total.size || missing || pending.size || pendingAuthorization || processingInGoogle || conversionBlock && !confirmedReceipts ? 'neutral' : 'good',
       status, summary,
       coverage: `Comprobadas: ${evaluated.size} de ${total.size} campañas`,
+      ...(id === 'cost' && report.currency && cpl(report.current) !== null
+        ? { currentCost: money(cpl(report.current), report.currency) } : {}),
       ...(conversionBlock ? { measurementNeedsReview: pendingAuthorization } : {}),
       checks: [
         ...(conversionBlock ? [

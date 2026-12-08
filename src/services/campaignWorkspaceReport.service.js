@@ -126,6 +126,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
       ...identity, id: key, name: item.campaign_name || identity.campaign_id,
       clinicId: assignedClinic, assigned: !!assignedClinic, accountName: item.account_name || identity.account_id,
       provider: identity.provider, status: item.status || 'UNKNOWN',
+      channelType: item.channel_type || detection?.channel_type || null,
       paused: /PAUSED|REMOVED|DELETED|ARCHIVED/i.test(item.status || ''),
       destination: ({ web: 'web', lead_form: 'native', mixed: 'mixed' })[detection?.kind] || 'unknown',
       nativeForms: identity.provider === 'meta_ads' ? nativeForms(detection) : googleNativeForms(item.destination_detection),
@@ -208,15 +209,18 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
   const periodKey = day => !day || day < period.previousStart || day > period.end ? null : day < period.start ? 'previous' : 'current';
   if (budgetAttribution) {
     const amounts = new Map(rows.filter(row => row.campaign.assigned && budgetAttribution.supportedProviders.includes(row.campaign.provider))
-      .map(row => [row.campaign.id, { current: 0, previous: 0 }]));
+      .map(row => [row.campaign.id, { current: { amount: 0, count: 0 }, previous: { amount: 0, count: 0 } }]));
     for (const allocation of budgetAttribution.allocations) {
       const target = periodKey(dayOf(allocation.acceptedAt));
       const totals = amounts.get(allocation.campaignId);
-      if (target && totals) totals[target] += allocation.amountCents;
+      if (target && totals) { totals[target].amount += allocation.amountCents; totals[target].count++; }
     }
     for (const row of rows) {
       const totals = amounts.get(row.campaign.id);
-      if (totals) { row.current.accepted = totals.current / 100; row.previous.accepted = totals.previous / 100; }
+      if (totals) for (const target of ['current', 'previous']) {
+        row[target].accepted = totals[target].amount / 100;
+        row[target].acceptedCount = totals[target].count;
+      }
     }
   }
   const adDerivedSpend = new Map(rows.map(row => [row.campaign.id, { current: false, previous: false }]));
@@ -235,6 +239,11 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     const dates = campaignDates.get(key)[target];
     dates.set(fact.date, (dates.get(fact.date) || 0) + number(fact.spend));
     row[target].spend += number(fact.spend);
+    for (const metric of ['clicks', 'impressions']) {
+      const value = Number(fact[metric]);
+      if (fact[metric] == null || !Number.isSafeInteger(value) || value < 0) row[target][metric] = null;
+      else if (row[target][metric] !== null) row[target][metric] = (row[target][metric] || 0) + value;
+    }
     if (fact.providerConversions != null) row[target].providerConversions = (row[target].providerConversions || 0) + number(fact.providerConversions);
     row.coverage[target === 'current' ? 'spend' : 'previousSpend'] = true;
     if (fact.provider === 'meta_ads' && fact.spendSource === 'meta_ads_ad_rollup') adDerivedSpend.get(key)[target] = true;
@@ -404,6 +413,8 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     spend: total.spend === null || row[key].spend === null ? null : total.spend + row[key].spend,
     leads: total.leads + row[key].leads, appointments: total.appointments + row[key].appointments,
     accepted: total.accepted === null || row[key].accepted === null ? null : Math.round((total.accepted + row[key].accepted) * 100) / 100,
+    ...(budgetAttribution ? { acceptedCount: total.acceptedCount === null || row[key].acceptedCount === undefined
+      ? null : (total.acceptedCount || 0) + row[key].acceptedCount } : {}),
     providerConversions: total.providerConversions === null || row[key].providerConversions === null ? null : total.providerConversions + row[key].providerConversions,
   }), { ...empty(), spend: included.length ? 0 : null, leads: included.length ? 0 : null,
     appointments: included.length ? 0 : null, accepted: included.length && budgetAttribution ? 0 : null,

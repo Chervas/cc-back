@@ -37,6 +37,7 @@ function deriveMetaCampaignSpendFacts({ campaigns, facts = [], ads = [] }) {
     seen.add(dedupe);
     result.push({ provider: 'meta_ads', account_id: account(ad.account_id), campaign_id: ad.campaign_id,
       date: ad.date, segment: ['meta_ad', ad.groupId, ad.id, ...ad.segment], spend: ad.spend,
+      ...(ad.clicks != null ? { clicks: ad.clicks } : {}), ...(ad.impressions != null ? { impressions: ad.impressions } : {}),
       // Never let a fresh entity inventory timestamp refresh old metric evidence.
       updatedAt: ad.metricsUpdatedAt ?? null, spendSource: 'meta_ads_ad_rollup' });
   }

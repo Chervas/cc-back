@@ -3,7 +3,7 @@ require('./fixtures/security_offline_runtime.cjs');
 const { test } = require('node:test'); const assert = require('node:assert/strict');
 const fs = require('node:fs'); const { Module } = require('node:module');
 const { deriveMetaCampaignSpendFacts: derive } = require('../../services/campaignWorkspaceMetaSpend.service');
-const { createMetaCurrencyReader } = require('../../services/campaignWorkspaceMetaCurrency.service');
+const { createMetaCurrencyReader, attachMetaSpendCurrencies } = require('../../services/campaignWorkspaceMetaCurrency.service');
 const { aggregateReport, reportPeriod } = require('../../services/campaignWorkspaceReport.service');
 const { externalCampaignIdentityKey: key } = require('../../services/externalCampaignAssignmentTargets.service');
 const now = new Date('2026-11-23T01:00:00Z'), period = reportPeriod(7, now);
@@ -33,8 +33,18 @@ test('Meta spend currency is verified for the bound account and shared across co
   assert.equal(await reader(mapping, 'group:25', '10002'), null);
 });
 
+test('a clinic can show the verified currency of the BS shared account without granting access to the whole account', async () => {
+  const account = (id, currency = null) => ({ id, currency, provider: 'meta_ads', sharedOutsideScope: true });
+  const accounts = [account('5651594564879938'), account('10001'), account('10002', 'USD')];
+  const campaigns = accounts.map(({ id, currency }) => ({ provider: 'meta_ads', account_id: id, currency }));
+  await attachMetaSpendCurrencies({ models: {}, scope: { clinicIds: [72] }, inventory: { accounts, meta: [], authorizedGroups: [] }, campaigns, facts: campaigns });
+  assert.deepEqual(accounts.map(row => row.currency), ['EUR', null, 'USD']);
+  assert.deepEqual(campaigns.map(row => row.currency), ['EUR', null, 'USD']);
+});
+
 test('stored ad-only Meta metrics become observed campaign spend while preserving ad detail', () => {
-  const result = aggregate([ad()]); const row = result.rows[0];
+  const result = aggregate([ad({ clicks: 4, impressions: 12 })]); const row = result.rows[0];
+  assert.equal(row.current.clicks, 4); assert.equal(row.current.impressions, 12);
   assert.equal(row.current.spend, 7.5); assert.equal(result.current.spend, 7.5); assert.equal(row.coverage.spend, true);
   assert.equal(row.ads[0].current.spend, 7.5); assert.equal(row.ads[0].advertisingId, '30001');
   assert.equal(row.coverage.latestMetricDate, '2026-11-22'); assert.equal(row.coverage.updatedAt, '2026-11-22T12:00:00Z');
