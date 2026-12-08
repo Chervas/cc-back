@@ -1,0 +1,102 @@
+--- a/bs-appointment/form.php
++++ b/bs-appointment/form.php
+@@ -118,7 +118,9 @@
+         return [];
+     }
+     $external = $context['external_cmp'] ?? null;
+-    if ($host === 'bscapilar.es') {
++    $capilar_native = $host === 'bscapilar.es' && function_exists('bs_capilar_uses_clinicaclick_consent')
++        && bs_capilar_uses_clinicaclick_consent();
++    if ($host === 'bscapilar.es' && !$capilar_native) {
+         $cookie = $cookies['CookieLawInfoConsent'] ?? null;
+         if ($external !== 'cookieyes' || ($cookies['viewed_cookie_policy'] ?? '') !== 'yes'
+             || !is_string($cookie) || strlen($cookie) > 4000) {
+--- a/bs-appointment.php
++++ b/bs-appointment.php
+@@ -36,11 +36,15 @@
+     if (preg_match_all($pattern, $output, $tags) !== 1 || $tags[1][0] !== 'G-EE2M2WCXNB') {
+         return $output;
+     }
++    $container = str_replace($tags[0][0], '', $output);
++    if (function_exists('bs_capilar_uses_clinicaclick_consent') && bs_capilar_uses_clinicaclick_consent()) {
++        return $container;
++    }
+
+     $src = content_url('/mu-plugins/bs-diciembre-campanas/privacy.js?v=' . filemtime($script));
+     $bootstrap = sprintf('<script src="%s" data-bs-cmp="cookieyes" data-bs-consent-only="true"></script>' . "\n", esc_url($src));
+     require_once __DIR__ . '/bs-diciembre-campanas/cookieyes-default.php';
+-    return bs_capilar_cookieyes_default_markup() . "\n" . $bootstrap . str_replace($tags[0][0], '', $output);
++    return bs_capilar_cookieyes_default_markup() . "\n" . $bootstrap . $container;
+ }, 10, 2);
+
+ add_action('template_redirect', static function (): void {
+--- a/bs-capilar-cookieyes.php
++++ b/bs-capilar-cookieyes.php
+@@ -4,6 +4,48 @@
+  */
+ declare(strict_types=1);
+ defined('ABSPATH') || exit;
++
++function bs_capilar_uses_clinicaclick_consent(): bool
++{
++    if (strtolower((string) parse_url(home_url('/'), PHP_URL_HOST)) !== 'bscapilar.es'
++        || !class_exists('CCW_Config') || !CCW_Config::is_configured()
++        || CCW_Config::api_base() !== 'https://crm.clinicaclick.com') {
++        return false;
++    }
++
++    $measurement = CCW_Config::runtime_configuration()['measurement'] ?? [];
++    return !empty($measurement['enabled']) && !empty($measurement['consent_mode_enabled'])
++        && ($measurement['consent_provider'] ?? '') === 'clinicaclick'
++        && ($measurement['scope_type'] ?? '') === 'clinic' && (int) ($measurement['scope_id'] ?? 0) === 66;
++}
++
++add_action('wp_loaded', static function (): void {
++    if (is_admin() || !bs_capilar_uses_clinicaclick_consent()
++        || !function_exists('cky_is_legacy') || !cky_is_legacy()) {
++        return;
++    }
++
++    // Keep the installed configuration for switching back. The previous
++    // provider must not run its marketing scripts under an old decision.
++    global $wp_filter;
++    $callbacks = [
++        'wp_enqueue_scripts' => ['enqueue_styles', 'enqueue_scripts'],
++        'template_redirect' => ['cli_set_category_cookies'],
++        'wp_head' => ['include_user_accepted_cookielawinfo'],
++        'wp_footer' => ['cookielawinfo_inject_cli_script', 'include_user_accepted_cookielawinfo_in_body'],
++    ];
++    foreach ($callbacks as $hook => $methods) {
++        foreach (($wp_filter[$hook]->callbacks ?? []) as $priority => $entries) {
++            foreach ($entries as $entry) {
++                $callback = $entry['function'];
++                if (is_array($callback) && is_object($callback[0]) && get_class($callback[0]) === 'Cookie_Law_Info_Public'
++                    && in_array($callback[1], $methods, true)) {
++                    remove_action($hook, $callback, $priority);
++                }
++            }
++        }
++    }
++});
+
+ add_action('wp_head', static function (): void {
+     if (strtolower((string) parse_url(home_url('/'), PHP_URL_HOST)) !== 'bscapilar.es'
+--- a/bs-diciembre-campanas/consentimiento.php
++++ b/bs-diciembre-campanas/consentimiento.php
+@@ -34,6 +34,16 @@
+
+ function bs_campaign_consent_html(string $html, string $host): string
+ {
++    if ($host === 'bscapilar.es' && function_exists('bs_capilar_uses_clinicaclick_consent')
++        && bs_capilar_uses_clinicaclick_consent() && function_exists('clinicaclick_web_with_measurement')) {
++        // The independent landing has its own HTML and does not run wp_head.
++        // Keep its functional controls and use the signed measurement setting.
++        $native = preg_replace('~<script\s+src="[^"<>]*/privacy\.js(?:\?[^"<>]*)?"></script>~', '', $html, 1, $removed);
++        if ($native !== null && $removed === 1) {
++            $native = str_replace("connect-src 'none'", "connect-src 'self' https://crm.clinicaclick.com https://*.google-analytics.com https://*.analytics.google.com https://www.googletagmanager.com", $native);
++            return clinicaclick_web_with_measurement($native);
++        }
++    }
+     $medical = $host === 'bsmedical.es';
+     $settings = $medical ? [
+         'cmp' => 'complianz',
