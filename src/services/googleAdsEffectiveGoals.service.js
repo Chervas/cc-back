@@ -14,11 +14,18 @@ const { areDestinationsCurrent, landingPages, loadLandingInstallations } = requi
 
 const MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING = 15;
 
-async function selectedCampaigns({ models, scope, customerId, loadInventory }) {
-  const [inventory, setting] = await Promise.all([
+async function selectedCampaigns({ models, scope, customerId, loadInventory, inheritGroupSelection = false }) {
+  const [inventory, directSetting] = await Promise.all([
     loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: customerId } }),
     models.CampaignWorkspaceSetting.findOne({ where: settingScope(scope), attributes: ['id', 'version', 'accounts'], raw: true }),
   ]);
+  let setting = directSetting;
+  if (!setting && inheritGroupSelection && !scope.groupId && scope.clinicIds.length === 1) {
+    const groupId = inventory.selectedClinics.find(clinic => Number(clinic.id_clinica) === scope.clinicIds[0])?.grupoClinicaId;
+    if (groupId) setting = await models.CampaignWorkspaceSetting.findOne({
+      where: settingScope({ groupId }), attributes: ['id', 'version', 'accounts'], raw: true,
+    });
+  }
   if (!setting) return { campaigns: [] };
   const targets = inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === customerId
     && row.assigned && scope.clinicIds.includes(row.clinicId) && row.status === 'ENABLED' && !row.paused
@@ -209,7 +216,7 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
   loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory }) {
   if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
   const customerId = runtime.customerId;
-  const scopeQuery = { models, scope, loadInventory, customerId };
+  const scopeQuery = { models, scope, loadInventory, customerId, inheritGroupSelection: !goalReview };
   const deadline = Date.now() + 26000;
   try {
     const selection = await selectedCampaigns(scopeQuery);

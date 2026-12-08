@@ -62,6 +62,27 @@ test('distinguishes inherited and campaign-specific actions, including a seconda
   assert.deepEqual(calls.find(call => call.payload.section === 'custom_goals').payload.customGoalIds, ['61']);
 });
 
+test('a clinic can review the group selection for its own campaigns while changes require a clinic setting', async () => {
+  const { input, data, selection, campaigns, calls } = fixture();
+  input.scope = { clinicIds: [12], groupId: null };
+  input.loadInventory = async () => ({ campaigns, selectedClinics: [{ id_clinica: 12, grupoClinicaId: 10 }] });
+  data.campaign_configs = data.campaign_configs.filter(row => row.campaign.id === '3');
+  let clinicSetting = null;
+  input.models.CampaignWorkspaceSetting.findOne = async ({ where }) => {
+    if (where.scope_type === 'clinic' && where.scope_id === 12) return clinicSetting;
+    assert.deepEqual(where, { scope_type: 'group', scope_id: 10 });
+    return { accounts: [{ provider: 'google_ads', account_id: customer, campaign_ids: selection }] };
+  };
+  const result = await readGoogleEffectiveGoals(input);
+  assert.equal(result.status, 'checked');
+  assert.deepEqual(result.campaigns.map(row => row.campaign_id), ['3']);
+  assert.deepEqual(calls[0].payload.campaignIds, ['3']);
+  assert.deepEqual(await readGoogleEffectiveGoals({ ...input, goalReview: { campaignId: '3', actionId: '9' } }),
+    { status: 'no_campaigns' });
+  clinicSetting = { accounts: [] };
+  assert.deepEqual(await readGoogleEffectiveGoals(input), { status: 'no_campaigns' });
+});
+
 function proposalFixture() {
   const { input, data, campaigns, calls } = fixture();
   const target = campaigns[0];
