@@ -19,7 +19,7 @@ function fixture() {
     state.checks++; if (state.blocked) throw fail('asset_revoked');
     return { ...states(contexts.get(context)), ...(state.change || {}) };
   } };
-  state.data = { event, lead: { id: '100', form_id: '300', ad_id: '400', campaign_id: '600', created_time: '2026-11-05T10:00:00Z',
+  state.data = { event: { ...event }, lead: { id: '100', form_id: '300', ad_id: '400', campaign_id: '600', created_time: '2026-11-05T10:00:00Z',
     is_organic: false, field_data: [{ name: 'full_name', values: ['QA Person'] }, { name: 'email', values: ['qa@example.invalid'] }] },
   identity: { account_id: '500', campaign_id: '600', ad_id: '400', adset_id: '700' }, recipientClinicId: null, usage };
   const reader = createMetaMarketingLeadReader({ scope, enabled: () => state.enabled,
@@ -128,6 +128,33 @@ test('cooldown parsing accepts only a bounded integer from exact rate-limit body
   assert.throws(() => metaLeadCooldownError(body, 429, { 'retry-after': '42' }), /broker_response_invalid/);
   assert.throws(() => metaLeadCooldownError({ ...body, accessToken: 'PRIVATE' }, 429), /broker_response_invalid/);
   assert.equal(metaLeadCooldownError({ error: { code: 'provider_failed', retryAfterMs: 10 } }, 502), null);
+});
+test('a busy broker defers the page check and the signed receipt, then releases both for the next claim', async () => {
+  for (const [family, input, type] of [
+    ['pageStatus', {}, 'campaign_meta_page_reception'],
+    ['receiptRead', { receiptRef }, 'campaign_meta_lead_receive'],
+  ]) {
+    const f = fixture(), pair = await f.reader.preparePair(10, 11);
+    const original = Object.assign(fail('oauth_flow_busy'), { retryAfterMs: 1, details: 'PRIVATE' });
+    f.state.error = original;
+    await assert.rejects(f.reader.read(pair, family, input), error => {
+      assert.equal(error.code, 'oauth_flow_busy');
+      assert.equal(error.retryAfterMs, undefined);
+      assert.ok(!JSON.stringify(error).includes('PRIVATE'));
+      const now = Date.now(), wait = cooldownWait(error, type, now);
+      assert.equal(+wait.nextAllowedAt, now + 30000);
+      assert.equal(cooldownWait(original, type, now), null);
+      assert.ok(retryBudgetProof({ id: 3, type, attempts: 2, max_attempts: 2 },
+        { status: 'waiting', nextRunAt: wait.nextAllowedAt, result: wait }, now));
+      return true;
+    });
+    f.state.error = null;
+    if (family === 'pageStatus') f.state.data = { page: { id: '200', has_lead_access: true },
+      subscription: { subscribed: true, fields: ['leadgen'], revision: L.subscription('900', '200', '500', ['leadgen']) }, usage };
+    const result = await f.reader.read(pair, family, input);
+    assert.deepEqual(result, f.state.data);
+    assert.equal(f.state.commands.length, 2);
+  }
 });
 test('route registry is closed, unique per page and validates active clinic membership', async () => {
   const page = { scopeKey: 'group:29', assetRef: 'meta-facebook_page:200', clinicIds: [66, 72] };

@@ -356,7 +356,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
         const now = +instant(deps);
         if (retryAt > now) {
           if (retryAt < +new Date(payload.cycle_at) + DAY_MS) {
-            return { status: 'waiting', nextAllowedAt: new Date(retryAt), reason: 'meta_broker_cooldown' };
+            return createBrokerCooldownWait(JOB_TYPE, retryAt - now, now);
           }
           fail('workspace_destination_cycle_expired');
         }

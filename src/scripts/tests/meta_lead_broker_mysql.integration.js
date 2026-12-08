@@ -122,6 +122,34 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     assert.equal(revoked.status, 'failed'); assert.equal(state.brokerCalls, calls); assert.equal(await models.LeadIntake.count(), 1);
     await models.MetaMarketingBrokerBinding.update({ state: 'active' }, { where: { mapping_id: 11 } });
     report.checks.push('Account revocation blocks the paired receipt before provider access');
+
+    const entered = Promise.withResolvers();
+    const release = Promise.withResolvers();
+    owner.state.before = async url => {
+      if (url.pathname !== '/v24.0/401' || url.searchParams.get('fields') !== 'id,access_token') return;
+      entered.resolve();
+      await release.promise;
+    };
+    const pair = await reader.preparePair(10, 11);
+    const pageRead = reader.read(pair, 'pageStatus');
+    try {
+      await Promise.race([entered.promise, pageRead.then(() => assert.fail('expected a held page check'))]);
+      const waiting = await reception.runMetaLeadReceptionJob(job.payload, job, { models, reader, notify });
+      assert.equal(waiting.status, 'waiting');
+      assert.equal(waiting.reason, 'meta_broker_cooldown');
+      assert(+waiting.nextAllowedAt > Date.now());
+      assert.equal(await models.LeadIntake.count(), 1);
+    } finally {
+      owner.state.before = null;
+      release.resolve();
+      assert.equal((await pageRead).page.has_lead_access, true);
+    }
+    const afterBusy = await reception.runMetaLeadReceptionJob(job.payload, job, { models, reader, notify });
+    assert.equal(afterBusy.status, 'completed');
+    assert.equal(afterBusy.duplicate, true);
+    assert.equal(await models.LeadIntake.count(), 1);
+    report.checks.push('An occupied owner retains the signed receipt for retry and resumption preserves exactly one lead');
+
     owner.pacingState.save('meta-ads-app:101', { next_allowed_at: owner.f.now() + 7200000, pause_until: owner.f.now() + 7200000 });
     const paused = await reception.runMetaLeadReceptionJob(job.payload, job, { models, reader, notify });
     assert.equal(paused.status, 'waiting'); assert.equal(paused.reason, 'meta_broker_cooldown');

@@ -3,6 +3,7 @@
 const { randomUUID } = require('node:crypto');
 const A = require('../../services/integrations-broker/src/meta-marketing-ads-contract');
 const { createConfiguredMetaMarketingClient, forModels: metadataForModels } = require('./metaMarketingBrokerReader.service');
+const { BROKER_BUSY_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
 const SAFE = new Set(['broker_cohort_disabled', 'meta_ads_sync_disabled', 'meta_broker_binding_invalid',
   'meta_broker_scope_changed', 'meta_broker_not_active', 'broker_response_invalid', 'broker_configuration_invalid',
   'broker_timeout', 'broker_unavailable', 'connection_blocked', 'asset_revoked', 'scope_denied', 'operation_denied',
@@ -64,6 +65,7 @@ function createMetaMarketingAdsReader({ scope, client, enabled = () => process.e
       if (observed && typeof scope.recordCredentialFailure === 'function') try { await scope.recordCredentialFailure(observed, error); } catch {}
       const failure = safeError(error);
       if (failure.code === 'rate_limited' && failure.retryAfterMs > 0) cooldowns.set(failure, failure.retryAfterMs);
+      if (failure.code === 'oauth_flow_busy') cooldowns.set(failure, BROKER_BUSY_WAIT_MS);
       throw failure;
     }
   }

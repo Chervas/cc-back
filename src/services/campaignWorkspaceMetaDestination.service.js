@@ -18,6 +18,7 @@ const ADS_BUSY_DELAY_MS = 3000;
 const CHECK_ERRORS = new Set(['workspace_meta_permissions_required', 'workspace_meta_rate_limited',
   'workspace_meta_unavailable', 'workspace_meta_check_timeout', 'workspace_meta_check_busy', 'workspace_meta_identity_mismatch']);
 const retryDates = new WeakMap();
+const deferredChecks = new Set(['workspace_meta_rate_limited', 'workspace_meta_check_busy']);
 const destinationRetryAt = error => retryDates.get(error);
 const brokerCooldown = error => require('./metaMarketingAdsReader.service').cooldownDelay(error)
   || require('./metaMarketingLeadReader.service').cooldownDelay(error);
@@ -28,7 +29,7 @@ function destinationCheck(detection) {
   const status = ['checking', 'failed'].includes(detection?.check_status) ? detection.check_status : null;
   const error = status === 'failed'
     ? CHECK_ERRORS.has(detection.check_error) ? detection.check_error : 'workspace_meta_unavailable' : null;
-  const wait = error === 'workspace_meta_rate_limited' && Date.parse(detection.check_retry_at) - Date.parse(detection.check_finished_at);
+  const wait = deferredChecks.has(error) && Date.parse(detection.check_retry_at) - Date.parse(detection.check_finished_at);
   const retryAt = wait > 0 && wait <= MAX_WAIT_MS ? detection.check_retry_at : null;
   return { status, error, ...(retryAt ? { retryAt } : {}) };
 }
@@ -210,8 +211,12 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
     const context = await metaCampaignContext({ models, scope, reference, loadInventory, transaction, now: clock(), reader });
     if (context.revision !== input.revision) fail('workspace_meta_check_conflict');
     const previous = context.cached?.destination_detection;
-    const cachedRetry = destinationCheck(previous).retryAt;
-    if (cachedRetry && Date.parse(cachedRetry) > +clock()) fail('workspace_meta_rate_limited');
+    const previousCheck = destinationCheck(previous);
+    if (previousCheck.retryAt && Date.parse(previousCheck.retryAt) > +clock()) {
+      const error = Object.assign(new Error('Meta check is waiting'), { status: 409, code: previousCheck.error });
+      retryDates.set(error, new Date(previousCheck.retryAt));
+      throw error;
+    }
     const started = +new Date(previous?.check_started_at);
     if (destinationCheck(previous).status === 'checking' && Number.isFinite(started)
       && started <= +clock() && started + CHECK_LEASE_MS > +clock()) fail('workspace_meta_check_busy');
@@ -287,7 +292,7 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
     failure = providerError(error);
     const failedAt = clock();
     const delay = brokerCooldown(error);
-    const retryAt = failure.code === 'workspace_meta_rate_limited' && delay ? new Date(+failedAt + delay) : null;
+    const retryAt = deferredChecks.has(failure.code) && delay ? new Date(+failedAt + delay) : null;
     if (retryAt) retryDates.set(failure, retryAt);
     detection = { ...pending, check_status: 'failed', check_finished_at: failedAt.toISOString(),
       check_error: CHECK_ERRORS.has(failure.code) ? failure.code : 'workspace_meta_unavailable',

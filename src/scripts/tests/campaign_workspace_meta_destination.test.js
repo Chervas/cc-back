@@ -161,7 +161,10 @@ test('nightly Meta worker invokes the real scoped detector, saves the cache and 
   assert.equal((await runDestinationRefresh(nextCycle, request, deps)).retryable, false);
   assert.equal(h.state.calls.length, 3, 'a rejected credential is not retried by the nightly worker');
 });
-test('a broker quota pause resumes the same Meta campaign without spending its retry budget', async () => {
+for (const { code, delay, expected, rejectedReads } of [
+  { code: 'rate_limited', delay: 95 * 60000, expected: 'workspace_meta_rate_limited', rejectedReads: 1 },
+  { code: 'oauth_flow_busy', delay: 30000, expected: 'workspace_meta_check_busy', rejectedReads: 2 },
+]) test(`${code} resumes the same Meta campaign without spending its retry budget`, async () => {
   const { JOB_TYPE, ORIGIN, runDestinationRefresh, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { createMetaMarketingAdsReader } = require('../../services/metaMarketingAdsReader.service');
   const { retryBudgetProof } = require('../../lib/metaLeadBrokerCooldown');
@@ -174,13 +177,12 @@ test('a broker quota pause resumes the same Meta campaign without spending its r
   models.Clinica.findByPk = async () => ({ id_clinica: 1, estado_clinica: true });
   const assertAccount = h.reader.assertAccount;
   h.reader.assertAccount = async () => ({ ...await assertAccount(), kind: 'ad_account' });
-  const delay = 95 * 60000;
   let calls = 0;
   const adsReader = createMetaMarketingAdsReader({ enabled: () => true,
     scope: { prepare: async () => ({}), assertContext: h.reader.assertAccount },
     client: { execute: async ({ requestId, operation }) => {
       assert.equal(operation, 'meta.marketing.ads.destinations.read.v1');
-      if (++calls === 1) throw Object.assign(Error('provider quota'), { code: 'rate_limited', retryAfterMs: delay });
+      if (++calls <= rejectedReads) throw Object.assign(Error(code), { code, ...(code === 'rate_limited' ? { retryAfterMs: delay } : {}) });
       return { requestId, data: { results: [{ id: '10', account_id: '20', campaign_id: '30',
         effective_status: 'ACTIVE', destination: { page_id: null, form_ids: [], urls: ['https://clinic.example/'], known: true } }],
         nextPageToken: null, usage: { nextAllowedAt: 0, pauseUntil: 0, usagePct: 0 } } };
@@ -199,25 +201,26 @@ test('a broker quota pause resumes the same Meta campaign without spending its r
   assert.ok(retryBudgetProof(job, { status: 'waiting', nextRunAt: wait.nextAllowedAt, result: wait }, +now));
   const cached = state.cached.destination_detection;
   assert.equal(cached.complete, false);
+  assert.equal(cached.check_error, expected);
   assert.equal(cached.check_retry_at, wait.nextAllowedAt.toISOString());
   const campaign = { ...state.campaigns[0], destinationReadMethod: 'ads',
-    destinationCheck: { status: 'failed', error: 'workspace_meta_rate_limited', retryAt: cached.check_retry_at } };
+    destinationCheck: { status: 'failed', error: expected, retryAt: cached.check_retry_at } };
   assert.equal(needsSetupCheck(campaign, now), false);
-  state.now = new Date(+now + 5 * 60000);
-  await assert.rejects(h.run({ adsReader }), /workspace_meta_rate_limited/);
+  state.now = new Date(+now + delay / 2);
+  await assert.rejects(h.run({ adsReader }), { code: expected });
   const repeat = await run();
   assert.equal(+repeat.nextAllowedAt, +wait.nextAllowedAt);
-  assert.equal(retryBudgetProof(job, { status: 'waiting', nextRunAt: repeat.nextAllowedAt, result: repeat }, +state.now), null);
-  assert.equal(calls, 1);
+  assert.ok(retryBudgetProof(job, { status: 'waiting', nextRunAt: repeat.nextAllowedAt, result: repeat }, +state.now));
+  assert.equal(calls, rejectedReads);
   state.now = wait.nextAllowedAt;
   assert.equal(needsSetupCheck(campaign, state.now), true);
   const accounts = state.setting.accounts;
   state.setting.accounts = [];
   assert.equal((await run()).error_message, 'workspace_destination_account_not_selected');
-  assert.equal(calls, 1);
+  assert.equal(calls, rejectedReads);
   state.setting.accounts = accounts;
   assert.equal((await run()).status, 'completed');
-  assert.equal(calls, 2);
+  assert.equal(calls, rejectedReads + 1);
   assert.equal(state.cached.destination_detection.complete, true);
   assert.equal(state.cached.destination_detection.check_retry_at, undefined);
 });

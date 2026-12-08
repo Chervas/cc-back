@@ -9,6 +9,7 @@ const proofs = new WeakMap();
 const MAX_WAIT_MS = 86400000;
 const MAX_BUDGET = 1000000;
 const CREDENTIAL_WAIT_MS = 15 * 60000;
+const BROKER_BUSY_WAIT_MS = 30000;
 const fail = () => { throw Object.assign(Error('meta_lead_cooldown_invalid'), { code: 'meta_lead_cooldown_invalid' }); };
 function createBrokerCooldownWait(type, retryAfterMs, now = Date.now()) {
   if (!TYPES.has(type) || !Number.isSafeInteger(now) || !Number.isSafeInteger(retryAfterMs)
@@ -48,4 +49,5 @@ function inspectRetryBudgetProof(proof, jobId, expectedAttempt, nextRunAt, now =
     || value.at !== +new Date(nextRunAt) || value.at <= now || value.at - now > MAX_WAIT_MS) fail();
   return { ...value };
 }
-module.exports = { createBrokerCooldownWait, createCredentialRenewalWait, retryBudgetProof, inspectRetryBudgetProof, MAX_WAIT_MS, MAX_BUDGET, CREDENTIAL_WAIT_MS };
+module.exports = { createBrokerCooldownWait, createCredentialRenewalWait, retryBudgetProof, inspectRetryBudgetProof,
+  MAX_WAIT_MS, MAX_BUDGET, CREDENTIAL_WAIT_MS, BROKER_BUSY_WAIT_MS };

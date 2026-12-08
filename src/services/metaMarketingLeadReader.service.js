@@ -4,11 +4,12 @@
 const { createHash, randomUUID } = require('node:crypto');
 const L = require('../../services/integrations-broker/src/meta-marketing-leads-contract');
 const { createConfiguredMetaMarketingClient, forModels: metadataForModels } = require('./metaMarketingBrokerReader.service');
-const { createBrokerCooldownWait } = require('../lib/metaLeadBrokerCooldown');
+const { createBrokerCooldownWait, BROKER_BUSY_WAIT_MS } = require('../lib/metaLeadBrokerCooldown');
 const SAFE = new Set(['broker_cohort_disabled', 'meta_leads_disabled', 'meta_broker_binding_invalid', 'meta_broker_scope_changed',
   'meta_broker_not_active', 'broker_response_invalid', 'broker_configuration_invalid', 'broker_timeout', 'broker_unavailable',
   'connection_blocked', 'asset_revoked', 'scope_denied', 'operation_denied', 'invalid_request', 'invalid_signature',
-  'secret_unavailable', 'secret_version_changed', 'credential_revoked', 'provider_failed', 'provider_timeout', 'provider_unauthorized', 'rate_limited', 'audit_unavailable',
+  'secret_unavailable', 'secret_version_changed', 'credential_revoked', 'provider_failed', 'provider_timeout', 'provider_unauthorized',
+  'rate_limited', 'oauth_flow_busy', 'audit_unavailable',
   'meta_lead_receipt_review_required', 'meta_credential_renewal_required','meta_business_activation_uncertain']);
 const fail = code => { throw Object.assign(Error(code), { code }); };
 const cooldowns = new WeakMap();
@@ -20,6 +21,8 @@ function safeError(error) {
   if (result.code === 'rate_limited' && Number.isSafeInteger(error.retryAfterMs) && error.retryAfterMs >= 1 && error.retryAfterMs <= 86400000) {
     result.retryAfterMs = error.retryAfterMs;
     cooldowns.set(result, error.retryAfterMs);
+  } else if (result.code === 'oauth_flow_busy') {
+    cooldowns.set(result, BROKER_BUSY_WAIT_MS);
   }
   return result;
 }
