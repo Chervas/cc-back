@@ -119,6 +119,44 @@ test('effective goals on a shared enrollment require an exact active read grant'
   await assert.rejects(read(after, { assetRef: 'ads:' + OTHER }), { code: 'scope_denied' });
 });
 
+test('campaign attribution accepts an explicit read grant for one active shared account without changing enrollment', async t => {
+  const f = enrollmentFixture(t);
+  const config = createConversionConfig(f);
+  const operation = 'google.ads.campaign_attribution.read.v1';
+  const scope = config.policy.connections[0].googleAdsEnrollmentScopes[0];
+  scope.readOperations = scope.readOperations.filter(op => op !== operation);
+  const before = f.make(f.store, validateConfig(config).policy).broker;
+  const withGrant = structuredClone(config);
+  withGrant.policy.grants.at(-1).operations.push(operation);
+  const after = f.make(f.store, validateConfig(withGrant).policy).broker;
+  const read = (instance, changes = {}, role = 'read') => f.execute(operation, {
+    pageToken: null, campaignIds: ['4'], actionIds: ['8'], startDate: '2026-12-01', endDate: '2026-12-07',
+  }, { assetRef: 'ads:' + NEW, ...changes }, instance, role);
+
+  const intent = f.intent();
+  await f.execute('prepare', intent, {}, before);
+  await assert.rejects(read(after), { code: 'scope_denied' });
+  await f.execute('activate', intent, {}, before);
+  await assert.rejects(read(before), { code: 'scope_denied' });
+
+  f.state.response = { results: [candidate(OTHER)] };
+  const sibling = { ...f.intent(), customerId: OTHER };
+  await f.execute('prepare', sibling, {}, before);
+  await f.execute('activate', sibling, {}, before);
+  await assert.rejects(read(after, { assetRef: 'ads:' + OTHER }), { code: 'scope_denied' });
+  await assert.rejects(read(after, { tenantRef: 'clinic:999' }), { code: 'scope_denied' });
+  await assert.rejects(read(after, {}, 'control'), { code: 'scope_denied' });
+
+  const result = { customer: { id: NEW }, campaign: { id: '4' },
+    segments: { conversionAction: 'customers/' + NEW + '/conversionActions/8' },
+    metrics: { allConversionsByConversionDate: 2 } };
+  f.state.response = { results: [result] };
+  assert.deepEqual((await read(after)).data.results, [result]);
+  await assert.rejects(read(before), { code: 'scope_denied' });
+  await f.revoke(NEW, after);
+  await assert.rejects(read(after), { code: 'asset_revoked' });
+});
+
 test('a configured shared enrollment can create a secondary action and authorize its destination only after activation', async t => {
   const f = enrollmentFixture(t);
   const config = validateConfig(createConversionConfig(f));
