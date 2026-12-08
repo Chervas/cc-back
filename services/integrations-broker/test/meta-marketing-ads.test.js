@@ -112,7 +112,12 @@ test('campaign destinations are bound to the enrolled account and cursor, with n
   web.creative.object_story_spec.link_data.link='https://clinic.example/book/?cc_meta_ad_id=801&utm_campaign=private-campaign#private';
   const native={...row('destinations','802'),creative:{object_story_spec:{page_id:'401',video_data:{
     call_to_action:{type:'SIGN_UP',value:{lead_gen_form_id:'702',link:'https://clinic.example/privacy'}}}}}};
-  r.state.raw=url=>url.searchParams.has('after')?{data:[native]}:{data:[web],paging:{cursors:{after:'DESTINATION_CURSOR'},
+  const dynamic={...row('destinations','803'),creative:{actor_id:'401',asset_feed_spec:{
+    call_to_actions:[{type:'SIGN_UP',value:{lead_gen_form_id:703,link:'https://clinic.example/privacy'}},
+      {type:'LEARN_MORE',value:{lead_gen_form_id:'704'}}],
+    bodies:[{text:'Fictitious dynamic ad copy'}],
+  }}};
+  r.state.raw=url=>url.searchParams.has('after')?{data:[native,dynamic]}:{data:[web],paging:{cursors:{after:'DESTINATION_CURSOR'},
     next:'https://graph.facebook.com/v24.0/act_301/ads?after=DESTINATION_CURSOR'}};
   const first=(await r.execute('destinations')).data;
   assert.deepEqual(first.results[0].destination,{page_id:'401',form_ids:[],urls:['https://clinic.example/book/'],known:true});
@@ -125,6 +130,8 @@ test('campaign destinations are bound to the enrolled account and cursor, with n
   assert.equal(r.state.calls.length,before);
   const second=(await r.execute('destinations',{pageToken:first.nextPageToken,campaignId:'601'})).data;
   assert.deepEqual(second.results[0].destination,{page_id:'401',form_ids:['702'],urls:[],known:true});
+  assert.deepEqual(second.results[1].destination,{page_id:'401',form_ids:['703','704'],urls:[],known:true});
+  assert.doesNotMatch(JSON.stringify(second),/Fictitious dynamic ad copy|privacy/);
   for(const edits of [{account_id:'999'},{campaign_id:'602'}]){
     r.state.raw={data:[{...web,...edits}]};
     await assert.rejects(r.execute('destinations'),{code:'provider_failed'});

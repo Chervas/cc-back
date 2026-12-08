@@ -46,6 +46,20 @@ test('video, template and carousel CTA form references are detected and deduplic
   const result = detectDestinations([ad(), ad('11')], true, now);
   assert.equal(result.kind, 'lead_form'); assert.deepEqual(result.forms[0].ad_ids, ['10', '11']);
 });
+test('Meta dynamic CTAs report explicit native forms without guessing mixed or unsafe destinations', () => {
+  const call = (value, type = 'SIGN_UP') => ({ type, value });
+  const dynamic = (calls, types) => creativeDestinations(ad('10', { creative: { actor_id: '40',
+    asset_feed_spec: { call_to_actions: calls, call_to_action_types: types } } }));
+  assert.deepEqual(dynamic([call({ lead_gen_form_id: 50 }), call({ lead_gen_form_id: '50' }), call({ lead_gen_form_id: '51' })]), {
+    known: true, urls: [], forms: [{ form_id: '50', page_id: '40', ad_ids: ['10'] }, { form_id: '51', page_id: '40', ad_ids: ['10'] }],
+  });
+  assert.equal(dynamic([call({ lead_gen_form_id: '50' }), call({ link: 'https://clinic.example/new' }, 'OPEN_LINK')]).known, false);
+  assert.equal(dynamic([call({ lead_gen_form_id: '50' }), call({ lead_gen_form_id: '51' }, 'WHATSAPP_MESSAGE')]).known, false);
+  assert.equal(dynamic([call({ lead_gen_form_id: '50' })], ['SIGN_UP', 'WHATSAPP_MESSAGE']).known, false);
+  assert.equal(dynamic([call({ lead_gen_form_id: Number.MAX_SAFE_INTEGER + 1 })]).known, false);
+  assert.equal(dynamic({ invalid: true }).known, false);
+});
+
 test('every ad matters: mixed, unknown, missing, or incompletely paginated creatives never become fully prepared', () => {
   const web = ad('11', { creative: { link_url: 'https://clinic.example/landing' } });
   assert.equal(detectDestinations([ad(), web], true, now).kind, 'mixed');
