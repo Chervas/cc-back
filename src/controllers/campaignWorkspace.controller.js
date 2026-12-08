@@ -331,7 +331,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
         ...(nativePageCheckPending ? { automaticMetaPageCheck: true } : {}),
         automaticReceptionCheck:
         nativePageCheckPending === true || item.automaticAssignment === true || (setupProviderEnabled(owner, item.campaign.provider, item.campaign.account_id, process.env)
-          && needsSetupCheck(item.campaign, now, process.env))
+          && needsSetupCheck(item.campaign, now, process.env, owner))
           || (webCheckPending === true && /^(ACTIVE|ENABLED)$/i.test(item.campaign.status || '')
             && freshObservation(item.campaign.lastSeenAt, now)) }));
       return res.json({ ...result, campaigns, automaticReceptionCheck: campaigns.some(item => item.automaticReceptionCheck) });

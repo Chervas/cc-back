@@ -22,8 +22,10 @@ const deferredChecks = new Set(['workspace_meta_rate_limited', 'workspace_meta_c
 const destinationRetryAt = error => retryDates.get(error);
 const brokerCooldown = error => require('./metaMarketingAdsReader.service').cooldownDelay(error)
   || require('./metaMarketingLeadReader.service').cooldownDelay(error);
-const adsDestinationReaderEnabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED === 'true'
-  && env.META_MARKETING_ADS_SYNC_ENABLED === 'true';
+const { scopedDestinationRefreshAllowed } = require('../lib/campaignWorkspaceRollout');
+const adsDestinationReaderEnabled = (env = process.env, owner = null, accountId = null) => env.META_MARKETING_ADS_SYNC_ENABLED === 'true'
+  && (env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED === 'true'
+    || !!owner && scopedDestinationRefreshAllowed(owner, 'meta_ads', accountId, env));
 
 function destinationCheck(detection) {
   const status = ['checking', 'failed'].includes(detection?.check_status) ? detection.check_status : null;
@@ -199,11 +201,13 @@ async function readCampaignDestinations(reference, readPage) {
   return { rows: [...rows.values()], complete: false };
 }
 
-async function refreshMetaCampaignDestinations({ models, scope, input, loadInventory, now = () => new Date(), reader, adsReader, authorize }) {
+async function refreshMetaCampaignDestinations({ models, scope, input, loadInventory, now = () => new Date(), reader, adsReader, authorize,
+  env = process.env }) {
   const reference = campaignReference(input, true);
   const clock = typeof now === 'function' ? now : () => now;
   const runId = crypto.randomUUID();
-  const ads = adsReader || (adsDestinationReaderEnabled() ? require('./metaMarketingAdsReader.service').forModels(models) : null);
+  const ads = adsReader || (adsDestinationReaderEnabled(env, settingScope(scope), reference.account_id)
+    ? require('./metaMarketingAdsReader.service').forModels(models) : null);
   const readMethod = ads ? 'ads' : 'lead_forms';
   // Invalidate the old proof before I/O. A rejected token, timeout or worker crash must not retain an old green check.
   const { context, pending } = await models.sequelize.transaction(async transaction => {

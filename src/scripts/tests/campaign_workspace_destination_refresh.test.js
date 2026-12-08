@@ -5,11 +5,15 @@ const assert = require('node:assert/strict');
 const { Op } = require('sequelize');
 const { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enqueueDestinationRefreshes, requestSetupChecks, runDestinationRefresh,
   setupProviderEnabled } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+const { workspaceActivationAvailable, workspaceSignalAvailable, workspaceSignalWorkerEnabled } = require('../../lib/campaignWorkspaceRollout');
+const { adsDestinationReaderEnabled } = require('../../services/campaignWorkspaceMetaDestination.service');
 
 const NOW = new Date('2026-09-11T01:15:00.000Z');
 const uid = index => `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`;
 const account = (provider = 'google_ads', account_id = '20') => ({ provider, account_id, include_future: true, campaign_ids: [] });
 const flags = () => ({ CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED: 'true', CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED: 'true' });
+const scopedMetaFlags = () => ({ META_MARKETING_LEADGEN_ENABLED: 'true', META_MARKETING_ADS_SYNC_ENABLED: 'true',
+  CAMPAIGN_WORKSPACE_META_RECEPTION_REFRESH_SCOPES: 'clinic:1:meta_ads:20' });
 const job = () => ({ type: JOB_TYPE, origin: ORIGIN, requested_by: null });
 const payload = (provider = 'google_ads') => ({ schema_version: 1, setting_id: uid(1), provider, account_id: '20', cycle_at: NOW.toISOString() });
 const denied = code => Object.assign(new Error('private-provider-body'), { code });
@@ -129,14 +133,15 @@ test('preparation checks each known Meta Page once even when another ad destinat
   assert.equal(h.jobs.size, 1);
 });
 
-test('nightly refresh queues a read-only Page check for the form it found while another destination stays pending', async () => {
+test('nightly refresh of the exact Meta account queues a read-only Page check for the form found in a partial campaign', async () => {
   const h = harness('meta_ads');
   const { state, deps } = h;
   const campaign = state.campaigns[0];
   state.campaigns = [campaign];
   state.setting.preferences = { mode: 'measurement' };
   state.clinicSettings = [state.setting];
-  deps.env = { ...flags(), META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  deps.env = { ...scopedMetaFlags(), META_APP_ID: '9' };
+  Object.assign(campaign, { status: 'ACTIVE', lastSeenAt: NOW.toISOString(), destinationReadMethod: 'lead_forms' });
   const accountMapping = { id: 11, metaAssetId: 'act_20', metaConnectionId: 7, assignmentScope: 'clinic', clinicaId: 1 };
   const pageMapping = { ...accountMapping, id: 8, metaAssetId: '40' };
   const accountState = { id: '20', connectionId: 7, clinicIds: [1] };
@@ -170,6 +175,36 @@ test('nightly refresh queues a read-only Page check for the form it found while 
   assert.equal(state.queued[0].type, 'campaign_meta_page_reception');
   assert.deepEqual({ action: state.queued[0].payload.action, page: state.queued[0].payload.page_id, automatic: state.queued[0].payload.automatic },
     { action: 'check', page: '40', automatic: true });
+});
+
+test('scoped Meta refresh uses Ads read only for the selected reception account without enabling conversion activation', async () => {
+  const h = setupHarness('meta_ads');
+  const { state, deps } = h;
+  const scope = { scope_type: 'clinic', scope_id: 1 };
+  const env = { ...scopedMetaFlags(), CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES: 'clinic:1:google_ads:90' };
+  deps.env = env;
+  state.setting.accounts.push(account('meta_ads', '21'), account('google_ads', '91'));
+  deps.models.CampaignWorkspaceSetting.findAll = async ({ where }) => {
+    assert.ok(where[Op.or].every(owner => owner.scope_type === 'clinic' && owner.scope_id === 1));
+    return [state.setting, { ...state.setting, id: uid(2), scope_id: 2 }];
+  };
+  assert.equal((await enqueueDestinationRefreshes({}, deps)).queued, 1);
+  assert.equal(state.queued[0].payload.provider, 'meta_ads');
+  assert.equal(state.queued[0].payload.account_id, '20');
+  assert.equal(adsDestinationReaderEnabled(env, scope, '20'), true);
+  assert.equal(adsDestinationReaderEnabled(env, scope, '21'), false);
+  assert.equal(adsDestinationReaderEnabled(env, { ...scope, scope_id: 2 }, '20'), false);
+  assert.equal(workspaceSignalAvailable(scope, 'meta_ads', '20', env), false);
+  assert.equal(workspaceActivationAvailable(scope, env, 'meta_ads'), false);
+  assert.equal(workspaceSignalWorkerEnabled('meta_ads', env), false);
+  for (const flag of ['META_MARKETING_LEADGEN_ENABLED', 'META_MARKETING_ADS_SYNC_ENABLED',
+    'CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED', 'CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED',
+    'CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED']) {
+    assert.equal(setupProviderEnabled(scope, 'meta_ads', '20', { ...env, [flag]: 'false' }), false);
+  }
+  assert.equal(setupProviderEnabled(scope, 'meta_ads', '20', { ...env,
+    CAMPAIGN_WORKSPACE_META_RECEPTION_REFRESH_SCOPES: 'clinic:1:meta_ads:20,clinic:1:google_ads:90' }), false);
+  assert.equal(setupProviderEnabled(scope, 'meta_ads', '21', env), false);
 });
 
 test('opening preparation assigns a group in bounded batches even with provider checks closed', async () => {

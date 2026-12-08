@@ -858,6 +858,18 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(plannedRefreshes[0].payload.provider, 'google_ads');
     report.checks.push('the scheduled refresh reads only the authorized account setting from MySQL with global refresh closed');
 
+    const metaReceptionRefreshes = [];
+    const metaDispatch = await enqueueDestinationRefreshes({}, { models,
+      env: { CAMPAIGN_WORKSPACE_META_RECEPTION_REFRESH_SCOPES: `group:6:meta_ads:${metaId}`,
+        META_MARKETING_ADS_SYNC_ENABLED: 'true', META_MARKETING_LEADGEN_ENABLED: 'true' },
+      enqueue: async request => { metaReceptionRefreshes.push(request); return { created: true }; },
+    });
+    assert.deepEqual(metaDispatch, { status: 'completed', queued: 1, duplicates: 0, settings: 1, continued: false });
+    assert.equal(metaReceptionRefreshes[0].payload.account_id, metaId);
+    assert.equal(metaReceptionRefreshes[0].payload.provider, 'meta_ads');
+    assert.equal((await models.CampaignWorkspaceSetting.findByPk(metaReceptionRefreshes[0].payload.setting_id)).scope_id, 6);
+    report.checks.push('the Meta reception scope selects only its configured group and account in real MySQL with global refresh closed');
+
     const autoCampaignId = '597401';
     const autoCampaign = await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account,
       campaign_id: autoCampaignId, campaign_name: 'Campaña ficticia con etiquetado automático', status: 'ENABLED', last_seen_at: new Date() });
