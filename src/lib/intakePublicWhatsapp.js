@@ -1,7 +1,9 @@
 'use strict';
 
+const { Op } = require('sequelize');
 const { resolveWhatsappChannelRole } = require('./whatsapp-channel-role');
 const { normalizePhoneDigits } = require('./phone');
+const { configuredClinicIds } = require('./intake-page-clinic');
 
 function publicNumber(asset) {
   return normalizePhoneDigits(asset?.additionalData?.displayPhoneNumber
@@ -56,4 +58,58 @@ function resolvePublicWhatsapp({ clinic, assets = [], bindings = [], configured 
     whatsapp_capture_aliases: manual ? [manual] : []};
 }
 
-module.exports = { resolvePublicWhatsapp };
+async function loadPublicWhatsappAssets({ models, clinicIds, groupId, transaction }) {
+  const assets = await models.ClinicMetaAsset.findAll({
+    where: { assetType: 'whatsapp_phone_number', isActive: true, [Op.or]: [
+      { assignmentScope: 'clinic', clinicaId: { [Op.in]: clinicIds } },
+      ...(groupId > 0 ? [{ assignmentScope: 'group', grupoClinicaId: groupId }] : []),
+    ] }, attributes: ['id', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'assetType', 'isActive', 'metaAssetName',
+      'phoneNumberId', 'additionalData'], raw: true, transaction,
+  });
+  const bindings = assets.length ? await models.WhatsappChannelBinding.findAll({
+    where: { asset_id: { [Op.in]: assets.map(asset => asset.id) }, is_active: true },
+    attributes: ['clinic_id', 'asset_id', 'role', 'is_active'], raw: true, transaction,
+  }) : [];
+  return { assets, bindings };
+}
+
+function publicWhatsappRoutes({ clinic, assets, bindings }) {
+  const clinicId = Number(clinic.id_clinica);
+  const { whatsapp_capture_aliases: aliases } = resolvePublicWhatsapp({ clinic, assets, bindings });
+  const matches = new Map();
+  for (const asset of assets) {
+    const number = publicNumber(asset);
+    if (!number || !aliases.includes(number)) continue;
+    const owners = new Set(bindings.filter(binding => Number(binding.asset_id) === Number(asset.id))
+      .map(binding => Number(binding.clinic_id)));
+    const routed = asset.assignmentScope === 'clinic'
+      ? Number(asset.clinicaId) === clinicId && (!owners.size || (owners.size === 1 && owners.has(clinicId)))
+      : Number(asset.grupoClinicaId) === Number(clinic.grupoClinicaId) && owners.size === 1 && owners.has(clinicId);
+    const existing = matches.get(number) || [];
+    existing.push(routed ? asset : null);
+    matches.set(number, existing);
+  }
+  return new Map([...matches].filter(([, values]) => values.length === 1 && values[0])
+    .map(([number, [asset]]) => [number, asset]));
+}
+
+async function resolveGroupWhatsappOrigin({ models, config, phone }) {
+  const groupId = Number(config?.group_id);
+  const number = typeof phone === 'string' && /^\d{9,15}$/.test(phone) ? normalizePhoneDigits(phone) : null;
+  if (config?.assignment_scope !== 'group' || !Number.isSafeInteger(groupId) || groupId <= 0 || !number) return null;
+  const clinics = await models.Clinica.findAll({
+    where: { grupoClinicaId: groupId, estado_clinica: true },
+    attributes: ['id_clinica', 'grupoClinicaId', 'telefono_whatsapp'], raw: true,
+  });
+  if (!clinics.length) return null;
+  const { assets, bindings } = await loadPublicWhatsappAssets({ models, clinicIds: clinics.map(clinic => clinic.id_clinica), groupId });
+  const matchingAssets = assets.filter(asset => publicNumber(asset) === number);
+  if (matchingAssets.length !== 1 || !/^[1-9][0-9]{0,29}$/.test(matchingAssets[0].phoneNumberId || '')) return null;
+  // The relay signs the group and keeps the clicked number. Ownership comes from CRM, not a browser location hint.
+  const allowed = new Set(configuredClinicIds(config));
+  const clinic = clinics.find(candidate => (!allowed.size || allowed.has(Number(candidate.id_clinica)))
+    && publicWhatsappRoutes({ clinic: candidate, assets: matchingAssets, bindings }).get(number) === matchingAssets[0]);
+  return clinic ? { clinicId: Number(clinic.id_clinica), phoneId: matchingAssets[0].phoneNumberId } : null;
+}
+
+module.exports = { resolvePublicWhatsapp, loadPublicWhatsappAssets, publicWhatsappRoutes, resolveGroupWhatsappOrigin };

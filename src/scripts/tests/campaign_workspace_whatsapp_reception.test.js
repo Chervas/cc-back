@@ -57,6 +57,18 @@ test('a fresh provider text from the announced page can certify a Google or Meta
   assert.equal(meta.campaign.campaign_id, '100');
 });
 
+test('a group website reference bound to a receiving line requires that exact provider line', async () => {
+  const f = fixture();
+  f.origin.metadata = workspaceWhatsappOriginMetadata({ body: { metadata: { campaign_web_origin: { receiving_phone_id: '891' } } },
+    config: { id: 3 }, authentication: 'intake_config_hmac', pageUrl: page, receivingPhoneId: '890' });
+  assert.equal(f.origin.metadata.campaign_web_origin.receiving_phone_id, '890');
+  assert.equal(await f.run(), null);
+  f.message.metadata.phone_number_id = '891';
+  assert.equal(await f.run(), null);
+  f.message.metadata.phone_number_id = '890';
+  assert.equal((await f.run()).fields.google_ads_campaign_id, '100');
+});
+
 test('only an explicitly consented website click can follow a new WhatsApp contact into Google measurement', async () => {
   const config = { id: 3, config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' } } };
   const metadata = (body, authentication = 'intake_config_hmac', intakeConfig = config) =>

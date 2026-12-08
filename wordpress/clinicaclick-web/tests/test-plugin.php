@@ -1678,6 +1678,36 @@ $tests['ordinary WordPress event relay keeps the direct server-side HMAC contrac
     }
 };
 
+$tests['a shared WordPress installation sends the clicked WhatsApp number under its signed group'] = static function () {
+    $setup = ccw_test_setup_intake('ordinary-group-whatsapp');
+    $runtime = CCW_Config::runtime_configuration();
+    $runtime['measurement']['scope_type'] = 'group';
+    $runtime['measurement']['scope_id'] = 29;
+    CCW_Config::set_runtime_configuration($runtime);
+    $url = 'https://api.example.test/api/intake/whatsapp-origin';
+    $captured = array();
+    $GLOBALS['ccw_test_http'][$url] = static function ($requested_url, $args) use (&$captured) {
+        $captured = $args;
+        return array('code' => 200, 'body' => '{"success":true}');
+    };
+    $server = $setup['server'];
+    $server['CONTENT_TYPE'] = 'application/json';
+    $server['HTTP_REFERER'] = 'https://cliente.example.test/ofertas/?gad_campaignid=1701';
+    $result = ccw_test_event_process($setup['bridge'], $server, array(
+        'schema_version' => 1,
+        'endpoint' => 'whatsapp-origin',
+        'payload' => array('clinic_id' => 802, 'group_id' => 888, 'ref' => 'a5974020',
+            'metadata' => array('wa_phone' => '34600000056', 'location_id' => 802)),
+    ));
+    ccw_test_assert(($result['body']['success'] ?? false) === true, 'group relay was rejected');
+    $signed = json_decode($captured['body'], true);
+    ccw_test_assert($signed['group_id'] === 29 && !isset($signed['clinic_id']), 'group relay did not enforce signed ownership');
+    ccw_test_assert($signed['metadata']['wa_phone'] === '34600000056', 'group relay discarded the receiving number');
+    ccw_test_assert($signed['page_url'] === $server['HTTP_REFERER'], 'group relay did not preserve the page');
+    ccw_test_assert(hash_equals(hash_hmac('sha256', $captured['body'], $setup['secret']), $captured['headers']['X-CC-Signature']),
+        'group relay HMAC mismatch');
+};
+
 $tests['ordinary WordPress event relay remains active after the last landing is retired'] = static function () {
     $setup = ccw_test_setup_intake('ordinary-event-after-retirement');
     (new CCW_Cache())->retire(array(

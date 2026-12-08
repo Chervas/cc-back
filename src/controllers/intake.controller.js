@@ -26,7 +26,7 @@ const MetaConnection = db.MetaConnection;
 const ClinicGoogleAdsAccount = db.ClinicGoogleAdsAccount;
 const IntakeConfig = db.IntakeConfig;
 const { scopeWhatsAppFlows } = require('../lib/intakeWhatsAppDestination');
-const { resolvePublicWhatsapp } = require('../lib/intakePublicWhatsapp');
+const { resolvePublicWhatsapp, resolveGroupWhatsappOrigin } = require('../lib/intakePublicWhatsapp');
 const ExternalCampaignInventory = db.ExternalCampaignInventory;
 const ChatFlowTemplate = db.ChatFlowTemplate;
 const ClinicaHorario = db.ClinicaHorario;
@@ -5817,14 +5817,23 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
   if (groupIdParsed === null && domainGroupId !== null) {
     groupIdParsed = domainGroupId;
   }
+  let receivingPhoneId = null;
   if (clinicIdParsed === null && groupIdParsed !== null) {
-    const pageClinic = await resolveClinicByPageUrlWithinGroup(
-      groupIdParsed,
-      pageUrl,
-      [cfg, groupCfg, domainCfg].find((record) => record?.assignment_scope === 'group') || null,
-    );
-    clinicIdParsed = parseInteger(pageClinic?.id_clinica)
-      || await resolveFallbackClinicForGroup(groupIdParsed);
+    const signedGroup = cfg?.assignment_scope === 'group' && Number(cfg.group_id) === groupIdParsed
+      && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source);
+    const destination = signedGroup ? await resolveGroupWhatsappOrigin({ models: db, config: cfg, phone: body.metadata?.wa_phone }) : null;
+    if (destination) {
+      clinicIdParsed = destination.clinicId;
+      receivingPhoneId = destination.phoneId;
+    } else {
+      const pageClinic = await resolveClinicByPageUrlWithinGroup(
+        groupIdParsed,
+        pageUrl,
+        [cfg, groupCfg, domainCfg].find((record) => record?.assignment_scope === 'group') || null,
+      );
+      clinicIdParsed = parseInteger(pageClinic?.id_clinica)
+        || await resolveFallbackClinicForGroup(groupIdParsed);
+    }
   }
   if (clinicIdParsed === null && groupIdParsed === null) {
     return res.status(400).json({ success: false, message: 'clinic_id o group_id requerido' });
@@ -5860,13 +5869,14 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
     ttclid: truncateString(body.ttclid, 128),
     event_id: truncateString(req.headers[EVENT_ID_HEADER] || body.event_id || body.eventId, 128),
     expires_at: expiresAt,
-    metadata: workspaceWhatsappOriginMetadata({ body, config: cfg, authentication: intakeAuthentication.source, pageUrl }),
+    metadata: workspaceWhatsappOriginMetadata({ body, config: cfg, authentication: intakeAuthentication.source, pageUrl, receivingPhoneId }),
   };
 
   // A retry can recover the same reference. It cannot change its destination or extend its original lifetime.
   const [record, created] = await WhatsAppWebOrigin.findOrCreate({ where: { ref }, defaults: payload });
   if (!created && (Number(record.clinic_id) !== Number(clinicIdParsed) || Number(record.group_id) !== Number(groupIdParsed)
-    || record.page_url !== pageUrl)) {
+    || record.page_url !== pageUrl || (record.metadata?.campaign_web_origin?.receiving_phone_id
+      && record.metadata.campaign_web_origin.receiving_phone_id !== receivingPhoneId))) {
     return res.status(409).json({ success: false, code: 'whatsapp_web_reference_conflict' });
   }
 

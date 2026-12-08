@@ -887,6 +887,55 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     report.checks.push('signed web events, contacts and WhatsApp references recover the exact clinic campaign account with click consent; invalid signature, missing consent and replay cannot add or change ownership');
 
+    const sharedDomain = 'shared-website.example.invalid';
+    const sharedPage = `https://${sharedDomain}/ofertas/?gad_campaignid=1701`;
+    const sharedSite = await models.IntakeConfig.create({ assignment_scope: 'group', group_id: assignmentGroup,
+      hmac_key: randomBytes(32).toString('hex'), domains: [sharedDomain], config: {
+        features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' }, locations: [{ id: 801 }, { id: 802 }],
+      } });
+    const createReceptionLine = (clinicId, phoneNumber, providerId, extra = {}) => models.ClinicMetaAsset.create({
+      clinicaId: clinicId, assignmentScope: 'clinic', assetType: 'whatsapp_phone_number', isActive: true,
+      metaAssetId: providerId, phoneNumberId: providerId, additionalData: { displayPhoneNumber: phoneNumber }, ...extra,
+    });
+    await createReceptionLine(801, '34600000055', '7801');
+    const intendedLine = await createReceptionLine(802, '34600000056', '7802');
+    await createReceptionLine(802, '34600000057', '7803');
+    const sharedOrigin = { ref: 'a5974020', group_id: assignmentGroup, domain: sharedDomain, page_url: sharedPage,
+      gclid: 'ficticio', consent: clickConsent, metadata: { wa_phone: '34600000056', location_id: 802 } };
+    const submitSharedOrigin = (payload, key = sharedSite.hmac_key) => sendOrigin(payload, key);
+    assert.equal((await submitSharedOrigin(sharedOrigin, 'wrong-key')).status, 401);
+    assert.equal((await submitSharedOrigin(sharedOrigin)).status, 200);
+    const sharedSaved = await models.WhatsAppWebOrigin.findOne({ where: { ref: sharedOrigin.ref } });
+    assert.equal(sharedSaved.clinic_id, 802);
+    assert.equal(sharedSaved.group_id, assignmentGroup);
+    assert.equal(sharedSaved.google_ads_customer_id, assignmentAccount);
+    assert.equal(sharedSaved.metadata.campaign_web_origin.receiving_phone_id, '7802');
+    assert.equal((await submitSharedOrigin(sharedOrigin)).body.created, false);
+    assert.equal((await submitSharedOrigin({ ...sharedOrigin, metadata: { wa_phone: '34600000057' } })).status, 409);
+    assert.equal((await sharedSaved.reload()).metadata.campaign_web_origin.receiving_phone_id, '7802');
+    const { resolveWebWhatsappReception } = require('../../services/campaignWorkspaceWhatsappReception.service');
+    const checkReception = (phoneId, clinicId = 802) => sql.transaction(transaction => resolveWebWhatsappReception({
+      models, clinicId, occurredAt: Date.now(), transaction, message: { id: 18, direction: 'inbound',
+        content: `Hola, quiero pedir cita [cc_ref:${sharedOrigin.ref}]`, metadata: { provider_type: 'text', phone_number_id: phoneId } },
+      loadInventory: async () => ({ campaigns: [{ provider: 'google_ads', account_id: assignmentAccount, campaign_id: '1701',
+        clinicId: 802, assigned: true, paused: false, destinationComplete: true, urls: [`https://${sharedDomain}/ofertas/`] }] }),
+    }));
+    assert.equal((await checkReception('7802')).fields.google_ads_campaign_id, '1701');
+    assert.equal(await checkReception('7803'), null);
+    assert.equal(await checkReception('7802', 801), null);
+    const otherOrigin = (ref, phone = '34600000056') => ({ ...sharedOrigin, ref, metadata: { wa_phone: phone, location_id: 802 } });
+    const duplicateLine = await createReceptionLine(801, '34600000056', '7804');
+    assert.equal((await submitSharedOrigin(otherOrigin('a5974021'))).status, 200);
+    const ambiguous = await models.WhatsAppWebOrigin.findOne({ where: { ref: 'a5974021' } });
+    assert.equal(ambiguous.metadata.campaign_web_origin.receiving_phone_id, undefined);
+    await duplicateLine.update({ isActive: false });
+    await models.WhatsappChannelBinding.create({ asset_id: intendedLine.id, clinic_id: 801, role: 'secondary' });
+    assert.equal((await submitSharedOrigin(otherOrigin('a5974022'))).status, 200);
+    const reassigned = await models.WhatsAppWebOrigin.findOne({ where: { ref: 'a5974022' } });
+    assert.equal(reassigned.metadata.campaign_web_origin.receiving_phone_id, undefined);
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    report.checks.push('shared WordPress website references use the exact linked receiving number, reject mismatched receipts and remain idempotent');
+
     const exclusiveCampaignId = '597402';
     await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account,
       campaign_id: exclusiveCampaignId, campaign_name: 'Campaña ficticia de una clínica', status: 'ENABLED' });
