@@ -3,6 +3,7 @@ require('./fixtures/security_offline_runtime.cjs');
 const { test } = require('node:test'); const assert = require('node:assert/strict');
 const fs = require('node:fs'); const { Module } = require('node:module');
 const { deriveMetaCampaignSpendFacts: derive } = require('../../services/campaignWorkspaceMetaSpend.service');
+const { createMetaCurrencyReader } = require('../../services/campaignWorkspaceMetaCurrency.service');
 const { aggregateReport, reportPeriod } = require('../../services/campaignWorkspaceReport.service');
 const { externalCampaignIdentityKey: key } = require('../../services/externalCampaignAssignmentTargets.service');
 const now = new Date('2026-11-23T01:00:00Z'), period = reportPeriod(7, now);
@@ -14,6 +15,23 @@ const ad = (changes = {}) => ({ ...identity, account_id: 'act_10001', id: '30001
   metricsUpdatedAt: '2026-11-22T12:00:00Z', ...changes });
 const aggregate = (ads, facts = [], campaigns = [campaign()]) => aggregateReport({ campaigns,
   facts: [...facts, ...derive({ campaigns, facts, ads })], ads, period, now });
+
+test('Meta spend currency is verified for the bound account and shared across concurrent reads', async () => {
+  let calls = 0;
+  const reader = createMetaCurrencyReader({ broker: {
+    prepare: async mappingId => ({ mappingId, scopeKey: 'group:25', id: '10001', kind: 'ad_account' }),
+    read: async (state, _operation, { authorize }) => {
+      calls++;
+      authorize(state);
+      return { id: 'act_10001', currency: 'EUR' };
+    },
+  } });
+  const mapping = { id: 11 };
+  assert.deepEqual(await Promise.all([reader(mapping, 'group:25', '10001'), reader(mapping, 'group:25', '10001')]), ['EUR', 'EUR']);
+  assert.equal(calls, 1);
+  assert.equal(await reader(mapping, 'group:26', '10001'), null);
+  assert.equal(await reader(mapping, 'group:25', '10002'), null);
+});
 
 test('stored ad-only Meta metrics become observed campaign spend while preserving ad detail', () => {
   const result = aggregate([ad()]); const row = result.rows[0];

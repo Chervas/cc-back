@@ -17,6 +17,7 @@ const { loadGoogleNativeEvidence } = require('./campaignWorkspaceGoogleReception
 const { loadMetaSignalEvidence } = require('./campaignWorkspaceSignalEvidence.service');
 const { loadGoogleSignalEvidence } = require('./campaignWorkspaceGoogleSignalEvidence.service');
 const { deriveMetaCampaignSpendFacts } = require('./campaignWorkspaceMetaSpend.service');
+const { attachMetaSpendCurrencies } = require('./campaignWorkspaceMetaCurrency.service');
 
 const LEAD_FIELDS = ['id', 'clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail', 'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'created_at'];
 const GOOGLE_MAPPING_FIELDS = ['id', 'customerId', 'descriptiveName', 'currencyCode', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'lastSyncedAt'];
@@ -261,6 +262,7 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
   // Current Meta sync stores ad-level snapshots. Reuse only the scoped hierarchy
   // already loaded above; native campaign snapshots take precedence per day.
   facts.push(...deriveMetaCampaignSpendFacts({ campaigns, facts, ads }));
+  await attachMetaSpendCurrencies({ models, scope, inventory, campaigns, facts });
   await attachLeadAdvertisingIdentities({ models, leads });
   leads = await loadReportingPatientContexts({ models, leads });
   // The budget reader still follows its explicit lead/appointment chain. A care lead
