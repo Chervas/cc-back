@@ -153,6 +153,7 @@ const SCHEDULED_JOB_DEFINITIONS = Object.freeze({
   campaignWorkspaceDestinationRefresh: Object.freeze({
     type: 'campaign_workspace_destinations_refresh', priority: 'low', executorMethod: 'executeCampaignWorkspaceDestinationRefresh',
     enabledEnv: 'CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED', usesIntegrationLease: false,
+    enabledWhen: env => require('../lib/campaignWorkspaceRollout').scopedGoogleDestinationRefreshTargets(env).length > 0,
     attachJobRequestId: true,
   }),
   webDomainReconciliation: Object.freeze({

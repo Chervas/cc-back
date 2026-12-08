@@ -31,6 +31,13 @@ function workspaceSignalAvailable({ scope_type, scope_id }, provider, accountId,
   return entries === null || entries.includes(`${scope_type}:${scope_id}:${provider}:${accountId}`);
 }
 
+function scopedGoogleDestinationRefreshTargets(env = process.env) {
+  if (env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED !== undefined) return [];
+  return (rolloutEntries(env) || []).map(entry => entry.split(':'))
+    .filter(([, , provider]) => provider === 'google_ads')
+    .map(([scope_type, scopeId, provider, account_id]) => ({ scope_type, scope_id: Number(scopeId), provider, account_id }));
+}
+
 function workspaceOptimizationEnabled(env = process.env) {
   return env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES === undefined
     && env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true'
@@ -38,4 +45,4 @@ function workspaceOptimizationEnabled(env = process.env) {
 }
 
 module.exports = { workspaceSignalWorkerEnabled, workspaceActivationAvailable,
-  workspaceSignalAvailable, workspaceOptimizationEnabled };
+  workspaceSignalAvailable, workspaceOptimizationEnabled, scopedGoogleDestinationRefreshTargets };

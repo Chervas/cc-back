@@ -64,7 +64,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
   const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
   const { resolveWorkspaceSignalRoute } = require('../../services/campaignWorkspaceSignalRouting.service');
-  const { requestSetupChecks, runDestinationRefresh, JOB_TYPE, SETUP_ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+  const { requestSetupChecks, runDestinationRefresh, enqueueDestinationRefreshes, JOB_TYPE, SETUP_ORIGIN, ORIGIN } = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const { hasMarketingClinicScopeAccess, getAccessibleMarketingClinicIds } = require('../../lib/marketingScopeAccess');
   const { buildVerificationConfigHash, issueVerificationAttestation } = require('../../lib/intake-verification-attestation');
   const verifiedSite = (clinicId, host, formCaptureEnabled = true, phoneCaptureEnabled = false, webEventsEnabled = false) => {
@@ -846,6 +846,17 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(afterAssignment.automaticReceptionCheck, false);
     assert.deepEqual(await ok(request('POST', '/preparation/reception-check', {}, assignmentScope)), { success: true, pending: 0 });
     report.checks.push('authenticated preparation assigns and audits exactly one fresh named campaign in MySQL with Google closed; ambiguous and excluded campaigns stay untouched');
+
+    const plannedRefreshes = [];
+    const dispatch = await enqueueDestinationRefreshes({}, { models,
+      env: { CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES: `group:${assignmentGroup}:google_ads:${assignmentAccount}` },
+      enqueue: async request => { plannedRefreshes.push(request); return { created: true }; },
+    });
+    assert.deepEqual(dispatch, { status: 'completed', queued: 1, duplicates: 0, settings: 1, continued: false });
+    assert.equal(plannedRefreshes[0].origin, ORIGIN);
+    assert.equal(plannedRefreshes[0].payload.account_id, assignmentAccount);
+    assert.equal(plannedRefreshes[0].payload.provider, 'google_ads');
+    report.checks.push('the scheduled refresh reads only the authorized account setting from MySQL with global refresh closed');
 
     const autoCampaignId = '597401';
     const autoCampaign = await models.ExternalCampaignInventory.create({ provider: 'google_ads', customer_id: account,

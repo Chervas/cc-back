@@ -661,7 +661,7 @@ class MetaSyncJobs {
     if (!definition) {
       throw new Error(`Job periódico '${jobName}' no definido en el catálogo`);
     }
-    if (definition.enabledEnv && process.env[definition.enabledEnv] !== 'true') {
+    if (definition.enabledEnv && process.env[definition.enabledEnv] !== 'true' && !definition.enabledWhen?.(process.env)) {
       return { status: 'disabled', queued: false, job_type: definition.type };
     }
     if (definition.runtimeNamespaces && !definition.runtimeNamespaces.includes(jobRequestsService.getCurrentRuntimeNamespace())) {

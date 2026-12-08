@@ -364,6 +364,7 @@ async function testPublicationHealthMonitorUsesDurableScheduledHandler() {
 async function testDestinationRefreshGateAndHandlers() {
   const service = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const previousGate = process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
+  const previousScope = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
   const originals = { enqueue: jobRequestsService.enqueueUniqueJobRequest,
     dispatch: service.enqueueDestinationRefreshes, check: service.runDestinationRefresh };
   const calls = [];
@@ -373,12 +374,20 @@ async function testDestinationRefreshGateAndHandlers() {
   };
   try {
     delete process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
+    delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
     assert.equal((await jobs.executeCampaignWorkspaceDestinationRefresh()).disabled, true);
     assert.equal(calls.length, 0);
-    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = 'group:29:meta_ads:80';
+    assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = 'group:29:google_ads:20';
     await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh');
     assert.equal(calls[0].type, service.DISPATCH_TYPE);
+    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+    assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
+    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh');
+    assert.equal(calls[1].type, service.DISPATCH_TYPE);
     service.enqueueDestinationRefreshes = async (payload, dependencies) => {
       assert.deepEqual(payload, { after_setting_id: 'cursor' }); assert.equal(dependencies.jobRequestId, 902);
       return { status: 'completed', queued: 3 };
@@ -397,6 +406,8 @@ async function testDestinationRefreshGateAndHandlers() {
     service.runDestinationRefresh = originals.check;
     if (previousGate === undefined) delete process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
     else process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = previousGate;
+    if (previousScope === undefined) delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+    else process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = previousScope;
   }
 }
 

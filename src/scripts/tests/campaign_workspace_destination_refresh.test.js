@@ -223,15 +223,13 @@ test('opening preparation assigns a group in bounded batches even with provider 
   assert.deepEqual(await request(), { success: true, pending: 0 });
 });
 
-test('a scoped Google pilot refreshes expired destinations only when opening preparation', async () => {
+test('opening preparation still checks expired destinations for the exact Google pilot', async () => {
   const h = setupHarness();
   delete h.state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
   h.state.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = 'clinic:1:google_ads:20';
   h.state.campaigns[0].destinationCheckedAt = new Date(+NOW - 86400000).toISOString();
   h.state.campaigns[1].destinationCheckedAt = NOW.toISOString();
   h.state.campaigns[2].status = 'PAUSED';
-  assert.equal((await enqueueDestinationRefreshes({}, h.deps)).disabled, true);
-  assert.equal((await h.run()).disabled, true);
   assert.deepEqual(await h.request(), { success: true, pending: 1 });
   const [work] = h.jobs.values();
   assert.equal(work.payload.landing_only, undefined);
@@ -240,6 +238,35 @@ test('a scoped Google pilot refreshes expired destinations only when opening pre
   assert.deepEqual(await h.run(work.payload, work), { status: 'completed', checked: 1, cached: 0,
     pending_assignment: 0, continued: false, campaign_id: '30' });
   assert.deepEqual(h.state.refreshed, ['30']);
+});
+
+test('the nightly pilot dispatches only the authorized account and checks only its expired active destinations', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  state.env = { CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES: 'clinic:1:google_ads:20' };
+  deps.env = state.env;
+  state.setting.accounts.push(account('google_ads', '21'), account('meta_ads'));
+  deps.models.CampaignWorkspaceSetting.findAll = async ({ where }) => {
+    assert.deepEqual(where[Op.or], [{ scope_type: 'clinic', scope_id: 1 }]);
+    return [state.setting, { ...state.setting, id: uid(2), scope_id: 2 }];
+  };
+  state.campaigns[0].destinationCheckedAt = new Date(+NOW - 86400000).toISOString();
+  state.campaigns[1].destinationCheckedAt = NOW.toISOString();
+  state.campaigns[2].status = 'PAUSED';
+  const dispatch = await enqueueDestinationRefreshes({}, deps);
+  assert.equal(dispatch.queued, 1);
+  const [work] = state.queued;
+  assert.equal(work.origin, ORIGIN);
+  assert.equal(work.payload.setting_id, state.setting.id);
+  assert.deepEqual({ provider: work.payload.provider, accountId: work.payload.account_id }, { provider: 'google_ads', accountId: '20' });
+  assert.deepEqual(await h.run(work.payload, work), { status: 'completed', checked: 1, cached: 0,
+    pending_assignment: 0, continued: false, campaign_id: '30' });
+  assert.deepEqual(state.refreshed, ['30']);
+  state.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = 'clinic:1:google_ads:21';
+  assert.equal((await h.run(work.payload, work)).disabled, true);
+  state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+  assert.equal((await enqueueDestinationRefreshes({}, deps)).disabled, true);
+  assert.deepEqual(state.refreshed, ['30']);
 });
 
 test('scoped preparation requires an exact Google account and honors disabling or removing the pilot', async () => {
