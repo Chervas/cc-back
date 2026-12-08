@@ -11,11 +11,11 @@ function createMetaCurrencyReader({ broker, now = Date.now }) {
     const key = `${scopeKey}:${mapping.id}:${accountId}`;
     const cached = cache.get(key);
     if (cached?.until > now()) return cached.result;
-    const entry = { until: now() + 6000 };
+    const entry = { until: now() + 10000 };
     entry.result = (async () => {
       try {
         const context = await broker.prepare(mapping.id);
-        const asset = await broker.read(context, ASSET, { timeoutMs: 2500, authorize: state => {
+        const asset = await broker.read(context, ASSET, { timeoutMs: 6500, authorize: state => {
           if (state.scopeKey !== scopeKey || state.kind !== 'ad_account' || state.id !== accountId
             || state.mappingId !== mapping.id) throw Object.assign(Error('scope_denied'), { code: 'scope_denied' });
         } });
