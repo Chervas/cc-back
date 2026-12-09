@@ -7,7 +7,8 @@ const { settingScope, publicSettings, validateAccountSelection } = require('./ca
 const { loadWorkspaceInventory } = require('./campaignWorkspace.service');
 const { loadWorkspacePreparation, verifiedCampaigns, verifiedMeasurementPlan, losesActiveCampaignCoverage } = require('./campaignWorkspacePreparation.service');
 const { buildCampaignModeContract, CAMPAIGN_MODES, resolveActiveModeForScope } = require('./campaignMode.service');
-const { CAPI, signalTarget, loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
+const { CAPI, signalTarget, currentGrant, loadSignalAuthorizationReview, verifySignalDestination } = require('./campaignWorkspaceSignalAuthorization.service');
+const { assertGoogleAdsGrantTransport } = require('./googleAdsGrantTransport.service');
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
 const { accountIncludes, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
@@ -178,16 +179,30 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     const version = Number(setting.version) + 1;
     await setting.update({ activation, version, updated_by_user_id: actorId }, { transaction });
     if (input.signals.enabled) {
-      const scopes = new Map(); const grants = new Map();
+      const scopes = new Map(); const verifiedDestinations = new Map();
+      const googleGrants = new Map(); const googleTransports = new Map();
       const loadScope = args => {
         if (!scopes.has(args.clinicId)) scopes.set(args.clinicId, loadSignalRoutingScope(args));
         return scopes.get(args.clinicId);
       };
+      // Reuse locked grants within the activation. Each event still checks its own destination.
+      const resolveGrant = args => {
+        if (args.account.provider !== 'google_ads') return currentGrant(args);
+        const key = JSON.stringify([args.scope, args.account.account_id, args.events]);
+        if (!googleGrants.has(key)) googleGrants.set(key, currentGrant(args));
+        return googleGrants.get(key);
+      };
+      const assertTransport = (grant, options) => {
+        if (!googleTransports.has(grant)) googleTransports.set(grant, new Map());
+        const verifiedClinics = googleTransports.get(grant);
+        if (!verifiedClinics.has(options.clinicId)) verifiedClinics.set(options.clinicId, assertGoogleAdsGrantTransport(grant, options));
+        return verifiedClinics.get(options.clinicId);
+      };
       const verify = args => {
         const key = JSON.stringify([args.clinicId, args.provider, args.accountId, args.setting.id, args.setting.version,
           args.eventName, args.destinationId, args.provider === 'meta_ads' ? args.campaignId : null]);
-        if (!grants.has(key)) grants.set(key, verifySignalDestination(args));
-        return grants.get(key);
+        if (!verifiedDestinations.has(key)) verifiedDestinations.set(key, verifySignalDestination({ ...args, resolveGrant }));
+        return verifiedDestinations.get(key);
       };
       // Validate the effective clinic/group intersection before committing the mandate.
       const covered = new Map(signals.accounts.map(account => [accountKey(account), account]));
@@ -201,7 +216,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
           try {
             const route = await resolveRoute({ models, clinicId: campaign.clinicId, provider: campaign.provider,
               accountId: campaign.account_id, campaignId: campaign.campaign_id, eventName,
-              crmEventSource: CRM_MILESTONE_SOURCE, now: now(), transaction, loadScope, verify });
+              crmEventSource: CRM_MILESTONE_SOURCE, now: now(), transaction, loadScope, verify, assertTransport });
             if (!route) fail('workspace_signal_authorization_required');
             if (account?.transport === CAPI) verifiedCapi.add(JSON.stringify([accountKey(account), campaign.clinicId, eventName]));
           } catch (error) {

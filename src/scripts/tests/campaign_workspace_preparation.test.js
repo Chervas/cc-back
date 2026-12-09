@@ -108,7 +108,8 @@ test('a Meta access check hint does not invalidate the reviewed Google authoriza
     accounts: [google, account] }, readyAuthorization: { destinations: [{ ...google,
       events: [{ event: 'lead', destination_id: '10' }] }] } }) });
 
-  const displayed = await read({ ...meta, meta_check_available: true, meta_check_pending: false });
+  const displayed = await read({ ...meta, status: 'checking', meta_check_available: true, meta_check_pending: false,
+    retry_at: '2026-09-10T14:30:00Z' });
   const locked = await read(meta);
   assert.equal(displayed.signals.accounts[1].meta_check_available, true);
   assert.equal(displayed.revision, locked.revision);
