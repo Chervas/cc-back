@@ -542,6 +542,33 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(googleSetup.requested_by, actor);
     assert.equal(scheduledChecks.at(-1), googleSetup.id);
     report.checks.push('saving conversion preferences queues the first Google conversion check without waiting for a browser or changing delivery');
+
+    process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED = 'true';
+    await metaCampaign.update({ destination_detection: { source: 'workspace_meta_graph', kind: 'lead_form',
+      read_method: 'ads', status: 'checked', complete: true, checked_at: new Date().toISOString(), urls: [] } });
+    await Promise.all([1, 2].map(() => ok(request('POST', '/preparation/reception-check', {}, groupScope))));
+    const { JOB_TYPES: firstCheckJobs, runFirstCheck } = require('../../services/campaignWorkspaceFirstCheck.service');
+    const metaChecks = await models.JobRequest.findAll({ where: { type: firstCheckJobs.meta_ads, origin: SETUP_ORIGIN }, raw: true });
+    assert.equal(metaChecks.length, 1);
+    const [metaCheck] = metaChecks;
+    assert.deepEqual(metaCheck.payload.clinic_ids, [81, 82]);
+    assert.equal(metaCheck.requested_by, actor);
+    assert.equal(scheduledChecks.filter(id => id === metaCheck.id).length, 1);
+    const backgroundCheck = await runFirstCheck(metaCheck.payload, metaCheck, { models, hasAccess,
+      checkMeta: async options => {
+        assert.equal(options.background, true);
+        assert.equal(options.input.account_id, metaId);
+        assert.equal(options.input.automatic, true);
+        assert.equal(await options.hasAccess({ userId: actor, clinicIds: [81, 82], access: 'write' }), true);
+        return { success: true, capi_access: { targets: [{ clinic_id: 82, verified: true }] } };
+      },
+    });
+    assert.deepEqual(backgroundCheck, { status: 'completed', checked: true });
+    assert.deepEqual((await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true })).activation,
+      activeGroup.activation);
+    delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
+    await metaCampaign.update({ destination_detection: null });
+    report.checks.push('concurrent setup requests persist one first Meta pixel check; the worker reads the account in its current clinic scope without activating delivery');
     const routeChecks = [];
     const checkedAt = Date.now() - 1500;
     partialSignalEvidence = {
@@ -590,6 +617,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
     assert.equal(wrongAccount.status, 409);
     assert.equal(wrongAccount.body.error, 'workspace_signal_preparation_required');
+    const jobsBeforeActivation = await models.JobRequest.count();
     if (browserWidth) {
       await new Promise((resolve, reject) => {
         const run = execFile(process.execPath, [path.join(__dirname, 'fixtures', 'campaign_workspace_chromium.fixture.cjs')],
@@ -620,7 +648,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
-    assert.equal(await models.JobRequest.count(), 4);
+    assert.equal(await models.JobRequest.count(), jobsBeforeActivation);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';

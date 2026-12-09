@@ -346,6 +346,34 @@ test('a pending CAPI installation keeps reception and does not ask the clinic fo
   assert.equal((await run()).capi_access.targets[0].verified, true);
 });
 
+test('background CAPI preparation keeps a known permission issue until a manual check or expiry', async () => {
+  const h = harness();
+  const input = () => ({ account_id: '20', automatic: true, expected_version: h.state.setting.version });
+  const options = { capiEnabled: () => true, recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }],
+    adsReader: { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1] }) } };
+  await assert.rejects(h.run(input(), { ...options, background: true }), { code: 'workspace_meta_capi_pending' });
+  assert.deepEqual(h.state.calls, []);
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  let checks = 0;
+  let authorized = false;
+  options.capiBroker = { async check() {
+    checks++;
+    if (!authorized) throw Object.assign(Error('no access'), { code: 'scope_denied' });
+    return { clinicId: 1, datasetId: '30', datasetReadVerified: true, deliveryVerified: false };
+  } };
+  const first = await h.run(input(), { ...options, background: true });
+  assert.equal(first.capi_access.targets[0].check_issue, 'access_required');
+  assert.deepEqual(await h.run(input(), { ...options, background: true }), first);
+  assert.equal(checks, 1);
+  h.state.date = new Date(+h.state.date + TTL_MS);
+  const expired = await h.run(input(), { ...options, background: true });
+  assert.equal(expired.capi_access.targets[0].check_issue, 'access_required');
+  assert.equal(checks, 2);
+  authorized = true;
+  assert.equal((await h.run(input(), options)).capi_access.targets[0].verified, true);
+  assert.equal(checks, 3);
+});
+
 test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {
   const h = harness();
   h.scope.groupId = 8;

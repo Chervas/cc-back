@@ -8,7 +8,7 @@ const CHECK_LEASE_MS = 120000;
 const CHECK_ISSUES = new Set(['pixel_required', 'access_required', 'rate_limited', 'check_unavailable']);
 const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); };
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
-const enabled = () => process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
+const enabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
 const brokerEventName = { lead: 'Lead', contact: 'Contact', qualified_lead: 'QualifiedLead', schedule: 'Schedule' };
 const capiEventOrigin = event => Object.hasOwn(brokerEventName, event)
   ? ['lead', 'contact'].includes(event) ? 'web' : 'native' : null;
@@ -109,8 +109,10 @@ function deliveryProof(context, targets, events, now) {
 }
 
 async function checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext, loadTargets, assureEnabled = enabled,
-  broker = require('./metaWorkspaceCapiBroker.service').forModels(models), now }) {
+  broker = require('./metaWorkspaceCapiBroker.service').forModels(models), now, background = false }) {
   if (input.automatic !== true || !assureEnabled()) fail('workspace_meta_capi_pending');
+  const resolved = (row, time) => reusable(row, time) || retryAt(row, time)
+    || background && ['access_required', 'pixel_required', 'setup_pending'].includes(row?.check_issue);
   const runId = randomUUID();
   const update = async (context, transaction, record) => {
     const config = context.setting.signal_preparation;
@@ -139,10 +141,11 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     if (current?.status === 'checking') fail('workspace_meta_check_busy');
     if (current?.status === 'checked' && targets.every(target => {
       const row = current.targets.find(item => sameTarget(item, target));
-      return target.blockedReason || reusable(row, time) || retryAt(row, time);
+      return target.blockedReason || resolved(row, time);
     })) return { context, targets, cached: current };
     const previous = context.setting.signal_preparation?.meta_capi?.[context.accountId];
     const prior = current || (previous?.status === 'checked' && previous.context_fingerprint === context.capiFingerprint
+      && (!background || timestamp(previous.checked_at) <= +time && timestamp(previous.checked_at) + TTL_MS > +time)
       && Array.isArray(previous.targets) ? previous : null);
     const fingerprint = revision([context.capiFingerprint, fields(targets)]);
     await update(context, transaction, { schema_version: 1, status: 'checking', run_id: runId, fingerprint,
@@ -160,7 +163,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       continue;
     }
     const previous = started.prior?.targets.find(row => sameTarget(row, target));
-    if (reusable(previous, now()) || retryAt(previous, now())) {
+    if (resolved(previous, now())) {
       checked.push(previous);
       continue;
     }
@@ -196,4 +199,4 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   });
 }
 
-module.exports = { checkBrokerPreparation, currentProof, projection, enabled, deliveryProof, capiEventOrigin, campaignSupportsCapiEvent };
+module.exports = { CHECK_LEASE_MS, checkBrokerPreparation, currentProof, projection, enabled, deliveryProof, capiEventOrigin, campaignSupportsCapiEvent };

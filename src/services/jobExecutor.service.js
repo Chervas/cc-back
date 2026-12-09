@@ -592,7 +592,10 @@ const JOB_HANDLERS = {
     require('./campaignWorkspaceDestinationRefresh.service').runDestinationRefresh(payload, jobRequest)
   ),
   campaign_workspace_google_first_check: async (payload = {}, jobRequest = null) => (
-    require('./campaignWorkspaceGoogleFirstCheck.service').runGoogleFirstCheck(payload, jobRequest)
+    require('./campaignWorkspaceFirstCheck.service').runFirstCheck(payload, jobRequest)
+  ),
+  campaign_workspace_meta_first_check: async (payload = {}, jobRequest = null) => (
+    require('./campaignWorkspaceFirstCheck.service').runFirstCheck(payload, jobRequest)
   ),
   business_profile_review_match: async (payload = {}) => googleReviewMatchService.runBusinessProfileReviewMatchJob(payload),
   whatsapp_coexistence_sync_contacts: async (payload = {}) => whatsappCoexistenceService.runContactsSyncJob(payload),

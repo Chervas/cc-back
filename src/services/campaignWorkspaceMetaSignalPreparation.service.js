@@ -267,7 +267,8 @@ async function saveProof({ models, context, scope, actorId, record, transaction,
 }
 
 async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAccess, now = () => new Date(), read, adsReader,
-  recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled, capiBroker }) {
+  recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled,
+  capiBroker, background = false }) {
   checkInput(input, true);
   if (!Number.isSafeInteger(actorId) || actorId < 1) fail('unauthenticated', 401);
   const permitted = async () => {
@@ -286,11 +287,12 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
         loadContext: transaction => loadContext(transaction, context),
         loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
           connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }),
-        assureEnabled: capiEnabled, broker: capiBroker, now });
+        assureEnabled: capiEnabled, broker: capiBroker, now, background });
       return { success: true, configuration: publicSettings(result.setting, scope),
         preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof };
     }
   }
+  if (background) fail('workspace_meta_capi_pending');
   const runId = crypto.randomUUID();
   const started = await models.sequelize.transaction(async transaction => {
     await permitted();

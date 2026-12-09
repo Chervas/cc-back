@@ -128,6 +128,8 @@ function testCatalogCoversEveryCronAndExecutor() {
   assert.equal(typeof jobExecutor.JOB_HANDLERS.campaign_workspace_destination_check, 'function');
   assert.equal(BACKGROUND_INTEGRATION_JOB_TYPES.includes('campaign_workspace_google_first_check'), true);
   assert.equal(typeof jobExecutor.JOB_HANDLERS.campaign_workspace_google_first_check, 'function');
+  assert.equal(BACKGROUND_INTEGRATION_JOB_TYPES.includes('campaign_workspace_meta_first_check'), true);
+  assert.equal(typeof jobExecutor.JOB_HANDLERS.campaign_workspace_meta_first_check, 'function');
   assert.equal(metaSyncJobs.config.schedules.campaignWorkspaceOptimizationEvaluation,
     process.env.JOBS_CAMPAIGN_WORKSPACE_OPTIMIZATION_EVALUATION_SCHEDULE || '45 3 * * *');
   assert.equal(SCHEDULED_JOB_DEFINITIONS.campaignWorkspaceOptimizationEvaluation.enabledEnv, 'CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED');
