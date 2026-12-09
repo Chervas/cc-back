@@ -123,6 +123,23 @@ test('a response arriving after the inspection deadline cannot become a successf
   } }), { code: 'workspace_google_check_timeout' });
   assert.equal(h.calls.length, 1);
 });
+test('destination reads overlap within a bounded batch and settle before a failed check returns', async () => {
+  const h = discovery();
+  let running = 0;
+  let mostRunning = 0;
+  await assert.rejects(inspectGoogleDestinations({ reference, now, read: async input => {
+    running++;
+    mostRunning = Math.max(mostRunning, running);
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      if (input.query.includes('FROM campaign_asset')) throw Object.assign(Error('provider_error'), { code: 'provider_error' });
+      return await h.read(input);
+    } finally { running--; }
+  } }), { code: 'provider_error' });
+  assert.equal(mostRunning, 3);
+  assert.equal(running, 0);
+  assert.ok(h.calls.every(call => !call.query.includes("field_type = 'SITELINK'")));
+});
 test('unsafe URLs, calls and missing ads remain incomplete instead of proving form coverage', async () => {
   for (const url of ['javascript:alert(1)', 'https://user:password@clinic.example/']) {
     const h = discovery(); h.data.ad_group_ad[0].adGroupAd.ad.finalUrls = [url];
