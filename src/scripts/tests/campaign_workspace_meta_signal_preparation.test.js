@@ -122,6 +122,44 @@ test('the broker catalogue identifies each configured clinic pixel and hides IDs
   assert.deepEqual(h.state.audits, []);
 });
 
+test('setup resumes when credential custody becomes available and does not retry revoked access', async () => {
+  const h = harness();
+  h.state.connection = { id: 4, credentials_external: true, broker_app_id: '42' };
+  const supported = { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1] }) };
+  let error = 'secret_unavailable';
+  let checks = 0;
+  const options = { adsReader: supported, capiEnabled: () => true,
+    recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }],
+    capiBroker: { check: async (_context, clinicId, datasetId) => {
+      checks++;
+      if (error) throw Object.assign(Error('Sensitive provider failure'), { code: error });
+      return { clinicId, datasetId, datasetReadVerified: true, deliveryVerified: false };
+    } } };
+  const run = background => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version },
+    { ...options, background });
+  const result = await run(true);
+  assert.equal(result.credential_recheck_at, '2026-09-10T22:00:00.000Z');
+  assert.deepEqual(result.capi_access.targets[0], { clinic_id: 1, dataset_id: '30', verified: false,
+    check_issue: 'check_unavailable', setup_pending: true });
+  assert.equal((await run(true)).credential_recheck_at, result.credential_recheck_at);
+  assert.equal(checks, 1);
+  assert.equal((await run(false)).credential_recheck_at, undefined);
+  assert.equal(checks, 2, 'The administrator can check immediately after adding the credential');
+  h.state.date = new Date(result.credential_recheck_at);
+  error = null;
+  const recovered = await run(true);
+  assert.equal(recovered.credential_recheck_at, undefined);
+  assert.equal(recovered.capi_access.targets[0].verified, true);
+  assert.equal(checks, 3);
+  assert.equal(h.state.setting.activation, null);
+
+  h.state.setting.signal_preparation = null;
+  error = 'credential_revoked';
+  assert.equal((await run(true)).credential_recheck_at, undefined);
+  assert.equal((await run(true)).credential_recheck_at, undefined);
+  assert.equal(checks, 4);
+});
+
 test('client input cannot supply events, permissions, alternate scopes or provider URLs', () => {
   for (const input of [null, [], {}, { account_id: 20 }, { account_id: 'act_20' }, { account_id: 'https://invalid' },
     { account_id: '20', dataset_id: '30', expected_version: 0 }, { account_id: '20', dataset_id: '30', expected_version: 1, events: ['purchase'] },

@@ -5,6 +5,7 @@ const { graphId, revision } = require('./campaignWorkspaceMetaDestination.servic
 
 const TTL_MS = 86400000;
 const CHECK_LEASE_MS = 120000;
+const CREDENTIAL_RECHECK_MS = 2 * 60 * 60 * 1000;
 const CHECK_ISSUES = new Set(['pixel_required', 'access_required', 'rate_limited', 'check_unavailable']);
 const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); };
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
@@ -33,6 +34,11 @@ function retryAt(row, now) {
   return until > +now && until - +now <= TTL_MS ? until : null;
 }
 
+function credentialRecheckAt(row, now) {
+  const until = timestamp(row?.retry_at);
+  return row?.check_issue === 'credential_pending' && until > +now && until - +now <= CREDENTIAL_RECHECK_MS ? until : null;
+}
+
 function currentProof(context, targets, now) {
   const record = context.setting.signal_preparation?.meta_capi?.[context.accountId];
   if (!record || record.schema_version !== 1 || record.fingerprint !== revision([context.capiFingerprint, fields(targets)])) return null;
@@ -48,7 +54,8 @@ function checkIssue(error, target) {
   if (error.code === 'rate_limited') return 'rate_limited';
   if (['scope_denied', 'asset_not_found'].includes(error.code)) return target.datasetId ? 'access_required' : 'pixel_required';
   if (error.code === 'provider_unauthorized') return 'access_required';
-  if (['credential_revoked', 'secret_unavailable', 'secret_version_changed', 'operation_denied',
+  if (['secret_unavailable', 'secret_version_changed'].includes(error.code)) return 'credential_pending';
+  if (['credential_revoked', 'operation_denied',
     'broker_cohort_disabled', 'meta_credential_renewal_required', 'oauth_identity_mismatch'].includes(error.code)) return 'setup_pending';
   return 'check_unavailable';
 }
@@ -73,7 +80,7 @@ function projection(record, targets, now, events) {
     const verified = !blockedReason && reusable(row, now);
     const resume = !verified && !blockedReason && retryAt(row, now);
     const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'setup_pending' : row?.check_issue;
-    const pendingIssue = issue === 'setup_pending' ? { check_issue: 'check_unavailable', setup_pending: true }
+    const pendingIssue = ['setup_pending', 'credential_pending'].includes(issue) ? { check_issue: 'check_unavailable', setup_pending: true }
       : CHECK_ISSUES.has(issue) ? { check_issue: issue } : {};
     const eligibility = events?.length && verified && verifiedDeliveryCheck(row, now) && Array.isArray(target.webCampaigns)
       ? { eligible_events: compatibleEvents(target, row.checked, events).allowedEvents } : {};
@@ -112,7 +119,14 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
   broker = require('./metaWorkspaceCapiBroker.service').forModels(models), now, background = false }) {
   if (input.automatic !== true || !assureEnabled()) fail('workspace_meta_capi_pending');
   const resolved = (row, time) => reusable(row, time) || retryAt(row, time)
-    || background && ['access_required', 'pixel_required', 'setup_pending'].includes(row?.check_issue);
+    || background && (credentialRecheckAt(row, time) || ['access_required', 'pixel_required', 'setup_pending'].includes(row?.check_issue));
+  const resultFor = (context, record, targets) => {
+    const time = now();
+    const resuming = background ? targets.filter(target => !target.blockedReason)
+      .map(target => credentialRecheckAt(record.targets.find(row => sameTarget(row, target)), time)).filter(Boolean) : [];
+    return { context, proof: projection(record, targets, time, context.events),
+      ...(resuming.length ? { credentialRecheck: new Date(Math.min(...resuming)).toISOString() } : {}) };
+  };
   const runId = randomUUID();
   const update = async (context, transaction, record) => {
     const config = context.setting.signal_preparation;
@@ -152,7 +166,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       started_at: now().toISOString(), targets: fields(targets) });
     return { context, targets, fingerprint, prior };
   });
-  if (started.cached) return { context: started.context, proof: projection(started.cached, started.targets, now(), started.context.events) };
+  if (started.cached) return resultFor(started.context, started.cached, started.targets);
   const checked = [];
   const deadline = +now() + 40000;
   let pauseUntil = null;
@@ -181,9 +195,11 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         if (issue === 'rate_limited' && delay) pauseUntil = +now() + delay;
       }
     }
+    const resumeAt = issue === 'credential_pending' ? +now() + CREDENTIAL_RECHECK_MS
+      : issue === 'rate_limited' ? pauseUntil : null;
     checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null,
       ...(!result ? { check_issue: issue } : {}),
-      ...(issue === 'rate_limited' && pauseUntil > +now() ? { retry_at: new Date(pauseUntil).toISOString() } : {}) });
+      ...(resumeAt > +now() ? { retry_at: new Date(resumeAt).toISOString() } : {}) });
   }
   return models.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
     await permitted();
@@ -195,7 +211,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     const record = { schema_version: 1, status: 'checked', run_id: runId, fingerprint: started.fingerprint, context_fingerprint: context.capiFingerprint,
       checked_at: now().toISOString(), targets: checked };
     await update(context, transaction, record);
-    return { context, proof: projection(record, targets, now(), context.events) };
+    return resultFor(context, record, targets);
   });
 }
 

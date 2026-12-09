@@ -56,7 +56,7 @@ function firstCheckRequest({ setting, provider, accountId, campaigns, clinicIds,
   if (!revision) return null;
   const type = JOB_TYPES[provider];
   const coverage = meta ? createHash('sha256').update(JSON.stringify(active.map(row => [row.campaign_id, row.clinicId, row.destination]).sort())).digest('hex') : null;
-  return { type, origin, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
+  return { type, origin, requestedBy: actorId, priority: 'normal', maxAttempts: meta ? 4 : 2,
     ...(hasRetry && retryAt > +now ? { status: 'waiting', nextRunAt: new Date(retryAt) } : {}),
     payload: { setting_id: setting.id, account_id: accountId, clinic_ids: [...clinicIds].sort((a, b) => a - b),
       selection_revision: revision, requested_at: now.toISOString() },
@@ -117,6 +117,11 @@ async function runFirstCheck(payload, job, deps = {}) {
       const retries = targets.map(row => Date.parse(row.retry_at))
         .filter(time => time > current && time < requestedAt + MAX_AGE_MS);
       if (retries.length) return createBrokerCooldownWait(JOB_TYPES.meta_ads, Math.min(...retries) - current, current);
+      const credentialRecheck = Date.parse(result?.credential_recheck_at);
+      if (credentialRecheck > current && credentialRecheck < requestedAt + MAX_AGE_MS &&
+        Number(job.attempts) < Number(job.max_attempts)) {
+        return { status: 'waiting', nextAllowedAt: new Date(credentialRecheck), reason: 'workspace_meta_credential_pending' };
+      }
       if (targets.some(row => row.check_issue === 'check_unavailable' && !row.setup_pending)) {
         return { status: 'failed', retryable: true, error_message: 'workspace_meta_first_check_failed' };
       }

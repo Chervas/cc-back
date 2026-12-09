@@ -285,13 +285,14 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
     await permitted();
     const context = await loadContext(null);
     if (context.catalogueOnly) {
-      const { context: result, proof } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted,
+      const { context: result, proof, credentialRecheck } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted,
         loadContext: transaction => loadContext(transaction, context),
         loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
           connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }),
         assureEnabled: capiEnabled, broker: capiBroker, now, background });
       return { success: true, configuration: publicSettings(result.setting, scope),
-        preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof };
+        preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof,
+        ...(credentialRecheck ? { credential_recheck_at: credentialRecheck } : {}) };
     }
   }
   if (background) fail('workspace_meta_capi_pending');
