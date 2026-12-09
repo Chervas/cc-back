@@ -6,6 +6,7 @@ const {
   GOOGLE_DATA_MANAGER_SCOPE,
   GOOGLE_ENHANCED_CONVERSION_ALLOWED_IDENTIFIERS,
   GOOGLE_ENHANCED_CONVERSION_POLICY_MODE,
+  GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS,
   buildEnhancedConversionUserIdentifiers,
@@ -693,17 +694,16 @@ function resolveDocumentedEnhancedConversionAuthorization(googleConfig = {}, eve
   const policyConfig = getEnhancedConversionPolicyConfig(googleConfig);
   if (policyConfig.enabled !== true) return { valid: false, reason: 'policy_disabled' };
   const policyMode = cleanString(policyConfig.policy_mode ?? policyConfig.policyMode)?.toLowerCase();
-  if (policyMode !== GOOGLE_ENHANCED_CONVERSION_POLICY_MODE) {
+  if (![GOOGLE_ENHANCED_CONVERSION_POLICY_MODE, GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE].includes(policyMode)) {
     return { valid: false, reason: 'policy_mode_invalid' };
   }
   const customerId = cleanGoogleCustomerId(eventConfig.customer_id);
   const eventName = cleanString(eventConfig.event_name)?.toLowerCase() || null;
   if (!customerId || !eventName) return { valid: false, reason: 'destination_scope_missing' };
-  if (
-    !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(customerId)
-    || !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS.includes(eventName)
-  ) {
-    return { valid: false, reason: 'outside_propdental_account_event_scope' };
+  if (!GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS.includes(eventName)
+    || (policyMode === GOOGLE_ENHANCED_CONVERSION_POLICY_MODE && !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(customerId))) {
+    return { valid: false, reason: policyMode === GOOGLE_ENHANCED_CONVERSION_POLICY_MODE
+      ? 'outside_propdental_account_event_scope' : 'outside_enhanced_event_scope' };
   }
   const allowlist = Array.isArray(policyConfig.allowlist) ? policyConfig.allowlist : [];
   const matches = allowlist.filter((entry) => (
@@ -775,7 +775,7 @@ function resolveDocumentedEnhancedConversionAuthorization(googleConfig = {}, eve
   }
 
   const authorization = {
-    policyMode: GOOGLE_ENHANCED_CONVERSION_POLICY_MODE,
+    policyMode,
     customerId,
     eventName,
     googleEvidenceRef,

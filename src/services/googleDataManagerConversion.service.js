@@ -8,6 +8,7 @@ const axios = require('axios');
 const GOOGLE_DATA_MANAGER_SCOPE = 'https://www.googleapis.com/auth/datamanager';
 const GOOGLE_DATA_MANAGER_USER_DATA_POLICY = 'blocked_healthcare';
 const GOOGLE_ENHANCED_CONVERSION_POLICY_MODE = 'documented_google_account_team_guidance_and_advertiser_authorization';
+const GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE = 'verified_google_account_and_advertiser_authorization';
 const GOOGLE_ENHANCED_CONVERSION_ALLOWED_IDENTIFIERS = Object.freeze(['email', 'phone']);
 const GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS = Object.freeze(['1851215478', '5992356722']);
 const GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS = Object.freeze(['lead', 'contact', 'qualified_lead', 'schedule']);
@@ -212,8 +213,10 @@ function validateEnhancedConversionAuthorization({
     && permittedIdentifiers.every((value) => GOOGLE_ENHANCED_CONVERSION_ALLOWED_IDENTIFIERS.includes(value))
     && new Set(permittedIdentifiers).size === permittedIdentifiers.length;
   if (
-    authorization.policyMode !== GOOGLE_ENHANCED_CONVERSION_POLICY_MODE
-    || !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(normalizedCustomerId)
+    ![GOOGLE_ENHANCED_CONVERSION_POLICY_MODE, GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE].includes(authorization.policyMode)
+    || !normalizedCustomerId
+    || (authorization.policyMode === GOOGLE_ENHANCED_CONVERSION_POLICY_MODE
+      && !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(normalizedCustomerId))
     || !GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS.includes(normalizedEventName)
     || cleanDigits(authorization.customerId) !== normalizedCustomerId
     || cleanString(authorization.eventName)?.toLowerCase() !== normalizedEventName
@@ -534,6 +537,7 @@ module.exports = {
   GOOGLE_DATA_MANAGER_USER_DATA_POLICY,
   GOOGLE_ENHANCED_CONVERSION_ALLOWED_IDENTIFIERS,
   GOOGLE_ENHANCED_CONVERSION_POLICY_MODE,
+  GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS,
   buildAdIdentifiers,

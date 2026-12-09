@@ -3011,7 +3011,8 @@ function buildGoogleAdsCapabilities(
   hasAdsScope,
   hasDataManagerScope = false,
   accounts = [],
-  selectedCustomerId = null
+  selectedCustomerId = null,
+  activeEnhancedConfig = null
 ) {
   const adsEnabled = !!connected && !!hasAdsScope;
   const accountRows = Array.isArray(accounts) ? accounts : [];
@@ -3027,14 +3028,21 @@ function buildGoogleAdsCapabilities(
   if (!quotaProjectConfigured) dataManagerMissing.push('quota_project');
   if (selected?.delivery_mode === 'broker' && selected.data_manager_delivery_enabled !== true) dataManagerMissing.push('delivery_disabled');
   const dataManagerReady = adsEnabled && dataManagerMissing.length === 0;
-  const enhancedConversionsEnabledAccounts = (Array.isArray(accounts) ? accounts : [])
+  const { GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE } = require('../services/googleDataManagerConversion.service');
+  const { resolveDocumentedEnhancedConversionAuthorization } = require('../services/googleAdsConversionUpload.service');
+  const configEnhanced = activeEnhancedConfig?.enhanced_conversions;
+  const accountPolicy = configEnhanced?.policy_mode === GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE;
+  const enhancedConversionsEnabledAccounts = accountRows
     .filter((account) => (
       account?.enhanced_conversions_for_leads_enabled === true
       && (account.delivery_mode !== 'broker' || account.google_connection_healthy === true
         && account.data_manager_quota_project_configured === true && account.data_manager_delivery_enabled === true)
-      && GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(
-        normalizeCustomerId(account?.customer_id || '')
-      )
+      && (accountPolicy
+        ? account.accepted_customer_data_terms === true && GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS.some(eventName =>
+          resolveDocumentedEnhancedConversionAuthorization(activeEnhancedConfig, {
+            customer_id: account.customer_id, event_name: eventName,
+          }).valid)
+        : GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_CUSTOMER_IDS.includes(normalizeCustomerId(account?.customer_id || '')))
     ))
     .map((account) => account.customer_id)
     .filter(Boolean);
@@ -4171,6 +4179,71 @@ async function reconcileEnhancedConversionsInternalActivation(options = {}) {
     external_mutation_performed: false,
     google_ads_mutated: false
   };
+}
+
+async function reconcileEnhancedConversionAccountRollouts({ now = new Date(), dependencies = {} } = {}) {
+  const { readAccountRolloutRecords, accountScopeInput, buildAccountRolloutPlan } =
+    require('../services/googleEnhancedConversionRollout.service');
+  const { GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE } = require('../services/googleDataManagerConversion.service');
+  const authorities = (dependencies.readAccountRolloutRecords || readAccountRolloutRecords)();
+  const intakeModel = dependencies.IntakeConfig || IntakeConfig;
+  const sequelize = dependencies.sequelize || db.sequelize;
+  const resolveScope = dependencies.resolveScopeFromInput || resolveScopeFromInput;
+  const loadMarketing = dependencies.resolveEffectiveMarketingState || resolveEffectiveMarketingAssetInventory;
+  const enrich = dependencies.enrichGoogleAdsAccountsWithConversionTracking || enrichGoogleAdsAccountsWithConversionTracking;
+  const assess = dependencies.assessConsentMeasurementReadiness || assessConsentMeasurementReadiness;
+  const grouped = new Map();
+  const scopes = new Map();
+  for (const authority of authorities) {
+    const key = `${authority.scopeType}:${authority.scopeId}`;
+    if (!grouped.has(key)) grouped.set(key, []);
+    grouped.get(key).push(authority);
+    scopes.set(key, accountScopeInput(authority));
+  }
+  // An account authorization removed from the rollout must also be removed
+  // from previously materialized web configurations.
+  const intakeRows = await intakeModel.findAll({ attributes: ['assignment_scope', 'clinic_id', 'group_id', 'config'], raw: true });
+  for (const record of intakeRows) {
+    const enhanced = readIntakeRecordConfig(record).google_ads?.enhanced_conversions;
+    if (enhanced?.enabled !== true || enhanced.policy_mode !== GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE) continue;
+    const scopeType = record.assignment_scope;
+    const scopeId = Number(scopeType === 'group' ? record.group_id : record.clinic_id);
+    const key = `${scopeType}:${scopeId}`;
+    if (!grouped.has(key)) grouped.set(key, []);
+    if (!scopes.has(key)) scopes.set(key, accountScopeInput({ scopeType, scopeId }));
+  }
+  const results = [];
+  for (const [key, records] of grouped) {
+    try {
+      const input = scopes.get(key);
+      const scope = await resolveScope(input);
+      const marketing = await loadMarketing(input);
+      const intakeRecord = (input.assignmentScopeRaw === 'group' ? marketing.records?.groupRecord : marketing.records?.clinicRecord);
+      const ids = new Set(records.map(record => record.customerId));
+      const candidates = (marketing.google?.available_accounts || []).filter(account =>
+        account.mapped_to_scope === true && ids.has(account.customer_id));
+      const finalGuards = [];
+      const accounts = candidates.length ? await enrich({ userId: null, scope, accounts: candidates, finalGuards }) : [];
+      const plan = buildAccountRolloutPlan({ scope, intakeRecord, authorities: records, accounts, readiness: assess(marketing), now });
+      if (!plan.config) {
+        results.push({ scope: key, status: plan.status, reason: plan.reason, pending: plan.pending || [] });
+        continue;
+      }
+      const changed = await sequelize.transaction(async transaction => {
+        for (const guard of finalGuards) await guard({ transaction, requireDataManager: true });
+        const locked = await intakeModel.findOne({
+          where: visitorChoicePersonalizationWhere(intakeRecord), transaction, lock: transaction.LOCK.UPDATE,
+        });
+        if (!locked || intakeRecordReadinessFingerprint(locked) !== intakeRecordReadinessFingerprint(intakeRecord)) return false;
+        await locked.update({ config: plan.config }, { transaction });
+        return true;
+      });
+      results.push({ scope: key, status: changed ? plan.status : 'stale_retry', pending: plan.pending || [] });
+    } catch (error) {
+      results.push({ scope: key, status: 'error', reason: error.code || 'enhanced_account_rollout_error' });
+    }
+  }
+  return { status: results.some(result => result.status === 'error') ? 'completed_with_errors' : 'completed', results };
 }
 
 function resolveEnabledConversionEvents(rawGoogleAdsConfig) {
@@ -7741,7 +7814,8 @@ exports.getCampaignOnboardingBootstrap = asyncHandler(async (req, res) => {
         hasAdsScope,
         hasDataManagerScope,
         googleAccounts,
-        selectedCustomerId
+        selectedCustomerId,
+        marketingState.tracking.google_ads
       )
     },
     meta_ads: {
@@ -10627,6 +10701,7 @@ exports.__test = {
 
 exports.auditConnectOnlyMeasurementTarget = auditConnectOnlyMeasurementTarget;
 exports.reconcileEnhancedConversionsInternalActivation = reconcileEnhancedConversionsInternalActivation;
+exports.reconcileEnhancedConversionAccountRollouts = reconcileEnhancedConversionAccountRollouts;
 exports.reconcileVisitorChoicePersonalizationCapabilities =
   reconcileVisitorChoicePersonalizationCapabilities;
 exports.reconcileVerifiedConnectOnlyStrategyActivationReadiness =

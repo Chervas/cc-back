@@ -12,6 +12,7 @@ const conversionOperations = Object.freeze([
   ...Object.values(require('./google-action-management-contract').OPERATIONS),
   ...Object.values(require('./google-destination-contract').OPERATIONS),
   'google.ads.campaign_attribution.read.v1',
+  'google.ads.conversion_settings.read.v1',
   'google.ads.effective_goals.read.v1',
   dm.OPERATIONS.validate,
 ]);

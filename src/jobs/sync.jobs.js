@@ -87,6 +87,7 @@ const {
 } = require('../services/googleDataManagerDiagnosticsCadence.service');
 const {
   reconcileEnhancedConversionsInternalActivation,
+  reconcileEnhancedConversionAccountRollouts,
   reconcileVisitorChoicePersonalizationCapabilities,
   reconcileVerifiedConnectOnlyStrategyActivationReadiness,
 } = require('../controllers/campaignOnboarding.controller');
@@ -2625,6 +2626,7 @@ class MetaSyncJobs {
         ...skippedControlPlanePhase(),
         ready: false,
       };
+      let accountRollouts = skippedControlPlanePhase();
       if (cadence.control_plane_executed) {
         try {
           visitorChoicePersonalization = await reconcileVisitorChoicePersonalizationCapabilities({ now });
@@ -2656,6 +2658,11 @@ class MetaSyncJobs {
             external_mutation_performed: false,
             google_ads_mutated: false
           };
+        }
+        try {
+          accountRollouts = await reconcileEnhancedConversionAccountRollouts({ now });
+        } catch (error) {
+          accountRollouts = { status: 'error', reason: error.code || 'enhanced_account_rollout_error' };
         }
       }
       let strategyReadinessReconciliation = {
@@ -2705,6 +2712,7 @@ class MetaSyncJobs {
         cadence,
         visitor_choice_personalization_reconciliation: visitorChoicePersonalization,
         internal_enhanced_conversion_activation: internalActivation,
+        enhanced_conversion_account_rollouts: accountRollouts,
         connect_only_strategy_readiness_reconciliation: strategyReadinessReconciliation
       };
       const jobStatus = (
@@ -2712,6 +2720,7 @@ class MetaSyncJobs {
         || visitorChoicePersonalization.status === 'error'
         || visitorChoicePersonalization.errors?.length > 0
         || internalActivation.status === 'error'
+        || ['error', 'completed_with_errors'].includes(accountRollouts.status)
         || strategyReadinessReconciliation.status === 'error'
       ) ? 'failed' : 'completed';
       await syncLog.update({
