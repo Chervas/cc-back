@@ -172,8 +172,10 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
       const result = attribution.conversions.find(row => row.event === event && row.action_id === actionId
         && row.campaign_id === campaign.campaign_id && row.clinic_id === campaign.clinicId && Number.isFinite(row.count) && row.count > 0);
       if (!result) return [];
-      const replaceCurrentGoal = reviewGoal && !goal.actions.some(action => action.id === actionId);
-      const supportsBidding = !proposalCampaignId && goal.bidding && result.count >= MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING;
+      const currentGoal = goal.actions.some(action => action.id === actionId);
+      const replaceCurrentGoal = reviewGoal && !currentGoal;
+      const supportsBidding = !proposalCampaignId && goal.bidding && (currentGoal || replaceCurrentGoal)
+        && result.count >= MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING;
       return replaceCurrentGoal || supportsBidding ? [{ result, fingerprint, replaceCurrentGoal, supportsBidding }] : [];
     });
     return signals.length ? [{ goal, campaign, signals }] : [];

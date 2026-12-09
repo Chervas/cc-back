@@ -123,11 +123,21 @@ test('builds a proposal from current reception, the technical proof and the attr
 });
 
 test('advises each search campaign known to maximize clicks using enough exact verified conversions', async t => {
-  for (const [label, change, expected] of [
-    ['healthy objective and enough conversions', ({ data, attribution }) => {
+  for (const [label, change, expected, proposed] of [
+    ['healthy objective unrelated to the attributed conversions', ({ data, attribution }) => {
       data.activity[0].metrics.conversionLastReceivedRequestDateTime = '2026-12-06';
       attribution.count = 15;
+    }, 'keep_clicks'],
+    ['enough conversions for the action already used in the campaign objective', ({ data, attribution }) => {
+      const { customConversionGoal } = data.custom_goals[0];
+      data.campaign_configs[0].conversionGoalCampaignConfig = { goalConfigLevel: 'CAMPAIGN', customConversionGoal: customConversionGoal.resourceName };
+      data.campaign_goals.push({ campaign: { id: '3' }, campaignConversionGoal: { ...lead, biddable: false } });
+      customConversionGoal.conversionActions = [ref('18')];
+      attribution.count = 15;
     }, 'consider_conversions'],
+    ['enough conversions for the replacement objective', ({ attribution }) => {
+      attribution.count = 15;
+    }, 'consider_conversions', true],
     ['enough conversions but for another clinic', ({ attribution }) => { attribution.count = 50; attribution.clinic_id = 15; }, 'keep_clicks'],
     ['technical proof without enough attributed conversions', ({ attribution }) => { attribution.count = 14; }, 'keep_clicks'],
     ['enough conversions but outdated technical proof', ({ attribution, proof }) => {
@@ -146,7 +156,7 @@ test('advises each search campaign known to maximize clicks using enough exact v
     assert.equal(other.bidding, undefined);
     if (expected === 'consider_conversions') {
       assert.deepEqual(target.bidding, { state: expected, event: 'schedule', clinic_id: 12, count: 15, period: example.period });
-      assert.equal(target.proposal, undefined);
+      assert.equal(target.proposal?.action_id, proposed ? '18' : undefined);
     }
   });
 });
