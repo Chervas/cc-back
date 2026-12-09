@@ -22,11 +22,11 @@ const CAPI = 'meta_capi_broker';
 const safeError = error => /^(workspace_(google|meta)_[a-z_]+|workspace_(scope_changed|account_not_selected|signal_preferences_required))$/.test(error?.code || '')
   ? error.code : 'workspace_signal_check_unavailable';
 
-async function currentGrant({ models, scope, account, events, now, transaction }) {
+async function currentGrant({ models, scope, account, events, now, transaction, inspectMeta = false }) {
   const resolve = account.provider === 'google_ads' ? googlePreparationContext : metaSignalPreparationContext;
   if (!['google_ads', 'meta_ads'].includes(account.provider) || !id(account.account_id)) fail('workspace_signal_account_invalid');
   return resolve({ models, scope, accountId: account.account_id, signalEvents: events, now, transaction,
-    ...(account.provider === 'meta_ads' ? { catalogueOnly: deliveryEnabled() } : {}) });
+    ...(account.provider === 'meta_ads' ? { catalogueOnly: inspectMeta || deliveryEnabled() } : {}) });
 }
 
 function checkedProof(record, context, now) {
@@ -103,8 +103,21 @@ function preparedCapiAccount(context, account, events, now, targets) {
   } : null };
 }
 
+function capiInspectionReview(context, targets, now) {
+  if (!targets.some(target => !target.blockedReason)) return {};
+  const proof = capi.currentProof(context, targets, now);
+  const access = capi.projection(proof, targets, now);
+  const retryAt = access.targets.filter(row => row.retry_at).map(row => row.retry_at).sort()[0];
+  return {
+    meta_check_available: true,
+    meta_check_pending: !proof || access.targets.some(row => row.check_issue === 'rate_limited'),
+    ...(proof?.status === 'checking' ? { status: 'checking' } : {}),
+    ...(retryAt ? { retry_at: retryAt } : {}),
+  };
+}
+
 async function loadSignalAuthorizationReview({ models, scope, setting, now = new Date(), transaction = null,
-  resolveGrant = currentGrant, loadMetaTargets = loadRecommendedMetaDestinations }) {
+  resolveGrant = currentGrant, loadMetaTargets = loadRecommendedMetaDestinations, capiInspectionEnabled = capi.enabled }) {
   const signals = setting?.preferences?.signals;
   if (!signals?.enabled) return { review: { enabled: false, ready: false, accounts: [] }, authorization: null };
   if (!uniqueEvents(signals.events) || !Array.isArray(setting.accounts) || !setting.accounts.length
@@ -116,8 +129,19 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
   const activationAvailable = workspaceActivationAvailable(owner);
   for (const account of setting.accounts) {
     if (activationAvailable && !workspaceSignalAvailable(owner, account.provider, account.account_id)) {
-      accounts.push({ provider: account.provider, account_id: account.account_id, ready: false, status: 'pending',
-        checked_at: null, expires_at: null, error: 'workspace_signal_rollout_pending', events: [] });
+      const review = { provider: account.provider, account_id: account.account_id, ready: false, status: 'pending',
+        checked_at: null, expires_at: null, error: 'workspace_signal_rollout_pending', events: [] };
+      if (account.provider === 'meta_ads' && capiInspectionEnabled()) {
+        try {
+          const context = await resolveGrant({ models, scope, account, events: signals.events, now, transaction, inspectMeta: true });
+          if (context.catalogueOnly && context.setting.id === setting.id && context.setting.version === setting.version) {
+            const targets = await loadMetaTargets({ models, scope, setting, accountId: account.account_id, connectionId: context.connectionId,
+              now, transaction, includeSources: true });
+            Object.assign(review, capiInspectionReview(context, targets, now));
+          }
+        } catch { /* The pixel detail keeps the actual connection error available. */ }
+      }
+      accounts.push(review);
       continue;
     }
     try {

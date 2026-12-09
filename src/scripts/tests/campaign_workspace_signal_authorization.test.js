@@ -253,6 +253,60 @@ test('scoped rollout omits an otherwise ready destination from its activation re
   assert.equal(meta.error, 'workspace_signal_rollout_pending');
   assert.deepEqual(meta.events, []);
 });
+test('a Meta pixel can be inspected with sending closed, including a deferred check and an eligible result', async t => {
+  const flag = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const previous = process.env[flag];
+  t.after(() => { if (previous === undefined) delete process.env[flag]; else process.env[flag] = previous; });
+  process.env[flag] = 'clinic:1:google_ads:10';
+  const date = new Date('2026-09-10T21:00:00Z');
+  const scope = { clinicIds: [1], groupId: null };
+  const setting = { id: 'fixture', version: 3, accounts: [{ provider: 'meta_ads', account_id: '20' }],
+    preferences: { signals: { enabled: true, events: ['lead'] } } };
+  const context = { catalogueOnly: true, setting, accountId: '20', connectionId: 7, capiFingerprint: 'binding' };
+  const target = { clinicId: 1, datasetId: null, sourceKey: 'fixture-site', hasNative: false,
+    webCampaigns: [{ id: '30', origins: ['https://one.example'] }] };
+  const { clinicId, datasetId, sourceKey } = target;
+  const checkedAt = date.toISOString();
+  const retryAt = new Date(+date + 1000).toISOString();
+  let allowed = true;
+  let reads = 0;
+  const inspect = async (now = date) => {
+    const result = await loadSignalAuthorizationReview({ models: {}, scope, setting, now,
+      resolveGrant: async input => {
+        assert.equal(input.inspectMeta, true);
+        reads++;
+        return context;
+      }, loadMetaTargets: async () => [target], capiInspectionEnabled: () => allowed });
+    assert.equal(result.review.ready, false);
+    assert.equal(result.authorization, null);
+    assert.equal(result.readyAuthorization, null);
+    const [review] = result.review.accounts;
+    assert.equal(review.error, 'workspace_signal_rollout_pending');
+    assert.deepEqual(review.events, []);
+    return review;
+  };
+  assert.equal((await inspect()).meta_check_pending, true);
+  const proof = { schema_version: 1, status: 'checking', run_id: '91d2535a-2485-4e06-9d8c-a7e37c6fa13e', started_at: checkedAt,
+    fingerprint: revision(['binding', [{ clinicId, datasetId, sourceKey }]]), targets: [{ clinicId, datasetId, sourceKey }] };
+  setting.signal_preparation = { meta_capi: { '20': proof } };
+  assert.equal((await inspect()).status, 'checking');
+  Object.assign(proof, { status: 'checked', checked_at: checkedAt, targets: [{ clinicId, datasetId, sourceKey,
+    check_issue: 'rate_limited', retry_at: retryAt }] });
+  assert.equal((await inspect()).retry_at, retryAt);
+  const due = await inspect(new Date(retryAt));
+  assert.equal(due.retry_at, undefined);
+  assert.equal(due.meta_check_pending, true);
+  proof.targets = [{ clinicId, datasetId, sourceKey, checked_at: checkedAt,
+    checked: { clinicId, datasetId: '51', credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
+      destinationRevision: 'b'.repeat(64), eligibleEvents: ['Lead'], eligibleWebOrigins: ['https://one.example'] } }];
+  const verified = await inspect();
+  assert.equal(verified.meta_check_available, true);
+  assert.equal(verified.meta_check_pending, false);
+  assert.doesNotMatch(JSON.stringify(verified), /fixture-site|one\.example|dataset_id|destination_revision/);
+  allowed = false;
+  assert.equal((await inspect()).meta_check_available, undefined);
+  assert.equal(reads, 5);
+});
 test('configuration responses keep the destination mandate private without altering the saved authorization', async () => {
   const h = harness(); await h.prepare(); await h.authorize();
   const original = structuredClone(h.state.setting.activation);
