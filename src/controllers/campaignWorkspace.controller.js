@@ -18,7 +18,7 @@ const { loadGooglePreparation, checkGooglePreparation } = require('../services/c
 const { loadMetaSignalPreparation, checkMetaSignalPreparation } = require('../services/campaignWorkspaceMetaSignalPreparation.service');
 const { googleCampaignReference, googleDestinationContext, googleDestinationCheck, refreshGoogleDestinations } = require('../services/campaignWorkspaceGoogleDestination.service');
 const { loadGoogleNativeEvidence } = require('../services/campaignWorkspaceGoogleReception.service');
-const { setupProviderEnabled, needsSetupCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
+const { automaticDestinationCheck, requestSetupChecks } = require('../services/campaignWorkspaceDestinationRefresh.service');
 const { pendingSharedAssignments, loadSharedAccountReview, assignSharedAccountCampaigns, requestSharedAccountRefresh, loadSharedAccountRefresh } = require('../services/campaignWorkspaceSharedAccount.service');
 const { loadOptimizationPreparation, checkOptimizationPreparation } = require('../services/campaignWorkspaceOptimizationPreparation.service');
 const { pauseWorkspaceOptimization } = require('../services/campaignWorkspaceOptimizationAuthorization.service');
@@ -350,11 +350,12 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       const result = await prepare({ models, scope: context.scope, loadInventory });
       const now = new Date();
       const owner = settingScope(context.scope);
+      const measurementSelected = result.selectionConfirmed && result.configuration?.preferences?.mode === 'measurement';
       const campaigns = (result.campaigns || []).map(({ webCheckPending, nativePageCheckPending, ...item }) => ({ ...item,
         ...(nativePageCheckPending ? { automaticMetaPageCheck: true } : {}),
         automaticReceptionCheck:
-        nativePageCheckPending === true || item.automaticAssignment === true || (setupProviderEnabled(owner, item.campaign.provider, item.campaign.account_id, process.env)
-          && needsSetupCheck(item.campaign, now, process.env, owner))
+        nativePageCheckPending === true || item.automaticAssignment === true
+          || automaticDestinationCheck(item.campaign, now, process.env, owner, measurementSelected)
           || (webCheckPending === true && /^(ACTIVE|ENABLED)$/i.test(item.campaign.status || '')
             && freshObservation(item.campaign.lastSeenAt, now)) }));
       return res.json({ ...result, campaigns, automaticReceptionCheck: campaigns.some(item => item.automaticReceptionCheck) });

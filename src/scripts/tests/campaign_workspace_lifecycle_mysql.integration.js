@@ -371,7 +371,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const groupScope = { scope: 'group:6' };
     const groupSelection = [{ provider: 'google_ads', account_id: groupAccount, include_future: true, campaign_ids: [] }];
     await ok(request('PUT', '/configuration', { expected_version: 0, accounts: groupSelection }, groupScope));
-    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    delete process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
+    delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     const resumedCampaign = await models.ExternalCampaignInventory.findOne({
       where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: '3001' },
     });
@@ -391,6 +392,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(jobs[0].type, JOB_TYPE);
     assert.equal(jobs[0].origin, SETUP_ORIGIN);
     assert.equal(jobs[0].payload.account_id, groupAccount);
+    assert.equal(jobs[0].payload.initial_google, true);
     assert.deepEqual(scheduledChecks, [jobs[0].id]);
     assert.deepEqual(unexpected, []);
     report.checks.push('concurrent setup requests lock one MySQL workspace and create one scoped destination job without exposing lead or advertising data');

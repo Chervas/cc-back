@@ -62,7 +62,7 @@ test('closed gates do not read the database, enqueue work or touch a provider', 
   const h = harness('meta_ads'); delete h.state.env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED;
   assert.equal((await h.run()).disabled, true); assert.equal(h.state.calls.length, 0);
   const setup = setupHarness();
-  assert.deepEqual(await setup.request({ env: {} }), { success: true, pending: 0 });
+  assert.deepEqual(await setup.request({ env: { CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED: 'false' } }), { success: true, pending: 0 });
   assert.equal(setup.state.calls.length, 0);
 });
 
@@ -307,6 +307,7 @@ test('the nightly pilot dispatches only the authorized account and checks only i
 test('scoped preparation requires an exact Google account and honors disabling or removing the pilot', async () => {
   const h = setupHarness();
   delete h.state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
+  for (const campaign of h.state.campaigns) campaign.destinationCheckedAt = new Date(+NOW - 86400000).toISOString();
   const scope = { scope_type: 'clinic', scope_id: 1 };
   for (const entry of ['group:1:google_ads:20', 'clinic:1:google_ads:21', 'clinic:1:meta_ads:20', 'clinic:1:google_ads:20,invalid']) {
     h.state.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = entry;
@@ -327,6 +328,46 @@ test('scoped preparation requires an exact Google account and honors disabling o
   h.state.duringRead = () => { delete h.state.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES; };
   assert.equal((await h.run(work.payload, work)).error_message, 'workspace_destination_refresh_disabled');
   assert.equal(h.state.proofs.size, 0);
+});
+
+test('first Google discovery only inspects selected, active campaigns without a previous assessment', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  deps.env = {};
+  const [first, expired, failed] = state.campaigns;
+  expired.destinationCheckedAt = new Date(+NOW - 2 * 86400000).toISOString();
+  failed.destinationCheck = { status: 'failed' };
+  state.campaigns.push({ ...first, campaign_id: '33', assigned: false }, { ...first, campaign_id: '34', status: 'PAUSED' },
+    { ...first, campaign_id: '35', account_id: '99' }, { ...first, campaign_id: '36' });
+  const expected = { success: true, pending: 1 };
+  assert.deepEqual(await h.request(), expected);
+  assert.deepEqual(await h.request(), expected);
+  assert.deepEqual(h.started, [1]);
+  const [work] = h.jobs.values();
+  assert.equal(work.payload.initial_google, true);
+  assert.equal((await h.run(work.payload, work)).continued, true);
+  const [continuation] = state.queued;
+  assert.equal(continuation.payload.initial_google, true);
+  assert.equal((await h.run(continuation.payload, { ...continuation, requested_by: continuation.requestedBy })).continued, false);
+  assert.deepEqual(state.refreshed, ['30', '36']);
+  assert.equal((await h.run()).disabled, true);
+  assert.equal(workspaceSignalWorkerEnabled('google_ads', deps.env), false);
+});
+
+test('first Google discovery stops when the standard connection rejects access or a saved assessment arrives', async () => {
+  const h = setupHarness();
+  h.deps.env = {};
+  h.state.campaigns.length = 1;
+  await h.request();
+  const [work] = h.jobs.values();
+  h.state.contextError = denied('workspace_google_permissions_required');
+  assert.equal((await h.run(work.payload, work)).error_message, 'workspace_google_permissions_required');
+  delete h.state.contextError;
+  h.state.proofs.set('30', { source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: NOW.toISOString() });
+  assert.equal((await h.run(work.payload, work)).cached, 1);
+  assert.deepEqual(h.state.refreshed, []);
+  h.deps.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+  assert.equal((await h.run(work.payload, work)).disabled, true);
 });
 
 for (const provider of ['google_ads', 'meta_ads']) {

@@ -15,7 +15,7 @@ const { activateWorkspace } = require('../../services/campaignWorkspaceActivatio
 const settings = require('../../services/campaignWorkspaceSettings.service');
 const { campaignReference } = require('../../services/campaignWorkspaceMetaDestination.service');
 const { googleCampaignReference, googleDestinationCheck } = require('../../services/campaignWorkspaceGoogleDestination.service');
-const { setupProviderEnabled, needsSetupCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+const { automaticDestinationCheck } = require('../../services/campaignWorkspaceDestinationRefresh.service');
 const { pendingSharedAssignments } = require('../../services/campaignWorkspaceSharedAccount.service');
 
 const root = path.resolve(__dirname, '../..');
@@ -108,7 +108,7 @@ async function fixture(t, { env = {}, preparation = { success: true, campaigns: 
   overrides['../services/campaignWorkspaceMetaDestination.service'].campaignReference = campaignReference;
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleCampaignReference = googleCampaignReference;
   overrides['../services/campaignWorkspaceGoogleDestination.service'].googleDestinationCheck = googleDestinationCheck;
-  Object.assign(overrides['../services/campaignWorkspaceDestinationRefresh.service'], { setupProviderEnabled, needsSetupCheck });
+  overrides['../services/campaignWorkspaceDestinationRefresh.service'].automaticDestinationCheck = automaticDestinationCheck;
   overrides['../services/campaignWorkspaceSharedAccount.service'].pendingSharedAssignments = pendingSharedAssignments;
   overrides['../services/campaignWorkspaceActivation.service'] = { activateWorkspace: async input => {
     state.calls.push({ name: 'activateWorkspace', input });
@@ -234,6 +234,19 @@ test('preparation offers an expired destination check only for the scoped Google
   const clinic = await f.request('GET', '/preparation', { scope: '1' });
   assert.equal(clinic.status, 200);
   assert.equal(clinic.body.automaticReceptionCheck, false);
+});
+
+test('preparation offers an initial Google check for a selected measurement plan outside the pilot', async t => {
+  const campaign = { provider: 'google_ads', account_id: '20', campaign_id: '30', status: 'ENABLED', assigned: true,
+    lastSeenAt: new Date().toISOString() };
+  const f = await fixture(t, { preparation: { selectionConfirmed: true, configuration: { preferences: { mode: 'measurement' } },
+    campaigns: [{ campaign }, { campaign: { ...campaign, provider: 'meta_ads' } },
+      { campaign: { ...campaign, destinationCheckedAt: '2026-01-01T00:00:00Z' } },
+      { campaign: { ...campaign, assigned: false } }] } });
+  const result = await f.request('GET', '/preparation', { scope: '1' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.automaticReceptionCheck, true);
+  assert.deepEqual(result.body.campaigns.map(row => row.automaticReceptionCheck), [true, false, false, false]);
 });
 
 test('write routes bind the session actor and resolved scope instead of client-supplied ownership', async t => {
