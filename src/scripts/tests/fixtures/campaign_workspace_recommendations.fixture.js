@@ -4,7 +4,8 @@ if (require.main === module) {
   require('./campaign_offline_runtime.cjs');
   const modelFile = require.resolve('../../../../models');
   if (require.cache[modelFile]) throw Error('The offline fixture must run before the production model index is loaded');
-  require.cache[modelFile] = { id: modelFile, filename: modelFile, loaded: true, exports: {} };
+  const { literal } = require('sequelize');
+  require.cache[modelFile] = { id: modelFile, filename: modelFile, loaded: true, exports: { sequelize: { literal } } };
 }
 
 const { aggregateReport, reportPeriod } = require('../../../services/campaignWorkspaceReport.service');
