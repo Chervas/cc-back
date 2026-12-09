@@ -6,6 +6,7 @@ const { checkInput, TTL_MS, CHECK_LEASE_MS, loadMetaSignalPreparation, checkMeta
 const { createWorkspaceConfigurationHandlers } = require('../../controllers/campaignWorkspace.controller');
 const { selectConfiguredDataset, selectConfiguredDestinations } = require('../../services/campaignWorkspaceMetaDataset.service');
 const { createMetaWorkspaceCapiBroker } = require('../../services/metaWorkspaceCapiBroker.service');
+const { projection } = require('../../services/campaignWorkspaceCapiPreparation.service');
 
 function harness() {
   const scope = { clinicIds: [1], groupId: null };
@@ -270,6 +271,24 @@ test('CRM CAPI check is signed for the account and only accepts a current read p
   await assert.rejects(client.check(context, 2, null), { code: 'broker_response_invalid' });
   gate = false;
   await assert.rejects(client.check(context, 2, '31'), { code: 'workspace_meta_capi_pending' });
+});
+
+test('pixel access reports only current conversions compatible with the clinic campaign sources', () => {
+  const now = new Date('2026-09-10T20:00:00Z');
+  const checked = { clinicId: 1, datasetId: '30', credentialVerified: true, datasetReadVerified: true, deliveryVerified: false,
+    destinationRevision: '1'.repeat(64), eligibleEvents: ['Lead', 'Schedule'], eligibleWebOrigins: ['https://clinic.example'] };
+  const target = { clinicId: 1, datasetId: '30', hasNative: true,
+    webCampaigns: [{ id: '90', origins: ['https://clinic.example', 'https://other.example'] }] };
+  const record = { status: 'checked', targets: [{ clinicId: 1, datasetId: '30', checked, checked_at: now.toISOString() }] };
+  const view = (input = target, at = now) => projection(record, [input], at, ['lead', 'schedule']).targets[0];
+  assert.deepEqual(view().eligible_events, ['schedule']);
+  assert.deepEqual(view({ ...target, hasNative: false }).eligible_events, []);
+  assert.deepEqual(view({ ...target, webCampaigns: [{ id: '90', origins: ['https://clinic.example'] }] }).eligible_events, ['lead', 'schedule']);
+  assert.equal(view(target, new Date(+now + TTL_MS)).eligible_events, undefined);
+  checked.eligibleEvents = [];
+  checked.eligibleWebOrigins = [];
+  assert.deepEqual(view().eligible_events, []);
+  assert.equal(view().verified, true);
 });
 
 test('a CAPI check stops being reusable when the credential expires and then checks Meta again', async () => {

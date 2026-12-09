@@ -53,15 +53,32 @@ function checkIssue(error, target) {
   return 'check_unavailable';
 }
 
-function projection(record, targets, now) {
-  const clinics = targets.map(({ clinicId, datasetId, clinicName, blockedReason, webPending }) => {
+function verifiedDeliveryCheck(row, now) {
+  return checkedFor(row, now) && row.checked.credentialVerified === true && row.checked.deliveryVerified === false
+    && hasEligibility(row.checked) && /^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '');
+}
+
+function compatibleEvents(target, checked, events) {
+  const webCampaigns = target.webCampaigns.filter(campaign =>
+    campaign.origins.length && campaign.origins.every(origin => checked.eligibleWebOrigins.includes(origin)));
+  const allowedEvents = events.filter(event => checked.eligibleEvents.includes(brokerEventName[event])
+    && (capiEventOrigin(event) === 'web' ? webCampaigns.length > 0 : target.hasNative));
+  return { allowedEvents, webCampaigns };
+}
+
+function projection(record, targets, now, events) {
+  const clinics = targets.map(target => {
+    const { clinicId, datasetId, clinicName, blockedReason, webPending } = target;
     const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
     const verified = !blockedReason && reusable(row, now);
     const resume = !verified && !blockedReason && retryAt(row, now);
     const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'setup_pending' : row?.check_issue;
     const pendingIssue = issue === 'setup_pending' ? { check_issue: 'check_unavailable', setup_pending: true }
       : CHECK_ISSUES.has(issue) ? { check_issue: issue } : {};
+    const eligibility = events?.length && verified && verifiedDeliveryCheck(row, now) && Array.isArray(target.webCampaigns)
+      ? { eligible_events: compatibleEvents(target, row.checked, events).allowedEvents } : {};
     return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
+      ...eligibility,
       ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
       ...(!verified && !blockedReason ? pendingIssue : {}),
       ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
@@ -79,12 +96,8 @@ function deliveryProof(context, targets, events, now) {
     for (const target of targets) {
       if (target.blockedReason) continue;
       const row = proof.targets.find(item => item.clinicId === target.clinicId);
-      if (!checkedFor(row, now) || row.checked.credentialVerified !== true || row.checked.deliveryVerified !== false
-        || !hasEligibility(row.checked) || !/^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '')) continue;
-      const webCampaigns = target.webCampaigns.filter(campaign =>
-        campaign.origins.length && campaign.origins.every(origin => row.checked.eligibleWebOrigins.includes(origin)));
-      const allowedEvents = events.filter(event => row.checked.eligibleEvents.includes(brokerEventName[event])
-        && (capiEventOrigin(event) === 'web' ? webCampaigns.length > 0 : target.hasNative));
+      if (!verifiedDeliveryCheck(row, now)) continue;
+      const { allowedEvents, webCampaigns } = compatibleEvents(target, row.checked, events);
       const restrictedWeb = allowedEvents.some(event => capiEventOrigin(event) === 'web')
         && (target.webPending || webCampaigns.length < target.webCampaigns.length);
       if (allowedEvents.length) destinations.push({ clinic_id: target.clinicId, dataset_id: row.checked.datasetId,
@@ -136,7 +149,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       started_at: now().toISOString(), targets: fields(targets) });
     return { context, targets, fingerprint, prior };
   });
-  if (started.cached) return { context: started.context, proof: projection(started.cached, started.targets, now()) };
+  if (started.cached) return { context: started.context, proof: projection(started.cached, started.targets, now(), started.context.events) };
   const checked = [];
   const deadline = +now() + 40000;
   let pauseUntil = null;
@@ -179,7 +192,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     const record = { schema_version: 1, status: 'checked', run_id: runId, fingerprint: started.fingerprint, context_fingerprint: context.capiFingerprint,
       checked_at: now().toISOString(), targets: checked };
     await update(context, transaction, record);
-    return { context, proof: projection(record, targets, now()) };
+    return { context, proof: projection(record, targets, now(), context.events) };
   });
 }
 

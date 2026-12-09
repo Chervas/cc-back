@@ -243,7 +243,7 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
     if (!capiEnabled() || targetRevision !== revision(currentTargets)) fail('workspace_meta_check_conflict');
   }
   const observedAt = now();
-  const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, observedAt), targets, observedAt) : null;
+  const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, observedAt), targets, observedAt, current.events) : null;
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
