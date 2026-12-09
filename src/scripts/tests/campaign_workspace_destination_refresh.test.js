@@ -48,7 +48,8 @@ function harness(provider = 'google_ads') {
   const deps = { models, env: state.env, now: () => state.now,
     hasAccess: async options => { assert.equal(options.access, 'write'); assert.equal(options.userId, 7); return state.access; },
     loadInventory: async options => {
-      assert.deepEqual(options.accountReference, { provider, account_id: '20' }); return { campaigns: state.campaigns };
+      assert.deepEqual(options.accountReference, { provider, account_id: '20' });
+      return { campaigns: state.campaigns, accounts: state.accounts, google: state.google };
     },
     googleContext: context, metaContext: context, refreshGoogle: refresh, refreshMeta: refresh,
     enqueue: async request => { state.queued.push(request); if (state.enqueueError) throw state.enqueueError; return { created: true }; },
@@ -92,6 +93,37 @@ function setupHarness(provider = 'google_ads') {
     loadInventory: async () => ({ campaigns: state.campaigns }), now: state.now, input: {},
     scope: { groupId: null, clinicIds: [1] }, actorId: 7, schedule: async id => { started.push(id); }, ...overrides }) };
 }
+
+test('the setup and worker discover a group-owned Google campaign before a clinic is selected', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  const groupId = 5;
+  const scope = { groupId, clinicIds: [1, 2] };
+  Object.assign(state.setting, { scope_type: 'group', scope_id: groupId,
+    accounts: [{ ...account(), include_future: false, campaign_ids: [] }] });
+  state.members.push({ id_clinica: 2, estado_clinica: true });
+  state.campaigns = [{ ...state.campaigns[0], assigned: false, clinicId: null }];
+  state.accounts = [{ provider: 'google_ads', id: '20', shared: true, sharedOutsideScope: false }];
+  state.google = [{ assignmentScope: 'group', grupoClinicaId: groupId, customerId: '20' }];
+  deps.models.GrupoClinica = { findByPk: async () => ({}) };
+  const loadInventory = async () => ({ campaigns: state.campaigns, accounts: state.accounts, google: state.google,
+    selectedClinics: state.members });
+  assert.deepEqual(await h.request({ scope, loadInventory }), { success: true, pending: 1 });
+  const [work] = h.jobs.values();
+  assert.equal(work.type, JOB_TYPE);
+  const result = await h.run(work.payload, work);
+  assert.equal(result.status, 'completed');
+  assert.equal(result.pending_assignment, 1);
+  assert.equal(result.checked, 1);
+  assert.deepEqual(state.refreshed, ['30']);
+  assert.deepEqual(state.setting.accounts[0].campaign_ids, []);
+  assert.equal(state.campaigns[0].assigned, false);
+
+  state.accounts[0].sharedOutsideScope = true;
+  assert.deepEqual(await h.request({ scope, loadInventory }), { success: true, pending: 0 });
+  assert.equal((await h.run(work.payload, work)).checked, 0);
+  assert.deepEqual(state.refreshed, ['30']);
+});
 
 test('saving measurement enqueues a first Google conversion check once, separate from reception', async () => {
   const h = setupHarness();
