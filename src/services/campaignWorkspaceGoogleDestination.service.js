@@ -13,6 +13,7 @@ const SOURCE = 'workspace_google_ads';
 const TTL_MS = 86400000;
 const CACHE_KEY = 'workspace_google';
 const CHECK_LEASE_MS = 120000;
+const SITELINK_CHANNELS = new Set(['SEARCH', 'PERFORMANCE_MAX', 'VIDEO', 'DEMAND_GEN']);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value || null)).digest('hex');
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
@@ -85,7 +86,7 @@ function safeUrl(value) {
   } catch { return null; }
 }
 
-function trackingCoverage({ customer, campaign, groups, ads, assetGroups, accountId, campaignId, projected }) {
+function trackingCoverage({ customer, campaign, groups, ads, assetGroups, sitelinks, accountId, campaignId, projected }) {
   const suffix = resource => projected ? resource?.attributionSuffix
     : destinationContract.attributionSuffix(resource?.finalUrlSuffix, accountId, campaignId);
   const groupSuffixes = new Map(groups.map(row => [String(row.adGroup.id), suffix(row.adGroup)]));
@@ -104,9 +105,15 @@ function trackingCoverage({ customer, campaign, groups, ads, assetGroups, accoun
     if (selected === levels.length - 1) return ['inherited'];
     return [selected >= 0 && selected < levels.length - accountLevels.length ? 'specific' : 'campaign'];
   };
+  const groupLevels = groups.length ? [...new Set(groupSuffixes.values())] : ['inherited'];
+  const sitelinkTracking = sitelinks.flatMap(row => {
+    const applicableGroups = row.adGroup ? [groupSuffixes.get(String(row.adGroup.id))]
+      : row.assetGroup ? ['inherited'] : groupLevels;
+    return applicableGroups.flatMap(groupLevel => read(row.asset, [row.asset.attributionSuffix, groupLevel, ...accountLevels]));
+  });
   const results = [...ads.flatMap(row => read(row.adGroupAd.ad,
     [suffix(row.adGroupAd.ad), groupSuffixes.get(String(row.adGroup.id)), ...accountLevels])),
-  ...assetGroups.flatMap(row => read(row.assetGroup, accountLevels))];
+  ...assetGroups.flatMap(row => read(row.assetGroup, accountLevels)), ...sitelinkTracking];
   if (!results.length || results.includes('unknown')) return null;
   const counts = { configured: 0, campaign: 0, specific: 0, inherited: 0, conflicting: 0 };
   for (const result of results) counts[result]++;
@@ -193,6 +200,15 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   const assetGroups = campaign.advertisingChannelType === 'PERFORMANCE_MAX' ? await search('asset_groups') : [];
   const assetForms = campaign.advertisingChannelType === 'PERFORMANCE_MAX' ? await search('asset_group_forms') : [];
   const ads = await search('ads');
+  const sitelinkSections = SITELINK_CHANNELS.has(campaign.advertisingChannelType)
+    ? ['campaign_sitelinks', 'account_sitelinks', 'ad_group_sitelinks'] : [];
+  if (campaign.advertisingChannelType === 'PERFORMANCE_MAX') sitelinkSections.push('asset_group_sitelinks');
+  const sitelinks = [];
+  for (const section of sitelinkSections) {
+    const links = await search(section);
+    for (const row of links) sitelinks.push(destinationContract.project(row, { section, campaignId },
+      { customerId: accountId }, { projected: !!readSection }));
+  }
   for (const row of [...groups, ...campaignForms, ...groupForms, ...ads]) if (String(row.campaign?.id) !== campaignId) fail('workspace_google_destination_identity_mismatch');
   for (const row of [...assetGroups, ...assetForms]) if (row.assetGroup?.campaign !== `customers/${accountId}/campaigns/${campaignId}`) fail('workspace_google_destination_identity_mismatch');
   if (groups.some(row => !id(String(row.adGroup?.id)))) fail('workspace_google_destination_identity_mismatch');
@@ -209,6 +225,8 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   const baseForms = campaignForms.length ? campaignForms : accountForms;
   const overriddenGroups = new Set(groupForms.filter(row => groupIds.has(String(row.adGroup?.id))).map(row => String(row.adGroup.id)));
   const assetGroupIds = new Set(assetGroups.map(row => String(row.assetGroup?.id)));
+  if (sitelinks.some(row => row.adGroup && !groupIds.has(String(row.adGroup.id))
+    || row.assetGroup && !assetGroupIds.has(String(row.assetGroup.id)))) fail('workspace_google_destination_identity_mismatch');
   if (groupForms.some(row => !groupIds.has(String(row.adGroup?.id)))
     || assetForms.some(row => !assetGroupIds.has(String(row.assetGroup?.id)))) fail('workspace_google_destination_identity_mismatch');
   const overriddenAssetGroups = new Set(assetForms.filter(row => assetGroupIds.has(String(row.assetGroup?.id))).map(row => String(row.assetGroup.id)));
@@ -234,11 +252,14 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
     if (!id(String(row.assetGroup.id))) fail('workspace_google_destination_identity_mismatch');
     readUrls(row.assetGroup.finalUrls); readUrls(row.assetGroup.finalMobileUrls);
   }
+  for (const { asset } of sitelinks) {
+    if (readUrls(asset.finalUrls) + readUrls(asset.finalMobileUrls) === 0) reasons.add('unsupported_sitelink_destination');
+  }
   if (campaign.advertisingChannelType === 'PERFORMANCE_MAX' && !googleUrlExpansionOptedOut(campaign)) reasons.add('dynamic_web_destinations');
   if (!ads.length && !assetGroups.length) reasons.add('no_ads');
   if (!forms.size && !urls.size) reasons.add('no_destinations');
   const tracking = !reasons.size && urls.size ? trackingCoverage({ customer: campaignRows[0].customer, campaign,
-    groups, ads, assetGroups, accountId, campaignId, projected: !!readSection }) : null;
+    groups, ads, assetGroups, sitelinks, accountId, campaignId, projected: !!readSection }) : null;
   const strategy = destinationContract.biddingStrategyType(campaign.biddingStrategyType);
   return { version: 1, source: SOURCE, status: 'checked', checked_at: now.toISOString(), account_id: accountId,
     campaign_id: campaignId, kind: forms.size && urls.size ? 'mixed' : forms.size ? 'lead_form' : urls.size ? 'web' : 'unknown',

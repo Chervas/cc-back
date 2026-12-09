@@ -2,8 +2,11 @@
 const { fail } = require('./errors');
 
 const MAX_ROWS = 2000;
+const SITELINK_SECTIONS = Object.freeze({ account_sitelinks: ['customer_asset', 'customerAsset'],
+  campaign_sitelinks: ['campaign_asset', 'campaignAsset'], ad_group_sitelinks: ['ad_group_asset', 'adGroupAsset'],
+  asset_group_sitelinks: ['asset_group_asset', 'assetGroupAsset'] });
 const SECTIONS = Object.freeze(['campaign', 'ad_groups', 'campaign_forms', 'account_forms',
-  'ad_group_forms', 'asset_groups', 'asset_group_forms', 'ads']);
+  'ad_group_forms', 'asset_groups', 'asset_group_forms', 'ads', ...Object.keys(SITELINK_SECTIONS)]);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
 const SUFFIX_STATES = ['inherited', 'clinicaclick', 'other', 'conflicting'];
@@ -34,6 +37,14 @@ function query({ section, campaignId }, { customerId } = {}) {
   const formFields = 'asset.id, asset.name, asset.lead_form_asset.headline';
   const campaign = `campaign.id = ${campaignId}`;
   const assetGroup = `asset_group.campaign = 'customers/${customerId}/campaigns/${campaignId}'`;
+  if (Object.hasOwn(SITELINK_SECTIONS, section)) {
+    const [resource] = SITELINK_SECTIONS[section];
+    const scopes = { account_sitelinks: ['', ''], campaign_sitelinks: ['campaign.id, ', `${campaign} AND `],
+      ad_group_sitelinks: ['campaign.id, ad_group.id, ', `${campaign} AND ad_group.status = 'ENABLED' AND `],
+      asset_group_sitelinks: ['asset_group.id, asset_group.campaign, ', `${assetGroup} AND asset_group.status = 'ENABLED' AND `] };
+    const [fields, filter] = scopes[section];
+    return `SELECT customer.id, ${fields}${resource}.status, asset.id, asset.final_urls, asset.final_mobile_urls, asset.final_url_suffix FROM ${resource} WHERE ${filter}${resource}.field_type = 'SITELINK' AND ${resource}.status = 'ENABLED' LIMIT ${MAX_ROWS + 1}`;
+  }
   const queries = {
     campaign: `SELECT customer.id, customer.final_url_suffix, campaign.id, campaign.final_url_suffix, campaign.advertising_channel_type, campaign.bidding_strategy_type, campaign.asset_automation_settings FROM campaign WHERE ${campaign} AND campaign.status != 'REMOVED'`,
     ad_groups: `SELECT customer.id, campaign.id, ad_group.id, ad_group.final_url_suffix FROM ad_group WHERE ${campaign} AND ad_group.status != 'REMOVED'`,
@@ -72,8 +83,8 @@ function urls(value) {
 function project(row, { section, campaignId }, { customerId }, { projected = false } = {}) {
   if (!SECTIONS.includes(section) || !plain(row) || row.customer?.id !== customerId) fail('provider_failed');
   const result = { customer: { id: customerId } };
-  const assetGroupSection = ['asset_groups', 'asset_group_forms'].includes(section);
-  if (section !== 'account_forms' && !assetGroupSection) {
+  const assetGroupSection = ['asset_groups', 'asset_group_forms', 'asset_group_sitelinks'].includes(section);
+  if (!['account_forms', 'account_sitelinks'].includes(section) && !assetGroupSection) {
     if (row.campaign?.id !== campaignId) fail('provider_failed');
     result.campaign = { id: campaignId };
   }
@@ -88,7 +99,7 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
       return { assetAutomationType: enumText(item.assetAutomationType), assetAutomationStatus: enumText(item.assetAutomationStatus) };
     });
   }
-  if (['ad_groups', 'ad_group_forms', 'ads'].includes(section)) {
+  if (['ad_groups', 'ad_group_forms', 'ad_group_sitelinks', 'ads'].includes(section)) {
     if (!id(row.adGroup?.id)) fail('provider_failed');
     result.adGroup = { id: row.adGroup.id };
     if (section === 'ad_groups') Object.assign(result.adGroup, suffixProjection(row.adGroup, customerId, campaignId, projected));
@@ -104,6 +115,13 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
     if (row[link]?.status !== 'ENABLED' || !id(row.asset?.id) || !row.asset.leadFormAsset?.headline) fail('provider_failed');
     result[link] = { status: 'ENABLED' };
     result.asset = { id: row.asset.id, name: text(row.asset.name ?? ''), leadFormAsset: { headline: text(row.asset.leadFormAsset.headline) } };
+  }
+  if (Object.hasOwn(SITELINK_SECTIONS, section)) {
+    const [, link] = SITELINK_SECTIONS[section];
+    if (row[link]?.status !== 'ENABLED' || !id(row.asset?.id)) fail('provider_failed');
+    result[link] = { status: 'ENABLED' };
+    result.asset = { id: row.asset.id, finalUrls: urls(row.asset.finalUrls), finalMobileUrls: urls(row.asset.finalMobileUrls),
+      ...suffixProjection(row.asset, customerId, campaignId, projected) };
   }
   if (section === 'ads') {
     const ad = row.adGroupAd?.ad;
