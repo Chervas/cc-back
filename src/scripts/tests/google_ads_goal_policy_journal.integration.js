@@ -180,7 +180,7 @@ async function main(){return withIsolatedCampaignMysql(async({sql,models,report}
  // The workspace confirmation uses the genuine planner, typed sender and SQL
  // journal while the Google responses and scope evidence remain fictional.
  const { createWorkspaceGoalAuthority, confirmWorkspaceGoal }=require('../../services/googleAdsWorkspaceGoalConfirmation.service');
- const workspaceScope={clinicIds:[59],groupId:null},workspaceAccount=P.normalizeConfiguredAccounts([{
+ const workspaceScope={clinicIds:[59,61],groupId:5},workspaceAccount=P.normalizeConfiguredAccounts([{
   customer_id:customer,strategy_ref:'workspace:clinic:59:campaign:10',campaign_ids:['10'],canonical_action_ids:ids,bidding_action_key:'qualified_lead',
  }])[0];
  const workspacePlan=P.buildClinicaclickGoalPolicyPlan({account:workspaceAccount,snapshot:snap});

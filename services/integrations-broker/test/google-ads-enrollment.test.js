@@ -97,10 +97,10 @@ function createConversionConfig(f) {
   return config;
 }
 
-test('effective goals on a shared enrollment require an exact active read grant', async t => {
+for (const family of ['effective_goals', 'goal_policy']) test(`${family} on a shared enrollment requires an exact active read grant`, async t => {
   const f = enrollmentFixture(t);
   const config = createConversionConfig(f);
-  const operation = 'google.ads.effective_goals.read.v1';
+  const operation = `google.ads.${family}.read.v1`;
   const scope = config.policy.connections[0].googleAdsEnrollmentScopes[0];
   scope.readOperations = scope.readOperations.filter(op => op !== operation);
   const before = f.make(f.store, validateConfig(config).policy).broker;

@@ -26,6 +26,15 @@ function matchesScope(row, keys) {
   return row && Object.entries(keys).every(([key, value]) => row[key] === value);
 }
 
+function campaignBindingScopes(scope, account, clinicId) {
+  if (!scope.clinicIds.includes(clinicId) || account.campaign_ids.length !== 1
+    || account.strategy_ref !== `workspace:clinic:${clinicId}:campaign:${account.campaign_ids[0]}`) {
+    fail('GOAL_POLICY_WORKSPACE_SCOPE_CHANGED');
+  }
+  const clinic = intakeScope({ clinicIds: [clinicId], groupId: null });
+  return scope.groupId ? [clinic, intakeScope(scope)] : [clinic];
+}
+
 function withoutOwnership(account) {
   const { owned_custom_goal_resource_name, ...rest } = account;
   return rest;
@@ -41,11 +50,18 @@ function boundAccount(intake, account) {
   return selected;
 }
 
-async function workspaceGoalBinding({ models, scope, account }) {
-  const keys = intakeScope(scope);
-  const rows = await models.IntakeConfig.findAll({ where: keys, attributes: ['id', 'config'], raw: true, useMaster: true, limit: 2 });
-  if (rows.length !== 1) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
-  const [row] = rows;
+async function workspaceGoalBinding({ models, scope, account, clinicId }) {
+  const scopes = campaignBindingScopes(scope, account, clinicId);
+  const matches = await Promise.all(scopes.map(where => models.IntakeConfig.findAll({
+    where, attributes: ['id', 'config'], raw: true, useMaster: true, limit: 2,
+  })));
+  if (matches.some(rows => rows.length > 1)) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
+  const candidates = matches.flat().filter(row => {
+    const accounts = row.config?.google_ads?.goal_policy?.accounts;
+    return Array.isArray(accounts) && accounts.some(item => item?.customer_id === account.customer_id && item.strategy_ref === account.strategy_ref);
+  });
+  if (candidates.length !== 1) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
+  const [row] = candidates;
   if (boundAccount(row, account).owned_custom_goal_resource_name) fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
   return row.id;
 }
@@ -95,7 +111,8 @@ function createWorkspaceGoalAuthority({ models, now = Date.now, enabled = worksp
 
     const intake = await models.IntakeConfig.findByPk(input.intakeConfigId, transaction
       ? { transaction, lock: transaction.LOCK.UPDATE } : { useMaster: true });
-    if (!matchesScope(intake, keys)) fail('GOAL_POLICY_WORKSPACE_SCOPE_CHANGED');
+    const allowedBindings = campaignBindingScopes(scope, account, workspace.clinicId);
+    if (!allowedBindings.some(binding => matchesScope(intake, binding))) fail('GOAL_POLICY_WORKSPACE_SCOPE_CHANGED');
     const selected = boundAccount(intake, account);
     return { scopeDigest: hash({ scope: keys, settingId: workspace.settingId, account: withoutOwnership(account), bindingDigest: input.bindingDigest }),
       mandateDigest: hash({ kind: 'workspace_measurement', workspace, actorUserId, requestId: input.leaseToken }),
@@ -115,7 +132,7 @@ async function confirmWorkspaceGoal({ models, scope, actor, runtime, fresh, requ
   const { setting, fingerprint } = await loadContext({ models, scope, accountId: fresh.account.customer_id });
   if (setting.id !== fresh.revision?.settingId || setting.version !== fresh.revision?.settingVersion
     || fingerprint !== fresh.revision?.fingerprint) fail('GOAL_POLICY_WORKSPACE_PREVIEW_CHANGED');
-  const intakeConfigId = await workspaceGoalBinding({ models, scope, account: fresh.account });
+  const intakeConfigId = await workspaceGoalBinding({ models, scope, account: fresh.account, clinicId: fresh.proposal.clinic_id });
   const providerScope = intakeScope(scope);
   return executor().execute({ runtime, scope: providerScope, configuredAccounts: [fresh.account],
     expectedDigest: requestedDigest, confirmExternalMutation: true,

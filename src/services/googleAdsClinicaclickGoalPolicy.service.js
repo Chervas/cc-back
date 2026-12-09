@@ -58,21 +58,27 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       return rows;
     } catch (error) { const code = safeBrokerReadError(error); throw Object.assign(Error(code), { code }); }
   }
-  const read = (section, query) => runtime.deliveryMode === 'broker' ? managed(section)
-    : searchGoogleAds({ runtime, request, credentials, query: query.join('\n') });
-  const trackingRows = await read('tracking', [
+  const trackingRows = runtime.deliveryMode === 'broker' ? await managed('tracking') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  customer.id,',
       '  customer.conversion_tracking_setting.google_ads_conversion_customer,',
       '  customer.conversion_tracking_setting.conversion_tracking_status',
       'FROM customer',
-  ]);
+    ].join('\n'),
+  });
   if (runtime.deliveryMode === 'broker' && (trackingRows[0]?.customer?.id !== account.customer_id
     || !trackingRows[0]?.customer?.conversionTrackingSetting?.googleAdsConversionCustomer)) {
     throw Object.assign(Error('broker_response_invalid'), { code: 'broker_response_invalid' });
   }
-  const [conversionActionRows, customGoalRows, campaignConfigRows, campaignGoalRows, customerGoalRows] = await Promise.all([
-    read('actions', [
+  const conversionActionRows = runtime.deliveryMode === 'broker' ? await managed('actions') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  conversion_action.id,',
       '  conversion_action.resource_name,',
@@ -85,8 +91,13 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       '  conversion_action.category,',
       '  conversion_action.origin',
       'FROM conversion_action',
-    ]),
-    read('custom_goals', [
+    ].join('\n'),
+  });
+  const customGoalRows = runtime.deliveryMode === 'broker' ? await managed('custom_goals') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  custom_conversion_goal.id,',
       '  custom_conversion_goal.resource_name,',
@@ -94,8 +105,13 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       '  custom_conversion_goal.status,',
       '  custom_conversion_goal.conversion_actions',
       'FROM custom_conversion_goal',
-    ]),
-    read('campaign_configs', [
+    ].join('\n'),
+  });
+  const campaignConfigRows = runtime.deliveryMode === 'broker' ? await managed('campaign_configs') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  conversion_goal_campaign_config.resource_name,',
       '  conversion_goal_campaign_config.campaign,',
@@ -110,8 +126,13 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       '  custom_conversion_goal.status',
       'FROM conversion_goal_campaign_config',
       "WHERE campaign.status != 'REMOVED'",
-    ]),
-    read('campaign_goals', [
+    ].join('\n'),
+  });
+  const campaignGoalRows = runtime.deliveryMode === 'broker' ? await managed('campaign_goals') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  campaign_conversion_goal.resource_name,',
       '  campaign_conversion_goal.campaign,',
@@ -122,16 +143,21 @@ async function fetchGoalPolicySnapshot({ runtime, account, request = googleAdsRe
       '  campaign.name',
       'FROM campaign_conversion_goal',
       `WHERE campaign.id IN (${campaignFilter})`,
-    ]),
-    read('customer_goals', [
+    ].join('\n'),
+  });
+  const customerGoalRows = runtime.deliveryMode === 'broker' ? await managed('customer_goals') : await searchGoogleAds({
+    runtime,
+    request,
+    credentials,
+    query: [
       'SELECT',
       '  customer_conversion_goal.resource_name,',
       '  customer_conversion_goal.category,',
       '  customer_conversion_goal.origin,',
       '  customer_conversion_goal.biddable',
       'FROM customer_conversion_goal',
-    ]),
-  ]);
+    ].join('\n'),
+  });
 
   return {
     conversion_tracking: conversionTrackingFromRows(trackingRows, account.customer_id),

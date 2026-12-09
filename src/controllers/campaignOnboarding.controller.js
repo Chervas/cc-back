@@ -8561,7 +8561,9 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   if (candidate) {
     const { workspaceGoalConfirmationEnabled, workspaceGoalBinding } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
     if (workspaceGoalConfirmationEnabled() && await hasMarketingClinicScopeAccess({ userId, clinicIds: scope.clinic_ids, access: 'write' })) {
-      const binding = await workspaceGoalBinding({ models: db, scope: workspaceScope, account: candidate.account }).catch(() => null);
+      const current = effectiveGoals.campaigns.find(row => row.campaign_id === campaignId);
+      const binding = await workspaceGoalBinding({ models: db, scope: workspaceScope, account: candidate.account,
+        clinicId: current?.proposal?.clinic_id }).catch(() => null);
       if (binding) effectiveGoals.goal_change_review.can_confirm = true;
     }
   }

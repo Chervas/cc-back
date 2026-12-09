@@ -14,6 +14,7 @@ const conversionOperations = Object.freeze([
   'google.ads.campaign_attribution.read.v1',
   'google.ads.conversion_settings.read.v1',
   'google.ads.effective_goals.read.v1',
+  'google.ads.goal_policy.read.v1',
   dm.OPERATIONS.validate,
 ]);
 function allowsConversionOperation(binding, assetRef, operation) {

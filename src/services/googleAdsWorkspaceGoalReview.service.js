@@ -14,7 +14,7 @@ async function reviewWorkspaceGoal({ runtime, campaignId, proposal, expectedActi
 
   const customerId = runtime.customerId;
   try {
-    const snapshot = await fetchSnapshot({ runtime, account: { customer_id: customerId, campaign_ids: [campaignId] }, brokerTimeoutMs: 24000 });
+    const snapshot = await fetchSnapshot({ runtime, account: { customer_id: customerId, campaign_ids: [campaignId] }, brokerTimeoutMs: 12000 });
     if (snapshot.conversion_tracking?.customer_id !== customerId
       || snapshot.conversion_tracking?.conversion_customer_id !== customerId) return { status: 'unavailable' };
 
