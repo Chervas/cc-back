@@ -1,15 +1,20 @@
 'use strict';
 const { schema, ref } = require('./contracts');
 const A = require('./google-action-management-contract');
+const { enhancedPolicySchema, validateEnhancedPolicyWindow } = require('./google-data-manager-contract');
 const { fail } = require('./errors');
 const OPERATIONS = Object.freeze(Object.fromEntries(['authorize', 'status', 'revoke']
   .map(name => [name, 'google.ads.conversion_destinations.' + name + '.v1'])));
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
 const events = { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: A.EVENTS } };
 const sources = { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: ['WEB', 'OTHER'] } };
+const enhancedPolicies = { type: 'array', minItems: 1, maxItems: 10, items: object({
+  tenantRef: ref, conversionActionId: { type: 'string', pattern: '^[1-9][0-9]{0,19}$' },
+  event: { enum: ['lead', 'contact', 'qualified_lead', 'schedule'] }, sources, policy: enhancedPolicySchema,
+}) };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000,
-  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true } }, ['assetRef', 'events', 'sources']) } });
+  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true }, enhancedPolicies }, ['assetRef', 'events', 'sources']) } });
 const authorizationInput = { planId: uuid,
   targets: { type: 'array', minItems: 1, maxItems: 5, items: object({ event: { enum: A.EVENTS }, sources }) } };
 const revokeWithInput = schema({ authorizationId: uuid, input: object(authorizationInput) });
@@ -32,6 +37,16 @@ function validateBinding(binding) {
     const policy = binding.googleAdsActionManagement?.accounts.find(item => item.assetRef === row.assetRef);
     if (!policy || seen.has(row.assetRef) || row.events.some(event => !policy.events.includes(event))
       || row.allowClickDelivery && !A.enrollmentScope(binding, row.assetRef)) fail('invalid_request');
+    const enhancedTargets = new Set();
+    for (const grant of row.enhancedPolicies || []) {
+      if (!row.events.includes(grant.event) || grant.sources.some(source => !row.sources.includes(source))) fail('invalid_request');
+      validateEnhancedPolicyWindow(grant.policy);
+      for (const source of grant.sources) {
+        const key = JSON.stringify([grant.tenantRef, grant.conversionActionId, grant.event, source]);
+        if (enhancedTargets.has(key)) fail('invalid_request');
+        enhancedTargets.add(key);
+      }
+    }
     seen.add(row.assetRef);
   }
 }

@@ -127,7 +127,7 @@ test('hostile IDs, free data, unselected events and excess policy sources fail b
   assert.equal(f.state.secretReads, before);
 });
 
-test('dynamic grant never permits enhanced identifiers and stays exact to event and source', async t => {
+test('a dynamic grant without an enhanced policy stays exact to action, event and source', async t => {
   const f = setup(t); await f.authorize(); const before = f.state.secretReads;
   const enhanced = event(); Object.assign(enhanced.event, { userIdentifiers: [{ type: 'email', sha256: 'a'.repeat(64) }],
     enhancedPolicyDigest: 'b'.repeat(64), adUserData: 'GRANTED', adPersonalization: 'DENIED' });
@@ -135,6 +135,40 @@ test('dynamic grant never permits enhanced identifiers and stays exact to event 
     await assert.rejects(f.invoke(D.OPERATIONS.ingest, payload), { code: 'scope_denied' });
   }
   assert.equal(f.state.secretReads, before); assert.equal(f.state.dmCalls, 0);
+});
+
+test('a scoped enhanced policy augments a live destination and preserves its click authorization and receipts', async t => {
+  const f = setup(t), authorized = await f.authorize();
+  const enhanced = event();
+  Object.assign(enhanced.event, { userIdentifiers: [{ type: 'email', sha256: 'a'.repeat(64) }],
+    enhancedPolicyDigest: 'b'.repeat(64), adUserData: 'GRANTED', adPersonalization: 'DENIED' });
+  const { tenantRef } = f.command(D.OPERATIONS.ingest, enhanced);
+  const grant = { tenantRef, conversionActionId: '456', event: 'lead', sources: ['WEB'],
+    policy: { digest: 'b'.repeat(64), notBefore: new Date(f.state.at - 1).toISOString(),
+      expiresAt: new Date(f.state.at + 60000).toISOString(), permittedIdentifiers: ['email'] } };
+  const account = f.binding.googleDataManagerEnrollment.accounts[0];
+  account.enhancedPolicies = [grant]; f.reset();
+  assert.equal((await f.invoke(C.OPERATIONS.status, { authorizationId: authorized.authorizationId })).state, 'active');
+  const accepted = await f.invoke(D.OPERATIONS.ingest, enhanced);
+  const sent = f.state.dmRequests.at(-1).json;
+  assert.equal(sent.encoding, 'HEX');
+  assert.deepEqual(sent.events[0].userData, { userIdentifiers: [{ emailAddress: 'a'.repeat(64) }] });
+  for (const payload of [
+    { ...enhanced, eventSource: 'OTHER' },
+    { ...enhanced, event: { ...enhanced.event, enhancedPolicyDigest: 'c'.repeat(64) } },
+    { ...enhanced, event: { ...enhanced.event, userIdentifiers: [{ type: 'phone', sha256: 'a'.repeat(64) }] } },
+  ]) await assert.rejects(f.invoke(D.OPERATIONS.ingest, payload), { code: 'scope_denied' });
+  grant.tenantRef = 'clinic:999'; f.reset();
+  await assert.rejects(f.invoke(D.OPERATIONS.ingest, enhanced), { code: 'scope_denied' });
+  grant.tenantRef = tenantRef; f.state.at = Date.parse(grant.policy.expiresAt); f.reset();
+  await assert.rejects(f.invoke(D.OPERATIONS.ingest, enhanced), { code: 'scope_denied' });
+  delete account.enhancedPolicies; f.reset();
+  assert.equal((await f.invoke(D.OPERATIONS.status, { submissionId: accepted.submissionId })).submissionId, accepted.submissionId);
+  await f.invoke(D.OPERATIONS.ingest, event());
+  assert.equal(f.state.dmRequests.at(-1).json.events[0].userData, undefined);
+  account.enhancedPolicies = [grant]; f.reset();
+  await f.invoke(C.OPERATIONS.revoke, { authorizationId: authorized.authorizationId });
+  await assert.rejects(f.invoke(D.OPERATIONS.ingest, event()), { code: 'scope_denied' });
 });
 
 test('separate grants on the same asset retain the exact authorized operation in every audit receipt', async t => {

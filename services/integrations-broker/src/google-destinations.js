@@ -129,12 +129,15 @@ function createGoogleDestinations({ store, actionManagement, now = Date.now }) {
     const selected = JSON.parse(row.destinations_json).find(item => item.event === payload.eventName
       && item.conversionActionId === payload.conversionActionId && item.sources.includes(payload.eventSource));
     if (!selected) fail('scope_denied');
-    return resolved(binding, assetRef, row, selected);
+    const account = binding.googleDataManagerEnrollment.accounts.find(item => item.assetRef === assetRef);
+    const enhanced = account?.enhancedPolicies?.find(grant => grant.tenantRef === tenantRef && grant.conversionActionId === selected.conversionActionId
+      && grant.event === selected.event && grant.sources.includes(payload.eventSource));
+    return resolved(binding, assetRef, row, selected, enhanced?.policy);
   }
-  function resolved(binding, assetRef, row, selected) {
+  function resolved(binding, assetRef, row, selected, enhancedPolicy = null) {
     return { ...require('./google-ads-contract').resource(binding, assetRef), quotaProjectId: binding.googleDataManager.quotaProjectId,
       authorizationId: row.id, authorizationDigest: row.scope_digest,
-      destination: { assetRef, conversionActionId: selected.conversionActionId, events: [selected.event], sources: selected.sources, enhancedPolicy: null } };
+      destination: { assetRef, conversionActionId: selected.conversionActionId, events: [selected.event], sources: selected.sources, enhancedPolicy } };
   }
   // Only a durable submission may select this historical authorization. This
   // reader never supplies a target to validation/ingestion or changes its state.

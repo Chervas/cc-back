@@ -19,13 +19,14 @@ const digest = { type: 'string', pattern: '^[a-f0-9]{64}$' };
 const nullableDigest = { ...digest, type: ['string', 'null'] };
 const stamp = { type: 'string', pattern: '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$' };
 const identifiers = ['email', 'phone'];
+const enhancedPolicySchema = object({ digest, notBefore: stamp, expiresAt: stamp,
+  permittedIdentifiers: { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: identifiers } } });
 const bindingSchema = object({
   quotaProjectId: { type: 'string', pattern: '^[a-z][a-z0-9-]{4,28}[a-z0-9]$' },
   destinations: { type: 'array', minItems: 0, maxItems: 1000, items: object({ assetRef: ref,
     conversionActionId: id, events: { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: EVENTS } },
     sources: { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: SOURCES } },
-    enhancedPolicy: { anyOf: [{ type: 'null' }, object({ digest, notBefore: stamp, expiresAt: stamp,
-      permittedIdentifiers: { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: identifiers } } })] } }) },
+    enhancedPolicy: { anyOf: [{ type: 'null' }, enhancedPolicySchema] } }) },
 });
 const validateBindingShape = schema({ value: bindingSchema });
 const choice = { conversionActionId: id, eventName: { enum: EVENTS }, eventSource: { enum: SOURCES } };
@@ -45,6 +46,9 @@ const validators = { [OPERATIONS.validate]: payload => Object.hasOwn(payload || 
   [OPERATIONS.ingest]: schema({ ...choice, event: eventSchema }),
   [OPERATIONS.status]: schema({ submissionId: uuid }), [OPERATIONS.reconcile]: schema({ submissionId: uuid }) };
 const validStamp = value => Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value;
+function validateEnhancedPolicyWindow(policy) {
+  if (!validStamp(policy.notBefore) || !validStamp(policy.expiresAt) || policy.expiresAt <= policy.notBefore) fail('invalid_request');
+}
 function validate(operation, payload) {
   if (!Object.hasOwn(validators, operation)) fail('operation_denied');
   validators[operation](payload);
@@ -66,8 +70,7 @@ function validateBinding(binding) {
     ads.resource(binding, row.assetRef);
     const key = row.assetRef + ':' + row.conversionActionId;
     if (seen.has(key)) fail('invalid_request'); seen.add(key);
-    if (row.enhancedPolicy && (!validStamp(row.enhancedPolicy.notBefore) || !validStamp(row.enhancedPolicy.expiresAt)
-      || row.enhancedPolicy.expiresAt <= row.enhancedPolicy.notBefore)) fail('invalid_request');
+    if (row.enhancedPolicy) validateEnhancedPolicyWindow(row.enhancedPolicy);
   }
   return binding;
 }
@@ -164,5 +167,5 @@ function statusResult(raw, target) {
     eventsIngestionStatus: { recordCount: count(row.eventsIngestionStatus?.recordCount) },
     errorInfo: { errorCounts: summaries(row.errorInfo?.errorCounts) }, warningInfo: { warningCounts: summaries(row.warningInfo?.warningCounts) } }] };
 }
-module.exports = { PROVIDER, COHORT, SCOPES, OPERATIONS, bindingSchema, validateBinding, validate, resource,
+module.exports = { PROVIDER, COHORT, SCOPES, OPERATIONS, bindingSchema, validateBinding, validate, resource, enhancedPolicySchema, validateEnhancedPolicyWindow,
   assertEnhanced, scopeDigest, body, ingestResult, statusResult, providerId };
