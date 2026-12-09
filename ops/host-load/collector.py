@@ -165,6 +165,9 @@ def main():
     previous = read_counters()
     minute = int(time.time()) // 60
     routes = {}
+    for leftover in STATE.glob('*.tmp'):
+        if leftover.stem.isdigit():
+            leftover.unlink()
     persist(STATE, int(time.time()))
     while True:
         now = time.time()
