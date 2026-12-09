@@ -3494,6 +3494,19 @@ async function resolveMetaAttributionStatus(scope, marketingState, dependencies 
   };
 }
 
+function businessProfileLocationsToReview(locations, scope) {
+  const selectableClinics = new Set((scope.clinicIds || []).map(Number));
+  return locations.filter(row => !row.last_synced_at || ['error', 'partial', 'pending'].includes(row.sync_status))
+    .map(row => {
+      const clinicId = Number(row.clinic_id ?? row.clinica_id);
+      return {
+        name: String(row.name || row.location_name || '').trim() || null,
+        clinicId: selectableClinics.has(clinicId) ? clinicId : null,
+        lastSync: row.last_synced_at || null,
+      };
+    });
+}
+
 async function buildSyncStatus(scope, { seo, googleAds, metaAds, ga, businessProfile }, marketingState = null) {
   const scopedGoogleAccounts = effectiveGoogleAccounts(marketingState);
   const scopedGoogleProperties = effectiveGoogleProperties(marketingState);
@@ -3564,9 +3577,10 @@ async function buildSyncStatus(scope, { seo, googleAds, metaAds, ga, businessPro
     errorRecords: businessErrors,
   });
   if (businessSync) {
+    const pendingLocations = businessProfileLocationsToReview(businessLocations, scope);
     businessSync.locationCount = businessLocations.length;
-    businessSync.locationsToReview = businessLocations.filter(row =>
-      !row.last_synced_at || ['error', 'partial', 'pending'].includes(row.sync_status)).length;
+    businessSync.locationsToReview = pendingLocations.length;
+    businessSync.pendingLocations = pendingLocations;
   }
   const mappingCounts = {
     search_console: searchConsoleMappings,
@@ -4407,6 +4421,7 @@ exports.getOverview = async (req, res) => {
 };
 
 exports.__testing = {
+  businessProfileLocationsToReview,
   buildRecommendations,
   deriveChannelKey,
   leadAcquisitionChannelSql: LEAD_ACQUISITION_CHANNEL_SQL,
