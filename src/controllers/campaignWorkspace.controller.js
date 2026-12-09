@@ -365,7 +365,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       const now = new Date();
       const owner = settingScope(context.scope);
       const measurementSelected = result.selectionConfirmed && result.configuration?.preferences?.mode === 'measurement';
-      const campaigns = (result.campaigns || []).map(({ webCheckPending, nativePageCheckPending, ...item }) => ({ ...item,
+      const campaigns = (result.campaigns || []).map(({ webCheckPending, nativePageCheckPending, sharedSites: _sharedSites, ...item }) => ({ ...item,
         ...(nativePageCheckPending ? { automaticMetaPageCheck: true } : {}),
         automaticReceptionCheck:
         nativePageCheckPending === true || item.automaticAssignment === true

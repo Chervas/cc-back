@@ -12,6 +12,8 @@ const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparatio
 const { accountIncludes } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview } = require('./campaignWorkspaceOptimizationAuthorization.service');
 const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
+const { groupWebsiteRoutes, groupWebsiteParts } = require('./campaignWorkspaceGroupWeb.service');
+const { loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
 
 const MODE_LABELS = {
   connect_only: 'Medición de interesados (leads)',
@@ -23,7 +25,7 @@ const MODE_LABELS = {
 const accountKey = ({ provider, account_id }) => `${provider}:${account_id}`;
 
 function verifiedCampaigns(checks) {
-  return checks.filter(({ campaign, ready }) => ready === true && campaign.assigned && !campaign.paused
+  return checks.filter(({ campaign, ready }) => ready === true && (campaign.assigned || campaign.groupClinicIds?.length) && !campaign.paused
     && typeof campaign.campaign_id === 'string').map(({ campaign }) => campaign);
 }
 
@@ -32,6 +34,7 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
   const covered = [];
   const destinations = [];
   const approved = new Map((authorization?.destinations || []).map(row => [accountKey(row), row]));
+  const sharedSites = new Map(checks.filter(row => row.sharedSites?.length).map(row => [row.campaign.id, row.sharedSites]));
   const verified = verifiedCampaigns(checks);
   const testedGoogleCampaigns = restrictToVerified && events.includes('lead')
     ? checks.filter(row => row.googleFormTestVerified).map(({ campaign }) => campaign) : [];
@@ -41,7 +44,8 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
     const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events, campaign.campaign_id)
       && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
     const tested = testedGoogleCampaigns.filter(campaign => accountKey(campaign) === key && hasEvent(campaign, 'lead'));
-    const candidates = [...verified, ...tested].filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id));
+    const candidates = [...verified, ...tested].filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id)
+      && (campaign.assigned || sharedSites.has(campaign.id)));
     const matched = candidates.filter(campaign => !events.length || events.some(event => hasEvent(campaign, event)));
     if (!matched.length) continue;
     const campaignIds = [...new Set(matched.map(row => row.campaign_id))].sort();
@@ -49,7 +53,12 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
       ? { ...account, include_future: false, campaign_ids: campaignIds } : account);
     campaigns.push(...matched);
     if (!destination) continue;
-    if (destination.transport !== CAPI) destinations.push(destination);
+    if (destination.transport !== CAPI) {
+      const shared = matched.filter(row => sharedSites.has(row.id)).map(campaign => ({
+        campaign_id: campaign.campaign_id, clinics: sharedSites.get(campaign.id),
+      }));
+      destinations.push(shared.length ? { ...destination, shared_web_campaigns: shared } : destination);
+    }
     else {
       const clinicDestinations = destination.clinic_destinations.map(target => ({ ...target,
         events: target.events.filter(event => matched.some(campaign => campaign.clinicId === target.clinic_id && hasEvent(campaign, event))),
@@ -118,20 +127,51 @@ function assessCampaignPreparation(campaign, evidence = {}) {
   return { ...base, ready: true, action: null, reason: null, title: 'Recepción comprobada', detail: evidence.reception.detail };
 }
 
+function assessSharedGoogleCampaign(campaign, parts, installations, evidence) {
+  const sites = parts.map(part => ({ part, observation: evidence.get(part.id), check: assessCampaignPreparation(part, evidence.get(part.id)),
+    record: installations.get(part.clinicId)?.record }));
+  const webPages = sites.flatMap(({ part, observation }) => (observation?.webPages || [])
+    .map(page => ({ ...page, clinicId: part.clinicId })));
+  const configured = sites.length > 1 && sites.every(({ record, observation }) =>
+    record?.config?.features?.consent_mode_enabled === true && observation?.webReception?.configured === true
+    && observation?.webPages?.length > 0 && observation.webPages.every(page => page.status === 'verified'));
+  const ready = configured && sites.every(({ check }) => check.ready);
+  const googleFormTestVerified = configured && !ready && sites.every(({ check, observation }) =>
+    check.ready || check.googleFormTestVerified || observation.webPages.some(page => page.formProbe === 'verified' || page.received));
+  const sharedSites = ready || googleFormTestVerified ? sites.map(({ part, record }) => ({
+    clinic_id: part.clinicId, record_id: Number(record.id),
+  })) : [];
+  return { campaign, ready, action: ready ? null : 'check_web', reason: ready ? null : 'shared_web_reception_pending',
+    title: ready ? 'Recepción comprobada' : googleFormTestVerified ? 'Formularios comprobados' : 'Comprobar las webs de las clínicas',
+    detail: 'Cada web envía los interesados a su clínica.',
+    configurationScope: null, webPages, sharedSites,
+    webCheckPending: sites.some(({ observation }) => observation?.webCheckPending === true),
+    ...(googleFormTestVerified ? { googleFormTestVerified: true } : {}) };
+}
+
 async function loadWorkspacePreparation({ models, scope, now = new Date(), transaction = null,
   loadInventory = loadWorkspaceInventory, loadEvidence = loadWebEvidence, resolveMode = resolveModeStateForScope,
-  loadSignalReview = loadSignalAuthorizationReview, loadOptimizationReview = loadOptimizationAuthorizationReview }) {
+  loadSignalReview = loadSignalAuthorizationReview, loadOptimizationReview = loadOptimizationAuthorizationReview,
+  loadInstallations = loadLandingInstallations }) {
   const where = settingScope(scope);
   const setting = await models.CampaignWorkspaceSetting.findOne({ where, raw: true, transaction });
   const intakeRecord = await models.IntakeConfig.findOne({ where: { assignment_scope: where.scope_type,
     [where.scope_type === 'group' ? 'group_id' : 'clinic_id']: where.scope_id }, raw: true, transaction });
-  const inventory = await loadInventory({ models, scope, transaction });
+  const groupMeasurement = !!scope.groupId && setting?.preferences?.mode === 'measurement';
+  const inventory = await loadInventory({ models, scope, transaction, includeReportInventory: groupMeasurement });
   const selected = inventory.campaigns.filter(campaign => campaignIncluded(campaign, setting));
   // Paused and archived campaigns remain selected for reports. Their historical destinations do not block measurement setup.
   const campaigns = (setting?.preferences?.mode === 'measurement' ? selected.filter(campaign => !campaign.paused) : selected)
     .sort((a, b) => a.id.localeCompare(b.id));
   const inactive = selected.length - campaigns.length;
-  const evidence = await loadEvidence({ models, campaigns, selectedClinics: inventory.selectedClinics, groups: inventory.groups, scope, now, transaction });
+  const installations = groupMeasurement && inventory.inventory?.length
+    ? await loadInstallations({ models, selectedClinics: inventory.selectedClinics, groups: inventory.groups, transaction }) : null;
+  const shared = installations ? groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now }) : new Map();
+  const sharedParts = new Map(campaigns.filter(row => shared.has(row.id)).map(campaign => [
+    campaign.id, groupWebsiteParts(campaign, shared.get(campaign.id)),
+  ]));
+  const evidence = await loadEvidence({ models, campaigns: [...campaigns, ...[...sharedParts.values()].flat()],
+    selectedClinics: inventory.selectedClinics, groups: inventory.groups, scope, now, transaction, installations });
   const legacyScope = { assignment_scope: where.scope_type, clinic_id: where.scope_type === 'clinic' ? where.scope_id : null,
     group_id: scope.groupId || inventory.selectedClinics[0]?.grupoClinicaId || null, clinic_ids: scope.clinicIds };
   const existingMode = await resolveMode(legacyScope, {
@@ -143,13 +183,17 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     && intakeRecord?.config?.campaigns?.active_mode === 'connect_only';
   const currentMode = workspaceMode && ownsIntakeMode ? workspaceMode : existingMode?.mode || workspaceMode;
   const checks = campaigns.map(campaign => {
+    if (shared.has(campaign.id)) {
+      return assessSharedGoogleCampaign({ ...campaign, groupClinicIds: shared.get(campaign.id).clinicIds },
+        sharedParts.get(campaign.id), installations, evidence);
+    }
     const observation = evidence.get(campaign.id);
     return { ...assessCampaignPreparation(campaign, observation), configurationScope: observation?.configurationScope || null,
       ...(observation?.nativePageCheckPending ? { nativePageCheckPending: true } : {}),
       ...(observation?.metaFormReception ? { metaFormReception: observation.metaFormReception } : {}),
       ...(observation?.webPages?.length ? { webPages: observation.webPages, webCheckPending: observation.webCheckPending } : {}) };
   });
-  const assigned = checks.filter(row => row.campaign.assigned);
+  const assigned = checks.filter(row => row.campaign.assigned || row.campaign.groupClinicIds?.length);
   const ready = assigned.filter(row => row.ready);
   const signalReview = await loadSignalReview({ models, scope, setting, now, transaction });
   const optimizationReview = await loadOptimizationReview({ models, scope, setting, campaigns, now, transaction, loadInventory: async () => inventory });
@@ -190,7 +234,8 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     ...(receptionReady && signalCoverage ? { partialSignalCoverage: signalCoverage } : {}),
   };
   // Bind review screens to the settings and evidence they actually displayed, not browser flags.
-  const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
+  const installationRevisions = campaigns.flatMap(campaign => (sharedParts.get(campaign.id) || [campaign])
+    .map(part => evidence.get(part.id)?.installationRevision || null));
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
   // Availability of the optional Meta access check can differ inside the activation transaction.
@@ -204,7 +249,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution,
       formCaptureDisabled: _captureDiagnostic, ...page }) => page) } : {}),
   })) };
-  const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installations,
+  const revision = crypto.createHash('sha256').update(JSON.stringify([approvalBody, installation, installationRevisions,
     signalReview.readyAuthorization || signalReview.authorization || null, optimizationReview.authorization || null])).digest('hex');
   const assignments = preferences?.mode === 'measurement' && setting.accounts?.length
     ? await setupAssignmentCandidates({ models, scope, campaigns, clinics: inventory.selectedClinics, accounts: inventory.accounts || [], now, transaction }) : new Map();

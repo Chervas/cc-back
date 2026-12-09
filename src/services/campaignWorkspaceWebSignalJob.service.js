@@ -25,7 +25,7 @@ const PROVIDERS = ['google_ads', 'meta_ads'];
 const NATIVE_SOURCES = ['meta_leadgen', 'google_lead_form'];
 const QUALIFYING_APPOINTMENTS = ['pendiente', 'info_enviada', 'info_confirmada', 'recordatorio_enviado',
   'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada', 'ha_acudido', 'en_atencion', 'completada'];
-const FIELDS = ['id', 'clinica_id', 'source', 'source_detail', 'external_source', 'archived_at', 'status_lead', 'consentimiento_canal',
+const FIELDS = ['id', 'clinica_id', 'grupo_clinica_id', 'channel', 'source', 'source_detail', 'external_source', 'archived_at', 'status_lead', 'consentimiento_canal',
   'created_at', 'event_id', 'email', 'telefono', 'user_agent', 'page_url', 'landing_url', 'gclid', 'gbraid', 'wbraid',
   'ga_client_id', 'google_ads_customer_id', 'google_ads_campaign_id'];
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -267,6 +267,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
       requireCapturedAuthorization({ accountId: identity.customerId, campaignId: identity.campaignId });
       const context = await (dependencies.resolveGoogle || resolveWorkspaceGoogleWebContext)({
         models, clinicId, recordId: payload.record_id, customData: attribution, eventName, crmEventSource, now: now(), routingScope: scope,
+        originalLead: lead,
       });
       if (!context) return stopped('workspace_web_signal_authorization_changed');
       const readValue = async currentAppointment => eventName === 'treatment_completed'
@@ -275,12 +276,13 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
       const validateGoogleSource = async () => {
         const current = await validateSource();
         if (hash(await readValue(current.appointment)) !== hash(treatmentValue)) fail('workspace_google_crm_milestone_not_current');
+        return current.lead;
       };
       delivery = await (dependencies.sendGoogle || maybeUploadCampaignGoogleConversion)({ cfgRecord: { id: payload.record_id },
         clinicId, eventName, eventId, crmEventSource, consent: lead.consentimiento_canal, consentModeEnabled: true,
         customData: { ...attribution, ...treatmentValue,
           conversion_time: new Date(milestone?.occurredAt || Math.floor(+new Date(lead.created_at) / 1000) * 1000) },
-        userData: { email: lead.email, phone: lead.telefono }, dependencies: { models, now, validateSource: validateGoogleSource,
+        userData: { email: lead.email, phone: lead.telefono }, dependencies: { models, now, originalLead: lead, validateSource: validateGoogleSource,
           expectedAuthorizationKey: googleWebAuthorizationKey(context) } });
       if ((delivery.accepted && delivery.audit_id) || ['duplicate_already_succeeded', 'duplicate_already_accepted'].includes(delivery.reason)) {
         return { status: 'completed', delivery_id: delivery.audit_id || null };

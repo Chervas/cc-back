@@ -69,11 +69,14 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
       || missingGoogleScopes(connection.scopes, [GOOGLE_DATA_MANAGER_SCOPE]).length
       || JSON.stringify(scopes(connection.scopes)) !== JSON.stringify(scopes(runtime.connection.scopes))) fail('workspace_google_permissions_required');
   };
-  const eligible = campaigns.filter(row => row.provider === 'google_ads' && row.assigned && row.clinicId);
+  const campaignClinicsFor = campaign => campaign.groupClinicIds?.length ? campaign.groupClinicIds : [campaign.clinicId];
+  const eligible = campaigns.filter(row => row.provider === 'google_ads' && (row.assigned && row.clinicId || row.groupClinicIds?.length));
   const evidence = new Map();
   if (!eligible.length) return evidence;
   const rows = await models.GoogleAdsConversionUploadAttempt.findAll({ where: {
-    [Op.or]: eligible.map(row => ({ clinicaId: row.clinicId, customerId: row.account_id })),
+    [Op.or]: eligible.map(row => ({
+      clinicaId: row.groupClinicIds?.length ? { [Op.in]: row.groupClinicIds } : row.clinicId, customerId: row.account_id,
+    })),
     attemptedAt: { [Op.between]: [new Date(+now - FRESH_MS), now] },
     ...(webLeadAction ? { eventName: 'lead', conversionAction: webLeadAction, intakeConfigId: { [Op.ne]: null } } : {}),
   }, attributes: ['clinicaId', 'grupoClinicaId', 'intakeConfigId', 'assignmentScope', 'customerId', 'destinationKey', 'conversionAction',
@@ -82,7 +85,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
   if (!rows.length || rows.length > MAX_ROWS) return evidence;
   const historyRows = webLeadAction ? rows.filter(row => row.eventName === 'lead' && row.conversionAction === webLeadAction
     && row.intakeConfigId != null && row.requestMetadata?.workspace_delivery?.schema_version !== 3) : rows;
-  const clinics = [...new Set(eligible.map(row => row.clinicId))];
+  const clinics = [...new Set(eligible.flatMap(campaignClinicsFor))];
   const groups = [...new Set(selectedClinics.filter(row => clinics.includes(Number(row.id_clinica))).map(row => row.grupoClinicaId).filter(Boolean))];
   const records = await models.IntakeConfig.findAll({ where: { [Op.or]: [
     { assignment_scope: 'clinic', clinic_id: { [Op.in]: clinics } },
@@ -118,32 +121,36 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
     return connection;
   };
   for (const campaign of eligible) {
-    const routeHistory = historyRows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
+    const shared = !!campaign.groupClinicIds?.length;
+    const inScope = id => campaignClinicsFor(campaign).includes(id) && selectedClinics.some(row => Number(row.id_clinica) === id);
+    const routeHistory = historyRows.filter(row => inScope(Number(row.clinicaId)) && row.customerId === campaign.account_id
       && [2, 3].includes(row.requestMetadata?.workspace_delivery?.schema_version)
       && row.requestMetadata.workspace_delivery.campaign_id === campaign.campaign_id
       && timestamp(row.attemptedAt) <= +now && timestamp(row.attemptedAt) >= +now - FRESH_MS);
-    if (routeHistory.length && selectedClinics.some(row => Number(row.id_clinica) === campaign.clinicId)) {
+    if (routeHistory.length) {
       const verified = [];
       for (const row of routeHistory) {
         const native = row.requestMetadata.workspace_delivery.schema_version === 3;
+        if (native && shared) continue;
+        const clinicId = Number(row.clinicaId);
         const identity = native && googleNativeAdvertisingIdentity({ ...row.requestMetadata.workspace_delivery.native_identity,
-          version: 1, verified_by: 'google_ads_api', clinic_id: campaign.clinicId }, campaign.clinicId);
+          version: 1, verified_by: 'google_ads_api', clinic_id: clinicId }, clinicId);
         if (native && (!identity || identity.account_id !== campaign.account_id || identity.campaign_id !== campaign.campaign_id
           || row.intakeConfigId != null || row.requestMetadata.consent_source !== 'google_ads_native_crm')) continue;
-        const key = `${campaign.id}:${row.eventName}:${row.intakeConfigId}:${native ? JSON.stringify(identity) : 'web'}`;
+        const key = `${campaign.id}:${clinicId}:${row.eventName}:${row.intakeConfigId}:${native ? JSON.stringify(identity) : 'web'}`;
         if (!routeContexts.has(key)) {
           try {
             // Report-only memoization. No token refresh, provider call or permission cache across requests.
-            if (!routeScopes.has(campaign.clinicId)) routeScopes.set(campaign.clinicId, loadSignalRoutingScope({ models, clinicId: campaign.clinicId }));
-            const routingScope = await routeScopes.get(campaign.clinicId);
+            if (!routeScopes.has(clinicId)) routeScopes.set(clinicId, loadSignalRoutingScope({ models, clinicId }));
+            const routingScope = await routeScopes.get(clinicId);
             const context = native ? await require('./campaignWorkspaceGoogleNative.service').resolveWorkspaceGoogleNativeRoute({
-              models, clinicId: campaign.clinicId, identity, eventName: row.eventName, now, routingScope, verifyRoute,
+              models, clinicId, identity, eventName: row.eventName, now, routingScope, verifyRoute,
               trackingRecords: records, readReceptionAccount,
-            }) : await require('./campaignWorkspaceGoogleConversion.service').resolveWorkspaceGoogleWebContext({
-              models, clinicId: campaign.clinicId, recordId: row.intakeConfigId, eventName: row.eventName,
+            }) : await require('./campaignWorkspaceGoogleConversion.service').resolveWorkspaceGoogleDeliveryReceipt({
+              models, clinicId, recordId: row.intakeConfigId, eventName: row.eventName,
               customData: { customer_id: campaign.account_id, campaign_id: campaign.campaign_id }, crmEventSource: CRM_MILESTONE_SOURCE, now,
               routingScope, verifyRoute, verifyCampaignClinic, readConnection, webRecords: {
-                clinicRecord: records.find(record => record.assignment_scope === 'clinic' && Number(record.clinic_id) === campaign.clinicId),
+                clinicRecord: records.find(record => record.assignment_scope === 'clinic' && Number(record.clinic_id) === clinicId),
                 groupRecord: records.find(record => record.assignment_scope === 'group' && Number(record.group_id) === Number(routingScope.clinic.grupoClinicaId)),
               },
             });
@@ -154,7 +161,8 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
           }
         }
         const context = routeContexts.get(key);
-        if (!context || row.connectionSource !== (native ? 'workspace_native_mandate' : 'workspace_mandate')
+        if (!context || !native && context.isSharedWebsite !== shared
+          || row.connectionSource !== (native ? 'workspace_native_mandate' : 'workspace_mandate')
           || row.assignmentScope !== (native ? context.assignmentScope : context.web.record.assignment_scope)
           || Number(row.grupoClinicaId || 0) !== Number((native ? context.groupId : context.web.groupId) || 0)
           || Number(row.googleConnectionId) !== context.route.connectionId
@@ -167,6 +175,7 @@ async function loadGoogleSignalEvidence({ models, campaigns, selectedClinics, no
       evidence.set(campaign.id, { ...googleDeliveryEvidence(verified, now), key: campaign.id });
       continue;
     }
+    if (shared) continue;
     const history = historyRows.filter(row => Number(row.clinicaId) === campaign.clinicId && row.customerId === campaign.account_id
       && row.requestMetadata?.workspace_delivery?.schema_version === 1
       && row.requestMetadata.workspace_delivery.campaign_id === campaign.campaign_id

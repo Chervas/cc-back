@@ -31,7 +31,9 @@ function publicSettings(row, scope) {
   const activation = value?.activation ? { ...value.activation, signals: signals
     ? { enabled: signals.enabled, events: signals.events, ...(Array.isArray(destinations) ? {
       accounts: destinations.filter(row => ['google_ads', 'meta_ads'].includes(row?.provider) && typeof row.account_id === 'string')
-        .map(({ provider, account_id }) => ({ provider, account_id })),
+        .map(({ provider, account_id, shared_web_campaigns }) => ({ provider, account_id,
+          ...(Array.isArray(shared_web_campaigns) ? { shared_web_campaign_ids: shared_web_campaigns.map(row => row.campaign_id) } : {}),
+        })),
     } : {}) } : undefined } : null;
   if (activation?.optimization) {
     const mandate = activation.optimization;

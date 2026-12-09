@@ -45,6 +45,7 @@ const {
 } = require('../services/googleAdsConversionUpload.service');
 const { maybeUploadCampaignGoogleConversion: maybeUploadGoogleConversion } = require('../services/campaignWorkspaceGoogleConversion.service');
 const { prepareWebSignals, persistLeadAndWebSignals, persistWebSignalJobs } = require('../services/campaignWorkspaceWebSignalJob.service');
+const { signedIntakeGoogleReceipt } = require('../services/campaignWorkspaceSharedGoogleReceipt.service');
 const { destinationKey, destinationIdentifier, recordRepeatedPhoneReceipt } = require('../services/campaignWorkspaceReception.service');
 const { recordRenderedContactActions } = require('../services/campaignWorkspaceLandingChecks.service');
 const webEventsService = require('../services/webEvents.service');
@@ -3657,6 +3658,8 @@ exports.ingestLead = asyncHandler(async (req, res) => {
     ...(metaWebIdentity ? { advertising_identity: metaWebIdentity } : {}),
     ...(webAdIdentity ? { web_ad_identity: webAdIdentity } : {}),
     ...phoneReceipt,
+    ...signedIntakeGoogleReceipt({ lead: leadPayload, config: cfg, authentication: intakeAuthentication.source, domain,
+      form: !isQuickChatOutboxLead && formSubmission, phone: phoneReceipt }),
     clinic_match_source: clinicMatchSource || null,
     clinic_match_value: clinicMatchValue || null,
     resolved_clinic_id: clinicaIdParsed,

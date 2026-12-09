@@ -5,17 +5,18 @@ const { canInspectUnassignedGoogleCampaign, googleGroupReportingSnapshot } = req
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { canonicalizeIntakeDomain } = require('../lib/intake-verification-attestation');
 const { externalCampaignIdentityKey } = require('./externalCampaignAssignmentTargets.service');
+const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
 
 // Only the full group can see and measure this shared investment. Each
 // destination must belong to exactly one active clinic with its own installation.
-function groupWebsiteRoutes({ scope, inventory, installations, settings, now }) {
+function groupWebsiteRoutes({ scope, inventory, installations, settings, now, requireCurrent = false }) {
   const routes = new Map();
-  if (!scope.groupId || scope.isAll || !inventory.authorizedGroups.includes(scope.groupId)) return routes;
+  if (!scope.groupId || scope.isAll || !inventory.authorizedGroups?.includes(scope.groupId)) return routes;
   const setting = settings.find(row => row.scope_type === 'group' && Number(row.scope_id) === scope.groupId);
   const accounts = new Set((setting?.accounts || []).filter(row => row.provider === 'google_ads').map(row => row.account_id));
   if (!accounts.size) return routes;
   const snapshots = new Map();
-  for (const raw of inventory.inventory) {
+  for (const raw of inventory.inventory || []) {
     if (raw.provider !== 'google_ads') continue;
     const key = externalCampaignIdentityKey(raw);
     snapshots.set(key, snapshots.has(key) ? null : googleGroupReportingSnapshot(raw.destination_detection));
@@ -32,6 +33,8 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now }) 
     const snapshot = snapshots.get(campaign.id);
     if (!snapshot || !(Date.parse(snapshot.checked_at) <= +now) || !accounts.has(campaign.account_id)
       || !canInspectUnassignedGoogleCampaign({ scope, campaign, inventory })) continue;
+    if (requireCurrent && (campaign.status !== 'ENABLED' || campaign.destination !== 'web'
+      || !areDestinationsCurrent(campaign, now))) continue;
     const pages = new Map();
     for (const value of snapshot.urls) {
       const key = destinationKey(value);
@@ -44,6 +47,12 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now }) 
     }
   }
   return routes;
+}
+
+function groupWebsiteParts(campaign, route) {
+  return route?.clinicIds.map(clinicId => ({ ...campaign, id: `${campaign.id}:${clinicId}`, clinicId, assigned: true,
+    urls: campaign.urls.filter(url => route.pages.get(destinationKey(url)) === clinicId),
+  })) || [];
 }
 
 async function confirmsGroupWebsiteClinic({ models, identity, clinic, page, recordId, now, transaction, loadInventory,
@@ -64,7 +73,8 @@ async function confirmsGroupWebsiteClinic({ models, identity, clinic, page, reco
   const installations = await loadInstallations({ models, selectedClinics: inventory.selectedClinics, groups: inventory.groups, transaction });
   if (Number(installations.get(clinicId)?.record?.id) !== recordId) return false;
   const routes = groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now });
-  return routes.get(key)?.pages.get(page) === clinicId;
+  const route = routes.get(key);
+  return page == null ? route?.clinicIds.includes(clinicId) === true : route?.pages.get(page) === clinicId;
 }
 
 const signedForms = new Set(['wordpress_appointment', 'wordpress_elementor']);
@@ -129,4 +139,4 @@ async function attachGroupWebsiteLeadRoutes({ models, leads, routes }) {
   }
 }
 
-module.exports = { groupWebsiteRoutes, confirmsGroupWebsiteClinic, attachGroupWebsiteLeadRoutes };
+module.exports = { groupWebsiteRoutes, groupWebsiteParts, confirmsGroupWebsiteClinic, attachGroupWebsiteLeadRoutes };

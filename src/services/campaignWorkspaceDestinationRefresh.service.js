@@ -13,6 +13,7 @@ const { loadNativePageStates, automaticPageTargets } = require('./campaignWorksp
 const { canAutomaticallyCheckPage, queueAutomaticPageReception } = require('./campaignWorkspaceMetaPage.service');
 const { createBrokerCooldownWait } = require('../lib/metaLeadBrokerCooldown');
 const { firstCheckRequest } = require('./campaignWorkspaceFirstCheck.service');
+const { groupWebsiteRoutes, groupWebsiteParts } = require('./campaignWorkspaceGroupWeb.service');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
@@ -199,8 +200,12 @@ async function queueKnownMetaPages({ models, scope, actorId, inventory, campaign
   return results;
 }
 
-function loadWebInstallations({ models, inventory, campaigns, now, transaction }) {
+function loadWebInstallations({ models, inventory, campaigns, scope, now, transaction }) {
   const clinics = new Set(webCampaigns(campaigns, now).map(campaign => campaign.clinicId));
+  if (scope.groupId && campaigns.some(campaign => campaign.destinationComplete && campaign.destination === 'web'
+    && google.canInspectUnassignedGoogleCampaign({ scope, campaign, inventory }))) {
+    scope.clinicIds.forEach(clinicId => clinics.add(clinicId));
+  }
   return loadLandingInstallations({ models, selectedClinics: (inventory.selectedClinics || [])
     .filter(clinic => clinics.has(Number(clinic.id_clinica))), groups: inventory.groups || [], transaction });
 }
@@ -222,7 +227,7 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
     if (!setting?.accounts?.length || setting.preferences?.mode !== 'measurement') return [];
     const current = await refreshScope({ models, setting, actorId, hasAccess, transaction });
     if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
-    const inventory = await loadInventory({ models, scope, transaction });
+    const inventory = await loadInventory({ models, scope, transaction, includeReportInventory: !!scope.groupId });
     const assignments = await pendingSetupAssignments({ models, scope, inventory, setting, now, transaction });
     const inspectUnassigned = campaign => google.canInspectUnassignedGoogleCampaign({ scope, campaign, inventory });
     const selectedAccounts = new Set(setting.accounts.map(account => `${account.provider}:${account.account_id}`));
@@ -236,7 +241,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       activeByAccount.get(key).push(campaign);
     }
     const active = [...activeByAccount.values()].flat();
-    const installations = await loadWebInstallations({ models, inventory, campaigns: active, now, transaction });
+    const installations = await loadWebInstallations({ models, inventory, campaigns: active, scope, now, transaction });
+    const shared = groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now, requireCurrent: true });
     const selection = selectionDigest(setting);
     const cycleAt = now.toISOString();
     const results = [];
@@ -245,7 +251,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       const campaigns = activeByAccount.get(key);
       if (!campaigns?.length || !id(account.account_id)) continue;
       const conversionCheck = firstCheckRequest({ setting, provider: account.provider, accountId: account.account_id,
-        campaigns, clinicIds: scope.clinicIds, actorId, now, env, origin: SETUP_ORIGIN });
+        campaigns, clinicIds: scope.clinicIds, actorId, now, env, origin: SETUP_ORIGIN,
+        canInspectShared: row => campaignIncluded(row, setting) && inspectUnassigned(row) });
       if (conversionCheck) {
         const result = await enqueue(conversionCheck, { transaction, sequelizeInstance: models.sequelize,
           JobRequestModel: models.JobRequest, activeStatuses: SETUP_DEDUPE_STATUSES });
@@ -256,7 +263,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
         && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env, where, inspectUnassigned(row))));
       const initialDiscovery = !providerCheck && campaigns.some(row => needsInitialDiscovery(
         row, now, env, false, assignments.has(campaignKey(row)) || inspectUnassigned(row)));
-      const landingCheck = webCampaigns(campaigns, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
+      const websiteParts = campaigns.flatMap(row => row.assigned ? [row] : groupWebsiteParts(row, shared.get(row.id)));
+      const landingCheck = webCampaigns(websiteParts, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
       if (!providerCheck && !initialDiscovery && !landingCheck && !assignmentCheck) continue;
       activeByAccount.delete(key);
       const initialFlag = account.provider === 'google_ads' ? 'initial_google' : 'initial_meta';
@@ -265,7 +273,9 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       // Completed checks keep this key. A change in the active assignments can need new work within the cooldown.
       const activeRows = campaigns.map(row => {
         const clinic = assignments.get(campaignKey(row));
-        const revision = [row.campaign_id, row.clinicId, installations.get(row.clinicId)?.revision];
+        const sharedRevisions = groupWebsiteParts(row, shared.get(row.id))
+          .map(part => [part.clinicId, installations.get(part.clinicId)?.revision, part.urls]);
+        const revision = [row.campaign_id, row.clinicId, installations.get(row.clinicId)?.revision, ...sharedRevisions];
         return clinic ? [...revision, clinic] : revision;
       });
       const activeRevision = createHash('sha256').update(JSON.stringify(activeRows.sort())).digest('hex');
@@ -356,7 +366,8 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const queueConversionCheck = async current => {
       const request = firstCheckRequest({ setting, provider: payload.provider, accountId: payload.account_id,
         campaigns: current.campaigns.filter(row => campaignIncluded(row, setting)), clinicIds: scope.clinicIds,
-        actorId, now: instant(deps), env, origin: SETUP_ORIGIN });
+        actorId, now: instant(deps), env, origin: SETUP_ORIGIN,
+        canInspectShared: campaign => google.canInspectUnassignedGoogleCampaign({ scope, campaign, inventory: current }) });
       if (request) await enqueueFor(deps)(request, { activeStatuses: SETUP_DEDUPE_STATUSES });
     };
     if (setup) await queueConversionCheck(inventory);
@@ -375,16 +386,18 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const clinicSettings = scope.groupId ? await models.CampaignWorkspaceSetting.findAll({
       where: { scope_type: 'clinic', scope_id: { [Op.in]: scope.clinicIds } }, attributes: ['scope_id', 'accounts'], raw: true,
     }) : [];
-    const inspectUnassigned = row => !landingOnly && google.canInspectUnassignedGoogleCampaign({ scope, campaign: row, inventory });
+    const inspectUnassigned = row => google.canInspectUnassignedGoogleCampaign({ scope, campaign: row, inventory });
     const campaigns = inventory.campaigns.filter(row => row.provider === payload.provider && row.account_id === payload.account_id
-      && (inspectUnassigned(row) || campaignIncluded(row, setting)
+      && (!landingOnly && inspectUnassigned(row) || campaignIncluded(row, setting)
         && campaignIncluded(row, clinicSettings.find(local => Number(local.scope_id) === row.clinicId)))
       && !/REMOVED|DELETED|ARCHIVED/i.test(row.status || ''));
     const pendingAssignment = campaigns.filter(row => !row.assigned).length;
     const checkTime = instant(deps);
-    const installations = setup || scopedRefresh
-      ? await loadWebInstallations({ models, inventory, campaigns, now: checkTime }) : new Map();
-    const landingPending = new Set(webCampaigns(campaigns, checkTime)
+    const installations = setup || scopedRefresh || scope.groupId
+      ? await loadWebInstallations({ models, inventory, campaigns, scope, now: checkTime }) : new Map();
+    const shared = groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now: checkTime, requireCurrent: true });
+    const websiteParts = campaigns.flatMap(row => row.assigned ? [row] : groupWebsiteParts(row, shared.get(row.id)));
+    const landingPending = new Set(webCampaigns(websiteParts, checkTime)
       .filter(row => pendingLandingChecks(row, installations.get(row.clinicId), checkTime)).map(row => row.campaign_id));
     const providerPending = row => !landingOnly && (googleCheckFailedInCycle(row, payload.cycle_at, checkTime)
       || (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true, inspectUnassigned(row))
@@ -469,11 +482,18 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       const current = currentInventory.campaigns.find(row =>
         row.provider === payload.provider && row.account_id === payload.account_id
         && row.campaign_id === campaign.campaign_id && row.clinicId === campaign.clinicId);
-      if (current && webCampaigns([current], instant(deps)).length) {
-        const latestInstallations = await loadWebInstallations({ models, inventory: currentInventory, campaigns: [current], now: instant(deps) });
+      if (current && (webCampaigns([current], instant(deps)).length || inspectUnassigned(current))) {
+        const latestInstallations = await loadWebInstallations({
+          models, inventory: currentInventory, campaigns: [current], scope, now: instant(deps),
+        });
+        const routes = groupWebsiteRoutes({ scope, inventory: currentInventory, installations: latestInstallations,
+          settings: [setting], now: instant(deps), requireCurrent: true });
+        const parts = current.assigned ? [current] : groupWebsiteParts(current, routes.get(current.id));
         const checkLandings = deps.refreshLandings || refreshLandingChecks;
-        checkedPages = await checkLandings({ models, campaign: current, installation: latestInstallations.get(current.clinicId),
-          authorize, now: () => instant(deps) });
+        for (const part of parts) {
+          checkedPages += await checkLandings({ models, campaign: part, installation: latestInstallations.get(part.clinicId),
+            authorize, now: () => instant(deps) });
+        }
       }
       if (current?.provider === 'meta_ads' && setting.preferences?.mode === 'measurement') {
         await authorize();

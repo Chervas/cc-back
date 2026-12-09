@@ -8,13 +8,14 @@ const { checkMetaSignalPreparation } = require('./campaignWorkspaceMetaSignalPre
 const { CHECK_LEASE_MS: META_CHECK_LEASE_MS, enabled: metaCheckEnabled } = require('./campaignWorkspaceCapiPreparation.service');
 const { workspaceActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
 const { createBrokerCooldownWait } = require('../lib/metaLeadBrokerCooldown');
+const { canInspectUnassignedGoogleCampaign } = require('./campaignWorkspaceGoogleDestination.service');
 
 const JOB_TYPES = { google_ads: 'campaign_workspace_google_first_check', meta_ads: 'campaign_workspace_meta_first_check' };
 const MAX_AGE_MS = 86400000;
 const COOLDOWN_MS = 15 * 60000;
 const safeId = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value);
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
-const activeCampaign = row => row.assigned && /^(ACTIVE|ENABLED)$/i.test(row.status || '');
+const activeCampaign = row => /^(ACTIVE|ENABLED)$/i.test(row.status || '');
 const completed = reason => ({ status: 'completed', checked: false, reason });
 const googlePublicationWait = retryAt => ({
   status: 'waiting', nextAllowedAt: new Date(retryAt), reason: 'google_action_publication_pending',
@@ -39,14 +40,16 @@ function firstCheckRevision(setting, provider, accountId, env) {
     [...(account.campaign_ids || [])].sort(), [...signals.events].sort()])).digest('hex');
 }
 
-function supportsCheck(campaign, provider) {
-  return activeCampaign(campaign) && (provider === 'google_ads' || ['web', 'native', 'mixed'].includes(campaign.destination));
+function supportsCheck(campaign, provider, canInspectShared) {
+  return activeCampaign(campaign) && (campaign.assigned || canInspectShared(campaign))
+    && (provider === 'google_ads' || ['web', 'native', 'mixed'].includes(campaign.destination));
 }
 
-function firstCheckRequest({ setting, provider, accountId, campaigns, clinicIds, actorId, now, env, origin }) {
+function firstCheckRequest({ setting, provider, accountId, campaigns, clinicIds, actorId, now, env, origin,
+  canInspectShared = () => false }) {
   if (!Object.hasOwn(JOB_TYPES, provider) || !safeId(accountId)) return null;
   const meta = provider === 'meta_ads';
-  const active = campaigns.filter(row => row.provider === provider && row.account_id === accountId && supportsCheck(row, provider));
+  const active = campaigns.filter(row => row.provider === provider && row.account_id === accountId && supportsCheck(row, provider, canInspectShared));
   const proof = meta ? null : setting.signal_preparation?.google_ads?.[accountId];
   const retryAt = proof?.status === 'checked' ? Date.parse(proof.retry_at) : NaN;
   const hasRetry = Number.isFinite(retryAt) && retryAt < +now + MAX_AGE_MS;
@@ -105,9 +108,12 @@ async function runFirstCheck(payload, job, deps = {}) {
       return { status: 'waiting', nextAllowedAt: new Date(leaseEnd), reason: `${providerName}_check_in_progress` };
     }
     const accountReference = { provider, account_id: payload.account_id };
-    const { campaigns } = await loadInventory({ models, scope, accountReference });
+    const inventory = await loadInventory({ models, scope, accountReference });
+    const { campaigns } = inventory;
+    const canInspectShared = campaign => canInspectUnassignedGoogleCampaign({ scope, campaign, inventory });
     if (!campaigns.some(row => row.provider === provider && row.account_id === payload.account_id
-      && scope.clinicIds.includes(row.clinicId) && supportsCheck(row, provider) && campaignIncluded(row, setting))) return completed('no_active_campaign');
+      && (scope.clinicIds.includes(row.clinicId) || canInspectShared(row)) && supportsCheck(row, provider, canInspectShared)
+      && campaignIncluded(row, setting))) return completed('no_active_campaign');
     const result = await check({ models, scope, actorId, input: { account_id: payload.account_id, expected_version: Number(setting.version),
       ...(meta ? { automatic: true } : {}) }, now, hasAccess: async options => await hasAccess(options) && matches(await settingFor()),
       ...(meta ? { background: true, capiEnabled: () => metaCheckEnabled(env) } : {}) });

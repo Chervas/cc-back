@@ -40,7 +40,7 @@ async function receiptPolicy({ models, attempt, runtime, now }) {
         models, clinicId: Number(attempt.clinicaId), identity, eventName: attempt.eventName, now });
       proof = googleWorkspaceNativeDeliveryContext({ context });
     } else {
-      context = await require('./campaignWorkspaceGoogleConversion.service').resolveWorkspaceGoogleWebContext({
+      context = await require('./campaignWorkspaceGoogleConversion.service').resolveWorkspaceGoogleDeliveryReceipt({
         models, clinicId: Number(attempt.clinicaId), recordId: attempt.intakeConfigId,
         customData: { customer_id: attempt.customerId, campaign_id: original.campaign_id },
         eventName: attempt.eventName, crmEventSource: CRM_MILESTONE_SOURCE, now });

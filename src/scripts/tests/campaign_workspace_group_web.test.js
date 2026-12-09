@@ -7,6 +7,10 @@ const { aggregateReport, reportPeriod } = require('../../services/campaignWorksp
 const { budgetCampaignAttribution } = require('../../services/campaignEconomicAttribution.service');
 const { externalCampaignIdentityKey } = require('../../services/externalCampaignAssignmentTargets.service');
 const { destinationIdentifier, destinationKey } = require('../../services/campaignWorkspaceReception.service');
+const { signedIntakeGoogleReceipt, receivedWhatsappGoogleReceipt, loadSharedGoogleReceipt } =
+  require('../../services/campaignWorkspaceSharedGoogleReceipt.service');
+const { assertSharedGoogleCampaignClinic } = require('../../services/campaignWorkspaceGoogleConversion.service');
+const { verifiedMeasurementPlan } = require('../../services/campaignWorkspacePreparation.service');
 
 const account = '1234567890';
 const identity = { provider: 'google_ads', account_id: account, campaign_id: '30' };
@@ -77,6 +81,52 @@ test('a live contact requires the current group destinations and the same signed
   assert.equal(await confirm(second, 21), false);
   f.campaign.destinationComplete = false;
   assert.equal(await confirm(second), false);
+});
+
+test('one campaign authorizes both checked sites without spreading the authorization to another campaign', () => {
+  const campaign = { ...fixture().campaign, groupClinicIds: [1, 2] };
+  const clinicSites = [{ clinic_id: 1, record_id: 11 }, { clinic_id: 2, record_id: 22 }];
+  const plan = verifiedMeasurementPlan({
+    accounts: [{ provider: identity.provider, account_id: account, include_future: true, campaign_ids: [] }],
+    checks: [
+      { campaign, googleFormTestVerified: true, sharedSites: clinicSites },
+      { campaign: { ...campaign, id: 'other', campaign_id: '31' }, ready: false },
+    ],
+    events: ['lead', 'schedule'],
+    authorization: { destinations: [{ provider: identity.provider, account_id: account,
+      events: [{ event: 'lead', destination_id: '201' }, { event: 'schedule', destination_id: '202' }] }] },
+  });
+  assert.deepEqual(plan.campaigns.map(row => row.campaign_id), ['30']);
+  assert.deepEqual(plan.accounts[0].campaign_ids, ['30']);
+  assert.deepEqual(plan.authorization.destinations[0].shared_web_campaigns, [{ campaign_id: '30', clinics: clinicSites }]);
+});
+
+test('a shared conversion requires the original consented receipt, installation and live landing for the clinic', async () => {
+  const lead = { id: 17, clinica_id: 2, grupo_clinica_id: 5, channel: 'paid', source: 'web',
+    external_source: 'wordpress_appointment', source_detail: 'web_form', event_id: 'event-17',
+    google_ads_customer_id: account, google_ads_campaign_id: '30', gclid: 'click-17',
+    consentimiento_canal: { marketing: true, ad_user_data: 'granted' }, landing_url: second,
+    page_url: 'https://second.example/pedir-cita/' };
+  const config = { id: 22, assignment_scope: 'clinic', clinic_id: 2 };
+  const capture = { lead, config, authentication: 'intake_config_hmac', domain: 'second.example', form: { page_url: lead.page_url } };
+  const row = signedIntakeGoogleReceipt(capture);
+  assert.match(row.group_google_web_receipt, /^[a-f0-9]{64}$/);
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...capture, authentication: 'server_hmac' }), {});
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...capture, form: { page_url: first } }), {});
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...capture, lead: { ...lead, consentimiento_canal: { ad_user_data: 'denied' } } }), {});
+  const models = { LeadAttributionAudit: { findOne: async ({ where }) => where.lead_intake_id === lead.id
+    && where['attribution_steps.group_google_web_receipt'] === row.group_google_web_receipt ? { id: 1 } : null } };
+  assert.equal((await loadSharedGoogleReceipt({ models, lead, recordId: 22 })).landing, destinationKey(second));
+  assert.equal(await loadSharedGoogleReceipt({ models, lead, recordId: 99 }), null);
+  assert.equal(await loadSharedGoogleReceipt({ models, lead: { ...lead, gclid: 'other' }, recordId: 22 }), null);
+  assert.equal(await loadSharedGoogleReceipt({ models, lead: { ...lead, id: 18 }, recordId: 22 }), null);
+  const params = { models, clinic: { id_clinica: 2, grupoClinicaId: 5 }, lead, accountId: account, campaignId: '30',
+    recordId: 22, now, verifyClinic: async input => input.page === destinationKey(second) };
+  assert.equal(await assertSharedGoogleCampaignClinic(params), row.group_google_web_receipt);
+  await assert.rejects(assertSharedGoogleCampaignClinic({ ...params, lead: null }), { code: 'workspace_google_group_receipt_required' });
+  await assert.rejects(assertSharedGoogleCampaignClinic({ ...params, recordId: 1 }), { code: 'workspace_google_group_receipt_required' });
+  await assert.rejects(assertSharedGoogleCampaignClinic({ ...params, verifyClinic: async () => false }), { code: 'workspace_google_group_destination_changed' });
+  assert.deepEqual(receivedWhatsappGoogleReceipt(lead, { campaign: identity, recordId: 22, page: first }), {});
 });
 
 test('group reporting uses the original clinic receipt, de-duplicates the investment and keeps individual clinic results separate', async () => {
