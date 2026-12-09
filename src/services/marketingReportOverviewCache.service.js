@@ -18,9 +18,8 @@ const OVERVIEW_CACHE_REFRESH_LEASE_MS = Math.max(
   5 * 60 * 1000,
   Math.min(2 * 60 * 60 * 1000, Number(process.env.MARKETING_REPORT_OVERVIEW_CACHE_REFRESH_LEASE_MS || 30 * 60 * 1000))
 );
-// The schema suffix also applies when deployments pin the previous base version.
-// Old payloads have neither patient segments nor the commercial-care exclusion.
-const OVERVIEW_CACHE_VERSION = `${process.env.MARKETING_REPORT_OVERVIEW_CACHE_VERSION || 'marketing-overview-v1'}-patient-context-v1`;
+// Expire snapshots built before search attribution and profile recovery were added.
+const OVERVIEW_CACHE_VERSION = `${process.env.MARKETING_REPORT_OVERVIEW_CACHE_VERSION || 'marketing-overview-v1'}-organic-profile-v2`;
 const OVERVIEW_REFRESH_JOB_TYPE = 'marketing_reports_cache_refresh';
 
 const {
