@@ -24,9 +24,10 @@ function runtime(t) {
   const setting = { id: 'setting', scope_type: 'group', scope_id: 5,
     accounts: [{ provider: 'google_ads', account_id: CUSTOMER, include_future: true, campaign_ids: [] }] };
   const campaign = { ...reference, provider: 'google_ads', id: `google_ads:${CUSTOMER}:30`, assigned: true, clinicId: 59 };
+  const account = { provider: 'google_ads', id: CUSTOMER, shared: true, sharedOutsideScope: false };
   const transaction = { LOCK: { UPDATE: 'UPDATE' } };
   const models = { sequelize: { transaction: async fn => fn(transaction) }, GrupoClinica: { findByPk: async () => ({ id: 5 }) },
-    Clinica: { findAll: async () => scope.state.clinics },
+    Clinica: { findAll: async () => scope.state.clinics, findByPk: async id => scope.state.clinics.find(row => row.id_clinica === id) },
     CampaignWorkspaceSetting: { findOne: async () => setting, findByPk: async () => setting, findAll: async () => [setting] },
     ClinicGoogleAdsAccount: { findAll: async () => scope.state.mappings },
     GoogleConnectionAssignment: { findAll: async () => scope.state.grants },
@@ -48,10 +49,11 @@ function runtime(t) {
   } } });
   t.mock.method(brokerService, 'forModels', requested => { assert.equal(requested, models); return broker; });
   const dependencies = { models, scope: { groupId: 5, clinicIds: [59, 71] }, actorId: 7,
-    loadInventory: async () => ({ campaigns: [campaign] }), hasAccess: async () => state.permitted, now: () => now,
+    loadInventory: async () => ({ campaigns: [campaign], accounts: [account], google: scope.state.mappings }),
+    hasAccess: async () => state.permitted, now: () => now,
     ensureToken: async () => assert.fail('legacy token refresh'), read: async () => assert.fail('legacy GAQL read') };
   const context = () => googleDestinationContext({ ...dependencies, reference: { ...reference, provider: 'google_ads' }, now });
-  return { state, scope, provider, engine, setting, campaign, dependencies, context,
+  return { state, scope, provider, engine, setting, campaign, account, dependencies, context,
     run: async () => refreshGoogleDestinations({ ...dependencies, input: { ...reference, revision: (await context()).revision } }) };
 }
 
@@ -70,6 +72,43 @@ test('workspace uses signed typed broker reads and original scoped grants withou
   }
   assert.doesNotMatch(JSON.stringify(f.state.writes), /FICTITIOUS_ADS|connection:test|refreshToken|accessToken/);
 });
+test('a group-owned account can check an unassigned campaign before it is selected for reception', async t => {
+  const f = runtime(t);
+  Object.assign(f.campaign, { assigned: false, clinicId: null });
+  Object.assign(f.setting.accounts[0], { include_future: false, campaign_ids: ['31'] });
+  t.mock.method(f.dependencies.models.ExternalCampaignAssignment, 'findAll', async () => assert.fail('requested clinic routing'));
+  await f.run();
+  assert.equal(f.state.cached.destination_detection.workspace_google.complete, true);
+  assert.equal(f.state.commands.length, 9);
+  assert.ok(f.state.commands.every(command => command.operation === 'google.ads.campaign_destinations.read.v1'));
+  assert.deepEqual(f.setting.accounts[0].campaign_ids, ['31']);
+  assert.equal(f.campaign.assigned, false);
+});
+
+test('group discovery requires the whole group, its own account and continued ownership', async t => {
+  for (const [label, mutate, reason] of [
+    ['clinic view', f => { f.dependencies.scope.groupId = null; f.dependencies.scope.clinicIds = [59]; }, 'workspace_clinic_assignment_required'],
+    ['cross-group owner', f => { f.account.sharedOutsideScope = true; }, 'workspace_clinic_assignment_required'],
+    ['partial membership', f => { f.dependencies.scope.clinicIds = [59]; }, 'workspace_scope_changed'],
+    ['unselected account', f => { f.setting.accounts = []; }, 'workspace_google_permissions_required'],
+  ]) await t.test(label, async t => {
+    const f = runtime(t);
+    Object.assign(f.campaign, { assigned: false, clinicId: null });
+    mutate(f);
+    await assert.rejects(f.run(), { code: reason });
+    assert.deepEqual(f.state.commands, []);
+    assert.deepEqual(f.state.writes, []);
+  });
+  await t.test('foreign owner appears during the read', async t => {
+    const f = runtime(t);
+    Object.assign(f.campaign, { assigned: false, clinicId: null });
+    f.state.beforeResponse = () => { f.account.sharedOutsideScope = true; };
+    await assert.rejects(f.run(), { code: 'workspace_clinic_assignment_required' });
+    assert.equal(f.state.commands.length, 1);
+    assert.equal(f.state.cached.destination_detection.workspace_google.complete, false);
+  });
+});
+
 test('broker PMax discovery keeps asset-group overrides and distinguishes dynamic web coverage', async t => {
   const f = runtime(t); f.state.rows.campaign[0].campaign.advertisingChannelType = 'PERFORMANCE_MAX';
   f.state.rows.ad_groups = []; f.state.rows.ad_group_forms = []; f.state.rows.ad_group_sitelinks = []; f.state.rows.ads = [];

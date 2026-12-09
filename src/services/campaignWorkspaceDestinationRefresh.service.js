@@ -134,8 +134,8 @@ function needsAdsDestinationRead(campaign, env, owner) {
     && campaign.destinationReadMethod !== 'ads';
 }
 
-function needsSetupCheck(campaign, now, env = process.env, owner = null) {
-  if (!campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status === 'checking') return false;
+function needsSetupCheck(campaign, now, env = process.env, owner = null, inspectUnassigned = false) {
+  if ((!campaign.assigned && !inspectUnassigned) || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || campaign.destinationCheck?.status === 'checking') return false;
   if (!freshObservation(campaign.lastSeenAt, now)) return false;
   const retryAt = campaign.provider === 'meta_ads' ? Date.parse(campaign.destinationCheck?.retryAt) : NaN;
   if (Number.isFinite(retryAt)) return retryAt <= +now;
@@ -145,8 +145,8 @@ function needsSetupCheck(campaign, now, env = process.env, owner = null) {
   return !Number.isFinite(checkedAt) || checkedAt > +now || +now - checkedAt >= DAY_MS;
 }
 
-function needsInitialDiscovery(campaign, now, env, includeWaiting = false) {
-  if (!initialDiscoveryEnabled(campaign.provider, env) || !campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
+function needsInitialDiscovery(campaign, now, env, includeWaiting = false, inspectUnassigned = false) {
+  if (!initialDiscoveryEnabled(campaign.provider, env) || (!campaign.assigned && !inspectUnassigned) || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
     || !freshObservation(campaign.lastSeenAt, now) || campaign.destinationCheck?.status === 'checking') return false;
   if (campaign.provider === 'meta_ads') {
     const retryAt = Date.parse(campaign.destinationCheck?.retryAt);
@@ -224,11 +224,14 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
     if (!sameScope(current.scope, scope)) fail('workspace_scope_changed');
     const inventory = await loadInventory({ models, scope, transaction });
     const assignments = await pendingSetupAssignments({ models, scope, inventory, setting, now, transaction });
+    const inspectUnassigned = campaign => google.canInspectUnassignedGoogleCampaign({ scope, campaign, inventory });
+    const selectedAccounts = new Set(setting.accounts.map(account => `${account.provider}:${account.account_id}`));
     const activeByAccount = new Map();
     for (const campaign of inventory.campaigns) {
-      if ((!campaign.assigned && !assignments.has(campaignKey(campaign))) || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
-        || !campaignIncluded(campaign, setting)) continue;
       const key = `${campaign.provider}:${campaign.account_id}`;
+      const selected = campaignIncluded(campaign, setting);
+      if (!/^(ACTIVE|ENABLED)$/i.test(campaign.status || '') || !(selectedAccounts.has(key) && inspectUnassigned(campaign)
+        || selected && (campaign.assigned || assignments.has(campaignKey(campaign))))) continue;
       if (!activeByAccount.has(key)) activeByAccount.set(key, []);
       activeByAccount.get(key).push(campaign);
     }
@@ -250,9 +253,9 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       }
       const assignmentCheck = campaigns.some(row => assignments.has(campaignKey(row)));
       const providerCheck = setupProviderEnabled(where, account.provider, account.account_id, env)
-        && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env, where)));
+        && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env, where, inspectUnassigned(row))));
       const initialDiscovery = !providerCheck && campaigns.some(row => needsInitialDiscovery(
-        assignments.has(campaignKey(row)) ? { ...row, assigned: true } : row, now, env));
+        row, now, env, false, assignments.has(campaignKey(row)) || inspectUnassigned(row)));
       const landingCheck = webCampaigns(campaigns, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
       if (!providerCheck && !initialDiscovery && !landingCheck && !assignmentCheck) continue;
       activeByAccount.delete(key);
@@ -372,8 +375,10 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const clinicSettings = scope.groupId ? await models.CampaignWorkspaceSetting.findAll({
       where: { scope_type: 'clinic', scope_id: { [Op.in]: scope.clinicIds } }, attributes: ['scope_id', 'accounts'], raw: true,
     }) : [];
+    const inspectUnassigned = row => !landingOnly && google.canInspectUnassignedGoogleCampaign({ scope, campaign: row, inventory });
     const campaigns = inventory.campaigns.filter(row => row.provider === payload.provider && row.account_id === payload.account_id
-      && campaignIncluded(row, setting) && campaignIncluded(row, clinicSettings.find(local => Number(local.scope_id) === row.clinicId))
+      && (inspectUnassigned(row) || campaignIncluded(row, setting)
+        && campaignIncluded(row, clinicSettings.find(local => Number(local.scope_id) === row.clinicId)))
       && !/REMOVED|DELETED|ARCHIVED/i.test(row.status || ''));
     const pendingAssignment = campaigns.filter(row => !row.assigned).length;
     const checkTime = instant(deps);
@@ -382,9 +387,9 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const landingPending = new Set(webCampaigns(campaigns, checkTime)
       .filter(row => pendingLandingChecks(row, installations.get(row.clinicId), checkTime)).map(row => row.campaign_id));
     const providerPending = row => !landingOnly && (googleCheckFailedInCycle(row, payload.cycle_at, checkTime)
-      || (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true)
-        : (!setup && !scopedRefresh) || needsSetupCheck(row, checkTime, env, setting) || landingPending.has(row.campaign_id)));
-    const candidates = campaigns.filter(row => row.assigned && (providerPending(row) || landingPending.has(row.campaign_id))
+      || (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true, inspectUnassigned(row))
+        : (!setup && !scopedRefresh && row.assigned) || needsSetupCheck(row, checkTime, env, setting, inspectUnassigned(row)) || landingPending.has(row.campaign_id)));
+    const candidates = campaigns.filter(row => (row.assigned || inspectUnassigned(row)) && (providerPending(row) || landingPending.has(row.campaign_id))
       && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
       .sort((a, b) => a.campaign_id < b.campaign_id ? -1 : a.campaign_id > b.campaign_id ? 1 : 0);
     if (!candidates.length) return { status: 'completed', checked: 0, pending_assignment: pendingAssignment, ...assignmentResult };
@@ -405,7 +410,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       if (!landingOnly && !providerAllowed(latest)) fail('workspace_destination_refresh_disabled');
       const current = await refreshScope({ models, setting: latest, ...(setup ? { actorId } : {}), hasAccess, transaction });
       if (JSON.stringify(current.scope) !== JSON.stringify(scope)) fail('workspace_destination_scope_changed');
-      if (scope.groupId) {
+      if (scope.groupId && campaign.assigned) {
         const local = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'clinic', scope_id: campaign.clinicId },
           attributes: ['accounts'], ...query(transaction) });
         if (!campaignIncluded(campaign, local)) fail('workspace_destination_account_not_selected');

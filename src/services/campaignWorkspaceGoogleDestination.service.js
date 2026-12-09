@@ -79,6 +79,14 @@ function googleDestinationDetection(raw) {
   return value?.source === SOURCE && value.version === 1 ? value : null;
 }
 
+function canInspectUnassignedGoogleCampaign({ scope, campaign, inventory }) {
+  if (campaign.provider !== 'google_ads' || campaign.assigned || !scope.groupId || scope.isAll) return false;
+  const account = inventory.accounts?.find(row => row.provider === 'google_ads' && row.id === campaign.account_id);
+  const mappings = inventory.google?.filter(row => String(row.customerId).replace(/-/g, '') === campaign.account_id) || [];
+  return account?.shared === true && account.sharedOutsideScope === false && mappings.length === 1
+    && mappings[0].assignmentScope === 'group' && Number(mappings[0].grupoClinicaId) === scope.groupId;
+}
+
 function safeUrl(value) {
   if (typeof value !== 'string' || value.length > 2048) return null;
   try {
@@ -146,11 +154,14 @@ async function googleDestinationContext({ models, scope, reference, loadInventor
   const owner = settingScope(scope); const options = queryOptions(transaction);
   const ownerRow = await (scope.groupId ? models.GrupoClinica : models.Clinica).findByPk(owner.scope_id, options);
   if (!ownerRow) fail('scope_not_found', 404);
-  const inventory = await loadInventory({ models, scope, transaction });
+  const inventory = await loadInventory({ models, scope, transaction, accountReference: reference });
   const campaign = inventory.campaigns.find(row => row.provider === 'google_ads'
     && row.account_id === reference.account_id && row.campaign_id === reference.campaign_id);
   if (!campaign) fail('workspace_campaign_not_in_scope', 403);
-  if (!campaign.assigned) fail('workspace_clinic_assignment_required');
+  // The group can inspect ad destinations before routing the campaign. The
+  // account and all of its owners must be inside the current group workspace.
+  const groupAccount = canInspectUnassignedGoogleCampaign({ scope, campaign, inventory });
+  if (!campaign.assigned && !groupAccount) fail('workspace_clinic_assignment_required');
   const setting = await models.CampaignWorkspaceSetting.findOne({ where: owner, ...options });
   if (!setting) fail('workspace_account_not_selected', 403);
   let account;
@@ -162,13 +173,21 @@ async function googleDestinationContext({ models, scope, reference, loadInventor
   }
   if (JSON.stringify(account.members.map(row => Number(row.id_clinica)).sort((a, b) => a - b))
     !== JSON.stringify([...scope.clinicIds].sort((a, b) => a - b))) fail('workspace_scope_changed');
-  let clinic;
-  try { clinic = await receivingClinic({ models, context: account, identity: reference, transaction }); }
-  catch (error) {
-    if (!/^google_lead_/.test(error.code || '')) throw error;
-    fail(error.code === 'google_lead_campaign_not_selected' ? 'workspace_account_not_selected' : 'workspace_clinic_assignment_required');
+  if (groupAccount) {
+    // A group-owned account can use its own grant. A clinic-owned account
+    // still requires a receiving clinic, even inside a group workspace.
+    const [mapping] = account.eligible;
+    if (account.eligible.length !== 1 || mapping.assignmentScope !== 'group'
+      || Number(mapping.grupoClinicaId) !== scope.groupId) fail('workspace_clinic_assignment_required');
+  } else {
+    let clinic;
+    try { clinic = await receivingClinic({ models, context: account, identity: reference, transaction }); }
+    catch (error) {
+      if (!/^google_lead_/.test(error.code || '')) throw error;
+      fail(error.code === 'google_lead_campaign_not_selected' ? 'workspace_account_not_selected' : 'workspace_clinic_assignment_required');
+    }
+    if (Number(clinic.id_clinica) !== campaign.clinicId) fail('workspace_scope_changed');
   }
-  if (Number(clinic.id_clinica) !== campaign.clinicId) fail('workspace_scope_changed');
   const rows = await models.ExternalCampaignInventory.findAll({ where: { provider: 'google_ads',
     customer_id: reference.account_id, campaign_id: reference.campaign_id }, ...options });
   if (rows.length !== 1) fail('workspace_google_inventory_ambiguous');
@@ -335,4 +354,5 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
 }
 
 module.exports = { SOURCE, TTL_MS, CACHE_KEY, googleCampaignReference, googleDestinationDetection, googleDestinationCheck, googleDestinationAccessError,
-  googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations, saveObservedGoogleDestination, retryableDestinationErrors };
+  canInspectUnassignedGoogleCampaign, googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations,
+  saveObservedGoogleDestination, retryableDestinationErrors };
