@@ -193,7 +193,12 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
-  const approvalBody = { ...body, campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, metaFormReception: _metaFormReception, ...check }) => ({ ...check,
+  // Availability of the optional Meta access check can differ inside the activation transaction.
+  const approvalSignals = { ...body.signals, accounts: (body.signals.accounts || []).map(({
+    meta_check_available: _metaCheckAvailable, meta_check_pending: _metaCheckPending, ...account
+  }) => account) };
+  const approvalBody = { ...body, signals: approvalSignals,
+    campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, metaFormReception: _metaFormReception, ...check }) => ({ ...check,
     ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution,
       formCaptureDisabled: _captureDiagnostic, ...page }) => page) } : {}),
   })) };
