@@ -339,6 +339,9 @@ test('a manager default augments an already authorized destination and withdraws
   delete enrollment.enhancedDefaults;
   ({ broker } = f.make(f.store, config.policy));
   await assert.rejects(invoke(DataManager.OPERATIONS.ingest, payload), { code: 'scope_denied' });
+  const defaultSettings = await invoke('google.ads.conversion_settings.read.v1', { includeEnhancedDefault: true });
+  assert.equal(defaultSettings.dataManagerConfiguration.enhancedDefault.advertiserAuthorizationRef,
+    enhanced.CONNECTED_ACCOUNT_AUTHORITY.advertiserAuthorizationRef);
   const click = { ...payload, event: { ...payload.event, userIdentifiers: [], enhancedPolicyDigest: null,
     clickId: { type: 'gclid', value: 'FICTITIOUS-CLICK' }, transactionId: 'FICTITIOUS-CLICK-EVENT' } };
   assert.equal((await invoke(DataManager.OPERATIONS.ingest, click)).accepted, true);

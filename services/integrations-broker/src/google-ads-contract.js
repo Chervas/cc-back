@@ -325,7 +325,9 @@ function dataManagerConfiguration(value) {
   const rules = require('./google-enhanced-default');
   if (!plain(enhancedDefault)) fail('provider_failed');
   const { events, ...authority } = enhancedDefault;
-  schema({ authority: rules.authoritySchema, events: { type: 'array', minItems: 1, uniqueItems: true,
+  const responseAuthority = { ...rules.authoritySchema, properties: { ...rules.authoritySchema.properties,
+    loginCustomerId: { ...rules.authoritySchema.properties.loginCustomerId, type: ['string', 'null'] } } };
+  schema({ authority: responseAuthority, events: { type: 'array', minItems: 1, uniqueItems: true,
     items: { enum: rules.EVENTS } } })({ authority, events });
   if (!rules.datesValid(authority)) fail('provider_failed');
   return { quotaProjectConfigured, enhancedDefault: { ...authority, events } };

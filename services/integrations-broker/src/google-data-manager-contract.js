@@ -4,6 +4,7 @@ const ads = require('./google-ads-contract');
 const { fail } = require('./errors');
 const { createHash } = require('node:crypto');
 const { canonical } = require('./canonical');
+const enhancedDefault = require('./google-enhanced-default');
 const PROVIDER = ads.PROVIDER;
 const COHORT = 'google-ads-conversions-v1';
 const SCOPES = Object.freeze(['https://www.googleapis.com/auth/datamanager']);
@@ -80,7 +81,10 @@ function resource(binding, assetRef, payload) {
     && row.conversionActionId === payload.conversionActionId && row.events.includes(payload.eventName)
     && row.sources.includes(payload.eventSource));
   if (!destination) fail('scope_denied');
-  return { ...account, destination, quotaProjectId: binding.googleDataManager.quotaProjectId };
+  const authority = enhancedDefault.forAccount(binding, assetRef, account.loginCustomerId);
+  const policy = enhancedDefault.forDestination(authority, account.customerId, payload.eventName);
+  const selected = policy && payload.event?.enhancedPolicyDigest === policy.digest ? policy : destination.enhancedPolicy;
+  return { ...account, destination: { ...destination, enhancedPolicy: selected }, quotaProjectId: binding.googleDataManager.quotaProjectId };
 }
 function assertEnhanced(resource, event, now) {
   if (!event.userIdentifiers.length) return;

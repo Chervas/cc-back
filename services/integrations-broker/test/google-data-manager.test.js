@@ -109,6 +109,23 @@ test('enhanced data requires bound current authorization and only approved hashe
   await assert.rejects(f.execute(f.command('ingest', value)), { code: 'scope_denied' });
   assert.equal(f.state.calls.length, calls);
 });
+
+test('a connected account without a manager can use the default at its exact destination', async t => {
+  const f = setup(t), value = payload();
+  const authority = require('../src/google-enhanced-default');
+  f.state.at = Date.parse('2026-12-10T09:00:00.000Z');
+  f.binding.googleAdsAccounts[0].loginCustomerId = null;
+  f.reset(f.policy);
+  const defaults = authority.forAccount(f.binding, ASSET, null);
+  assert.equal(defaults.loginCustomerId, null);
+  assert.equal(authority.forAccount(f.binding, 'ads:9999999999', null), null);
+  value.event.timestamp = new Date(f.state.at).toISOString();
+  value.event.userIdentifiers = [{ type: 'email', sha256: 'b'.repeat(64) }];
+  value.event.enhancedPolicyDigest = authority.forDestination(defaults, CUSTOMER, 'lead').digest;
+  await assert.rejects(f.execute(f.command('ingest', { ...value, conversionActionId: '999' })), { code: 'scope_denied' });
+  assert.equal((await f.execute(f.command('ingest', value))).data.accepted, true);
+  assert.equal(f.state.calls[0].json.destinations[0].loginAccount, undefined);
+});
 test('status is bound to the durable sender/tenant/account receipt across broker reconstruction', async t => {
   const f = setup(t), request = f.command('ingest', payload()); await f.execute(request);
   f.state.response = f.status(); f.reset(f.policy);

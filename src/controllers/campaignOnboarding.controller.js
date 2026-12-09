@@ -3180,6 +3180,7 @@ async function enrichGoogleAdsAccountsWithConversionTracking({
         ...account,
         ...runtimeMetadata,
         ...readGoogleConversionTrackingSettings(response, customerId),
+        data_manager_quota_project_configured: Boolean(process.env.GOOGLE_DATA_MANAGER_QUOTA_PROJECT || process.env.GOOGLE_CLOUD_PROJECT),
         conversion_tracking_settings_available: true
       };
     } catch (error) {

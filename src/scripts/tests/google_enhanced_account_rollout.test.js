@@ -82,3 +82,14 @@ test('an enrolled manager supplies the default for a newly connected CookieYes s
     features: { ...intakeRecord.config.features, external_cmp_provider: 'complianz' } } } }).status, 'blocked');
   assert.equal(run({ ...options, accounts: [{ ...account, enhanced_default: proof, mapped_to_scope: false }] }).status, 'blocked');
 });
+
+test('a direct OAuth account gets the default through its own clinic mapping and Google permissions', () => {
+  const direct = { ...account, customer_id: '9100000000', delivery_mode: 'legacy' };
+  const options = { authorities: [], accounts: [direct], now: new Date('2026-12-10T00:00:00Z') };
+  const plan = run(options);
+  assert.equal(plan.status, 'activate');
+  assert.deepEqual(plan.config.google_ads.enhanced_conversions.allowlist.map(entry => entry.customer_id), Array(4).fill(direct.customer_id));
+  for (const constraint of ['mapped_to_scope', 'data_manager_scope_granted', 'data_manager_quota_project_configured', 'accepted_customer_data_terms', 'enhanced_conversions_for_leads_enabled']) {
+    assert.equal(run({ ...options, accounts: [{ ...direct, [constraint]: false }] }).status, 'blocked', constraint);
+  }
+});

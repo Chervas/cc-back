@@ -1,7 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
-const { accountAuthorization } = require('../../services/integrations-broker/src/google-enhanced-default');
+const { accountAuthorization, CONNECTED_ACCOUNT_AUTHORITY, EVENTS } = require('../../services/integrations-broker/src/google-enhanced-default');
 const {
   GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS,
@@ -55,8 +55,12 @@ function buildAccountRolloutPlan({ scope, intakeRecord, authorities, accounts, r
   const accountById = new Map(accounts.map(account => [account.customer_id, account]));
   const explicit = authorities.filter(record => record.scopeType === scopeType && record.scopeId === Number(scopeId));
   const explicitCustomers = new Set(explicit.map(record => record.customerId));
-  const defaults = accounts.filter(account => account.delivery_mode === 'broker' && account.enhanced_default
-    && !explicitCustomers.has(account.customer_id)).map(account => ({ ...account.enhanced_default, customerId: account.customer_id }));
+  const defaults = accounts.filter(account => !explicitCustomers.has(account.customer_id)).flatMap(account => {
+    const authority = account.delivery_mode === 'broker' ? account.enhanced_default
+      : account.delivery_mode === 'legacy' && account.data_manager_quota_project_configured === true
+        ? { ...CONNECTED_ACCOUNT_AUTHORITY, events: EVENTS } : null;
+    return authority ? [{ ...authority, customerId: account.customer_id }] : [];
+  });
   const pending = [];
   const eligible = (canActivate ? [...explicit, ...defaults] : [])
     .sort((a, b) => a.customerId.localeCompare(b.customerId))

@@ -4,6 +4,13 @@ const { createHash } = require('node:crypto');
 
 const EVENTS = Object.freeze(['lead', 'contact', 'qualified_lead', 'schedule']);
 const MODE = 'verified_google_account_and_advertiser_authorization';
+const CONNECTED_ACCOUNT_AUTHORITY = Object.freeze({
+  googleEvidenceRef: 'google-ads-case-4-1893000040437',
+  googleGuidanceAt: '2026-03-23T00:00:00.000Z',
+  advertiserAuthorizationRef: 'clinicaclick-connected-accounts-attestation-20261209',
+  advertiserAuthorizedAt: '2026-12-09T08:37:00.000Z',
+  expiresAt: '2099-12-31T23:59:59.999Z',
+});
 const opaque = { type: 'string', pattern: '^[A-Za-z0-9][A-Za-z0-9._:-]{5,190}$' };
 const timestamp = { type: 'string', pattern: '^20[0-9]{2}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$' };
 const properties = {
@@ -24,11 +31,12 @@ function datesValid(authority) {
 
 function forAccount(binding, assetRef, loginCustomerId) {
   const account = binding.googleDataManagerEnrollment?.accounts.find(row => row.assetRef === assetRef);
-  if (account?.allowClickDelivery !== true) return null;
-  const authority = binding.googleDataManagerEnrollment.enhancedDefaults?.find(row => row.loginCustomerId === loginCustomerId);
-  if (!authority) return null;
-  const events = account.events.filter(event => EVENTS.includes(event));
-  return events.length ? { ...authority, events } : null;
+  const fixedDestinations = binding.googleDataManager?.destinations.filter(row => row.assetRef === assetRef) || [];
+  const authorized = [...(account?.allowClickDelivery === true ? account.events : []), ...fixedDestinations.flatMap(row => row.events)];
+  const events = EVENTS.filter(event => authorized.includes(event));
+  if (!events.length) return null;
+  const existing = binding.googleDataManagerEnrollment?.enhancedDefaults?.find(row => row.loginCustomerId === loginCustomerId);
+  return { ...(existing || CONNECTED_ACCOUNT_AUTHORITY), loginCustomerId: loginCustomerId || null, events };
 }
 
 function accountAuthorization(authority, customerId, eventName) {
@@ -63,4 +71,4 @@ function forDestination(authority, customerId, eventName) {
   };
 }
 
-module.exports = { EVENTS, MODE, authoritySchema, datesValid, forAccount, accountAuthorization, forDestination };
+module.exports = { EVENTS, MODE, CONNECTED_ACCOUNT_AUTHORITY, authoritySchema, datesValid, forAccount, accountAuthorization, forDestination };
