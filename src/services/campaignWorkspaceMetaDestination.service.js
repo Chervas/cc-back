@@ -26,6 +26,10 @@ const { scopedDestinationRefreshAllowed } = require('../lib/campaignWorkspaceRol
 const adsDestinationReaderEnabled = (env = process.env, owner = null, accountId = null) => env.META_MARKETING_ADS_SYNC_ENABLED === 'true'
   && (env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED === 'true'
     || !!owner && scopedDestinationRefreshAllowed(owner, 'meta_ads', accountId, env));
+const initialAdsDiscoveryEnabled = env => env.META_MARKETING_ADS_SYNC_ENABLED === 'true'
+  && env.META_MARKETING_LEADGEN_ENABLED === 'true'
+  && env.CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED !== 'false'
+  && env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED !== 'false';
 
 function destinationCheck(detection) {
   const status = ['checking', 'failed'].includes(detection?.check_status) ? detection.check_status : null;
@@ -202,11 +206,12 @@ async function readCampaignDestinations(reference, readPage) {
 }
 
 async function refreshMetaCampaignDestinations({ models, scope, input, loadInventory, now = () => new Date(), reader, adsReader, authorize,
-  env = process.env }) {
+  env = process.env, initialAdsDiscovery = false }) {
   const reference = campaignReference(input, true);
   const clock = typeof now === 'function' ? now : () => now;
   const runId = crypto.randomUUID();
   const ads = adsReader || (adsDestinationReaderEnabled(env, settingScope(scope), reference.account_id)
+    || initialAdsDiscovery && initialAdsDiscoveryEnabled(env)
     ? require('./metaMarketingAdsReader.service').forModels(models) : null);
   const readMethod = ads ? 'ads' : 'lead_forms';
   // Invalidate the old proof before I/O. A rejected token, timeout or worker crash must not retain an old green check.
@@ -320,4 +325,4 @@ async function refreshMetaCampaignDestinations({ models, scope, input, loadInven
 }
 
 module.exports = { CHECK_LEASE_MS, destinationCheck, destinationRetryAt, graphId, revision, campaignReference, webUrl, creativeDestinations, detectDestinations, graphList,
-  metaCampaignContext, refreshMetaCampaignDestinations, campaignPagePairs, adsDestinationReaderEnabled };
+  metaCampaignContext, refreshMetaCampaignDestinations, campaignPagePairs, adsDestinationReaderEnabled, initialAdsDiscoveryEnabled };

@@ -133,7 +133,8 @@ function harness() {
   const account = () => {
     if (!state.assignments.length || !state.connection.expiresAt || !Number.isFinite(+new Date(state.connection.expiresAt))
       || +new Date(state.connection.expiresAt) < Date.now()) throw Object.assign(Error('revoked'), { code: 'asset_revoked' });
-    return { id: '20', mappingId: 11, connectionId: 7, clinicIds: [1], scopeKey: 'clinic:1', connectionRef: 'meta:fixture', generation: revision(state.connection) };
+    return { id: '20', mappingId: 11, connectionId: 7, clinicIds: [1], scopeKey: 'clinic:1', tenantRef: 'clinic:1',
+      connectionRef: 'meta:fixture', generation: revision(state.connection) };
   };
   const reader = { prepareAccount: async () => ({}), assertAccount: async () => account(), preparePair: async () => ({}),
     assertPair: async () => ({ page: { id: '40', clinicIds: [1] }, account: account(), fingerprint: 'binding' }),
@@ -247,6 +248,66 @@ test('a background check revalidates its workspace actor before I/O and before t
     assert.equal(h.state.writes.length, deniedAt === 1 ? 0 : 1);
     assert.equal(h.state.calls.length, deniedAt === 1 ? 0 : 2);
   }
+});
+
+test('first Meta Ads discovery reads the authorized campaign, resumes after a limit and checks the found form', async t => {
+  const { requestSetupChecks, runDestinationRefresh } = require('../../services/campaignWorkspaceDestinationRefresh.service');
+  const adsService = require('../../services/metaMarketingAdsReader.service');
+  const h = harness();
+  const { state, models } = h;
+  const env = { META_MARKETING_ADS_SYNC_ENABLED: 'true', META_MARKETING_LEADGEN_ENABLED: 'true' };
+  state.setting = { id: '11111111-1111-4111-8111-111111111111', version: 1, scope_type: 'clinic', scope_id: 1,
+    updated_by_user_id: 7, preferences: { mode: 'measurement' },
+    accounts: [{ provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] }] };
+  models.CampaignWorkspaceSetting.findByPk = async () => structuredClone(state.setting);
+  models.Usuario = { findByPk: async () => ({ id_usuario: 7, estado_cuenta: 'activo' }) };
+  models.Clinica.findByPk = async () => ({ id_clinica: 1, estado_clinica: true });
+
+  const assertAccount = h.reader.assertAccount;
+  h.reader.assertAccount = async () => ({ ...await assertAccount(), kind: 'ad_account' });
+  let requests = 0;
+  const adsReader = adsService.createMetaMarketingAdsReader({ enabled: () => true,
+    scope: { prepare: async mappingId => { assert.equal(mappingId, 11); return {}; }, assertContext: h.reader.assertAccount },
+    client: { execute: async ({ requestId, operation, payload, tenantRef }) => {
+      assert.equal(operation, 'meta.marketing.ads.destinations.read.v1');
+      assert.deepEqual(payload, { campaignId: '30', pageToken: null });
+      assert.equal(tenantRef, 'clinic:1');
+      if (++requests === 1) throw Object.assign(Error('rate_limited'), { code: 'rate_limited', retryAfterMs: 120000 });
+      return { requestId, data: { results: [{ id: '10', account_id: '20', campaign_id: '30', effective_status: 'ACTIVE',
+        destination: { page_id: '40', form_ids: ['50'], urls: [], known: true } }],
+      nextPageToken: null, usage: { nextAllowedAt: 0, pauseUntil: 0, usagePct: 0 } } };
+    } },
+  });
+  t.mock.method(adsService, 'forModels', db => { assert.equal(db, models); return adsReader; });
+  let work;
+  const deps = { models, env, loadInventory: h.loadInventory, hasAccess: async () => true,
+    enqueue: async item => {
+      work = { ...item, id: 8, requested_by: item.requestedBy, status: 'pending', attempts: 2, max_attempts: 2 };
+      return { created: true, job: work };
+    } };
+  assert.deepEqual(await requestSetupChecks({ ...deps, scope: { groupId: null, clinicIds: [1] }, actorId: 7, input: {}, now,
+    schedule: async () => {} }), { success: true, pending: 1 });
+  assert.equal(work.payload.initial_meta, true);
+  const run = () => runDestinationRefresh(work.payload, work, {
+    ...deps, now: () => state.now, metaContext: args => metaCampaignContext({ ...args, reader: h.reader }),
+    refreshMeta: args => refreshMetaCampaignDestinations({ ...args, reader: h.reader }),
+  });
+  const wait = await run();
+  assert.equal(+wait.nextAllowedAt, +now + 120000);
+  Object.assign(state.campaigns[0], { destinationReadMethod: 'ads', destinationCheckedAt: now,
+    destinationCheck: { status: 'failed', error: 'workspace_meta_rate_limited', retryAt: wait.nextAllowedAt.toISOString() } });
+  assert.equal((await run()).status, 'waiting');
+  assert.equal(requests, 1);
+  state.now = wait.nextAllowedAt;
+  assert.equal((await run()).status, 'completed');
+  assert.equal(requests, 2);
+  const result = state.cached.destination_detection;
+  assert.equal(result.check_retry_at, undefined);
+  assert.equal(result.kind, 'lead_form');
+  assert.equal(result.complete, true);
+  assert.equal(result.read_method, 'ads');
+  assert.deepEqual(h.state.calls.map(row => row.path), ['50']);
+  assert.equal(result.forms[0].metadata_accessible, true);
 });
 test('a busy Ads enrollment retries the same page once, retaining the first page and rechecking scope', async () => {
   const { createMetaMarketingAdsReader } = require('../../services/metaMarketingAdsReader.service');

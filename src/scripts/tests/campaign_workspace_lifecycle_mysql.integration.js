@@ -520,11 +520,21 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const fullReception = process.env.CAMPAIGN_WORKSPACE_CHROMIUM_FULL_RECEPTION === '1';
     const googleSelection = fullReception
       ? [{ ...groupSelection[0], include_future: false, campaign_ids: ['3000', '3001'] }] : groupSelection;
+    process.env.META_MARKETING_ADS_SYNC_ENABLED = 'true';
+    process.env.META_MARKETING_LEADGEN_ENABLED = 'true';
     await ok(request('PUT', '/configuration', { expected_version: activeGroup.version,
       accounts: [...googleSelection, { ...meta, include_future: true, campaign_ids: [] }] }, groupScope));
     const draft = await ok(request('GET', '/configuration', undefined, groupScope));
     await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
       preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
+    const metaSetup = await models.JobRequest.findByPk(scheduledChecks.at(-1), { raw: true });
+    assert.equal(metaSetup.payload.account_id, metaId);
+    assert.equal(metaSetup.payload.initial_meta, true);
+    assert.equal(metaSetup.origin, SETUP_ORIGIN);
+    assert.equal(metaSetup.requested_by, actor);
+    delete process.env.META_MARKETING_ADS_SYNC_ENABLED;
+    delete process.env.META_MARKETING_LEADGEN_ENABLED;
+    report.checks.push('adding a Meta Ads account starts first destination discovery through the selected clinic without enabling any delivery');
     const routeChecks = [];
     const checkedAt = Date.now() - 1500;
     partialSignalEvidence = {
@@ -603,7 +613,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
-    assert.equal(await models.JobRequest.count(), 2);
+    assert.equal(await models.JobRequest.count(), 3);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';

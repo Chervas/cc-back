@@ -370,6 +370,41 @@ test('first Google discovery stops when the standard connection rejects access o
   assert.equal((await h.run(work.payload, work)).disabled, true);
 });
 
+test('first Meta Ads discovery checks selected campaigns and upgrades incomplete form-only information', async () => {
+  const h = setupHarness('meta_ads');
+  const { state, deps } = h;
+  deps.env = { META_MARKETING_ADS_SYNC_ENABLED: 'true', META_MARKETING_LEADGEN_ENABLED: 'true' };
+  const [unread, partial, alreadyRead] = state.campaigns;
+  Object.assign(partial, { destinationCheckedAt: NOW.toISOString(), destinationReadMethod: 'lead_forms', destinationComplete: false });
+  Object.assign(alreadyRead, { destinationCheckedAt: NOW.toISOString(), destinationReadMethod: 'ads', destinationComplete: true });
+  state.campaigns.push({ ...unread, campaign_id: '33', account_id: '99' }, { ...unread, campaign_id: '34', assigned: false });
+  state.proofs.set('31', { source: 'workspace_meta_graph', read_method: 'lead_forms', checked_at: NOW.toISOString(), complete: false });
+  const refresh = deps.refreshMeta;
+  deps.refreshMeta = async input => {
+    assert.equal(input.initialAdsDiscovery, true);
+    await refresh(input);
+  };
+  assert.equal((await h.request()).pending, 1);
+  assert.equal((await h.request()).pending, 1);
+  assert.deepEqual(h.started, [1]);
+  const [work] = h.jobs.values();
+  assert.equal(work.payload.initial_meta, true);
+  assert.equal((await h.run(work.payload, work)).continued, true);
+  const [continuation] = state.queued;
+  assert.equal(continuation.payload.initial_meta, true);
+  assert.equal((await h.run(continuation.payload, { ...continuation, requested_by: continuation.requestedBy })).continued, false);
+  assert.deepEqual(state.refreshed, ['30', '31']);
+  assert.equal((await h.run()).disabled, true);
+  assert.equal(workspaceSignalWorkerEnabled('meta_ads', deps.env), false);
+  for (const flag of ['META_MARKETING_ADS_SYNC_ENABLED', 'META_MARKETING_LEADGEN_ENABLED',
+    'CAMPAIGN_WORKSPACE_META_ADS_DESTINATIONS_ENABLED', 'CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED',
+    'CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED']) {
+    const snapshot = { ...deps.env, [flag]: 'false' };
+    assert.equal((await h.request({ env: snapshot })).pending, 0);
+    assert.equal((await runDestinationRefresh(work.payload, work, { ...deps, env: snapshot })).disabled, true);
+  }
+});
+
 for (const provider of ['google_ads', 'meta_ads']) {
   test(`${provider}: setup queues one authorized account, reuses it on reload and scans only assigned active stale destinations`, async () => {
     const h = setupHarness(provider);

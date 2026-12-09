@@ -29,7 +29,10 @@ const providerEnabled = (provider, env) => enabled(env) && (provider === 'google
 function setupProviderEnabled(owner, provider, accountId, env = process.env) {
   return providerEnabled(provider, env) || scopedDestinationRefreshAllowed(owner, provider, accountId, env);
 }
-const initialGoogleDiscoveryEnabled = env => env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED !== 'false';
+function initialDiscoveryEnabled(provider, env) {
+  return env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED !== 'false'
+    && (provider === 'google_ads' || provider === 'meta_ads' && meta.initialAdsDiscoveryEnabled(env));
+}
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const instant = deps => (deps.now || (() => new Date()))();
 const modelsFor = deps => deps.models || require('../../models');
@@ -140,13 +143,19 @@ function needsSetupCheck(campaign, now, env = process.env, owner = null) {
   return !Number.isFinite(checkedAt) || checkedAt > +now || +now - checkedAt >= DAY_MS;
 }
 
-function needsInitialGoogleDiscovery(campaign, now, env) {
-  return campaign.provider === 'google_ads' && initialGoogleDiscoveryEnabled(env)
-    && !campaign.destinationCheckedAt && !campaign.destinationCheck?.status && needsSetupCheck(campaign, now, env);
+function needsInitialDiscovery(campaign, now, env, includeWaiting = false) {
+  if (!initialDiscoveryEnabled(campaign.provider, env) || !campaign.assigned || !/^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
+    || !freshObservation(campaign.lastSeenAt, now) || campaign.destinationCheck?.status === 'checking') return false;
+  if (campaign.provider === 'meta_ads') {
+    const retryAt = Date.parse(campaign.destinationCheck?.retryAt);
+    if (Number.isFinite(retryAt)) return includeWaiting || retryAt <= +now;
+    if (campaign.destinationReadMethod === 'lead_forms' && campaign.destinationComplete !== true) return true;
+  }
+  return !campaign.destinationCheckedAt && !campaign.destinationCheck?.status;
 }
 
 function automaticDestinationCheck(campaign, now, env, owner, measurementSelected) {
-  return (measurementSelected && needsInitialGoogleDiscovery(campaign, now, env))
+  return (measurementSelected && needsInitialDiscovery(campaign, now, env))
     || (setupProviderEnabled(owner, campaign.provider, campaign.account_id, env) && needsSetupCheck(campaign, now, env, owner));
 }
 
@@ -226,11 +235,14 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       const assignmentCheck = campaigns.some(row => assignments.has(campaignKey(row)));
       const providerCheck = setupProviderEnabled(where, account.provider, account.account_id, env)
         && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env, where)));
-      const initialGoogle = !providerCheck && campaigns.some(row => needsInitialGoogleDiscovery(
+      const initialDiscovery = !providerCheck && campaigns.some(row => needsInitialDiscovery(
         assignments.has(campaignKey(row)) ? { ...row, assigned: true } : row, now, env));
       const landingCheck = webCampaigns(campaigns, now).some(row => pendingLandingChecks(row, installations.get(row.clinicId), now));
-      if (!providerCheck && !initialGoogle && !landingCheck && !assignmentCheck) continue;
+      if (!providerCheck && !initialDiscovery && !landingCheck && !assignmentCheck) continue;
       activeByAccount.delete(key);
+      const initialFlag = account.provider === 'google_ads' ? 'initial_google' : 'initial_meta';
+      const mode = providerCheck ? 'destinations' : initialDiscovery ? initialFlag.replace('_', '-') : `pages-v${CHECK_VERSION}`;
+      const modePayload = initialDiscovery ? { [initialFlag]: true } : providerCheck ? {} : { landing_only: true };
       // Completed checks keep this key. A change in the active assignments can need new work within the cooldown.
       const activeRows = campaigns.map(row => {
         const clinic = assignments.get(campaignKey(row));
@@ -241,9 +253,8 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       results.push(await enqueue({ type: JOB_TYPE, origin: SETUP_ORIGIN, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
         payload: { schema_version: 1, setting_id: setting.id, provider: account.provider,
           account_id: account.account_id, cycle_at: cycleAt, selection_revision: selection,
-          ...(initialGoogle ? { initial_google: true } : !providerCheck ? { landing_only: true } : {}) },
-        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${providerCheck ? 'destinations'
-          : initialGoogle ? 'initial-google' : `pages-v${CHECK_VERSION}`}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
+          ...modePayload },
+        dedupeScope: `${SETUP_ORIGIN}:${setting.id}:${key}:${selection}:${activeRevision}:${mode}:${Math.floor(+now / SETUP_COOLDOWN_MS)}` },
       { transaction, sequelizeInstance: models.sequelize, JobRequestModel: models.JobRequest,
         activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] }));
     }
@@ -269,10 +280,12 @@ async function runDestinationRefresh(payload, job, deps = {}) {
   const setup = job?.origin === SETUP_ORIGIN;
   const landingOnly = setup && payload?.landing_only === true;
   const initialGoogle = setup && payload?.provider === 'google_ads' && payload?.initial_google === true && !landingOnly;
+  const initialMeta = setup && payload?.provider === 'meta_ads' && payload?.initial_meta === true && !landingOnly;
+  const initialDiscovery = initialGoogle || initialMeta;
   const scopedRefresh = scopedDestinationRefreshTargets(env).some(target => target.provider === payload?.provider);
-  if (!landingOnly && !initialGoogle && !enabled(env) && !scopedRefresh) return { status: 'completed', disabled: true };
-  const providerAllowed = owner => initialGoogle
-    ? initialGoogleDiscoveryEnabled(env) && owner.preferences?.mode === 'measurement'
+  if (!landingOnly && !initialDiscovery && !enabled(env) && !scopedRefresh) return { status: 'completed', disabled: true };
+  const providerAllowed = owner => initialDiscovery
+    ? initialDiscoveryEnabled(payload.provider, env) && owner.preferences?.mode === 'measurement'
     : providerEnabled(payload.provider, env)
       || (owner.preferences?.mode === 'measurement' && scopedDestinationRefreshAllowed(owner, payload.provider, payload.account_id, env));
   try {
@@ -280,13 +293,14 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       || (setup ? !Number.isSafeInteger(Number(job.requested_by)) || Number(job.requested_by) <= 0 : job.requested_by != null)
       || !payload || Array.isArray(payload) || payload.schema_version !== 1
       || Object.keys(payload).some(key => ![...runtimeKeys, 'schema_version', 'setting_id', 'provider', 'account_id', 'cycle_at', 'after_campaign_id',
-        ...(setup ? ['selection_revision', 'landing_only', 'initial_google'] : [])].includes(key))
+        ...(setup ? ['selection_revision', 'landing_only', 'initial_google', 'initial_meta'] : [])].includes(key))
       || payload.landing_only !== undefined && !landingOnly
       || payload.initial_google !== undefined && !initialGoogle
+      || payload.initial_meta !== undefined && !initialMeta
       || setup && (typeof payload.selection_revision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.selection_revision))
       || !uuid(payload.setting_id) || !['google_ads', 'meta_ads'].includes(payload.provider)
       || !id(payload.account_id) || payload.after_campaign_id != null && !id(payload.after_campaign_id)) fail('workspace_destination_job_invalid');
-    if (!landingOnly && !initialGoogle && !providerEnabled(payload.provider, env) && !scopedRefresh) return { status: 'completed', disabled: true };
+    if (!landingOnly && !initialDiscovery && !providerEnabled(payload.provider, env) && !scopedRefresh) return { status: 'completed', disabled: true };
     cycleTime(payload.cycle_at, instant(deps));
     const models = modelsFor(deps); const loadInventory = inventoryFor(deps);
     const hasAccess = deps.hasAccess || require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess;
@@ -320,7 +334,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       }
     }
     const assignmentResult = assigned ? { automatically_assigned: assigned } : {};
-    const setupMode = initialGoogle ? { initial_google: true } : landingOnly ? { landing_only: true } : {};
+    const setupMode = initialGoogle ? { initial_google: true } : initialMeta ? { initial_meta: true } : landingOnly ? { landing_only: true } : {};
     if (setup && assigned) {
       const remaining = await pendingSetupAssignments({ models, scope, inventory, setting, now: instant(deps) });
       if (remaining.size) {
@@ -344,7 +358,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       ? await loadWebInstallations({ models, inventory, campaigns, now: checkTime }) : new Map();
     const landingPending = new Set(webCampaigns(campaigns, checkTime)
       .filter(row => pendingLandingChecks(row, installations.get(row.clinicId), checkTime)).map(row => row.campaign_id));
-    const providerPending = row => !landingOnly && (initialGoogle ? needsInitialGoogleDiscovery(row, checkTime, env)
+    const providerPending = row => !landingOnly && (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true)
       : (!setup && !scopedRefresh) || needsSetupCheck(row, checkTime, env, setting) || landingPending.has(row.campaign_id));
     const candidates = campaigns.filter(row => row.assigned && (providerPending(row) || landingPending.has(row.campaign_id))
       && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
@@ -383,12 +397,14 @@ async function runDestinationRefresh(payload, job, deps = {}) {
         }
       }
       // A known permission rejection needs an explicit connection check, not unattended token retries.
-      const readerChanged = needsAdsDestinationRead(campaign, env, setting);
+      const readerChanged = needsAdsDestinationRead(campaign, env, setting) || initialMeta && before.detection?.read_method === 'lead_forms';
       if (!readerChanged && /permissions_required$/.test(before.error || '')) fail(before.error);
       const checkedAt = +new Date(before.detection?.checked_at);
       const expectedSource = payload.provider === 'google_ads' ? google.SOURCE : 'workspace_meta_graph';
       const providerFreshAfter = (setup || scopedRefresh) && landingPending.has(campaign.campaign_id) ? +checkTime - DAY_MS : +new Date(payload.cycle_at);
-      fresh = initialGoogle && !!before.detection
+      const initialProof = initialGoogle && !!before.detection || initialMeta && before.detection?.source === expectedSource
+        && before.detection.read_method === 'ads' && !before.detection.check_retry_at;
+      fresh = initialProof
         || (!readerChanged && before.detection?.source === expectedSource && before.status === 'checked' && Number.isFinite(checkedAt)
           && checkedAt >= providerFreshAfter && checkedAt <= +instant(deps)
           && (payload.provider !== 'google_ads' || before.detection.access_fingerprint === context.account.fingerprint));
@@ -397,7 +413,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
           : deps.refreshMeta || meta.refreshMetaCampaignDestinations;
         await authorize();
         await refresh({ models, scope, actorId, input: { ...reference, revision: context.revision }, loadInventory,
-          now: () => instant(deps), hasAccess: authorize, authorize, env });
+          now: () => instant(deps), hasAccess: authorize, authorize, env, ...(initialMeta ? { initialAdsDiscovery: true } : {}) });
         const outcome = cacheOutcome(await contextFor({ models, scope, reference: identity, loadInventory, now: instant(deps) }), payload.provider);
         if (outcome.error) fail(outcome.error);
         if (outcome.status !== 'checked') fail('workspace_destination_check_pending');

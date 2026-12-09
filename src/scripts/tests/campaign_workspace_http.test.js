@@ -249,6 +249,21 @@ test('preparation offers an initial Google check for a selected measurement plan
   assert.deepEqual(result.body.campaigns.map(row => row.automaticReceptionCheck), [true, false, false, false]);
 });
 
+test('preparation offers the first Meta Ads destination check under the connected account', async t => {
+  const campaign = { provider: 'meta_ads', account_id: '20', campaign_id: '30', status: 'ACTIVE', assigned: true,
+    lastSeenAt: new Date().toISOString() };
+  const f = await fixture(t, { env: { META_MARKETING_ADS_SYNC_ENABLED: 'true', META_MARKETING_LEADGEN_ENABLED: 'true' },
+    preparation: { selectionConfirmed: true, configuration: { preferences: { mode: 'measurement' } },
+      campaigns: [{ campaign },
+        { campaign: { ...campaign, destinationReadMethod: 'lead_forms', destinationComplete: false, destinationCheckedAt: campaign.lastSeenAt } },
+        { campaign: { ...campaign, destinationReadMethod: 'ads', destinationComplete: true, destinationCheckedAt: campaign.lastSeenAt } },
+        { campaign: { ...campaign, assigned: false } }] } });
+  const result = await f.request('GET', '/preparation', { scope: '1' });
+  assert.equal(result.status, 200);
+  assert.equal(result.body.automaticReceptionCheck, true);
+  assert.deepEqual(result.body.campaigns.map(row => row.automaticReceptionCheck), [true, true, false, false]);
+});
+
 test('write routes bind the session actor and resolved scope instead of client-supplied ownership', async t => {
   const f = await fixture(t);
   for (const [method, suffix, operation] of writeRoutes) {
