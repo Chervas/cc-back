@@ -99,6 +99,22 @@ test('a Meta page retry date and informational receipt do not invalidate an acti
   assert.deepEqual(after.campaigns[0].metaFormReception, observation.metaFormReception);
   assert.equal(after.revision, before.revision);
 });
+test('a Meta access check hint does not invalidate the reviewed Google authorization', async () => {
+  const f = fixture();
+  const google = { provider: 'google_ads', account_id: '123', ready: true };
+  const meta = { provider: 'meta_ads', account_id: '456', ready: false,
+    status: 'pending', error: 'workspace_signal_rollout_pending' };
+  const read = account => f.read({ loadSignalReview: async () => ({ review: { enabled: true, ready: false,
+    accounts: [google, account] }, readyAuthorization: { destinations: [{ ...google,
+      events: [{ event: 'lead', destination_id: '10' }] }] } }) });
+
+  const displayed = await read({ ...meta, meta_check_available: true, meta_check_pending: false });
+  const locked = await read(meta);
+  assert.equal(displayed.signals.accounts[1].meta_check_available, true);
+  assert.equal(displayed.revision, locked.revision);
+  google.ready = false;
+  assert.notEqual((await read(meta)).revision, displayed.revision);
+});
 test('the workspace mode takes precedence only over its own reception contract', async () => {
   const f = fixture(); f.state.setting.activation = { schema_version: 2, mode: 'optimize', status: 'active' };
   f.state.clinicConfig = { assignment_scope: 'clinic', clinic_id: 1, config: { campaigns: {
