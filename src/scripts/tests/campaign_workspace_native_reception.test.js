@@ -30,7 +30,8 @@ function harness() {
   const reader = { preparePair: async () => ({}), assertPair: async () => {
     if (!state.assignments.length || !state.connections[0]?.expiresAt || !Number.isFinite(+new Date(state.connections[0].expiresAt))
       || +new Date(state.connections[0].expiresAt) < Date.now()) throw Error('unavailable');
-    return { page: { appId: '9', clinicIds: [1] }, account: { clinicIds: [1] }, fingerprint: 'bound' };
+    return { page: { appId: '9', clinicIds: [1] }, account: { clinicIds: [1] },
+      fingerprint: state.bindingFingerprint || 'bound', receptionFingerprint: state.receptionFingerprint };
   } };
   const options = { models, campaigns: [state.campaign], selectedClinics: [{ id_clinica: 1, grupoClinicaId: 28 }], now, reader };
   return { state, read: () => loadNativeFormEvidence(options),
@@ -48,6 +49,25 @@ test('all forms need a real receipt linked to the same clinic, account, campaign
   assert.deepEqual(h.state.queries[0].include[0].attributes, ['clinica_id']);
   const columns = h.state.queries[0].attributes.map(value => typeof value === 'string' ? value : value[1]);
   assert.deepEqual(columns, ['lead_intake_id', 'identity', 'received_at', 'historical_recovery']);
+});
+test('a saved pixel check leaves the Page proof current while changing the destination of the Page invalidates it', async () => {
+  const h = harness();
+  const { state } = h;
+  state.receptionFingerprint = 'page-binding';
+  const ready = async () => (await h.read()).get(state.campaign.id).reception.ready;
+  assert.equal(await ready(), true, 'unchanged legacy proof remains compatible');
+  const [job] = state.jobs;
+  const newFingerprint = pageFingerprint({ ...state.pages[0], bindingFingerprint: state.receptionFingerprint });
+  state.jobs.push({ ...job, id: 4, payload: { ...job.payload, fingerprint: newFingerprint },
+    result_summary: { proof: { ...job.result_summary.proof, fingerprint: newFingerprint, job_id: 4 } } });
+  state.bindingFingerprint = 'pixel-check-updated-settings';
+  assert.equal(await ready(), true);
+  state.jobs.push({ ...job, id: 5, status: 'failed', payload: { ...job.payload,
+    fingerprint: pageFingerprint({ ...state.pages[0], bindingFingerprint: state.bindingFingerprint }) } });
+  assert.equal(await ready(), false, 'a newer check with the old fingerprint can still invalidate a ready result');
+  state.jobs.pop();
+  state.receptionFingerprint = 'different-recipient';
+  assert.equal(await ready(), false);
 });
 test('historical recovery remains visible without proving automatic reception, even with a second audit of the same lead', async () => {
   const h = harness();

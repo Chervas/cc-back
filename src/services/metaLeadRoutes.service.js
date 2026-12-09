@@ -35,8 +35,10 @@ async function loadRoute({ models, page, account, transaction = null }) {
     if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)
       || scope_type === 'group' && Number(clinic.grupoClinicaId) !== Number(scopeId)) fail('meta_lead_route_invalid');
   }
-  return { recipientClinicId, registryDefined: registry !== undefined, digest: createHash('sha256').update(JSON.stringify([page.scopeKey,
-    setting?.id ?? null, setting ? Number(setting.version) : null, normalized])).digest('hex') };
+  const registryDefined = registry !== undefined;
+  return { recipientClinicId, registryDefined, digest: createHash('sha256').update(JSON.stringify([page.scopeKey,
+    setting?.id ?? null, setting ? Number(setting.version) : null, normalized])).digest('hex'),
+  receptionDigest: createHash('sha256').update(JSON.stringify([page.scopeKey, setting?.id ?? null, registryDefined, selected ?? null])).digest('hex') };
 }
 // Explicit business configuration writer for the administrative operator. It
 // has no public webhook endpoint and cannot infer a route from clinic names,

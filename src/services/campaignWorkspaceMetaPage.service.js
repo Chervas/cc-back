@@ -10,15 +10,17 @@ const MAX_AGE = 86400000;
 const ACTIVE_PAGE_JOBS = ['pending', 'queued', 'running', 'waiting'];
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
 const pageScopeKey = row => row.assignmentScope === 'group' ? `group:${row.grupoClinicaId}` : `clinic:${row.clinicaId}`;
-const pageFingerprint = row => revision({ id: row.id, page: row.metaAssetId, scope: pageScopeKey(row),
-  connection: row.metaConnectionId, binding: row.bindingFingerprint });
+const pageFingerprint = (row, binding = row.bindingFingerprint) => revision({ id: row.id, page: row.metaAssetId, scope: pageScopeKey(row),
+  connection: row.metaConnectionId, binding });
+const legacyPageFingerprint = row => pageFingerprint(row, row.legacyBindingFingerprint);
 const appId = () => graphId(process.env.META_APP_ID);
 
 function pageProof(page, now = new Date(), applicationId = appId()) {
   const proof = page.brokerProof;
   const age = +now - +new Date(proof?.checked_at);
   if (!applicationId || !proof || Object.keys(proof).sort().join(',') !== 'account_asset_id,app_id,checked_at,fingerprint,job_id,page_asset_id,state,version'
-    || !Number.isSafeInteger(proof.job_id) || proof.job_id < 1 || proof.version !== 2 || proof.app_id !== applicationId || proof.fingerprint !== pageFingerprint(page)
+    || !Number.isSafeInteger(proof.job_id) || proof.job_id < 1 || proof.version !== 2 || proof.app_id !== applicationId
+    || ![pageFingerprint(page), legacyPageFingerprint(page)].includes(proof.fingerprint)
     || proof.page_asset_id !== Number(page.id) || proof.account_asset_id !== page.accountAssetId
     || !['verified', 'access_required', 'subscription_required'].includes(proof.state)
     || !Number.isFinite(age) || age < 0 || age >= MAX_AGE) return null;
@@ -67,8 +69,8 @@ async function pageContext({ models, scope, input, loadInventory, transaction = 
   const authority = await context.reader.assertPair(pair, { transaction });
   if (authority.page.id !== input.page_id || authority.account.id !== input.account_id
     || !authority.page.clinicIds.includes(Number(context.campaign.clinicId))) fail('workspace_meta_permissions_required');
-  const described = { ...page, bindingFingerprint: authority.fingerprint, accountAssetId: context.accountAssetId,
-    brokerAppId: authority.page.appId };
+  const described = { ...page, bindingFingerprint: authority.receptionFingerprint || authority.fingerprint,
+    legacyBindingFingerprint: authority.fingerprint, accountAssetId: context.accountAssetId, brokerAppId: authority.page.appId };
   return { ...context, pair, page: described, fingerprint: pageFingerprint(described) };
 }
 
@@ -118,11 +120,12 @@ async function requestPageReception({ models, scope, actorId, input, loadInvento
 
 function enqueuePageReception({ models, scope, actorId, input, context, enqueue, transaction, automatic = false }) {
   const owner = settingScope(scope);
+  const fingerprint = input.action === 'enable' ? legacyPageFingerprint(context.page) : context.fingerprint;
   return (enqueue || require('./jobRequests.service').enqueueUniqueJobRequest)({
     type: JOB_TYPE, payload: { ...input, scope: owner.scope_type === 'group' ? `group:${owner.scope_id}` : String(owner.scope_id),
-      asset_id: Number(context.page.id), account_asset_id: context.accountAssetId, fingerprint: context.fingerprint,
+      asset_id: Number(context.page.id), account_asset_id: context.accountAssetId, fingerprint,
       ...(automatic ? { automatic: true } : {}) },
-    dedupeScope: `meta_page_reception:${owner.scope_type}:${owner.scope_id}:${context.page.id}:${context.fingerprint}:${input.action}`,
+    dedupeScope: `meta_page_reception:${owner.scope_type}:${owner.scope_id}:${context.page.id}:${fingerprint}:${input.action}`,
     origin: 'campaign_workspace', requestedBy: actorId, priority: automatic ? 'normal' : 'high', maxAttempts: automatic ? 2 : 3,
   }, { transaction, JobRequestModel: models.JobRequest, sequelizeInstance: models.sequelize });
 }
@@ -182,8 +185,10 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
       if (!latestScope.isValid || !latestScope.clinicIds?.length || !await hasAccess({ userId: job.requested_by,
         clinicIds: latestScope.clinicIds, access: 'write' })) fail('workspace_meta_job_access_revoked', 403);
       const current = await pageContext({ models, scope: latestScope, input, loadInventory, transaction, reader });
+      const fingerprints = input.action === 'enable' ? [legacyPageFingerprint(current.page)]
+        : [current.fingerprint, legacyPageFingerprint(current.page)];
       if (Number(current.page.id) !== Number(payload.asset_id) || current.accountAssetId !== payload.account_asset_id
-        || current.fingerprint !== payload.fingerprint) fail('workspace_meta_check_conflict');
+        || !fingerprints.includes(payload.fingerprint)) fail('workspace_meta_check_conflict');
       if (payload.automatic === true && (current.setting?.preferences?.mode !== 'measurement'
         || !canAutomaticallyCheckPage(current.campaign, new Date(), env)
         || current.page.brokerAppId !== applicationId
@@ -229,5 +234,5 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
   }
 }
 
-module.exports = { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, pageCommand, pageContext, inspectPage, assertPageMutation,
+module.exports = { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, legacyPageFingerprint, pageProof, pageCommand, pageContext, inspectPage, assertPageMutation,
   requestPageReception, getPageReceptionJob, runPageReceptionJob, canAutomaticallyCheckPage, queueAutomaticPageReception, pageReceptionRetryAt };

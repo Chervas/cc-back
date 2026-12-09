@@ -3,7 +3,8 @@
 const { Op, Sequelize } = require('sequelize');
 const { metaAdvertisingIdentity } = require('./leadAdvertisingIdentity.service');
 const { graphId } = require('./campaignWorkspaceMetaDestination.service');
-const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, canAutomaticallyCheckPage, pageReceptionRetryAt } = require('./campaignWorkspaceMetaPage.service');
+const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, legacyPageFingerprint, pageProof,
+  canAutomaticallyCheckPage, pageReceptionRetryAt } = require('./campaignWorkspaceMetaPage.service');
 const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
 
 const RECEIPT_WINDOW = 7 * 86400000;
@@ -44,8 +45,8 @@ async function loadNativePageStates({ models, campaigns, selectedClinics, scope 
     try {
       const pair = await source.preparePair(Number(page.id), Number(account.id), { transaction });
       const authority = await source.assertPair(pair, { transaction });
-      pairs.set(`${page.id}:${account.id}`, { page: { ...page, bindingFingerprint: authority.fingerprint,
-        accountAssetId: Number(account.id) }, account, authority });
+      pairs.set(`${page.id}:${account.id}`, { page: { ...page, bindingFingerprint: authority.receptionFingerprint || authority.fingerprint,
+        legacyBindingFingerprint: authority.fingerprint, accountAssetId: Number(account.id) }, account, authority });
     } catch { /* A disabled or revoked capability never proves readiness. */ }
   }
   // An unrelated tenant's job cannot displace this pair's proof. After a
@@ -53,10 +54,13 @@ async function loadNativePageStates({ models, campaigns, selectedClinics, scope 
   for (const value of pairs.values()) {
     const fingerprint = pageFingerprint(value.page);
     value.fingerprint = fingerprint;
-    value.job = await models.JobRequest.findOne({ where: { type: JOB_TYPE,
-      payload: { asset_id: Number(value.page.id), account_asset_id: Number(value.account.id), fingerprint },
+    const findJob = match => models.JobRequest.findOne({ where: { type: JOB_TYPE,
+      payload: { asset_id: Number(value.page.id), account_asset_id: Number(value.account.id), fingerprint: match },
       [Op.or]: [{ updated_at: { [Op.gte]: new Date(+now - DESTINATION_WINDOW) } }, { status: { [Op.in]: ACTIVE_PAGE_JOBS } }],
     }, attributes: ['id', 'status', 'next_run_at', 'result_summary', 'error_message'], raw: true, transaction, order: [['id', 'DESC']] });
+    const legacy = legacyPageFingerprint(value.page);
+    const [currentJob, legacyJob] = await Promise.all([findJob(fingerprint), legacy !== fingerprint ? findJob(legacy) : null]);
+    value.job = !currentJob || Number(legacyJob?.id) > Number(currentJob.id) ? legacyJob : currentJob;
   }
   return new Map(eligible.map(campaign => {
     const clinic = selectedClinics.find(row => Number(row.id_clinica) === campaign.clinicId);

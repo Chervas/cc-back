@@ -170,3 +170,21 @@ test('route registry is closed, unique per page and validates active clinic memb
   models.Clinica.findByPk = async () => ({ grupoClinicaId: 99, estado_clinica: 1 });
   await assert.rejects(loadRoute({ models, page, account }), /route_invalid/);
 });
+
+test('pixel and other page changes keep the reception identity while the full route fence advances', async () => {
+  const page = { scopeKey: 'group:29', assetRef: 'meta-facebook_page:200', clinicIds: [66, 72] };
+  const account = { scopeKey: page.scopeKey, assetRef: 'meta-ad_account:500', clinicIds: page.clinicIds };
+  const route = { pageAssetRef: page.assetRef, adAccountAssetRef: account.assetRef, recipientClinicId: 66 };
+  const setting = { id: 'setting', version: 5, preferences: { meta_lead_routes: [route] } };
+  const models = { CampaignWorkspaceSetting: { findOne: async () => setting },
+    Clinica: { findByPk: async id => ({ id_clinica: id, grupoClinicaId: 29, estado_clinica: 1 }) } };
+  const load = () => loadRoute({ models, page, account });
+  const original = await load();
+  setting.version += 2;
+  assert.notEqual((await load()).digest, original.digest);
+  assert.equal((await load()).receptionDigest, original.receptionDigest);
+  setting.preferences.meta_lead_routes.push({ ...route, pageAssetRef: 'meta-facebook_page:201', recipientClinicId: 72 });
+  assert.equal((await load()).receptionDigest, original.receptionDigest);
+  route.recipientClinicId = 72;
+  assert.notEqual((await load()).receptionDigest, original.receptionDigest);
+});

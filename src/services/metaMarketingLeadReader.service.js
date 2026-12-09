@@ -59,10 +59,14 @@ function createMetaMarketingLeadReader({ scope, client, transactionStates = asyn
       ? await transactionStates(captured.pageMappingId, captured.accountMappingId, transaction)
       : { page: await scope.assertContext(captured.page), account: await scope.assertContext(captured.account) };
     compatible(page, account);
-    const route = await loadRoute(page, account, transaction);
-    if (captured.fingerprint && captured.fingerprint !== digest([page, account, route])) fail('meta_broker_scope_changed');
+    const { receptionDigest, ...route } = await loadRoute(page, account, transaction);
+    const fingerprint = digest([page, account, route]);
+    if (captured.fingerprint && captured.fingerprint !== fingerprint) fail('meta_broker_scope_changed');
     if (!enabled()) fail('meta_leads_disabled');
-    return { page, account, route, fingerprint: digest([page, account, route]) };
+    // Keep the full revision fence for contact access and mutations. A Page
+    // subscription check describes this Page's binding and recipient.
+    const receptionFingerprint = receptionDigest ? digest([page, account, receptionDigest]) : fingerprint;
+    return { page, account, route, fingerprint, receptionFingerprint };
   }
   async function preparePair(pageMappingId, accountMappingId, { transaction = null } = {}) {
     if (!enabled()) fail('meta_leads_disabled');

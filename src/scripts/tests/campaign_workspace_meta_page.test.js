@@ -33,7 +33,8 @@ function harness() {
     return { id: '20', mappingId: 11, connectionId: 7, clinicIds: [1], generation: state.bindingGeneration };
   };
   const reader = { prepareAccount: async () => { guard(); return {}; }, assertAccount: async () => guard(), preparePair: async () => { guard(); return {}; },
-    assertPair: async () => ({ page: { id: '40', appId: '9', clinicIds: [1] }, account: guard(), fingerprint: revision(state.bindingGeneration) }),
+    assertPair: async () => ({ page: { id: '40', appId: '9', clinicIds: [1] }, account: guard(), fingerprint: revision(state.bindingGeneration),
+      receptionFingerprint: state.receptionFingerprint }),
     read: async (_pair, family, data) => {
       state.graph.push({ family, data }); state.onRead?.('40/subscribed_apps');
       if (state.error) throw state.error;
@@ -69,6 +70,18 @@ test('checking an existing page reads only access and subscriptions and preserve
   assert.equal(h.state.page.additionalData, null);
   assert.equal(result.proof.job_id, 3);
   assert.ok(!JSON.stringify(h.state.proofWrites).includes('private'));
+});
+test('a new read tolerates an unrelated setting revision while enabling keeps the original strict fence', async () => {
+  const h = harness();
+  h.state.receptionFingerprint = 'stable-page-and-recipient';
+  const oldFingerprint = h.payload().fingerprint;
+  const stable = pageFingerprint({ ...h.state.page, bindingFingerprint: h.state.receptionFingerprint });
+  assert.equal((await h.run({ fingerprint: oldFingerprint })).proof.fingerprint, stable);
+  h.state.bindingGeneration = 'another-setting-revision';
+  assert.equal((await h.run({ fingerprint: stable })).status, 'completed');
+  assert.equal((await h.run({ fingerprint: oldFingerprint })).error_message, 'workspace_meta_check_conflict');
+  assert.equal((await h.run({ fingerprint: stable, action: 'enable', confirmed: true })).error_message, 'workspace_meta_check_conflict');
+  assert.deepEqual(h.state.posts, []);
 });
 test('an automatic job verifies only an active selected page and cannot enable its subscription', async () => {
   const h = harness();
