@@ -42,6 +42,21 @@ async function triggerCreatedJobs(queueResult) {
   ));
 }
 
+exports.hostLoad = async (req, res) => {
+  res.set('Cache-Control', 'private, no-store');
+  if (!assertGlobalAdmin(req, res)) return;
+  try {
+    const data = await require('../services/hostLoad.service').read({
+      hours: Number(req.query.hours ?? 1),
+      minute: req.query.minute === undefined ? null : Number(req.query.minute),
+    });
+    return res.json(data);
+  } catch (error) {
+    if (error.status === 400) return res.status(400).json({ error: 'invalid_range' });
+    return res.status(503).json({ error: 'host_load_unavailable' });
+  }
+};
+
 exports.notificationsOverview = async (req, res) => {
   try {
     if (!assertGlobalAdmin(req, res)) return;

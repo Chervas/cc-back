@@ -8,6 +8,7 @@ const router = express.Router();
 
 router.use(authMiddleware);
 
+router.get('/host-load', controller.hostLoad);
 router.get('/audit/health', require('../controllers/platformAudit.controller').health);
 router.get('/audit/events', require('../controllers/platformAudit.controller').events);
 router.get('/notifications/overview', controller.notificationsOverview);
