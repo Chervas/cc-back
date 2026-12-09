@@ -155,6 +155,13 @@ function needsInitialDiscovery(campaign, now, env, includeWaiting = false) {
   return !campaign.destinationCheckedAt && !campaign.destinationCheck?.status;
 }
 
+function googleCheckFailedInCycle(campaign, cycleAt, now) {
+  const checkedAt = Date.parse(campaign.destinationCheckedAt);
+  return campaign.provider === 'google_ads' && campaign.destinationCheck?.status === 'failed'
+    && google.retryableDestinationErrors.has(campaign.destinationCheck.error) && /^(ACTIVE|ENABLED)$/i.test(campaign.status || '')
+    && freshObservation(campaign.lastSeenAt, now) && checkedAt >= Date.parse(cycleAt) && checkedAt <= +now;
+}
+
 function automaticDestinationCheck(campaign, now, env, owner, measurementSelected) {
   return (measurementSelected && needsInitialDiscovery(campaign, now, env))
     || (setupProviderEnabled(owner, campaign.provider, campaign.account_id, env) && needsSetupCheck(campaign, now, env, owner));
@@ -372,8 +379,9 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       ? await loadWebInstallations({ models, inventory, campaigns, now: checkTime }) : new Map();
     const landingPending = new Set(webCampaigns(campaigns, checkTime)
       .filter(row => pendingLandingChecks(row, installations.get(row.clinicId), checkTime)).map(row => row.campaign_id));
-    const providerPending = row => !landingOnly && (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true)
-      : (!setup && !scopedRefresh) || needsSetupCheck(row, checkTime, env, setting) || landingPending.has(row.campaign_id));
+    const providerPending = row => !landingOnly && (googleCheckFailedInCycle(row, payload.cycle_at, checkTime)
+      || (initialDiscovery ? needsInitialDiscovery(row, checkTime, env, true)
+        : (!setup && !scopedRefresh) || needsSetupCheck(row, checkTime, env, setting) || landingPending.has(row.campaign_id)));
     const candidates = campaigns.filter(row => row.assigned && (providerPending(row) || landingPending.has(row.campaign_id))
       && (!payload.after_campaign_id || row.campaign_id > payload.after_campaign_id))
       .sort((a, b) => a.campaign_id < b.campaign_id ? -1 : a.campaign_id > b.campaign_id ? 1 : 0);
@@ -381,6 +389,13 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const campaign = candidates[0];
     const reference = { account_id: payload.account_id, campaign_id: campaign.campaign_id };
     const identity = { provider: payload.provider, ...reference };
+    const enqueueNext = () => enqueueFor(deps)({ type: JOB_TYPE, origin: job.origin, priority: 'low', maxAttempts: setup ? 2 : 3,
+      ...(setup ? { requestedBy: actorId } : {}),
+      payload: { schema_version: 1, setting_id: setting.id, provider: payload.provider, account_id: payload.account_id,
+        cycle_at: payload.cycle_at, after_campaign_id: campaign.campaign_id,
+        ...(setup ? { selection_revision: payload.selection_revision } : {}),
+        ...setupMode },
+      dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:${campaign.campaign_id}` });
     const authorize = async ({ transaction = null } = {}) => {
       cycleTime(payload.cycle_at, instant(deps));
       const latest = await models.CampaignWorkspaceSetting.findByPk(setting.id, query(transaction));
@@ -416,7 +431,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       const checkedAt = +new Date(before.detection?.checked_at);
       const expectedSource = payload.provider === 'google_ads' ? google.SOURCE : 'workspace_meta_graph';
       const providerFreshAfter = (setup || scopedRefresh) && landingPending.has(campaign.campaign_id) ? +checkTime - DAY_MS : +new Date(payload.cycle_at);
-      const initialProof = initialGoogle && !!before.detection || initialMeta && before.detection?.source === expectedSource
+      const initialProof = initialGoogle && before.status === 'checked' || initialMeta && before.detection?.source === expectedSource
         && before.detection.read_method === 'ads' && !before.detection.check_retry_at;
       fresh = initialProof
         || (!readerChanged && before.detection?.source === expectedSource && before.status === 'checked' && Number.isFinite(checkedAt)
@@ -429,7 +444,14 @@ async function runDestinationRefresh(payload, job, deps = {}) {
         await refresh({ models, scope, actorId, input: { ...reference, revision: context.revision }, loadInventory,
           now: () => instant(deps), hasAccess: authorize, authorize, env, ...(initialMeta ? { initialAdsDiscovery: true } : {}) });
         const outcome = cacheOutcome(await contextFor({ models, scope, reference: identity, loadInventory, now: instant(deps) }), payload.provider);
-        if (outcome.error) fail(outcome.error);
+        if (outcome.error) {
+          if (payload.provider === 'google_ads' && google.retryableDestinationErrors.has(outcome.error)
+            && job.attempts >= job.max_attempts && candidates.length > 1) {
+            await authorize();
+            await enqueueNext();
+          }
+          fail(outcome.error);
+        }
         if (outcome.status !== 'checked') fail('workspace_destination_check_pending');
       }
     }
@@ -454,13 +476,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       }
     }
     await authorize();
-    if (candidates.length > 1) await enqueueFor(deps)({ type: JOB_TYPE, origin: job.origin, priority: 'low', maxAttempts: setup ? 2 : 3,
-      ...(setup ? { requestedBy: actorId } : {}),
-      payload: { schema_version: 1, setting_id: setting.id, provider: payload.provider, account_id: payload.account_id,
-        cycle_at: payload.cycle_at, after_campaign_id: campaign.campaign_id,
-        ...(setup ? { selection_revision: payload.selection_revision } : {}),
-        ...setupMode },
-      dedupeScope: `${JOB_TYPE}:${setting.id}:${payload.provider}:${payload.account_id}:${payload.cycle_at}:${campaign.campaign_id}` });
+    if (candidates.length > 1) await enqueueNext();
     return { status: 'completed', checked: fresh ? 0 : 1, cached: fresh ? 1 : 0,
       pending_assignment: pendingAssignment, continued: candidates.length > 1, campaign_id: campaign.campaign_id,
       ...(checkedPages ? { checked_pages: checkedPages } : {}),
@@ -476,7 +492,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     }
     const code = safeError(error);
     const retryable = /_(rate_limited|unavailable|check_timeout|check_busy|check_conflict)$/.test(code)
-      || code === 'workspace_destination_refresh_failed';
+      || code === 'workspace_destination_refresh_failed' || payload?.provider === 'google_ads' && google.retryableDestinationErrors.has(code);
     return { status: 'failed', retryable, error_message: code };
   }
 }

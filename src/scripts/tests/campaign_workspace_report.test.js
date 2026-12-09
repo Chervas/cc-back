@@ -51,6 +51,18 @@ test('a fresh full tracking observation takes priority over a newer campaign-onl
   assert.equal(expired.googleTrackingLevel, undefined);
 });
 
+test('a failed Google destination check retains earlier web links without claiming confirmed coverage', () => {
+  const [row] = visible({ now, inventory: [{ ...inventory[0], destination_detection: {
+    kind: 'web', urls: ['https://clinic.example/visit', 'https://secret:private@clinic.example/hidden'],
+    workspace_google: { version: 1, source: 'workspace_google_ads', status: 'failed', kind: 'unknown',
+      complete: false, urls: [], checked_at: now.toISOString(), error: 'workspace_google_check_timeout' },
+  } }] });
+  assert.deepEqual(row.urls, ['https://clinic.example/visit']);
+  assert.equal(row.destination, 'unknown');
+  assert.equal(row.destinationComplete, false);
+  assert.deepEqual(row.destinationCheck, { status: 'failed', error: 'workspace_google_check_timeout' });
+});
+
 test('click bidding is shown only from a fresh check for the same assigned campaign', () => {
   const withStrategy = (patch, context) => visible({ now, inventory: [{ ...inventory[0], destination_detection: { workspace_google: {
     version: 1, source: 'workspace_google_ads', status: 'checked', complete: false,

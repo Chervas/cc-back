@@ -142,6 +142,14 @@ test('refresh writes only versioned destination metadata and preserves other cac
   assert.ok(h.state.cached.destination_detection.workspace_google.access_fingerprint);
   assert.ok(!JSON.stringify(h.state.writes).includes('private'));
 });
+test('a provider timeout is persisted as retryable destination metadata', async () => {
+  const h = runtime();
+  h.state.beforeRead = () => { throw Object.assign(new Error('private'), { code: 'provider_timeout' }); };
+  await h.run();
+  const { status, error, complete } = h.state.cached.destination_detection.workspace_google;
+  assert.deepEqual({ status, error, complete }, { status: 'failed', error: 'workspace_google_check_timeout', complete: false });
+  assert.ok(!JSON.stringify(h.state.writes).includes('private'));
+});
 test('claim and finalization retry database contention without repeating Google reads', async () => {
   const h = runtime();
   const sequelize = h.dependencies.models.sequelize;

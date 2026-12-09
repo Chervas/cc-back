@@ -122,6 +122,8 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
     const detection = (identity.provider === 'google_ads' && googleDestinationDetection(item.destination_detection)) || item.destination_detection;
     const verifiedSource = ['workspace_meta_graph', 'workspace_google_ads'].includes(detection?.source);
     const providerCheck = identity.provider === 'meta_ads' ? destinationCheck(detection) : googleDestinationCheck(detection, now);
+    const observedUrls = identity.provider === 'google_ads' && providerCheck.status === 'failed' && !detection?.urls?.length
+      ? item.destination_detection?.urls : detection?.urls;
     result.set(key, {
       ...identity, id: key, name: item.campaign_name || identity.campaign_id,
       clinicId: assignedClinic, assigned: !!assignedClinic, accountName: item.account_name || identity.account_id,
@@ -138,7 +140,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(identity.provider === 'meta_ads' && assignedClinic ? metaDestinationCoverage(detection, now) : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
-      urls: (Array.isArray(detection?.urls) ? detection.urls : []).filter(url => {
+      urls: (Array.isArray(observedUrls) ? observedUrls : []).filter(url => {
         try { const parsed = new URL(url); return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch (_) { return false; }
       }),
       lastSeenAt: item.last_seen_at || null,

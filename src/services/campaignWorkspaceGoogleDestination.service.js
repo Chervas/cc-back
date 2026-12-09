@@ -20,8 +20,15 @@ const queryOptions = transaction => ({ raw: true, transaction, ...(transaction ?
 const serviceErrors = new Set(['broker_cohort_disabled', 'broker_configuration_invalid', 'operation_denied']);
 const accessErrors = new Set(['broker_binding_invalid', 'asset_revoked', 'credential_revoked', 'connection_blocked', 'provider_unauthorized',
   'scope_denied', 'workspace_google_permissions_required', 'google_connection_missing', 'google_oauth_legacy_closed']);
+const transientErrors = new Map([
+  ['broker_timeout', 'workspace_google_check_timeout'],
+  ['provider_timeout', 'workspace_google_check_timeout'],
+  ['workspace_google_check_timeout', 'workspace_google_check_timeout'],
+  ['broker_unavailable', 'workspace_google_unavailable'],
+]);
+const retryableDestinationErrors = new Set(['workspace_google_rate_limited', 'workspace_google_check_failed', ...transientErrors.values()]);
 const checkErrors = new Set(['workspace_google_permissions_required', 'workspace_google_service_pending',
-  'workspace_google_rate_limited', 'workspace_google_check_failed']);
+  ...retryableDestinationErrors]);
 const contentionErrors = new Set(['ER_LOCK_DEADLOCK', 'ER_LOCK_WAIT_TIMEOUT']);
 
 function googleDestinationCheck(detection, now = new Date()) {
@@ -286,7 +293,8 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
   } catch (error) {
     const { checkError } = require('./campaignWorkspaceGooglePreparation.service');
     detection = { version: 1, source: SOURCE, status: 'failed', complete: false, kind: 'unknown',
-      forms: [], urls: [], checked_at: now().toISOString(), error: googleDestinationAccessError(error) || checkError(error) };
+      forms: [], urls: [], checked_at: now().toISOString(),
+      error: googleDestinationAccessError(error) || transientErrors.get(error?.code) || checkError(error) };
   }
   await checkTransaction(models.sequelize, 'finalize', async transaction => {
     const context = await currentContext(transaction);
@@ -296,4 +304,4 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
 }
 
 module.exports = { SOURCE, TTL_MS, CACHE_KEY, googleCampaignReference, googleDestinationDetection, googleDestinationCheck, googleDestinationAccessError,
-  googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations, saveObservedGoogleDestination };
+  googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations, saveObservedGoogleDestination, retryableDestinationErrors };

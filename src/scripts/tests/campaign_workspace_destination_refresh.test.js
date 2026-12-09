@@ -427,6 +427,36 @@ test('first Google discovery stops when the standard connection rejects access o
   assert.equal((await h.run(work.payload, work)).disabled, true);
 });
 
+test('a failed first Google destination check retries the same campaign and keeps the remaining campaigns in the queue', async () => {
+  for (const recover of [true, false]) {
+    const h = setupHarness();
+    const { state, deps } = h;
+    deps.env = {};
+    state.campaigns.length = 2;
+    await h.request();
+    const [work] = h.jobs.values();
+    const error = 'workspace_google_check_failed';
+    state.refreshProof = { source: 'workspace_google_ads', status: 'failed', error, checked_at: NOW.toISOString() };
+    const failed = await h.run(work.payload, { ...work, attempts: 1, max_attempts: 2 });
+    assert.equal(failed.error_message, error);
+    assert.equal(failed.retryable, true);
+    assert.equal(state.queued.length, 0);
+
+    Object.assign(state.campaigns[0], { destinationCheckedAt: NOW.toISOString(), destinationCheck: { status: 'failed', error } });
+    state.now = new Date(+NOW + 60000);
+    if (recover) state.refreshProof = null;
+    else state.refreshProof.checked_at = state.now.toISOString();
+    const retried = await h.run(work.payload, { ...work, attempts: 2, max_attempts: 2 });
+    assert.equal(retried.status, recover ? 'completed' : 'failed');
+    assert.deepEqual(state.refreshed, ['30', '30']);
+    const [next] = state.queued;
+    assert.equal(next.payload.after_campaign_id, '30');
+    state.refreshProof = null;
+    assert.equal((await h.run(next.payload, { ...next, requested_by: next.requestedBy })).status, 'completed');
+    assert.deepEqual(state.refreshed, ['30', '30', '31']);
+  }
+});
+
 test('first Meta Ads discovery checks selected campaigns and upgrades incomplete form-only information', async () => {
   const h = setupHarness('meta_ads');
   const { state, deps } = h;
