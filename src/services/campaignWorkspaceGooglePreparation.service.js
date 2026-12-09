@@ -283,6 +283,7 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
     const checkedAt = now();
     return saveProof({ models, context, actorId, scope, transaction, now, eventType: 'google_check_completed', record: {
       status: 'checked', fingerprint: context.fingerprint, run_id: runId, checked_at: checkedAt.toISOString(),
+      publication_detection_version: 1,
       expires_at: new Date(+checkedAt + TTL_MS).toISOString(), events, existing_measurement,
       ...(retryAt ? { retry_at: retryAt } : {}),
     } });

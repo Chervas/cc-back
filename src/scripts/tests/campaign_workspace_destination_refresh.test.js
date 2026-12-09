@@ -174,6 +174,26 @@ test('Google publication waits without resending and checks again once the sched
   assert.equal(attempts.length, 2);
 });
 
+test('a saved generic rejection can be checked once after upgrading the Google transport', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  state.campaigns.forEach(row => { row.destinationCheckedAt = NOW.toISOString(); });
+  state.setting.preferences.signals = { enabled: true, events: ['lead'] };
+  const proof = { status: 'checked', expires_at: new Date(+NOW + 3600000).toISOString(),
+    events: [{ action_id: '31', state: 'failed', error: 'data_manager_validation_rejected' }] };
+  state.setting.signal_preparation = { google_ads: { '20': proof } };
+  await h.request(); await h.request();
+  assert.equal(h.jobs.size, 1);
+  const [work] = h.jobs.values();
+  const checkGoogle = async () => {
+    proof.publication_detection_version = 1;
+    return { success: true };
+  };
+  assert.deepEqual(await runFirstCheck(work.payload, work, { ...deps, checkGoogle }), { status: 'completed', checked: true });
+  await h.request();
+  assert.equal(h.jobs.size, 1);
+});
+
 test('saving measurement queues one scoped Meta pixel check even while delivery is pending', async () => {
   const h = setupHarness('meta_ads');
   const { state, deps } = h;
