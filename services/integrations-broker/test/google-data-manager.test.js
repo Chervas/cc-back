@@ -271,12 +271,14 @@ test('Data Manager transport has exact endpoints, quota header, TLS and bounded 
 test('Data Manager dry runs expose fixed diagnoses and discard free provider content', async () => {
   const command = { hostname: 'datamanager.googleapis.com', path: '/v1/events:ingest', token: Buffer.from(ACCESS),
     quotaProjectId: 'fictitious-project', json: { destinations: [], events: [], validateOnly: true } };
-  const violation = reason => ({ '@type': 'type.googleapis.com/google.rpc.BadRequest',
-    fieldViolations: [{ field: 'destinations[0]', reason, description: 'FICTITIOUS_PRIVATE_VALUE' }] });
+  const violation = (reason, field = 'destinations[0]') => ({ '@type': 'type.googleapis.com/google.rpc.BadRequest',
+    fieldViolations: [{ field, reason, description: 'FICTITIOUS_PRIVATE_VALUE' }] });
   const info = (reason, service = command.hostname) => ({ '@type': 'type.googleapis.com/google.rpc.ErrorInfo',
     domain: 'googleapis.com', reason, metadata: { service, consumer: 'FICTITIOUS_PRIVATE_VALUE' } });
   for (const [status, errorStatus, details, code] of [
     [400, 'INVALID_ARGUMENT', [violation('CONVERSION_ACTION_TOO_RECENTLY_CREATED')], 'data_manager_action_propagating'],
+    [400, 'INVALID_ARGUMENT', [violation('NOT_FOUND', 'destinations[0].product_destination_id')], 'data_manager_destination_not_found'],
+    [400, 'INVALID_ARGUMENT', [violation('NOT_FOUND', 'events[0].ad_identifiers')], 'data_manager_validation_rejected'],
     [400, 'INVALID_ARGUMENT', [violation('DESTINATION_ACCOUNT_ENHANCED_CONVERSIONS_TERMS_NOT_SIGNED')], 'data_manager_terms_required'],
     [400, 'INVALID_ARGUMENT', [violation('CONVERSION_ACTION_TOO_RECENTLY_CREATED'), violation('INVALID_DESTINATION')], 'data_manager_validation_rejected'],
     [400, 'INVALID_ARGUMENT', [violation('FICTITIOUS_PRIVATE_VALUE')], 'data_manager_validation_rejected'],

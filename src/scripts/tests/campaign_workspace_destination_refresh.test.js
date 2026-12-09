@@ -149,6 +149,31 @@ test('the first Google conversion check revalidates the selected events, campaig
   assert.equal((await runFirstCheck({ ...work.payload, clinic_ids: [1, 2] }, work, deps)).reason, 'clinic_scope_changed');
 });
 
+test('Google publication waits without resending and checks again once the scheduled time arrives', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  state.campaigns.forEach(row => { row.destinationCheckedAt = NOW.toISOString(); });
+  state.setting.preferences.signals = { enabled: true, events: ['lead'] };
+  await h.request();
+  const [work] = h.jobs.values();
+  const at = new Date(+NOW + 6 * 3600000);
+  const attempts = [];
+  const run = () => runFirstCheck(work.payload, work, { ...deps, checkGoogle: async () => {
+    attempts.push(state.now);
+    const proof = { status: 'checked', ...(+state.now < +at ? { retry_at: at.toISOString() } : {}) };
+    state.setting.signal_preparation = { google_ads: { '20': proof } };
+    return { success: true, preparation: proof };
+  } });
+  assert.deepEqual(await run(), { status: 'waiting', nextAllowedAt: at, reason: 'google_action_publication_pending' });
+  assert.equal((await run()).status, 'waiting');
+  await h.request();
+  assert.equal([...h.jobs.values()].find(job => job.nextRunAt)?.nextRunAt.toISOString(), at.toISOString());
+  state.now = at;
+  assert.deepEqual(await run(), { status: 'completed', checked: true });
+  assert.equal((await run()).reason, 'already_checked');
+  assert.equal(attempts.length, 2);
+});
+
 test('saving measurement queues one scoped Meta pixel check even while delivery is pending', async () => {
   const h = setupHarness('meta_ads');
   const { state, deps } = h;

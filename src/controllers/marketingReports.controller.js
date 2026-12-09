@@ -479,7 +479,7 @@ function channelLabel(key) {
     meta_ads: { name: 'Meta Ads (Facebook / Instagram)', icon: 'brand:meta', source: 'Meta Ads' },
     seo: {
       name: 'Búsqueda orgánica',
-      icon: 'brand:google',
+      icon: 'heroicons_outline:magnifying-glass',
       source: 'ClinicaClick',
       helpText: 'Interesados que llegaron desde un buscador sin señales de un anuncio. Las citas de esta fila corresponden a esos interesados.',
     },

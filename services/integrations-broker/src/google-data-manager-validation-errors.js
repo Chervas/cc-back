@@ -7,6 +7,7 @@ const CODES = Object.freeze({
   data_manager_enhanced_leads_disabled: 409,
   data_manager_account_restricted: 409,
   data_manager_destination_invalid: 409,
+  data_manager_destination_not_found: 409,
   data_manager_api_disabled: 503,
   data_manager_project_access_denied: 503,
   data_manager_validation_rejected: 409,
@@ -22,6 +23,7 @@ const reasonCodes = new Map([
   ['INVALID_CONVERSION_ACTION_TYPE', 'data_manager_destination_invalid'],
   ['OPERATING_ACCOUNT_LOGIN_ACCOUNT_MISMATCH', 'data_manager_destination_invalid'],
 ]);
+const destinationField = /^destinations\[\d+\](?:\.(?:product_destination_id|productDestinationId))?$/;
 
 function validationError(status, value) {
   const error = value?.error;
@@ -38,8 +40,9 @@ function validationError(status, value) {
       }
     }
     if (detail?.['@type'] === 'type.googleapis.com/google.rpc.BadRequest' && Array.isArray(detail.fieldViolations)) {
-      for (const { reason } of detail.fieldViolations.filter(item => item && typeof item === 'object')) {
-        codes.add(reasonCodes.get(reason) || 'data_manager_validation_rejected');
+      for (const { reason, field } of detail.fieldViolations.filter(item => item && typeof item === 'object')) {
+        codes.add(reason === 'NOT_FOUND' && typeof field === 'string' && destinationField.test(field)
+          ? 'data_manager_destination_not_found' : reasonCodes.get(reason) || 'data_manager_validation_rejected');
       }
     }
   }

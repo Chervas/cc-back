@@ -4,7 +4,8 @@ const { installGoogleAdsLegacyModels } = require('./fixtures/google_ads_legacy_m
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const Sequelize = require('sequelize');
-const { checkGooglePreparation, loadGooglePreparation, checkInput, CHECK_LEASE_MS, TTL_MS } = require('../../services/campaignWorkspaceGooglePreparation.service');
+const { checkGooglePreparation, loadGooglePreparation, checkInput, CHECK_LEASE_MS, TTL_MS,
+  actionPublicationRetry } = require('../../services/campaignWorkspaceGooglePreparation.service');
 const { buildClinicaclickManagedMapping, successfulValidationResponse } = require('../../services/googleAdsConversionPreparation.service');
 const { uploadConversionEvent } = require('../../services/googleDataManagerConversion.service');
 const migration = require('../../../migrations/20260910200000-add-campaign-workspace-signal-preparation');
@@ -49,6 +50,39 @@ test('validation responses reject warnings, errors and unrecognized bodies witho
   for (const response of [{}, { requestId: 'request' }, { fieldWarnings: [] }]) assert.equal(successfulValidationResponse(response), true);
   for (const response of [undefined, null, [], '<html>', { requestId: 0 }, { fieldWarnings: [{}] }, { fieldWarnings: null },
     { error: {} }, { unexpected: true }]) assert.equal(successfulValidationResponse(response), false);
+});
+test('only a new matching Google action with a confirmed scoped creation gets one bounded retry', async () => {
+  const now = new Date('2026-09-10T20:00:00Z');
+  const receipt = { state: 'applied', results: [
+    { event: 'lead', actionId: '31', change: 'create' },
+    { event: 'contact', actionId: '32', change: 'unchanged' },
+    { event: 'lead', actionId: '33', change: 'create' },
+  ] };
+  const plans = [{ plan_id: 'p', apply_command_id: 'a', receipt }];
+  const commands = [{ command_id: 'a', plan_id: 'p', completed_at: new Date('2026-09-10T19:00:00Z') }];
+  const models = {
+    GoogleAdsActionPlan: { findAll: async ({ where }) => {
+      assert.equal(where.customer_id, '20'); assert.equal(where.scope_key, 'clinic:1'); assert.deepEqual(where.mapping_id[Sequelize.Op.in], [3]);
+      return plans;
+    } },
+    GoogleAdsActionCommand: { findAll: async ({ where }) => {
+      assert.equal(where.family, 'apply'); assert.equal(where.state, 'completed');
+      assert.deepEqual(where.command_id[Sequelize.Op.in], ['a']);
+      return commands;
+    } },
+  };
+  const context = { brokerGrant: {}, accountId: '20', scopeKey: 'clinic:1', mappingIds: [3] };
+  const rejected = 'data_manager_destination_not_found';
+  const events = [
+    { event: 'lead', action_id: '31', error: rejected },
+    { event: 'contact', action_id: '32', error: rejected },
+    { event: 'schedule', action_id: '33', error: rejected },
+  ];
+  assert.equal(await actionPublicationRetry(models, context, events, now), '2026-09-11T01:00:00.000Z');
+  assert.deepEqual(events.map(event => event.error), ['data_manager_action_propagating', rejected, rejected]);
+  assert.equal(await actionPublicationRetry(models, context, events, new Date('2026-09-11T01:00:00Z')), null);
+  commands[0].plan_id = 'unrelated-plan';
+  assert.equal(await actionPublicationRetry(models, context, events, now), null);
 });
 test('Data Manager validateOnly does not coerce a non-JSON success into a valid empty response', async () => {
   for (const data of [null, undefined, 'html', []]) {

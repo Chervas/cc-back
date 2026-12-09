@@ -15,6 +15,7 @@ const { NATIVE_LIFECYCLE_EVENTS } = require('../../services/integrations-broker/
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const CHECK_LEASE_MS = 2 * 60 * 1000;
+const ACTION_PUBLICATION_MS = 6 * 60 * 60 * 1000;
 const REQUIRED_SCOPES = [GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE];
 const fail = (code, status = 409) => { throw Object.assign(new Error(code), { code, status }); };
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -70,7 +71,8 @@ async function googlePreparationContext({ models, scope, accountId, transaction 
   const fingerprint = hash([grantFingerprint, setting.preferences,
     sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() }))),
     ...(brokerGrant ? ['broker_delivery_permission'] : [])]);
-  return { setting, connection, brokerGrant, fingerprint, grantFingerprint, events, accountId, loginCustomerId: [...loginIds][0] || null };
+  return { setting, connection, brokerGrant, fingerprint, grantFingerprint, events, accountId, loginCustomerId: [...loginIds][0] || null,
+    scopeKey: `${owner.scope_type}:${owner.scope_id}`, mappingIds: eligible.map(row => Number(row.id)) };
 }
 
 function publicProof(context, now = new Date()) {
@@ -81,6 +83,7 @@ function publicProof(context, now = new Date()) {
   if (record.status === 'checking') return { ...base, status: +new Date(record.started_at) + CHECK_LEASE_MS > +now ? 'checking' : 'stale' };
   if (record.status !== 'checked' || !Number.isFinite(+new Date(record.expires_at)) || +new Date(record.expires_at) <= +now) return { ...base, status: 'stale' };
   return { ...base, status: 'checked', checked_at: record.checked_at, expires_at: record.expires_at,
+    ...(record.retry_at ? { retry_at: record.retry_at } : {}),
     ...(record.existing_measurement ? { existing_measurement: record.existing_measurement } : {}),
     events: context.events.map(event => record.events?.find(row => row.event === event)).filter(Boolean) };
 }
@@ -104,6 +107,42 @@ function operationError(error, operation) {
     return operation === 'catalogue' ? 'workspace_google_catalogue_pending' : 'workspace_google_delivery_permission_pending';
   }
   return checkError(error);
+}
+
+async function actionPublicationRetry(models, context, events, now) {
+  const pending = new Map(events.filter(row => row.action_id && ['data_manager_destination_not_found',
+    'data_manager_action_propagating'].includes(row.error)).map(row => [row.action_id, row]));
+  if (!context.brokerGrant || !pending.size) return null;
+  const since = new Date(+now - ACTION_PUBLICATION_MS);
+  const plans = await models.GoogleAdsActionPlan.findAll({
+    attributes: ['plan_id', 'apply_command_id', 'receipt'],
+    where: { customer_id: context.accountId, scope_key: context.scopeKey, mapping_id: { [Op.in]: context.mappingIds },
+      apply_command_id: { [Op.ne]: null }, updated_at: { [Op.gte]: since } },
+    raw: true,
+  });
+  const matches = [];
+  for (const plan of plans) {
+    if (plan.receipt?.state !== 'applied' || !Array.isArray(plan.receipt.results)) continue;
+    const created = plan.receipt.results.filter(item => item.change === 'create' && pending.get(item.actionId)?.event === item.event);
+    if (created.length) matches.push({ plan, created });
+  }
+  if (!matches.length) return null;
+  const commands = await models.GoogleAdsActionCommand.findAll({
+    attributes: ['command_id', 'plan_id', 'completed_at'],
+    where: { command_id: { [Op.in]: matches.map(({ plan }) => plan.apply_command_id) }, family: 'apply',
+      state: 'completed', completed_at: { [Op.between]: [since, now] } }, raw: true,
+  });
+  const confirmed = new Map(commands.map(row => [row.command_id, row]));
+  let latest = 0;
+  for (const { plan, created } of matches) {
+    const command = confirmed.get(plan.apply_command_id);
+    if (command?.plan_id !== plan.plan_id) continue;
+    const retryAt = +new Date(command.completed_at) + ACTION_PUBLICATION_MS;
+    if (retryAt <= +now) continue;
+    latest = Math.max(latest, retryAt);
+    for (const item of created) pending.get(item.actionId).error = 'data_manager_action_propagating';
+  }
+  return latest ? new Date(latest).toISOString() : null;
 }
 
 async function checkConversions(context, { list = listConversionActions, ensureToken = ensureGoogleConnectionAccessToken,
@@ -218,18 +257,24 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
     await permitted();
     const context = await googlePreparationContext({ models, scope, accountId, transaction });
     if (Number(context.setting.version) !== input.expected_version) fail('workspace_version_conflict');
-    if (publicProof(context, now()).status === 'checking') fail('workspace_google_check_busy');
+    const proof = publicProof(context, now());
+    if (proof.status === 'checking') fail('workspace_google_check_busy');
+    if (Date.parse(proof.retry_at) > +now()) {
+      return { cached: { success: true, configuration: publicSettings(context.setting, scope), preparation: proof } };
+    }
     await saveProof({ models, context, actorId, scope, transaction, now, eventType: 'google_check_started', record: {
       status: 'checking', fingerprint: context.fingerprint, run_id: runId, started_at: now().toISOString(),
     } });
     return context;
   });
+  if (started.cached) return started.cached;
   const { events, existing_measurement } = await checkConversions(started, { ...provider, now, beforeExecute: async () => {
     await permitted();
     const fresh = await googlePreparationContext({ models, scope, accountId });
     const pending = fresh.setting.signal_preparation?.google_ads?.[accountId];
     return fresh.fingerprint === started.fingerprint && pending?.run_id === runId && pending?.status === 'checking';
   } });
+  const retryAt = await actionPublicationRetry(models, started, events, now());
   return models.sequelize.transaction(async transaction => {
     await permitted();
     const context = await googlePreparationContext({ models, scope, accountId, transaction });
@@ -239,9 +284,10 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
     return saveProof({ models, context, actorId, scope, transaction, now, eventType: 'google_check_completed', record: {
       status: 'checked', fingerprint: context.fingerprint, run_id: runId, checked_at: checkedAt.toISOString(),
       expires_at: new Date(+checkedAt + TTL_MS).toISOString(), events, existing_measurement,
+      ...(retryAt ? { retry_at: retryAt } : {}),
     } });
   });
 }
 
 module.exports = { TTL_MS, CHECK_LEASE_MS, checkInput, googlePreparationContext, publicProof,
-  loadGooglePreparation, checkConversions, checkGooglePreparation, checkError };
+  loadGooglePreparation, checkConversions, checkGooglePreparation, checkError, actionPublicationRetry };

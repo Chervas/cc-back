@@ -252,7 +252,11 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     checkGoogle: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await checkGoogle({ models, ...context, input: req.body, hasAccess })); }
+      try {
+        const result = await checkGoogle({ models, ...context, input: req.body, hasAccess });
+        if (result.preparation?.retry_at) await queueReceptionAfterSave(context);
+        return res.json(result);
+      }
       catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;

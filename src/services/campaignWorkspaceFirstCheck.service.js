@@ -16,6 +16,9 @@ const safeId = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(v
 const uuid = value => typeof value === 'string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(value);
 const activeCampaign = row => row.assigned && /^(ACTIVE|ENABLED)$/i.test(row.status || '');
 const completed = reason => ({ status: 'completed', checked: false, reason });
+const googlePublicationWait = retryAt => ({
+  status: 'waiting', nextAllowedAt: new Date(retryAt), reason: 'google_action_publication_pending',
+});
 
 function firstCheckRevision(setting, provider, accountId, env) {
   const signals = setting?.preferences?.signals;
@@ -39,15 +42,20 @@ function firstCheckRequest({ setting, provider, accountId, campaigns, clinicIds,
   if (!Object.hasOwn(JOB_TYPES, provider) || !safeId(accountId)) return null;
   const meta = provider === 'meta_ads';
   const active = campaigns.filter(row => row.provider === provider && row.account_id === accountId && supportsCheck(row, provider));
-  if (!active.length || !meta && setting.signal_preparation?.google_ads?.[accountId]?.status === 'checked') return null;
+  const proof = meta ? null : setting.signal_preparation?.google_ads?.[accountId];
+  const retryAt = proof?.status === 'checked' ? Date.parse(proof.retry_at) : NaN;
+  const hasRetry = Number.isFinite(retryAt) && retryAt < +now + MAX_AGE_MS;
+  if (!active.length || proof?.status === 'checked' && !hasRetry) return null;
   const revision = firstCheckRevision(setting, provider, accountId, env);
   if (!revision) return null;
   const type = JOB_TYPES[provider];
   const coverage = meta ? createHash('sha256').update(JSON.stringify(active.map(row => [row.campaign_id, row.clinicId, row.destination]).sort())).digest('hex') : null;
   return { type, origin, requestedBy: actorId, priority: 'normal', maxAttempts: 2,
+    ...(hasRetry && retryAt > +now ? { status: 'waiting', nextRunAt: new Date(retryAt) } : {}),
     payload: { setting_id: setting.id, account_id: accountId, clinic_ids: [...clinicIds].sort((a, b) => a - b),
       selection_revision: revision, requested_at: now.toISOString() },
-    dedupeScope: [type, setting.id, accountId, revision, ...(coverage ? [coverage] : []), Math.floor(+now / COOLDOWN_MS)].join(':') };
+    dedupeScope: [type, setting.id, accountId, revision, ...(coverage ? [coverage] : []),
+      hasRetry ? retryAt : Math.floor(+now / COOLDOWN_MS)].join(':') };
 }
 
 async function runFirstCheck(payload, job, deps = {}) {
@@ -80,7 +88,11 @@ async function runFirstCheck(payload, job, deps = {}) {
     const { scope } = await refreshScope({ models, setting, actorId, hasAccess });
     if (JSON.stringify(scope.clinicIds) !== JSON.stringify(payload.clinic_ids)) return completed('clinic_scope_changed');
     const proof = setting.signal_preparation?.[meta ? 'meta_capi' : provider]?.[payload.account_id];
-    if (!meta && proof?.status === 'checked') return completed('already_checked');
+    if (!meta && proof?.status === 'checked') {
+      const retryAt = Date.parse(proof.retry_at);
+      if (!Number.isFinite(retryAt) || retryAt >= requestedAt + MAX_AGE_MS) return completed('already_checked');
+      if (retryAt > +now()) return googlePublicationWait(retryAt);
+    }
     const leaseLength = meta ? META_CHECK_LEASE_MS : GOOGLE_CHECK_LEASE_MS;
     const leaseEnd = Date.parse(proof?.started_at) + leaseLength;
     if (proof?.status === 'checking' && leaseEnd > +now() && leaseEnd - +now() <= leaseLength) {
@@ -102,6 +114,9 @@ async function runFirstCheck(payload, job, deps = {}) {
       if (targets.some(row => row.check_issue === 'check_unavailable' && !row.setup_pending)) {
         return { status: 'failed', retryable: true, error_message: 'workspace_meta_first_check_failed' };
       }
+    } else {
+      const next = Date.parse(result?.preparation?.retry_at);
+      if (next > +now() && next < requestedAt + MAX_AGE_MS) return googlePublicationWait(next);
     }
     return { status: 'completed', checked: result?.success === true };
   } catch (error) {
