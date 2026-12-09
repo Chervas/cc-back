@@ -5,6 +5,8 @@ const { REFERENCE_PREFIX: EMAIL_WHATSAPP_REFERENCE_PREFIX } = require('../servic
 const db = require('../../models');
 const { resolveClinicScope, buildAssetScopeWhere } = require('../lib/clinicScope');
 const webEventsService = require('../services/webEvents.service');
+const { hasAttributionValue, isOrganicWebSearch, SEARCH_REFERRER_PATTERN, GOOGLE_MAPS_REFERRER_PATTERN,
+  SEARCH_SOURCE_PATTERN, ORGANIC_MEDIUMS } = require('../lib/web-search-origin');
 const {
   resolveEffectiveMarketingAssetInventory,
 } = require('../services/effectiveMarketingAssets.service');
@@ -320,31 +322,6 @@ function sourceMatchesSocialOrganic(utmSource) {
   return ['instagram', 'facebook', 'fb', 'ig', 'linkedin', 'tiktok', 'social', 'threads'].some((token) => value.includes(token));
 }
 
-function hasAttributionValue(value) {
-  return String(value ?? '').trim().length > 0;
-}
-
-// Keep the report and its SQL aggregation on the same origin rules. Accept
-// known search hosts with an exact boundary, and keep Google Maps out of SEO.
-const SEARCH_ORIGIN = '(google[.](com|es|fr|cat|de|it|pt|co[.]uk|com[.]br)|bing[.]com|duckduckgo[.]com|search[.]yahoo[.]com|search[.]brave[.]com|ecosia[.]org|qwant[.]com)';
-const SEARCH_REFERRER_PATTERN = `^https?://(www[.])?${SEARCH_ORIGIN}(:[0-9]{1,5})?([/?#]|$)`;
-const GOOGLE_MAPS_REFERRER_PATTERN = `^https?://(www[.])?${SEARCH_ORIGIN}(:[0-9]{1,5})?/maps([/?#]|$)`;
-const SEARCH_SOURCE_PATTERN = `^((www[.])?${SEARCH_ORIGIN}|google|bing|duckduckgo|yahoo|brave|ecosia|qwant)$`;
-const ORGANIC_MEDIUMS = ['organic', 'organic search', 'organic_search', 'seo'];
-const searchReferrer = new RegExp(SEARCH_REFERRER_PATTERN);
-const mapsReferrer = new RegExp(GOOGLE_MAPS_REFERRER_PATTERN);
-const searchSource = new RegExp(SEARCH_SOURCE_PATTERN);
-
-function isOrganicWebSearch(row, utmSource) {
-  const medium = String(row.utm_medium || '').trim().toLowerCase();
-  const referrer = String(row.referrer || '').trim().toLowerCase();
-  return String(row.channel || '').trim().toLowerCase() !== 'paid' && !hasAttributionValue(row.ttclid)
-    && (!medium || ORGANIC_MEDIUMS.includes(medium))
-    && (!utmSource || searchSource.test(utmSource))
-    && !mapsReferrer.test(referrer)
-    && (searchReferrer.test(referrer) || (searchSource.test(utmSource) && ORGANIC_MEDIUMS.includes(medium)));
-}
-
 function deriveChannelKey(row) {
   const source = String(row.source || 'unknown').toLowerCase();
   const utmSource = String(row.utm_source || '').trim().toLowerCase();
@@ -362,7 +339,7 @@ function deriveChannelKey(row) {
   if (source === 'whatsapp') return 'whatsapp';
   if (source === 'call_click') return 'call_click';
   if (source === 'local_services') return 'local_services';
-  if (source === 'web' && isOrganicWebSearch(row, utmSource)) return 'seo';
+  if (source === 'web' && isOrganicWebSearch(row)) return 'seo';
   if (sourceMatchesSocialOrganic(utmSource)) return 'social_organic';
   if (source === 'direct') return 'direct';
   return 'web';

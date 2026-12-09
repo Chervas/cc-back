@@ -701,14 +701,19 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   report.checks.push('A second advertising reference proves reception on an open chat once, keeping the lead, its original campaign and its consent.');
 
   const organicPage = 'https://clinic.example/ads/ficha?oferta=tercera';
+  const { workspaceWhatsappOriginMetadata } = require('../../services/campaignWorkspaceWhatsappReception.service');
   const organicOrigin = await db.WhatsAppWebOrigin.create({ ref: 'a0b1c2d3e4fa', clinic_id: 41, page_url: organicPage,
     createdAt: new Date(timestamp - 20000), expires_at: new Date(timestamp + 30000),
-    metadata: { campaign_web_origin: { version: 1, record_id: 7, meta: null } } });
+    metadata: workspaceWhatsappOriginMetadata({ body: { utm_source: 'www.google.es', utm_medium: 'organic',
+      consent: { analytics: true, marketing: false } }, config: { id: 7 }, authentication: 'intake_config_hmac', pageUrl: organicPage }) });
   const organicChat = await contact('whatsapp', '+34600000833');
   const organicReply = await inbound(organicChat, 'INFO\n\n[cc_ref:a0b1c2d3e4fa]');
   const { result: organicResult, execution: organicExecution } = await engine(organicReply);
   const organicLead = await db.LeadIntake.findByPk(organicResult.leadId);
-  assert.equal(organicLead.source, 'whatsapp');
+  assert.equal(organicLead.source, 'seo');
+  assert.equal(organicLead.channel, 'organic');
+  assert.equal(organicLead.page_url, organicPage);
+  assert.equal(require('../../lib/lead-attribution-view').resolveLeadContactMethod(organicLead), 'whatsapp');
   assert.equal(organicLead.google_ads_campaign_id, null);
   assert.equal(organicLead.consentimiento_canal, null);
   assert.equal((await organicOrigin.reload()).used_message_id, organicReply.message.id);
@@ -725,7 +730,7 @@ withIsolatedCampaignMysql(async ({ sql, models: db, report }) => {
   assert.equal(organicWorkspace.get(wrongClinic.id).ready, false);
   assert.equal(organicWorkspace.get(wrongOffer.id).ready, false);
   assert.equal(await db.JobRequest.count({ where: { type: require('../../services/campaignWorkspaceWebSignalJob.service').JOB_TYPE } }), 0);
-  report.checks.push('A fresh WhatsApp reference without an ad confirms the exact page and clinic once, without an advertising identity or conversion.');
+  report.checks.push('A received WhatsApp with a consented search origin is counted as organic, keeps its contact method and never enqueues an ad conversion.');
 
   const rolloutKey = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
   const previousRollout = process.env[rolloutKey];

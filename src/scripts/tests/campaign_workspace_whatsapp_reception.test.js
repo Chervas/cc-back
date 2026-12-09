@@ -105,6 +105,34 @@ test('a signed WhatsApp reference with no identified campaign proves only the pa
   assert.equal(await org.run(), null);
 });
 
+test('a consented signed search origin classifies a received WhatsApp as organic', async () => {
+  const capture = { consent: { analytics: true, marketing: false }, referrer: 'https://www.google.es/search?q=omit',
+    metadata: { campaign_web_origin: { organic_search: true } } };
+  const makeProof = (body, authentication = 'intake_config_hmac') =>
+    workspaceWhatsappOriginMetadata({ body, config: { id: 3 }, authentication, pageUrl: page });
+  const metadata = makeProof(capture);
+  assert.deepEqual(metadata, { campaign_web_origin: { version: 1, record_id: 3, meta: null, organic_search: true } });
+  const signed = fixture();
+  for (const field of ['google_ads_customer_id', 'google_ads_campaign_id', 'gclid']) delete signed.origin[field];
+  signed.origin.metadata = metadata;
+  assert.deepEqual((await signed.run()).fields, { source: 'seo', channel: 'organic', page_url: page });
+  signed.origin.fbclid = 'other-click';
+  assert.deepEqual((await signed.run()).fields, {});
+  const ineligible = [
+    { ...capture, consent: { analytics: false, marketing: true } },
+    { ...capture, consent: { analytics: true, analytics_storage: 'denied' } },
+    { ...capture, referrer: 'https://www.google.es/maps' },
+    { ...capture, referrer: 'https://www.google.es.fake.example/' },
+    { ...capture, utm_medium: 'cpc' },
+    { ...capture, cc_gads_campaign_id: '100' },
+    { ...capture, fbclid: 'fictitious' },
+  ];
+  for (const body of ineligible) assert.equal(makeProof(body).campaign_web_origin.organic_search, undefined);
+  assert.equal(makeProof(capture, 'server_hmac'), null);
+  const fromPublishedIntake = { consent: { analytics: true }, utm_source: 'www.google.es', utm_medium: 'organic' };
+  assert.equal(makeProof(fromPublishedIntake).campaign_web_origin.organic_search, true);
+});
+
 test('an expired or conflicting reference cannot label a lead or move it to another clinic', async () => {
   for (const change of [
     f => { f.origin.expires_at = new Date(at); },

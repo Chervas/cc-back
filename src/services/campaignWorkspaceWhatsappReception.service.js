@@ -7,6 +7,7 @@ const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSign
 const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
 const { loadPublicWhatsappAssets, publicWhatsappRoutes } = require('../lib/intakePublicWhatsapp');
 const captureConfig = require('./inboundLeadCaptureConfig.service');
+const { hasAttributionValue, isOrganicWebSearch } = require('../lib/web-search-origin');
 
 const RECEIPT = 'whatsapp_web';
 const PROOF = 'campaign_web_origin';
@@ -24,6 +25,10 @@ function webReference(message) {
   return values.size === 1 ? [...values][0] : null;
 }
 
+const hasPaidOrigin = origin => ['gclid', 'gbraid', 'gBraid', 'wbraid', 'wBraid', 'fbclid', 'ttclid', 'msclkid',
+  'google_ads_customer_id', 'google_ads_campaign_id', 'cc_gads_customer_id', 'cc_gads_campaign_id',
+  'cc_meta_account_id', 'cc_meta_campaign_id'].some(field => hasAttributionValue(origin[field]));
+
 function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl, receivingPhoneId }) {
   const value = body.metadata;
   const metadata = value && typeof value === 'object' && !Array.isArray(value) ? { ...value } : {};
@@ -33,6 +38,11 @@ function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl
       meta: extractMetaWebAttribution({ cc_meta_account_id: body.cc_meta_account_id,
         cc_meta_campaign_id: body.cc_meta_campaign_id, page_url: pageUrl }) };
     if (receivingPhoneId) metadata[PROOF].receiving_phone_id = receivingPhoneId;
+    const analyticsGranted = body.consent?.analytics === true && body.consent.analytics_storage !== 'denied';
+    if (analyticsGranted && !hasPaidOrigin(body) && isOrganicWebSearch(body)) {
+      // The signed receipt stores the acquisition category, never the search query or browser identity.
+      metadata[PROOF].organic_search = true;
+    }
     const features = config.config?.features;
     if (features?.consent_mode_enabled === true && (features.consent_provider || 'clinicaclick') === 'clinicaclick'
       && selectClickId(body) && googleClickMeasurementGranted(body.consent)) {
@@ -76,8 +86,11 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
     throw error;
   }
   if ((proof.meta && !identity) || !canonicalizeIntakeDomains(web.record.domains).includes(canonicalizeIntakeDomain(new URL(page).hostname))) return null;
-  // A signed reference can prove the page received a message without identifying an ad.
-  if (!google && !proof.meta) return { originId: origin.id, page, fields: {} };
+  if (!google && !proof.meta) {
+    const fields = proof.organic_search === true && !hasPaidOrigin(origin)
+      ? { source: 'seo', channel: 'organic', page_url: page } : {};
+    return { originId: origin.id, page, fields };
+  }
   const exact = identity || { ...google, provider: 'google_ads' };
   const inventory = await loadInventory({ models, scope: { clinicIds: [clinicId], groupId: null },
     accountReference: exact, transaction });
