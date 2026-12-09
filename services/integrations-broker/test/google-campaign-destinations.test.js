@@ -40,14 +40,15 @@ test('all destination sections use fixed read-only queries and project only meta
   for (const section of destinations.SECTIONS) {
     const input = data[section][0];
     input.ignored = ACCESS;
-    if (input.asset) input.asset.leadFormAsset.deliveryMethods = [{ webhook: { advertiserWebhookKey: ACCESS } }];
+    if (input.asset?.leadFormAsset) input.asset.leadFormAsset.deliveryMethods = [{ webhook: { advertiserWebhookKey: ACCESS } }];
+    if (section.endsWith('_sitelinks')) input.asset.finalUrlSuffix = `internalTracking=${ACCESS}`;
     f.state.response = { results: [input] };
     const response = await f.execute('campaign_destinations', payload(section));
     assert.equal(response.data.results.length, 1);
     assert.doesNotMatch(JSON.stringify(response), /FICTITIOUS_ADS_ACCESS|ignored|deliveryMethods|advertiserWebhookKey/);
     assert.equal(response.data.nextPageToken, null);
   }
-  assert.equal(f.state.calls.length, 8);
+  assert.equal(f.state.calls.length, destinations.SECTIONS.length);
   for (const call of f.state.calls) {
     assert.match(call.json.query, /^SELECT .* LIMIT 2001$/);
     assert.doesNotMatch(call.json.query, /submission|delivery_method|webhook|email|phone/);
@@ -72,6 +73,10 @@ test('destination projection rejects foreign identities, disabled links and malf
     ['campaign_forms', row => { row.campaignAsset.status = 'PAUSED'; }],
     ['account_forms', row => { row.asset.leadFormAsset.headline = ''; }],
     ['ads', row => { row.adGroupAd.ad.finalUrls = ['https://user:password@clinic.example']; }],
+    ['account_sitelinks', row => { row.customerAsset.status = 'PAUSED'; }],
+    ['ad_group_sitelinks', row => { row.campaign.id = '31'; }],
+    ['asset_group_sitelinks', row => { row.assetGroup.campaign = `customers/${CUSTOMER}/campaigns/31`; }],
+    ['campaign_sitelinks', row => { row.asset.finalMobileUrls = ['https://user:password@clinic.example']; }],
   ]) {
     const row = destinationRows()[section][0]; mutate(row); f.state.response = { results: [row] };
     await assert.rejects(f.execute('campaign_destinations', payload(section)), { code: 'provider_failed' });

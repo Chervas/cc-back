@@ -60,8 +60,9 @@ test('workspace uses signed typed broker reads and original scoped grants withou
   const result = f.state.cached.destination_detection;
   assert.equal(result.legacy_urls, true); assert.equal(result.workspace_google.kind, 'mixed');
   assert.equal(result.workspace_google.complete, true); assert.deepEqual(result.workspace_google.forms.map(row => row.form_id), ['51']);
-  assert.deepEqual(result.workspace_google.urls, ['https://clinic.example/visit']);
-  assert.equal(f.state.commands.length, 6); assert.equal(f.state.writes.length, 2);
+  assert.deepEqual(result.workspace_google.urls, ['https://clinic.example/visit', 'https://clinic.example/campaign',
+    'https://clinic.example/account', 'https://clinic.example/ad-group']);
+  assert.equal(f.state.commands.length, 9); assert.equal(f.state.writes.length, 2);
   for (const command of f.state.commands) {
     assert.equal(command.operation, 'google.ads.campaign_destinations.read.v1');
     assert.equal(command.tenantRef, 'clinic:59');
@@ -71,12 +72,13 @@ test('workspace uses signed typed broker reads and original scoped grants withou
 });
 test('broker PMax discovery keeps asset-group overrides and distinguishes dynamic web coverage', async t => {
   const f = runtime(t); f.state.rows.campaign[0].campaign.advertisingChannelType = 'PERFORMANCE_MAX';
-  f.state.rows.ad_groups = []; f.state.rows.ad_group_forms = []; f.state.rows.ads = [];
+  f.state.rows.ad_groups = []; f.state.rows.ad_group_forms = []; f.state.rows.ad_group_sitelinks = []; f.state.rows.ads = [];
   await f.run();
   const result = f.state.cached.destination_detection.workspace_google;
   assert.equal(result.status, 'checked'); assert.equal(result.complete, false);
   assert.ok(result.unknown_reasons.includes('dynamic_web_destinations'));
-  assert.deepEqual(result.forms.map(row => row.form_id), ['52']); assert.equal(f.state.commands.length, 8);
+  assert.deepEqual(result.forms.map(row => row.form_id), ['52']); assert.equal(f.state.commands.length, 12);
+  assert.ok(result.urls.includes('https://clinic.example/asset-group'));
 });
 test('a changed ACL, account selection, clinic assignment or original broker binding interrupts reads and prevents a green result', async t => {
   for (const mutate of [f => { f.state.permitted = false; }, f => { f.setting.accounts = []; },

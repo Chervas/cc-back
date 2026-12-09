@@ -13,9 +13,14 @@ const form = id => row({ asset: { id, name: `Form ${id}`, leadFormAsset: { headl
 function discovery() {
   const data = { campaign: [row({ campaign: { id: '30', advertisingChannelType: 'SEARCH' } })],
     ad_group: [row({ adGroup: { id: '40' } })], campaign_asset: [form('50')], customer_asset: [], ad_group_asset: [],
-    asset_group: [], asset_group_asset: [], ad_group_ad: [row({ adGroup: { id: '40' }, adGroupAd: { ad: { id: '60', type: 'RESPONSIVE_SEARCH_AD', finalUrls: ['https://clinic.example/visit'] } } })] };
+    asset_group: [], asset_group_asset: [], ad_group_ad: [row({ adGroup: { id: '40' }, adGroupAd: { ad: { id: '60', type: 'RESPONSIVE_SEARCH_AD', finalUrls: ['https://clinic.example/visit'] } } })],
+    campaign_asset_sitelinks: [], customer_asset_sitelinks: [], ad_group_asset_sitelinks: [], asset_group_asset_sitelinks: [] };
   const calls = [];
-  const read = async input => { calls.push(input); return structuredClone(data[input.query.match(/FROM (\w+)/)[1]]); };
+  const read = async input => {
+    calls.push(input);
+    const resource = input.query.match(/FROM (\w+)/)[1];
+    return structuredClone(data[input.query.includes("field_type = 'SITELINK'") ? `${resource}_sitelinks` : resource]);
+  };
   return { data, calls, read, run: () => inspectGoogleDestinations({ reference, accessToken: 'private', read, now }) };
 }
 test('strict Google references reject ownership, tokens, numeric coercion and injected IDs', () => {
@@ -34,10 +39,30 @@ test('Google configuration discovery includes web and native paths without readi
   assert.ok(h.calls.every(call => call.query.startsWith('SELECT') && /LIMIT 2001$/.test(call.query) && call.timeoutMs <= 50000));
   assert.match(h.calls[0].query, /campaign\.asset_automation_settings/);
   assert.match(h.calls[0].query, /campaign\.bidding_strategy_type/);
-  assert.equal(h.calls.length, 6);
+  assert.equal(h.calls.length, 9);
   assert.ok(h.calls.every(call => !call.query.includes('campaign.url_expansion_opt_out')));
   assert.ok(!JSON.stringify(h.calls.map(call => call.query)).match(/submission|webhook|delivery_method|phone|email/));
   assert.ok(!JSON.stringify(result).includes('private'));
+});
+test('configured links from the three Search scopes add their desktop and mobile destinations and their own tracking', async () => {
+  const h = discovery();
+  const tagged = 'cc_gads_customer_id=20&cc_gads_campaign_id={campaignid}';
+  const asset = (id, path, extra = {}) => ({ id, finalUrls: [`https://clinic.example/${path}`], ...extra });
+  h.data.campaign[0].campaign.finalUrlSuffix = tagged;
+  h.data.customer_asset_sitelinks = [row({ customerAsset: { status: 'ENABLED' }, asset: asset('70', 'account') })];
+  h.data.campaign_asset_sitelinks = [row({ campaignAsset: { status: 'ENABLED' },
+    asset: asset('71', 'campaign', { finalMobileUrls: ['https://clinic.example/mobile'], finalUrlSuffix: 'utm_source=asset' }) })];
+  h.data.ad_group_asset_sitelinks = [row({ adGroup: { id: '40' }, adGroupAsset: { status: 'ENABLED' },
+    asset: asset('72', 'group') })];
+  const result = await h.run();
+  assert.equal(result.complete, true);
+  assert.deepEqual(result.urls, ['visit', 'campaign', 'mobile', 'account', 'group'].map(path => `https://clinic.example/${path}`));
+  assert.deepEqual(result.tracking_suffix, { configured: 3, campaign: 0, specific: 1, inherited: 0, conflicting: 0 });
+  // An enabled asset with no readable web destination makes coverage incomplete.
+  h.data.customer_asset_sitelinks[0].asset.finalUrls = [];
+  assert.ok((await h.run()).unknown_reasons.includes('unsupported_sitelink_destination'));
+  h.data.ad_group_asset_sitelinks[0].adGroup.id = '41';
+  await assert.rejects(h.run(), { code: 'workspace_google_destination_identity_mismatch' });
 });
 test('the fresh destination check separates native forms from the URL suffix hierarchy', async () => {
   const h = discovery();
