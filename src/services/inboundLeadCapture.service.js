@@ -453,7 +453,7 @@ function create({
         if (lead && webReceipt && !campaign) {
           if (created && webReceipt.fields.consentimiento_canal && workspaceSignalWorkerEnabled('google_ads')) {
             const plan = await webSignals.prepareWebSignals({ models: db, lead, recordId: webReceipt.recordId,
-              eventName: 'Contact', transaction });
+              eventName: 'Contact', googleContactEvent: 'whatsapp_received', transaction });
             await webSignals.persistWebSignalJobs(lead, plan, { transaction });
           }
           if (!created) {

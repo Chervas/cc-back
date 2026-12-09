@@ -3,7 +3,7 @@
 const crypto = require('node:crypto');
 const { Op } = require('sequelize');
 const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
-const { EVENTS } = require('./campaignWorkspacePreferences.service');
+const { EVENTS, eventsForProvider } = require('./campaignWorkspacePreferences.service');
 const { graphId, graphList, revision } = require('./campaignWorkspaceMetaDestination.service');
 const { loadRecommendedMetaDataset, loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
@@ -46,6 +46,8 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
   if (!signals?.enabled || !Array.isArray(signals.events) || !signals.events.length || signals.events.some(event => !EVENTS.includes(event))) {
     fail('workspace_signal_preferences_required');
   }
+  const events = [...new Set(eventsForProvider(signals.events, 'meta_ads'))].sort();
+  if (!events.length) fail('workspace_signal_preferences_required');
   const groups = [...new Set(clinics.map(row => Number(row.grupoClinicaId)).filter(Boolean))];
   const mappings = await models.ClinicMetaAsset.findAll({ where: { isActive: true, assetType: 'ad_account',
     metaAssetId: { [Op.in]: [accountId, `act_${accountId}`] },
@@ -78,7 +80,7 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, mappingId, catalogueOnly: true,
       grantFingerprint: revision([owner, mappingId, authority]),
       capiFingerprint: revision([authority, setting.preferences, setting.accounts]),
-      fingerprint: revision([authority, setting.version]), events: [...new Set(signals.events)].sort() };
+      fingerprint: revision([authority, setting.version]), events };
   }
   if (preparedBroker) fail('workspace_meta_check_conflict');
   const assignments = mappings.length ? await models.MetaConnectionAssignment.findAll({ where: { status: 'active',
@@ -104,7 +106,7 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     connection.id, connection.metaUserId]);
   const fingerprint = revision([grantFingerprint, setting.preferences,
     sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() })))]);
-  return { setting, accountId, connection, connectionId: Number(connection.id), fingerprint, grantFingerprint, events: [...new Set(signals.events)].sort() };
+  return { setting, accountId, connection, connectionId: Number(connection.id), fingerprint, grantFingerprint, events };
 }
 
 function publicProof(context, now = new Date()) {

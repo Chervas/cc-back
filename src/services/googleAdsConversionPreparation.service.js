@@ -3,14 +3,18 @@
 const crypto = require('node:crypto');
 const { GOOGLE_ADS_CONVERSIONS_API_VERSION } = require('../lib/googleAdsClient');
 const { googleAdsSearchRows } = require('../lib/googleAdsSearchRows');
+const { CATALOG } = require('../../services/integrations-broker/src/google-conversion-events');
 
-const EVENT_CATALOG = {
-  lead: { name: 'Lead - ClinicaClick', category: 'SUBMIT_LEAD_FORM', detect: ['lead', 'leads', 'formulario'] },
-  contact: { name: 'Contact - ClinicaClick', category: 'CONTACT', detect: ['contact', 'llamada', 'call'] },
-  qualified_lead: { name: 'Qualified Lead - ClinicaClick', category: 'QUALIFIED_LEAD', detect: ['qualified lead', 'lead válido', 'lead valido', 'cualificado'] },
-  schedule: { name: 'Schedule - ClinicaClick', category: 'BOOK_APPOINTMENT', detect: ['schedule', 'appointment', 'cita', 'agenda'] },
-  purchase: { name: 'Purchase - ClinicaClick', category: 'PURCHASE', detect: ['purchase', 'venta', 'tratamiento', 'pago'] },
+const LEGACY_NAME_TERMS = {
+  lead: ['lead', 'leads', 'formulario'],
+  contact: ['contact', 'llamada', 'call'],
+  qualified_lead: ['qualified lead', 'lead válido', 'lead valido', 'cualificado'],
+  schedule: ['schedule', 'appointment', 'cita', 'agenda'],
+  purchase: ['purchase', 'venta', 'tratamiento', 'pago'],
 };
+const EVENT_CATALOG = Object.fromEntries(Object.entries(CATALOG).map(([event, [name, category]]) => [
+  event, { name, category, detect: LEGACY_NAME_TERMS[event] || [] },
+]));
 const VALID_EVENTS = Object.keys(EVENT_CATALOG);
 
 function extractSendToFromTagSnippets(tagSnippets) {

@@ -7,7 +7,7 @@ const { fail } = require('./errors');
 const OPERATIONS = Object.freeze(Object.fromEntries(['authorize', 'status', 'revoke']
   .map(name => [name, 'google.ads.conversion_destinations.' + name + '.v1'])));
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
-const events = { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: A.EVENTS } };
+const events = { type: 'array', minItems: 1, maxItems: A.EVENTS.length, uniqueItems: true, items: { enum: A.EVENTS } };
 const sources = { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: ['WEB', 'OTHER'] } };
 const enhancedPolicies = { type: 'array', minItems: 1, maxItems: 10, items: object({
   tenantRef: ref, conversionActionId: { type: 'string', pattern: '^[1-9][0-9]{0,19}$' },
@@ -19,7 +19,7 @@ const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems:
   enhancedDefaults: { type: 'array', minItems: 1, maxItems: 30, items: enhancedDefault.authoritySchema },
 }, ['accounts']);
 const authorizationInput = { planId: uuid,
-  targets: { type: 'array', minItems: 1, maxItems: 5, items: object({ event: { enum: A.EVENTS }, sources }) } };
+  targets: { type: 'array', minItems: 1, maxItems: A.EVENTS.length, items: object({ event: { enum: A.EVENTS }, sources }) } };
 const revokeWithInput = schema({ authorizationId: uuid, input: object(authorizationInput) });
 const validators = { [OPERATIONS.authorize]: schema(authorizationInput),
   [OPERATIONS.status]: schema({ authorizationId: uuid }), [OPERATIONS.revoke]: schema({ authorizationId: uuid }) };

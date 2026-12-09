@@ -11,7 +11,7 @@ const SCOPES = Object.freeze(['https://www.googleapis.com/auth/datamanager']);
 const OPERATIONS = Object.freeze({ validate: 'google.ads.conversion.validate.v1',
   ingest: 'google.ads.conversion.ingest.v1', status: 'google.ads.conversion.status.v1',
   reconcile: 'google.ads.conversion.reconcile.v1' });
-const EVENTS = ['lead', 'contact', 'qualified_lead', 'schedule', 'purchase'];
+const { EVENTS } = require('./google-conversion-events');
 const SOURCES = ['WEB', 'OTHER'];
 const object = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
 const id = { type: 'string', pattern: '^[1-9][0-9]{0,19}$' };
@@ -25,7 +25,7 @@ const enhancedPolicySchema = object({ digest, notBefore: stamp, expiresAt: stamp
 const bindingSchema = object({
   quotaProjectId: { type: 'string', pattern: '^[a-z][a-z0-9-]{4,28}[a-z0-9]$' },
   destinations: { type: 'array', minItems: 0, maxItems: 1000, items: object({ assetRef: ref,
-    conversionActionId: id, events: { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: EVENTS } },
+    conversionActionId: id, events: { type: 'array', minItems: 1, maxItems: EVENTS.length, uniqueItems: true, items: { enum: EVENTS } },
     sources: { type: 'array', minItems: 1, maxItems: 2, uniqueItems: true, items: { enum: SOURCES } },
     enhancedPolicy: { anyOf: [{ type: 'null' }, enhancedPolicySchema] } }) },
 });

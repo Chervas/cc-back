@@ -11,6 +11,7 @@ const { GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE,
   ensureGoogleConnectionAccessToken } = require('./googleAdsScopedRuntime.service');
 const { uploadConversionEvent } = require('./googleDataManagerConversion.service');
 const { CODES: VALIDATION_CODES } = require('../../services/integrations-broker/src/google-data-manager-validation-errors');
+const { NATIVE_LIFECYCLE_EVENTS } = require('../../services/integrations-broker/src/google-conversion-events');
 
 const TTL_MS = 24 * 60 * 60 * 1000;
 const CHECK_LEASE_MS = 2 * 60 * 1000;
@@ -154,7 +155,7 @@ async function checkConversions(context, { list = listConversionActions, ensureT
       if (context.brokerGrant) {
         await guard();
         const runtime = await assertGoogleAdsGrantTransport(context.brokerGrant);
-        const sources = ['qualified_lead', 'schedule'].includes(row.event) ? ['WEB', 'OTHER'] : ['WEB'];
+        const sources = NATIVE_LIFECYCLE_EVENTS.includes(row.event) ? ['WEB', 'OTHER'] : ['WEB'];
         for (const eventSource of sources) {
           const response = await runtime.broker.conversion(runtime.account, runtime.brokerContext, 'validate', {
             conversionActionId: action.id, eventName: row.event, eventSource, checkDelivery: true,

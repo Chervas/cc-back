@@ -11,9 +11,10 @@ const { extractGoogleLeadIdentity, googleCampaignClinicId } = require('../lib/go
 const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.service');
 const { googleWorkspaceRouteDeliveryContext } = require('./googleWorkspaceDeliveryContext.service');
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
+const { eventName: canonicalEventName } = require('../../services/integrations-broker/src/google-conversion-events');
+const { GOOGLE_EVENTS: WORKSPACE_ONLY_EVENTS } = require('./campaignWorkspacePreferences.service');
 
 const fail = code => { throw Object.assign(new Error(code), { code }); };
-const eventKey = value => String(value || '').replace(/[_\s-]/g, '').toLowerCase();
 const reason = error => /^workspace_[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_signal_authorization_unavailable';
 
 function googleWebAuthorizationKey({ route, web, config }) {
@@ -64,7 +65,7 @@ async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, cu
   }
   const tracking = resolveEffectiveTrackingConfig({ assignment_scope: web.record.assignment_scope,
     clinic_id: clinicId, group_id: web.groupId }, web.records).google_ads;
-  const key = eventKey(eventName) === 'qualifiedlead' ? 'qualified_lead' : eventKey(eventName);
+  const key = canonicalEventName(eventName);
   // Preserve the documented user-data policy, never the old web conversion target or fan-out.
   const config = { enabled: true, customer_id: eligible[0], user_data_enabled: tracking.user_data_enabled === true,
     enhanced_conversions: tracking.enhanced_conversions, phone_country_code: tracking.phone_country_code,
@@ -79,10 +80,11 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
   const now = () => typeof dependencies.now === 'function' ? dependencies.now() : dependencies.now || new Date();
   const upload = dependencies.upload || require('./googleAdsConversionUpload.service').maybeUploadGoogleConversion;
   const expected = dependencies.expectedAuthorizationKey;
-  const existingUpload = () => expected
+  const eventName = canonicalEventName(options.eventName);
+  const existingUpload = () => expected || WORKSPACE_ONLY_EVENTS.includes(eventName)
     ? { sent: false, reason: 'workspace_web_signal_authorization_changed' }
     : upload({ ...options, dependencies: { ...dependencies, auditModel: dependencies.auditModel || models.GoogleAdsConversionUploadAttempt } });
-  if (!['lead', 'contact', 'qualifiedlead', 'schedule', 'purchase'].includes(eventKey(options.eventName))) return existingUpload();
+  if (!eventName) return existingUpload();
   let context;
   try {
     if (!Number.isSafeInteger(options.clinicId) || options.clinicId < 1) {
@@ -106,7 +108,6 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
   if (!context) return existingUpload();
   if (dependencies.legacyCapture) return { sent: false, reason: 'workspace_web_signal_authorization_changed' };
   const { route, web, config, campaignId } = context;
-  const eventName = eventKey(options.eventName) === 'qualifiedlead' ? 'qualified_lead' : eventKey(options.eventName);
   const binding = () => googleWorkspaceRouteDeliveryContext({ context, campaignId });
   return upload({ ...options, cfgRecord: web.record, signalPolicyRecord: null, googleAdsConfig: config, eventName,
     groupId: web.groupId, assignmentScope: web.record.assignment_scope,

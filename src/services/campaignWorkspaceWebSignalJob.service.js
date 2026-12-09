@@ -14,16 +14,18 @@ const { googleClickMeasurementGranted, selectClickId, normalizeGoogleConsent,
 const { resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.service');
 const { isPatientCareRequest } = require('../lib/lead-request-purpose');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
+const { CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
 
 const JOB_TYPE = 'campaign_web_signal';
 const ORIGIN = 'campaign_web_intake';
 const MAX_AGE_MS = 7 * 86400000;
 const EVENTS = ['Lead', 'Contact'];
+const GOOGLE_WEB_EVENTS = { callback_requested: 'tel_modal', whatsapp_received: 'whatsapp_dm' };
 const PROVIDERS = ['google_ads', 'meta_ads'];
 const NATIVE_SOURCES = ['meta_leadgen', 'google_lead_form'];
 const QUALIFYING_APPOINTMENTS = ['pendiente', 'info_enviada', 'info_confirmada', 'recordatorio_enviado',
   'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada', 'ha_acudido', 'en_atencion', 'completada'];
-const FIELDS = ['id', 'clinica_id', 'source', 'external_source', 'archived_at', 'status_lead', 'consentimiento_canal',
+const FIELDS = ['id', 'clinica_id', 'source', 'source_detail', 'external_source', 'archived_at', 'status_lead', 'consentimiento_canal',
   'created_at', 'event_id', 'email', 'telefono', 'user_agent', 'page_url', 'landing_url', 'gclid', 'gbraid', 'wbraid',
   'ga_client_id', 'google_ads_customer_id', 'google_ads_campaign_id'];
 const positive = value => Number.isSafeInteger(value) && value > 0;
@@ -105,7 +107,7 @@ function expectedDenial(error) {
   return /^(?:(?:workspace_|meta_broker_)[a-z0-9_]{1,70}|meta_ads_sync_disabled|broker_cohort_disabled|scope_denied|asset_revoked|meta_credential_renewal_required)$/.test(error?.code || '');
 }
 
-async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventName, transaction = null,
+async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventName, googleContactEvent, transaction = null,
   loadScope = loadSignalRoutingScope }) {
   const clinicId = Number(lead.clinica_id);
   if (!positive(clinicId)) return null;
@@ -116,16 +118,21 @@ async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventNa
   const plan = { requests: [], reviewFailed: false };
   if (!EVENTS.includes(eventName) || !positive(Number(recordId)) || NATIVE_SOURCES.includes(lead.external_source)) return plan;
   // The receiving process reads the saved mandate. Provider credentials and live grant checks belong to the worker.
-  const bind = (provider, identity) => {
-    const key = capturedAuthorization(scope, provider, clinicId, eventName, identity);
-    if (key) plan.requests.push({ provider, eventName, clinicId, recordId: Number(recordId), authorizationKey: key });
+  const bind = (provider, identity, event = eventName) => {
+    const key = capturedAuthorization(scope, provider, clinicId, event, identity);
+    if (!key) return false;
+    plan.requests.push({ provider, eventName: event, clinicId, recordId: Number(recordId), authorizationKey: key });
+    return true;
   };
   if (metaIdentity && webOrigin(lead) && normalizeGoogleConsent(lead.consentimiento_canal) === 'GRANTED') {
     bind('meta_ads', { accountId: metaIdentity.account_id, campaignId: metaIdentity.campaign_id });
   }
   if (isGoogleWebLead(lead) && googleLeadConsentGranted(lead)) {
     const identity = extractGoogleLeadIdentity(googleAttribution(lead));
-    bind('google_ads', { accountId: identity.customerId, campaignId: identity.campaignId });
+    const account = { accountId: identity.customerId, campaignId: identity.campaignId };
+    const dedicated = eventName === 'Contact' && Object.hasOwn(GOOGLE_WEB_EVENTS, googleContactEvent)
+      && lead.source_detail === GOOGLE_WEB_EVENTS[googleContactEvent];
+    if (!dedicated || !bind('google_ads', account, googleContactEvent)) bind('google_ads', account);
   }
   return plan;
 }
@@ -199,11 +206,14 @@ async function persistLeadAndWebSignals({ createLead, rawPayload, attributionSte
 
 async function assertCurrentCrmMilestone(models, lead, milestone) {
   if (milestone.eventName === 'qualified_lead' && lead.status_lead === 'cualificado') return;
+  const appointmentId = googleAppointmentId(milestone);
+  const requireCare = appointmentId && milestone.eventName !== 'schedule';
   const appointments = await models.CitaPaciente.findAll({ where: { lead_intake_id: milestone.leadId, clinica_id: milestone.clinicId,
-    ...(milestone.eventName === 'schedule' ? { id_cita: Number(milestone.eventId.slice('appointment-'.length)) } : {}),
+    ...(appointmentId ? { id_cita: appointmentId } : {}),
     [Op.or]: [{ es_provisional: false }, { es_provisional: null }], estado: { [Op.in]: QUALIFYING_APPOINTMENTS },
-  }, attributes: ['id_cita'], limit: 1, raw: true });
-  if (!appointments.length) fail('workspace_google_crm_milestone_not_current');
+  }, attributes: requireCare ? ['id_cita', 'clinica_id', ...CARE_EVENT_FIELDS] : ['id_cita'], limit: 1, raw: true });
+  if (!appointments.length || requireCare && !matchesGoogleCareEvent(appointments[0], milestone)) fail('workspace_google_crm_milestone_not_current');
+  return appointments[0];
 }
 
 async function runWebSignalJob(payload, job, dependencies = {}) {
@@ -211,7 +221,8 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
   if (!workspaceSignalWorkerEnabled(payload?.provider, dependencies.env)) return stopped('workspace_activation_disabled');
   if (job?.type !== JOB_TYPE || job.origin !== ORIGIN || job.requested_by != null) return stopped('workspace_web_signal_internal_only');
   const crm = payload?.schema_version === 2 && payload.provider === 'google_ads';
-  if (!(crm || payload?.schema_version === 1 && EVENTS.includes(payload.event_name)) || !PROVIDERS.includes(payload.provider)
+  const dedicatedWebEvent = payload?.provider === 'google_ads' && Object.hasOwn(GOOGLE_WEB_EVENTS, payload.event_name);
+  if (!(crm || payload?.schema_version === 1 && (EVENTS.includes(payload.event_name) || dedicatedWebEvent)) || !PROVIDERS.includes(payload.provider)
     || ![payload.lead_id, payload.clinic_id, payload.record_id].every(positive)
     || !checkedHash(payload.source_key) || !checkedHash(payload.authorization_key)) return stopped('workspace_web_signal_job_invalid');
   const models = dependencies.models || require('../../models');
@@ -228,16 +239,16 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
     const lead = await models.LeadIntake.findByPk(payload.lead_id, { attributes: FIELDS, raw: true });
     if (!lead || Number(lead.id) !== payload.lead_id || Number(lead.clinica_id) !== payload.clinic_id
       || lead.archived_at || lead.status_lead === 'descartado' || NATIVE_SOURCES.includes(lead.external_source)
+      || dedicatedWebEvent && lead.source_detail !== GOOGLE_WEB_EVENTS[payload.event_name]
       || (payload.provider === 'google_ads' ? !googleLeadConsentGranted(lead) : normalizeGoogleConsent(lead.consentimiento_canal) !== 'GRANTED')
       || await isPatientCareRequest(lead, { models })) fail('workspace_web_signal_source_changed');
     const occurred = +new Date(lead.created_at);
     if (!Number.isFinite(occurred) || occurred > +now() || !crm && occurred < +now() - MAX_AGE_MS) fail('workspace_web_signal_expired');
     if (sourceKey(lead, payload.provider) !== payload.source_key) fail('workspace_web_signal_source_changed');
-    if (crm) await assertCurrentCrmMilestone(models, lead, milestone);
-    return lead;
+    return { lead, appointment: crm ? await assertCurrentCrmMilestone(models, lead, milestone) : null };
   };
   try {
-    const lead = await validateSource();
+    const { lead, appointment } = await validateSource();
     const eventId = milestone?.eventId || (lead.event_id ? String(lead.event_id) : `lead-${lead.id}`);
     const eventName = payload.event_name;
     const clinicId = payload.clinic_id;
@@ -258,10 +269,18 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
         models, clinicId, recordId: payload.record_id, customData: attribution, eventName, crmEventSource, now: now(), routingScope: scope,
       });
       if (!context) return stopped('workspace_web_signal_authorization_changed');
+      const readValue = async currentAppointment => eventName === 'treatment_completed'
+        ? require('./googleTreatmentValue.service').confirmedTreatmentValue(currentAppointment, { models, occurredAt: milestone.occurredAt }) : null;
+      const treatmentValue = await readValue(appointment);
+      const validateGoogleSource = async () => {
+        const current = await validateSource();
+        if (hash(await readValue(current.appointment)) !== hash(treatmentValue)) fail('workspace_google_crm_milestone_not_current');
+      };
       delivery = await (dependencies.sendGoogle || maybeUploadCampaignGoogleConversion)({ cfgRecord: { id: payload.record_id },
         clinicId, eventName, eventId, crmEventSource, consent: lead.consentimiento_canal, consentModeEnabled: true,
-        customData: { ...attribution, conversion_time: new Date(milestone?.occurredAt || Math.floor(+new Date(lead.created_at) / 1000) * 1000) },
-        userData: { email: lead.email, phone: lead.telefono }, dependencies: { models, now, validateSource,
+        customData: { ...attribution, ...treatmentValue,
+          conversion_time: new Date(milestone?.occurredAt || Math.floor(+new Date(lead.created_at) / 1000) * 1000) },
+        userData: { email: lead.email, phone: lead.telefono }, dependencies: { models, now, validateSource: validateGoogleSource,
           expectedAuthorizationKey: googleWebAuthorizationKey(context) } });
       if ((delivery.accepted && delivery.audit_id) || ['duplicate_already_succeeded', 'duplicate_already_accepted'].includes(delivery.reason)) {
         return { status: 'completed', delivery_id: delivery.audit_id || null };
@@ -283,7 +302,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
         userData: require('./metaCapi.service').buildUserData({ email: lead.email, phone: lead.telefono, ua: lead.user_agent }) };
       delivery = await (dependencies.sendMeta || require('./metaWorkspaceSignalDelivery.service').sendWorkspaceMetaSignal)(input, {
         models, now, validateSource: async () => {
-          const currentLead = await validateSource();
+          const { lead: currentLead } = await validateSource();
           const current = await resolveMetaWebLeadIdentity({ models, lead: currentLead });
           if (JSON.stringify(identity) !== JSON.stringify(current)) fail('workspace_meta_web_source_changed');
         },

@@ -3668,7 +3668,8 @@ exports.ingestLead = asyncHandler(async (req, res) => {
         requestedEventName === 'purchase' ? 'Purchase' :
           'Lead';
   const webSignalPlan = isDirectQuickChatSummary ? null : await prepareWebSignals({ models: db, lead: leadPayload,
-    recordId: cfg?.id, metaIdentity: metaWebIdentity, eventName: normalizedEventNameForCapi });
+    recordId: cfg?.id, metaIdentity: metaWebIdentity, eventName: normalizedEventNameForCapi,
+    googleContactEvent: phoneReceipt ? 'callback_requested' : undefined });
   if (webSignalPlan?.reviewFailed) console.warn('workspace_web_signal_preparation_unavailable');
   try {
     lead = await dedupeAndCreateLead(leadPayload, req.body || {}, leadAttributionSteps, {

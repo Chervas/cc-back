@@ -26,13 +26,18 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
   const { start, end } = reportPeriod(30, now);
   const deadline = Date.now() + 18000;
   const rows = [];
+  const actionIds = [...actionEvents.keys()];
   try {
     for (let offset = 0; offset < campaignIds.length; offset += 200) {
-      const remaining = deadline - Date.now();
-      if (remaining < 1000) return { status: 'unavailable' };
-      rows.push(...await runtime.broker.read(runtime.account, runtime.brokerContext, 'campaign_attribution', {
-        campaignIds: campaignIds.slice(offset, offset + 200), actionIds: [...actionEvents.keys()], startDate: start, endDate: end,
-      }, { timeoutMs: remaining }));
+      // The broker reads at most five actions at once, including on previous releases.
+      for (let actionOffset = 0; actionOffset < actionIds.length; actionOffset += 5) {
+        const remaining = deadline - Date.now();
+        if (remaining < 1000) return { status: 'unavailable' };
+        rows.push(...await runtime.broker.read(runtime.account, runtime.brokerContext, 'campaign_attribution', {
+          campaignIds: campaignIds.slice(offset, offset + 200), actionIds: actionIds.slice(actionOffset, actionOffset + 5),
+          startDate: start, endDate: end,
+        }, { timeoutMs: remaining }));
+      }
     }
   } catch (error) {
     return { status: 'unavailable', reason: safe(error) };

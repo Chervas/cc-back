@@ -2,7 +2,7 @@
 
 const { googlePreparationContext } = require('./campaignWorkspaceGooglePreparation.service');
 const { metaSignalPreparationContext } = require('./campaignWorkspaceMetaSignalPreparation.service');
-const { EVENTS } = require('./campaignWorkspacePreferences.service');
+const { EVENTS, eventsForProvider } = require('./campaignWorkspacePreferences.service');
 const { settingScope } = require('./campaignWorkspaceSettings.service');
 const { loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
@@ -128,12 +128,14 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
   const owner = settingScope(scope);
   const activationAvailable = workspaceActivationAvailable(owner);
   for (const account of setting.accounts) {
+    const events = eventsForProvider(signals.events, account.provider);
+    if (!events.length) continue;
     if (activationAvailable && !workspaceSignalAvailable(owner, account.provider, account.account_id)) {
       const review = { provider: account.provider, account_id: account.account_id, ready: false, status: 'pending',
         checked_at: null, expires_at: null, error: 'workspace_signal_rollout_pending', events: [] };
       if (account.provider === 'meta_ads' && capiInspectionEnabled()) {
         try {
-          const context = await resolveGrant({ models, scope, account, events: signals.events, now, transaction, inspectMeta: true });
+          const context = await resolveGrant({ models, scope, account, events, now, transaction, inspectMeta: true });
           if (context.catalogueOnly && context.setting.id === setting.id && context.setting.version === setting.version) {
             const targets = await loadMetaTargets({ models, scope, setting, accountId: account.account_id, connectionId: context.connectionId,
               now, transaction, includeSources: true });
@@ -145,14 +147,14 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
       continue;
     }
     try {
-      const context = await resolveGrant({ models, scope, account, events: signals.events, now, transaction });
+      const context = await resolveGrant({ models, scope, account, events, now, transaction });
       // A review may span several accounts. Reject a configuration changed during the read.
       if (context.setting.id !== setting.id || context.setting.version !== setting.version) fail('workspace_scope_changed');
       const result = context.catalogueOnly
-        ? preparedCapiAccount(context, account, signals.events, now, setting.signal_preparation?.meta_capi?.[account.account_id]
+        ? preparedCapiAccount(context, account, events, now, setting.signal_preparation?.meta_capi?.[account.account_id]
           ? await loadMetaTargets({ models, scope, setting, accountId: account.account_id, connectionId: context.connectionId,
             now, transaction, includeSources: true }) : [])
-        : preparedAccount(context, account, signals.events, now);
+        : preparedAccount(context, account, events, now);
       accounts.push(result.review); if (result.destination) destinations.push(result.destination);
     } catch (error) {
       accounts.push({ provider: account.provider, account_id: account.account_id, ready: false, status: 'failed',
@@ -194,8 +196,9 @@ async function verifySignalDestination({ models, setting, provider, accountId, c
     || new Set(authorization.clinic_ids).size !== authorization.clinic_ids.length
     || !positive(clinicId) || !authorization.clinic_ids.includes(clinicId)
     || !Array.isArray(authorization.destinations)) fail('workspace_signal_authorization_required');
-  const events = setting.activation.signals.events;
-  if (!uniqueEvents(events)) fail('workspace_signal_authorization_invalid');
+  if (!uniqueEvents(setting.activation.signals.events)) fail('workspace_signal_authorization_invalid');
+  const events = eventsForProvider(setting.activation.signals.events, provider);
+  if (!events.length) fail('workspace_signal_authorization_invalid');
   const matches = authorization.destinations.filter(row => row?.provider === provider && row.account_id === accountId);
   const destination = matches.length === 1 ? matches[0] : null;
   if (!destination || !hash(destination.grant_fingerprint) || !positive(destination.connection_id)

@@ -5,6 +5,7 @@ const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.servic
 const { nativeLifecycleContext, maybeUploadNativeGoogleLifecycleConversion } = require('./campaignWorkspaceGoogleNative.service');
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
+const { APPOINTMENT_EVENTS, googleAppointmentId } = require('../lib/google-appointment-milestone');
 
 const JOB_TYPE = 'campaign_google_crm_signal';
 const ORIGIN = 'campaign_crm_milestone';
@@ -25,8 +26,8 @@ function milestone(input, now) {
     || time > +now + 300000 || time < +now - MAX_AGE_MS) fail('google_crm_milestone_invalid');
   if (input.eventName === 'qualified_lead') {
     if (input.eventId !== `lead-${input.leadId}-qualified`) fail('google_crm_milestone_invalid');
-  } else if (input.eventName === 'schedule') {
-    if (!positiveId(/^appointment-([1-9][0-9]*)$/.exec(input.eventId || '')?.[1])) fail('google_crm_milestone_invalid');
+  } else if (Object.hasOwn(APPOINTMENT_EVENTS, input.eventName)) {
+    if (!googleAppointmentId(input)) fail('google_crm_milestone_invalid');
   } else fail('google_crm_event_not_supported');
   return { leadId: Number(input.leadId), clinicId: Number(input.clinicId), eventName: input.eventName,
     eventId: input.eventId, occurredAt: new Date(Math.floor(time / 1000) * 1000).toISOString() };

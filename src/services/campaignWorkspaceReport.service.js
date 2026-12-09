@@ -69,11 +69,15 @@ function googleTrackingCheck(raw, detection, now) {
     && Number.isFinite(nightly) ? { googleTrackingCheckedAt: raw.checked_at } : {};
 }
 
-function googleClickBidding(identity, detection, now) {
+function googleBiddingObservation(identity, detection, now) {
   const observed = observationTime(detection?.checked_at, now);
-  return detection?.source === 'workspace_google_ads' && detection.status === 'checked'
-    && detection.account_id === identity.account_id && detection.campaign_id === identity.campaign_id
-    && observed !== null && +now - observed < DAY && detection.bidding_strategy_type === 'TARGET_SPEND';
+  if (detection?.source !== 'workspace_google_ads' || detection.status !== 'checked'
+    || detection.account_id !== identity.account_id || detection.campaign_id !== identity.campaign_id
+    || observed === null || +now - observed >= DAY) return {};
+  const strategy = detection.bidding_strategy_type;
+  if (strategy === 'TARGET_SPEND') return { googleMaximizesClicks: true };
+  if (['MAXIMIZE_CONVERSIONS', 'TARGET_CPA'].includes(strategy)) return { googleBidsForConversions: true };
+  return {};
 }
 
 function metaDestinationCoverage(detection, now) {
@@ -135,7 +139,7 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
       destinationCheckedAt: verifiedSource ? detection.checked_at || null : null,
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
       ...(identity.provider === 'google_ads' && assignedClinic ? googleTrackingCheck(item.destination_detection, detection, now) : {}),
-      ...(identity.provider === 'google_ads' && assignedClinic && googleClickBidding(identity, detection, now) ? { googleMaximizesClicks: true } : {}),
+      ...(identity.provider === 'google_ads' && assignedClinic ? googleBiddingObservation(identity, detection, now) : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(identity.provider === 'meta_ads' && assignedClinic ? metaDestinationCoverage(detection, now) : {}),

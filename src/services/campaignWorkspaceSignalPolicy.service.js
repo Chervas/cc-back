@@ -2,8 +2,9 @@
 
 const { workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
 
-const CRM_EVENTS = new Set(['lead', 'contact', 'qualifiedlead', 'schedule', 'purchase']);
-const VERIFIED_MILESTONES = new Set(['qualifiedlead', 'schedule', 'purchase']);
+const { EVENTS, NATIVE_LIFECYCLE_EVENTS } = require('../../services/integrations-broker/src/google-conversion-events');
+const CRM_EVENTS = new Set(EVENTS.map(event => event.replaceAll('_', '')));
+const VERIFIED_MILESTONES = new Set([...NATIVE_LIFECYCLE_EVENTS, 'purchase'].map(event => event.replaceAll('_', '')));
 // A JSON request cannot mint the in-process capability used by CRM lifecycle handlers.
 const CRM_MILESTONE_SOURCE = Symbol('campaign_crm_milestone');
 const normalizedEvent = value => String(value || '').replace(/[_\s-]/g, '').toLowerCase();

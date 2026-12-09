@@ -7,22 +7,20 @@ const ads = require('./google-ads-contract');
 const PROVIDER = ads.PROVIDER, SCOPES = ads.SCOPES;
 const PREFIX = 'google.ads.conversion_actions.';
 const OPERATIONS = Object.freeze(Object.fromEntries(['prepare', 'validate', 'apply', 'status'].map(name => [name, PREFIX + name + '.v1'])));
-const CATALOG = Object.freeze({ lead: ['Lead - ClinicaClick', 'SUBMIT_LEAD_FORM'], contact: ['Contact - ClinicaClick', 'CONTACT'],
-  qualified_lead: ['Qualified Lead - ClinicaClick', 'QUALIFIED_LEAD'], schedule: ['Schedule - ClinicaClick', 'BOOK_APPOINTMENT'],
-  purchase: ['Purchase - ClinicaClick', 'PURCHASE'] });
-const EVENTS = Object.keys(CATALOG), TTL_MS = 300000;
+const { CATALOG, EVENTS } = require('./google-conversion-events');
+const TTL_MS = 300000;
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
 const id = { type: ['string', 'null'], pattern: '^[1-9][0-9]{0,19}$' };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const currency = { type: 'string', pattern: '^[A-Z]{3}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000, items: object({ assetRef: ref,
-  events: { type: 'array', minItems: 1, maxItems: 5, uniqueItems: true, items: { enum: EVENTS } },
+  events: { type: 'array', minItems: 1, maxItems: EVENTS.length, uniqueItems: true, items: { enum: EVENTS } },
   currencies: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: currency },
   allowCreate: { type: 'boolean' }, allowNormalize: { type: 'boolean' },
   enrollmentScopeRef: { type: 'string', pattern: '^ads-enroll:(clinic|group):[1-9][0-9]{0,9}$' },
 }, ['assetRef', 'events', 'currencies', 'allowCreate', 'allowNormalize']) } });
 const prepareSchema = { mode: { enum: ['create', 'normalize'] }, currency: { ...currency, type: ['string', 'null'] },
-  targets: { type: 'array', minItems: 1, maxItems: 5, items: object({ event: { enum: EVENTS }, actionId: id }) } };
+  targets: { type: 'array', minItems: 1, maxItems: EVENTS.length, items: object({ event: { enum: EVENTS }, actionId: id }) } };
 const validators = { [OPERATIONS.prepare]: schema(prepareSchema),
   ...Object.fromEntries(['validate', 'apply', 'status'].map(name => [OPERATIONS[name], schema({ planId: uuid })])) };
 const hash = value => createHash('sha256').update(canonical(value)).digest('hex');

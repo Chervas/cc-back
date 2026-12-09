@@ -90,6 +90,32 @@ test('a configured web lead writes two independent local jobs atomically with th
   assert.equal(h.jobs.length, 0);
 });
 
+test('uses the dedicated Google action once for a received WhatsApp or a callback request', async () => {
+  for (const [event, detail] of [['callback_requested', 'tel_modal'], ['whatsapp_received', 'whatsapp_dm']]) {
+    const h = harness();
+    const selection = structuredClone(settings);
+    const { signals } = selection[0].activation;
+    signals.events.push(event);
+    signals.authorization.destinations[1].events.push({ event, destination_id: '67' });
+    const loadScope = async () => ({ settings: selection });
+    h.lead.source_detail = detail;
+    h.available.lead.source_detail = detail;
+    const plan = await h.prepare({ loadScope, googleContactEvent: event });
+    assert.deepEqual(plan.requests.map(row => [row.provider, row.eventName]), [['meta_ads', 'Contact'], ['google_ads', event]]);
+    await h.persist(plan);
+    assert.equal((await h.run(h.jobs[1], { loadScope, sendGoogle: async input => {
+      await input.dependencies.validateSource();
+      assert.equal(input.eventName, event);
+      return { accepted: true, audit_id: 67 };
+    } })).status, 'completed');
+    h.available.lead.source_detail = 'other';
+    assert.equal((await h.run(h.jobs[1], { loadScope, sendGoogle: () => assert.fail('Changed contact reached the transport') })).error_message,
+      'workspace_web_signal_source_changed');
+    const fallback = await h.prepare({ googleContactEvent: event });
+    assert.deepEqual(fallback.requests.map(row => row.eventName), ['Contact', 'Contact']);
+  }
+});
+
 test('scoped rollout confines web signal staging and queued delivery to one owner, provider and account', async t => {
   const key = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
   const previous = process.env[key];
@@ -142,9 +168,10 @@ test('qualified Google web leads and appointments use the durable worker with th
   const h = harness();
   const clinic = { id_clinica: 1, grupoClinicaId: 7 };
   const crmSettings = structuredClone(settings);
-  crmSettings[0].activation.signals.events = ['qualified_lead', 'schedule'];
+  crmSettings[0].activation.signals.events = ['qualified_lead', 'schedule', 'appointment_attended', 'treatment_completed'];
   crmSettings[0].activation.signals.authorization.destinations[1].events = [
     { event: 'qualified_lead', destination_id: '53' }, { event: 'schedule', destination_id: '54' },
+    { event: 'appointment_attended', destination_id: '55' }, { event: 'treatment_completed', destination_id: '56' },
   ];
   const scope = async () => ({ settings: crmSettings, clinic });
   h.models.IntakeConfig = { findOne: async ({ where, transaction }) => {
@@ -192,6 +219,16 @@ test('qualified Google web leads and appointments use the durable worker with th
     assert.fail('Cancelled appointment must not pass revalidation');
   });
   assert.equal(changed.error_message, 'workspace_google_crm_milestone_not_current');
+  Object.assign(appointment, { estado: 'ha_acudido', paciente_id: 71, tratamiento_id: 22,
+    inicio: now, care_schedule_start: now, arrived_at: now });
+  assert.equal((await enqueue({ eventName: 'appointment_attended', eventId: 'appointment-19-attended' })).created, true);
+  assert.equal((await run(h.jobs[2])).status, 'completed');
+  assert.equal((await enqueue({ eventName: 'treatment_completed', eventId: 'appointment-19-treatment-completed' })).created, true);
+  assert.equal((await run(h.jobs[3])).error_message, 'workspace_google_crm_milestone_not_current');
+  Object.assign(appointment, { estado: 'completada', care_started_at: now, care_completed_at: now });
+  assert.equal((await run(h.jobs[3])).status, 'completed');
+  appointment.care_schedule_start = new Date(+now - 1000);
+  assert.equal((await run(h.jobs[2])).error_message, 'workspace_google_crm_milestone_not_current');
   h.available.lead.consentimiento_canal.ad_user_data = 'denied';
   assert.equal((await run(h.jobs[1], () => assert.fail('Revoked consent'))).error_message, 'workspace_web_signal_source_changed');
   assert.doesNotMatch(JSON.stringify(changed), /ficticio|600123456|click-id-fixture/);

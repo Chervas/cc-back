@@ -12,13 +12,14 @@ const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.s
 const { googleWorkspaceNativeDeliveryContext } = require('./googleWorkspaceDeliveryContext.service');
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
+const { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
 
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const reason = error => /^(workspace_|google_lead_)[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_google_native_unavailable';
 const enabled = dependencies => workspaceSignalWorkerEnabled('google_ads', dependencies.env);
 const positive = value => Number.isSafeInteger(Number(value)) && Number(value) > 0;
-const supportedEvent = value => ['qualified_lead', 'schedule'].includes(value);
+const supportedEvent = value => value === 'qualified_lead' || Object.hasOwn(APPOINTMENT_EVENTS, value);
 
 async function resolveWorkspaceGoogleNativeRoute({ models, clinicId, identity, eventName, now = new Date(),
   routingScope = null, verifyRoute, trackingRecords = null, readReceptionAccount = receptionAccount, transaction = null }) {
@@ -56,7 +57,8 @@ async function nativeLifecycleContext(input, dependencies = {}) {
   const time = +new Date(input.occurredAt);
   if (!positive(input.leadId) || !positive(input.clinicId) || !supportedEvent(input.eventName)
     || !Number.isFinite(time) || time > +now + 300000 || time < +now - 7 * 86400000) fail('workspace_google_native_milestone_invalid');
-  const appointmentId = input.eventName === 'schedule' ? /^appointment-([1-9][0-9]*)$/.exec(input.eventId || '')?.[1] : null;
+  const appointmentId = googleAppointmentId(input);
+  const requireCare = appointmentId && input.eventName !== 'schedule';
   if (input.eventName === 'qualified_lead' ? input.eventId !== `lead-${input.leadId}-qualified` : !positive(appointmentId)) fail('workspace_google_native_milestone_invalid');
   const lead = await models.LeadIntake.findByPk(input.leadId, { raw: true, attributes: ['id', 'clinica_id', 'grupo_clinica_id',
     'source', 'source_detail', 'external_source', 'external_id', 'google_ads_customer_id', 'google_ads_campaign_id',
@@ -69,16 +71,23 @@ async function nativeLifecycleContext(input, dependencies = {}) {
     ...(appointmentId ? { id_cita: Number(appointmentId) } : {}),
     [Op.or]: [{ es_provisional: false }, { es_provisional: null }],
     estado: { [Op.in]: ['pendiente', 'info_enviada', 'info_confirmada', 'recordatorio_enviado',
-      'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada', 'ha_acudido', 'en_atencion', 'completada'] } }, attributes: ['id_cita'], limit: 1, raw: true, transaction });
+      'recordatorio_confirmado', 'cambio_solicitado', 'reprogramada', 'ha_acudido', 'en_atencion', 'completada'] } },
+    attributes: requireCare ? ['id_cita', 'clinica_id', ...CARE_EVENT_FIELDS] : ['id_cita'], limit: 1, raw: true, transaction });
   if (appointmentId ? !appointments.length : lead.status_lead !== 'cualificado' && !appointments.length) fail('workspace_google_native_milestone_not_current');
+  if (requireCare && !matchesGoogleCareEvent(appointments[0], input)) fail('workspace_google_native_milestone_not_current');
   const context = await resolveWorkspaceGoogleNativeRoute({ models, clinicId: Number(input.clinicId), identity, eventName: input.eventName, now, transaction });
+  const treatmentValue = input.eventName === 'treatment_completed'
+    ? await require('./googleTreatmentValue.service').confirmedTreatmentValue(appointments[0], {
+      models, occurredAt: input.occurredAt, transaction,
+    }) : null;
   const consent = lead.consentimiento_canal && typeof lead.consentimiento_canal === 'object' && !Array.isArray(lead.consentimiento_canal)
     ? structuredClone(lead.consentimiento_canal) : null;
   const contact = { email: lead.email || null, phone: lead.telefono || null };
   const gclid = typeof lead.gclid === 'string' && lead.gclid.length <= 128 && !/\s/.test(lead.gclid) ? lead.gclid : null;
-  return { ...context, consent, contact, gclid,
+  return { ...context, consent, contact, gclid, treatmentValue,
     sourceFingerprint: hash([lead.id, identity, context.route.destinationKey, context.route.authorization.policyRefs,
-      context.config, consent, contact, gclid, input.eventName, input.eventId, time]) };
+      context.config, consent, contact, gclid, input.eventName, input.eventId, time,
+      ...(input.eventName === 'treatment_completed' ? [treatmentValue] : [])]) };
 }
 
 async function maybeUploadNativeGoogleLifecycleConversion(input, dependencies = {}) {
@@ -106,7 +115,8 @@ async function maybeUploadNativeGoogleLifecycleConversion(input, dependencies = 
   return upload({ cfgRecord: null, googleAdsConfig: context.config, eventName: input.eventName, eventId: input.eventId,
     clinicId: context.clinicId, groupId: context.groupId, assignmentScope: context.assignmentScope,
     crmEventSource: CRM_MILESTONE_SOURCE, customData: { customer_id: context.identity.account_id,
-      campaign_id: context.identity.campaign_id, gclid: context.gclid, conversion_time: input.occurredAt, currency: 'EUR' },
+      campaign_id: context.identity.campaign_id, gclid: context.gclid, conversion_time: input.occurredAt, currency: 'EUR',
+      ...context.treatmentValue },
     userData: context.contact,
     dependencies: { ...dependencies, auditModel: models.GoogleAdsConversionUploadAttempt,
       resolveNativeConsent: async () => ({ source: 'google_ads_native_crm', consent: context.consent }),

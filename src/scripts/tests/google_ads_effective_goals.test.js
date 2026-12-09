@@ -155,10 +155,53 @@ test('advises each search campaign known to maximize clicks using enough exact v
     assert.equal(target.bidding?.state, expected);
     assert.equal(other.bidding, undefined);
     if (expected === 'consider_conversions') {
-      assert.deepEqual(target.bidding, { state: expected, event: 'schedule', clinic_id: 12, count: 15, period: example.period });
+      assert.deepEqual(target.bidding, { state: expected, event: 'schedule', clinic_id: 12, count: 15, period: example.period,
+        ...(proposed ? { requires_goal: true } : {}) });
       assert.equal(target.proposal?.action_id, proposed ? '18' : undefined);
     }
   });
+});
+
+test('only recommends value-based bidding with enough attributed treatments and varied payment evidence', async () => {
+  const { input, state, data, target, attribution, proof, schedule } = proposalFixture();
+  target.googleBidsForConversions = true;
+  target.channelType = 'SEARCH';
+  const attended = { ...schedule, id: '60', resource_name: ref('60'), name: 'Appointment Attended - ClinicaClick', category: 'CONVERTED_LEAD' };
+  const treatment = { ...attended, id: '61', resource_name: ref('61'), name: 'Treatment Completed - ClinicaClick' };
+  for (const [event, item] of [['appointment_attended', attended], ['treatment_completed', treatment]]) {
+    data.actions.push(action(item.id, { category: item.category, origin: 'WEBSITE' }, false,
+      { name: item.name, type: item.type, countingType: item.counting_type }));
+    input.listed.actions.push(item);
+    input.listed.clinicaclick_mapping[event] = item.id;
+    proof.events.push({ event, action_id: item.id, action_fingerprint: conversionFingerprint(item), state: 'verified', error: null });
+  }
+  const originalContext = input.loadContext;
+  input.loadContext = async () => ({ ...await originalContext(), events: ['schedule', 'appointment_attended', 'treatment_completed'] });
+  const goal = data.custom_goals[0].customConversionGoal;
+  data.campaign_configs[0].conversionGoalCampaignConfig = { goalConfigLevel: 'CAMPAIGN', customConversionGoal: goal.resourceName };
+  data.campaign_goals.push({ campaign: { id: '3' }, campaignConversionGoal: { ...lead, biddable: false } });
+  goal.conversionActions = [attended.resource_name, treatment.resource_name];
+  const result = await input.attribution;
+  result.conversions = [{ ...attribution, event: 'treatment_completed', action_id: treatment.id, count: 15 }];
+  const attempts = Array.from({ length: 15 }, (_, index) => ({ eventId: `appointment-${index + 1}-treatment-completed`,
+    requestMetadata: { conversion_occurred_at: '2026-11-20T13:00:00Z', currency: 'EUR', value_provenance: 'payment',
+      value_is_fallback: false, value_amount: index < 14 ? 250 : 400 } }));
+  input.models.GoogleAdsConversionUploadAttempt = { findAll: async ({ where }) => {
+    assert.deepEqual(where.requestMetadata, { campaign_id: '3' });
+    assert.equal(where.conversionAction, treatment.resource_name);
+    return attempts;
+  } };
+  const review = async () => (await readGoogleEffectiveGoals(input)).campaigns[0].bidding;
+  assert.deepEqual(await review(), { state: 'consider_value', clinic_id: 12, event: 'treatment_completed',
+    count: 15, paid: 15, period: result.period, requires_goal: true });
+  attempts[14].requestMetadata.value_amount = 250;
+  assert.equal(await review(), undefined);
+  attempts[14].requestMetadata.value_amount = 400;
+  attempts[14].requestMetadata.value_is_fallback = true;
+  assert.equal(await review(), undefined);
+  attempts[14].requestMetadata.value_is_fallback = false;
+  state.ready = false;
+  assert.equal(await review(), undefined);
 });
 
 function reviewFixture() {

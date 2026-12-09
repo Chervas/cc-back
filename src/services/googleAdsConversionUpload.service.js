@@ -224,11 +224,14 @@ function normalizeConfiguredCampaignIds(...values) {
   return normalized;
 }
 
+const { EVENTS: GOOGLE_EVENTS, EXACT_ACTION_EVENTS, NATIVE_LIFECYCLE_EVENTS } =
+  require('../../services/integrations-broker/src/google-conversion-events');
+
 function getBaseGoogleAdsEventConfig(googleAdsConfig, eventName) {
   const eventKey = String(eventName || '').trim().toLowerCase();
   const mapped = eventKey === ''
     ? 'lead'
-    : ['lead', 'contact', 'qualified_lead', 'schedule', 'purchase'].includes(eventKey)
+    : GOOGLE_EVENTS.includes(eventKey)
       ? eventKey
       : null;
   if (!mapped) return null;
@@ -236,6 +239,7 @@ function getBaseGoogleAdsEventConfig(googleAdsConfig, eventName) {
     ? googleAdsConfig.events
     : {};
   const hasExplicitEventConfig = Object.prototype.hasOwnProperty.call(rawEvents, mapped);
+  const exactAction = EXACT_ACTION_EVENTS.includes(mapped);
   const nested = hasExplicitEventConfig
     ? (rawEvents[mapped] || {})
     : {};
@@ -249,15 +253,14 @@ function getBaseGoogleAdsEventConfig(googleAdsConfig, eventName) {
       conversion_action_id: googleAdsConfig[`${mapped}_conversion_action_id`],
       send_to: googleAdsConfig[`${mapped}_send_to`]
     },
-    // `qualified_lead` nunca puede heredar la acción global legacy de Lead:
-    // solo existe si su acción CRM está mapeada de forma explícita.
-    mapped === 'qualified_lead' ? null : googleAdsConfig
+    // Dedicated CRM signals must use their own mapped conversion action.
+    exactAction ? null : googleAdsConfig
   );
   return {
     event_name: mapped,
     enabled: googleAdsConfig.enabled !== false
       && nested.enabled !== false
-      && (mapped !== 'qualified_lead' || hasExplicitEventConfig),
+      && (!exactAction || hasExplicitEventConfig),
     customer_id: cleanGoogleCustomerId(
       nested.customer_id
         ?? nested.customerId
@@ -892,7 +895,7 @@ async function uploadGoogleConversionDestination({
   const configuredConsentModeEnabled = cfgObject.features?.consent_mode_enabled === true;
   // Native CRM sources have no website CMP. Only an internal resolver can supply their persisted consent.
   const nativeConsent = !cfgRecord && crmEventSource === CRM_MILESTONE_SOURCE
-    && ['qualified_lead', 'schedule'].includes(eventConfig.event_name) && typeof dependencies.resolveNativeConsent === 'function'
+    && NATIVE_LIFECYCLE_EVENTS.includes(eventConfig.event_name) && typeof dependencies.resolveNativeConsent === 'function'
     ? await dependencies.resolveNativeConsent() : null;
   const verifiedNativeConsent = nativeConsent?.source === 'google_ads_native_crm';
   const consentInputs = verifiedNativeConsent ? [nativeConsent.consent] : [customData.consent, consent];
@@ -980,6 +983,7 @@ async function uploadGoogleConversionDestination({
       has_value: rawAuditValue !== undefined,
       value_amount: Number.isFinite(numericAuditValue) ? numericAuditValue : null,
       value_provenance: valueProvenance,
+      ...(eventConfig.event_name === 'treatment_completed' ? { campaign_id: extractGoogleLeadIdentity(customData).campaignId } : {}),
       value_is_fallback: typeof customData.value_is_fallback === 'boolean'
         ? customData.value_is_fallback
         : (typeof customData.valueIsFallback === 'boolean' ? customData.valueIsFallback : null),

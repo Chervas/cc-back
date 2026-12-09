@@ -5,7 +5,10 @@ const { isDeepStrictEqual } = require('node:util');
 const Ajv = require('ajv');
 const { settingScope, publicSettings, validateAccountSelection } = require('./campaignWorkspaceSettings.service');
 
-const EVENTS = ['lead', 'contact', 'qualified_lead', 'schedule'];
+const SHARED_EVENTS = ['lead', 'contact', 'qualified_lead', 'schedule'];
+const GOOGLE_EVENTS = ['callback_requested', 'whatsapp_received', 'appointment_attended', 'treatment_completed'];
+const EVENTS = [...SHARED_EVENTS, ...GOOGLE_EVENTS];
+const eventsForProvider = (events, provider) => provider === 'meta_ads' ? events.filter(event => SHARED_EVENTS.includes(event)) : events;
 const ACTIONS = ['pause_underperforming_ads', 'adjust_bids', 'negative_keywords'];
 const validate = new Ajv({ allErrors: true }).compile({
   type: 'object', additionalProperties: false, required: ['expected_version', 'preferences'], properties: {
@@ -13,7 +16,7 @@ const validate = new Ajv({ allErrors: true }).compile({
     preferences: { type: 'object', additionalProperties: false, required: ['mode', 'signals', 'optimization'], properties: {
       mode: { enum: ['measurement', 'optimize'] },
       signals: { type: 'object', additionalProperties: false, required: ['enabled', 'events'], properties: {
-        enabled: { type: 'boolean' }, events: { type: 'array', uniqueItems: true, maxItems: 4, items: { enum: EVENTS } },
+        enabled: { type: 'boolean' }, events: { type: 'array', uniqueItems: true, maxItems: EVENTS.length, items: { enum: EVENTS } },
       } },
       optimization: { anyOf: [{ type: 'null' }, {
         type: 'object', additionalProperties: false, required: ['actions', 'budget_changes', 'monthly_limit_cents'], properties: {
@@ -72,4 +75,4 @@ async function saveWorkspacePreferences({ models, scope, actorId, input, loadInv
   });
 }
 
-module.exports = { EVENTS, ACTIONS, preferenceDraft, saveWorkspacePreferences };
+module.exports = { EVENTS, GOOGLE_EVENTS, ACTIONS, eventsForProvider, preferenceDraft, saveWorkspacePreferences };
