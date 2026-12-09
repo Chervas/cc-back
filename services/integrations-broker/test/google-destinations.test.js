@@ -90,6 +90,31 @@ test('preparation, validate-only, applied receipt and status never authorize a d
   assert(persisted.includes('conversion_destinations_authorized'));
 });
 
+test('adding a conversion action to the grant preserves existing delivery receipts', async t => {
+  const f = setup(t);
+  const [action] = f.binding.googleAdsActionManagement.accounts;
+  const [delivery] = f.binding.googleDataManagerEnrollment.accounts;
+  action.events = ['lead', 'schedule'];
+  f.reset();
+  const original = await f.authorize();
+  await assert.rejects(f.prepare(['callback_requested']), { code: 'scope_denied' });
+  action.additionalEvents = ['callback_requested'];
+  delivery.additionalEvents = ['callback_requested'];
+  f.reset();
+  assert.equal((await f.invoke(C.OPERATIONS.status, { authorizationId: original.authorizationId })).state, 'active');
+  const plan = await f.prepare(['callback_requested']);
+  await f.apply(plan);
+  const added = await f.invoke(C.OPERATIONS.authorize, { planId: plan.planId,
+    targets: [{ event: 'callback_requested', sources: ['WEB'] }] });
+  const callback = { conversionActionId: added.destinations[0].conversionActionId, eventName: 'callback_requested', eventSource: 'WEB' };
+  assert.equal((await f.invoke(D.OPERATIONS.validate, callback)).validated, true);
+  delete action.additionalEvents;
+  delete delivery.additionalEvents;
+  f.reset();
+  await assert.rejects(f.invoke(D.OPERATIONS.validate, callback), { code: 'scope_denied' });
+  assert.equal((await f.invoke(D.OPERATIONS.validate, selection())).validated, true);
+});
+
 test('unknown Google apply cannot authorize even if the provider action is now visible', async t => {
   const f = setup(t), p = await f.prepare(); f.state.afterWrite = () => fail('provider_timeout');
   await assert.rejects(f.apply(p), { code: 'provider_timeout' }); f.reopen();

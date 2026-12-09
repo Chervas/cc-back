@@ -7,7 +7,7 @@ const ads = require('./google-ads-contract');
 const PROVIDER = ads.PROVIDER, SCOPES = ads.SCOPES;
 const PREFIX = 'google.ads.conversion_actions.';
 const OPERATIONS = Object.freeze(Object.fromEntries(['prepare', 'validate', 'apply', 'status'].map(name => [name, PREFIX + name + '.v1'])));
-const { CATALOG, EVENTS } = require('./google-conversion-events');
+const { CATALOG, EVENTS, ADDITIONAL_EVENTS, allowedBy } = require('./google-conversion-events');
 const TTL_MS = 300000;
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
 const id = { type: ['string', 'null'], pattern: '^[1-9][0-9]{0,19}$' };
@@ -15,6 +15,7 @@ const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[
 const currency = { type: 'string', pattern: '^[A-Z]{3}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000, items: object({ assetRef: ref,
   events: { type: 'array', minItems: 1, maxItems: EVENTS.length, uniqueItems: true, items: { enum: EVENTS } },
+  additionalEvents: { type: 'array', minItems: 1, maxItems: ADDITIONAL_EVENTS.length, uniqueItems: true, items: { enum: ADDITIONAL_EVENTS } },
   currencies: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true, items: currency },
   allowCreate: { type: 'boolean' }, allowNormalize: { type: 'boolean' },
   enrollmentScopeRef: { type: 'string', pattern: '^ads-enroll:(clinic|group):[1-9][0-9]{0,9}$' },
@@ -49,7 +50,9 @@ function validateBinding(binding) {
   const seen = new Set();
   for (const row of binding.googleAdsActionManagement.accounts) {
     if (!enrollmentScope(binding, row.assetRef)) ads.resource(binding, row.assetRef);
-    if (seen.has(row.assetRef) || !row.allowCreate && !row.allowNormalize) fail('invalid_request'); seen.add(row.assetRef);
+    if (seen.has(row.assetRef) || !row.allowCreate && !row.allowNormalize
+      || row.additionalEvents?.some(event => row.events.includes(event))) fail('invalid_request');
+    seen.add(row.assetRef);
   }
 }
 function resource(binding, assetRef, input) {
@@ -57,13 +60,15 @@ function resource(binding, assetRef, input) {
   const policy = binding.googleAdsActionManagement?.accounts.find(row => row.assetRef === assetRef);
   if (!policy || input.mode === 'create' && (!policy.allowCreate || !policy.currencies.includes(input.currency))
     || input.mode === 'normalize' && !policy.allowNormalize
-    || input.targets.some(row => !policy.events.includes(row.event))) fail('scope_denied');
+    || input.targets.some(row => !allowedBy(policy, row.event))) fail('scope_denied');
   return { ...account, policy };
 }
 function scopeDigest(binding, assetRef, input, principal) {
   const target = resource(binding, assetRef, input);
+  const { additionalEvents: _additional, ...policy } = target.policy;
+  // Additional actions have their own scope check. Adding one must preserve existing action and delivery receipts.
   return hash({ connection: binding.connectionRef, subject: binding.googleSubject, secretArn: binding.secretArn,
-    clientSecretArn: binding.clientSecretArn, developerSecretArn: binding.developerSecretArn, assetRef, target,
+    clientSecretArn: binding.clientSecretArn, developerSecretArn: binding.developerSecretArn, assetRef, target: { ...target, policy },
     principal: { id: principal.id, keyId: principal.keyId, publicKey: principal.publicKey } });
 }
 function create(event, currency) {

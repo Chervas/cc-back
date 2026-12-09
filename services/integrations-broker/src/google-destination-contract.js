@@ -4,6 +4,7 @@ const A = require('./google-action-management-contract');
 const { enhancedPolicySchema, validateEnhancedPolicyWindow } = require('./google-data-manager-contract');
 const enhancedDefault = require('./google-enhanced-default');
 const { fail } = require('./errors');
+const { ADDITIONAL_EVENTS, allowedBy } = require('./google-conversion-events');
 const OPERATIONS = Object.freeze(Object.fromEntries(['authorize', 'status', 'revoke']
   .map(name => [name, 'google.ads.conversion_destinations.' + name + '.v1'])));
 const object = (properties, required = Object.keys(properties)) => ({ type: 'object', additionalProperties: false, properties, required });
@@ -15,7 +16,9 @@ const enhancedPolicies = { type: 'array', minItems: 1, maxItems: 10, items: obje
 }) };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000,
-  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true }, enhancedPolicies }, ['assetRef', 'events', 'sources']) },
+  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true }, enhancedPolicies,
+    additionalEvents: { type: 'array', minItems: 1, maxItems: ADDITIONAL_EVENTS.length, uniqueItems: true, items: { enum: ADDITIONAL_EVENTS } },
+  }, ['assetRef', 'events', 'sources']) },
   enhancedDefaults: { type: 'array', minItems: 1, maxItems: 30, items: enhancedDefault.authoritySchema },
 }, ['accounts']);
 const authorizationInput = { planId: uuid,
@@ -41,7 +44,8 @@ function validateBinding(binding) {
   const seen = new Set();
   for (const row of binding.googleDataManagerEnrollment.accounts) {
     const policy = binding.googleAdsActionManagement?.accounts.find(item => item.assetRef === row.assetRef);
-    if (!policy || seen.has(row.assetRef) || row.events.some(event => !policy.events.includes(event))
+    if (!policy || seen.has(row.assetRef) || [...row.events, ...(row.additionalEvents || [])].some(event => !allowedBy(policy, event))
+      || row.additionalEvents?.some(event => row.events.includes(event))
       || row.allowClickDelivery && !A.enrollmentScope(binding, row.assetRef)) fail('invalid_request');
     const enhancedTargets = new Set();
     for (const grant of row.enhancedPolicies || []) {
@@ -59,7 +63,7 @@ function validateBinding(binding) {
 function resource(binding, assetRef, targets) {
   const account = require('./google-ads-contract').resource(binding, assetRef);
   const policy = binding.googleDataManagerEnrollment?.accounts.find(row => row.assetRef === assetRef);
-  if (!policy || targets.some(row => !policy.events.includes(row.event) || row.sources.some(source => !policy.sources.includes(source)))) fail('scope_denied');
+  if (!policy || targets.some(row => !allowedBy(policy, row.event) || row.sources.some(source => !policy.sources.includes(source)))) fail('scope_denied');
   return { ...account, policy, quotaProjectId: binding.googleDataManager.quotaProjectId };
 }
 function scopeDigest(binding, assetRef, targets, principal, actionScope) {
