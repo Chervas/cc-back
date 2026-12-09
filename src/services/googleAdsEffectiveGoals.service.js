@@ -8,7 +8,7 @@ const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGo
 const { EVENT_CATALOG, existingGoogleMeasurement, mapConversionActionRow, inspectCanonicalConversion, conversionFingerprint } = require('./googleAdsConversionPreparation.service');
 const { safe } = require('./googleAdsBrokerReader.service');
 const { reviewWorkspaceGoal } = require('./googleAdsWorkspaceGoalReview.service');
-const { workspaceSignalDecision } = require('./campaignWorkspaceSignalPolicy.service');
+const { workspaceSignalDecision, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { MAX_TAG_ACTIONS } = require('../../services/integrations-broker/src/google-effective-goals-contract');
 const { isTagTarget } = require('../../services/integrations-broker/src/google-web-tag-target');
 const { areDestinationsCurrent, landingPages, loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
@@ -323,7 +323,7 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
       const membership = goal?.proposal?.event === 'lead' && models.IntakeConfig
         ? Array.isArray(binding?.workspace_allowed_action_ids) && revision ? { allowedIds: binding.workspace_allowed_action_ids, ownedGoal,
             verifiedEvents: revision.verifiedEvents.filter(row => workspaceSignalDecision({ setting: revision.setting, provider: 'google_ads',
-              accountId: customerId, campaignId, eventName: row.event }).allowed) } : null
+              accountId: customerId, campaignId, eventName: row.event, crmEventSource: CRM_MILESTONE_SOURCE }).allowed) } : null
         : undefined;
       review = await reviewGoal({ runtime, campaignId, proposal: goal?.proposal, expectedActionId: actionId,
         membership, requestedPrimaryIds: goalReview.primaryIds,

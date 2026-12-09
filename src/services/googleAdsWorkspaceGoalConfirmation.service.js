@@ -3,7 +3,7 @@
 const { hash } = require('./googleAdsGoalPolicyJournal.service');
 const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGooglePreparation.service');
 const { settingScope, campaignIncluded } = require('./campaignWorkspaceSettings.service');
-const { workspaceSignalDecision } = require('./campaignWorkspaceSignalPolicy.service');
+const { workspaceSignalDecision, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { normalizeConfiguredAccounts } = require('../../services/integrations-broker/src/google-goal-policy-plan');
 
 const CONFIRMATION_MS = 5 * 60 * 1000;
@@ -123,7 +123,7 @@ function createWorkspaceGoalAuthority({ models, now = Date.now, enabled = worksp
     if (account.workspace_primary_action_ids && (workspace.selectedEvents || []).some(({ event, action_id, action_fingerprint }) =>
       !proof.events.some(row => row.event === event && row.action_id === action_id && row.action_fingerprint === action_fingerprint
         && row.state === 'verified' && row.error === null) || !workspaceSignalDecision({ setting: context.setting, provider: 'google_ads',
-        accountId: account.customer_id, campaignId: workspace.campaignId, eventName: event }).allowed)) {
+        accountId: account.customer_id, campaignId: workspace.campaignId, eventName: event, crmEventSource: CRM_MILESTONE_SOURCE }).allowed)) {
       fail('GOAL_POLICY_WORKSPACE_PREPARATION_CHANGED');
     }
     await assertOwnership({ models, setting: context.setting, scope, campaign, transaction });
