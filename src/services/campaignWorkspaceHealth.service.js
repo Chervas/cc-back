@@ -151,7 +151,7 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
         'Google permite publicar estos anuncios con limitaciones. Consulta los motivos antes de modificar su contenido.',
         `limited:${row.campaign.id}`);
     }
-    if (!row.campaign.assigned) add(row, 'reception', 'Falta asignar la campaña a una clínica',
+    if (!row.campaign.assigned && !row.campaign.groupClinicIds?.length) add(row, 'reception', 'Falta asignar la campaña a una clínica',
       'La cuenta es compartida. Sus leads y resultados no se han atribuido a ninguna sede.',
       'Confirma a qué clínica pertenece la campaña.', null, 'critical');
     if (observed.reception?.checked && observed.reception.state !== 'unverified') {

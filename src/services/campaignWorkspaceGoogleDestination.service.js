@@ -79,6 +79,13 @@ function googleDestinationDetection(raw) {
   return value?.source === SOURCE && value.version === 1 ? value : null;
 }
 
+function googleGroupReportingSnapshot(raw) {
+  const detection = googleDestinationDetection(raw);
+  const snapshot = detection?.status === 'checked' && detection.complete === true ? detection : detection?.last_complete_web;
+  if (snapshot?.kind !== 'web' || !Array.isArray(snapshot.urls) || !snapshot.urls.length || !Number.isFinite(Date.parse(snapshot.checked_at))) return null;
+  return { kind: 'web', urls: snapshot.urls, checked_at: snapshot.checked_at };
+}
+
 function canInspectUnassignedGoogleCampaign({ scope, campaign, inventory }) {
   if (campaign.provider !== 'google_ads' || campaign.assigned || !scope.groupId || scope.isAll) return false;
   const account = inventory.accounts?.find(row => row.provider === 'google_ads' && row.id === campaign.account_id);
@@ -311,7 +318,9 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
     await permitted(); const context = await googleDestinationContext({ models, scope, reference, loadInventory, now: now(), transaction });
     if (context.revision !== input.revision) fail('workspace_google_check_conflict');
     if (googleDestinationCheck(context.detection, now()).status === 'checking') fail('workspace_google_check_busy');
-    await store(context, { ...context.detection, version: 1, source: SOURCE, status: 'checking', complete: false,
+    const reportSnapshot = !context.campaign.assigned && googleGroupReportingSnapshot(context.cached.destination_detection);
+    await store(context, { ...context.detection, ...(reportSnapshot ? { last_complete_web: reportSnapshot } : {}),
+      version: 1, source: SOURCE, status: 'checking', complete: false,
       started_at: now().toISOString(), run_id: runId }, transaction);
     return context;
   });
@@ -348,11 +357,13 @@ async function refreshGoogleDestinations({ models, scope, actorId, input, hasAcc
   }
   await checkTransaction(models.sequelize, 'finalize', async transaction => {
     const context = await currentContext(transaction);
-    await store(context, { ...detection, access_fingerprint: context.account.fingerprint }, transaction);
+    const lastComplete = !context.campaign.assigned && !detection.complete && context.detection.last_complete_web;
+    await store(context, { ...detection, ...(lastComplete ? { last_complete_web: lastComplete } : {}),
+      access_fingerprint: context.account.fingerprint }, transaction);
   });
   return { success: true };
 }
 
 module.exports = { SOURCE, TTL_MS, CACHE_KEY, googleCampaignReference, googleDestinationDetection, googleDestinationCheck, googleDestinationAccessError,
-  canInspectUnassignedGoogleCampaign, googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations,
+  googleGroupReportingSnapshot, canInspectUnassignedGoogleCampaign, googleDestinationContext, inspectGoogleDestinations, refreshGoogleDestinations,
   saveObservedGoogleDestination, retryableDestinationErrors };

@@ -155,6 +155,8 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
 
 function leadCampaign(lead, campaigns) {
   if (lead.advertising_identity_conflict === true) return null;
+  if (lead.group_web_campaign_id && lead.channel === 'paid' && campaigns.some(campaign =>
+    campaign.id === lead.group_web_campaign_id && campaign.groupClinicIds?.includes(number(lead.clinica_id)))) return lead.group_web_campaign_id;
   const identity = canonicalLeadAdvertisingIdentity(lead);
   if (identity && ['paid', null, undefined].includes(lead.channel)) return campaigns.find(campaign =>
     campaign.provider === identity.provider && campaign.clinicId === number(lead.clinica_id)
@@ -207,6 +209,8 @@ function withFreshGoogleCampaignStates(campaigns, metricRows, now = new Date()) 
 
 function aggregateReport({ campaigns, facts = [], leads = [], appointments = [], ads = [], budgetAttribution = null, period, now = new Date() }) {
   const rows = campaigns.map(campaign => ({ campaign, current: empty(), previous: empty(),
+    ...(campaign.groupClinicIds?.length ? { clinicResults: campaign.groupClinicIds.map(clinicId => ({ clinicId,
+      current: { leads: 0, appointments: 0 }, previous: { leads: 0, appointments: 0 } })) } : {}),
     daily: Array.from({ length: period.days }, (_, i) => ({ date: dateShift(period.start, i), leads: 0, appointments: 0 })),
     ads: [], receptionReady: false, performance: campaign.paused ? 'paused' : 'insufficient',
     coverage: { spend: false, previousSpend: false, latestMetricDate: null, updatedAt: null, recentSpend: 0, recentLeads: 0 },
@@ -214,7 +218,7 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
   const index = new Map(rows.map(row => [row.campaign.id, row]));
   const periodKey = day => !day || day < period.previousStart || day > period.end ? null : day < period.start ? 'previous' : 'current';
   if (budgetAttribution) {
-    const amounts = new Map(rows.filter(row => row.campaign.assigned && budgetAttribution.supportedProviders.includes(row.campaign.provider))
+    const amounts = new Map(rows.filter(row => (row.campaign.assigned || row.clinicResults) && budgetAttribution.supportedProviders.includes(row.campaign.provider))
       .map(row => [row.campaign.id, { current: { amount: 0, count: 0 }, previous: { amount: 0, count: 0 } }]));
     for (const allocation of budgetAttribution.allocations) {
       const target = periodKey(dayOf(allocation.acceptedAt));
@@ -279,6 +283,8 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     if (!key) { if (target === 'current' && lead.channel === 'paid') unattributedLeads++; continue; }
     const row = index.get(key);
     row[target].leads++;
+    const clinic = row.clinicResults?.find(result => result.clinicId === number(lead.clinica_id));
+    if (clinic) clinic[target].leads++;
     const daily = row.daily.find(point => point.date === day);
     if (daily) daily.leads++;
     if (day >= recentStart) row.coverage.recentLeads++;
@@ -296,6 +302,8 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     if (!target) continue;
     booked.push({ ...match, target });
     match.row[target].appointments++;
+    const clinic = match.row.clinicResults?.find(result => result.clinicId === match.clinicId);
+    if (clinic) clinic[target].appointments++;
     const daily = match.row.daily.find(point => point.date === day);
     if (daily) daily.appointments++;
   }
@@ -376,7 +384,7 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     row.adAttribution.unattributed[target].accepted = Math.round(row.adAttribution.unattributed[target].accepted * 100 - allocation.amountCents) / 100;
   }
   for (const row of rows) {
-    if (!row.campaign.assigned) {
+    if (!row.campaign.assigned && !row.clinicResults) {
       row.current.leads = row.previous.leads = null;
       row.current.appointments = row.previous.appointments = null;
       for (const target of ['current', 'previous']) {
@@ -412,7 +420,7 @@ function aggregateReport({ campaigns, facts = [], leads = [], appointments = [],
     row.performance = row.campaign.paused ? 'paused' : !fresh || !comparable ? 'insufficient'
       : cpl(row.current) / cpl(row.previous) >= 1.25 ? 'attention' : 'stable';
   }
-  const included = rows.filter(row => row.campaign.assigned);
+  const included = rows.filter(row => row.campaign.assigned || row.clinicResults);
   const currencies = new Set(included.map(row => row.campaign.currency || null));
   const currency = currencies.size === 1 ? [...currencies][0] : null;
   const sum = key => included.reduce((total, row) => ({

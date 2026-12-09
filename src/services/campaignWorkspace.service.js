@@ -18,8 +18,10 @@ const { loadMetaSignalEvidence } = require('./campaignWorkspaceSignalEvidence.se
 const { loadGoogleSignalEvidence } = require('./campaignWorkspaceGoogleSignalEvidence.service');
 const { deriveMetaCampaignSpendFacts } = require('./campaignWorkspaceMetaSpend.service');
 const { attachMetaSpendCurrencies } = require('./campaignWorkspaceMetaCurrency.service');
+const { groupWebsiteRoutes, attachGroupWebsiteLeadRoutes } = require('./campaignWorkspaceGroupWeb.service');
 
-const LEAD_FIELDS = ['id', 'clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail', 'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'created_at'];
+const LEAD_FIELDS = ['id', 'clinica_id', 'grupo_clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail',
+  'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'event_id', 'landing_url', 'page_url', 'created_at'];
 const GOOGLE_MAPPING_FIELDS = ['id', 'customerId', 'descriptiveName', 'currencyCode', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'lastSyncedAt'];
 const META_MAPPING_FIELDS = ['id', 'metaAssetId', 'metaAssetName', 'clinicaId', 'grupoClinicaId', 'assignmentScope', 'ad_account_refreshed_at', 'additionalData'];
 
@@ -116,7 +118,7 @@ function aggregateCommercialWorkspace(input) {
   return report;
 }
 
-async function loadWorkspaceInventory({ models, scope, transaction = null, accountReference = null }) {
+async function loadWorkspaceInventory({ models, scope, transaction = null, accountReference = null, includeReportInventory = false }) {
   if (!scope.clinicIds?.length) throw Object.assign(new Error('empty_scope'), { status: 400 });
   const selectedClinics = await models.Clinica.findAll({ where: { id_clinica: { [Op.in]: scope.clinicIds } },
     attributes: ['id_clinica', 'grupoClinicaId', 'nombre_clinica', 'estado_clinica'], raw: true, transaction });
@@ -195,7 +197,8 @@ async function loadWorkspaceInventory({ models, scope, transaction = null, accou
     return { ...account, shared: owners.some(owner => owner.groupId) || new Set(owners.map(owner => owner.clinicId)).size > 1,
       sharedOutsideScope: !ownsCampaignAccount({ ...scope, authorizedGroupIds: authorizedGroups }, owners) };
   });
-  return { selectedClinics, groups, authorizedGroups, google, meta, campaigns, accounts, ...(accountReference ? { inventory } : {}) };
+  return { selectedClinics, groups, authorizedGroups, google, meta, campaigns, accounts,
+    ...(accountReference || includeReportInventory ? { inventory } : {}) };
 }
 
 function workspaceAccounts(google, meta) {
@@ -223,13 +226,17 @@ function selectedByWorkspace(campaign, inventory, settings, scope) {
 
 async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) {
   const period = reportPeriod(days, now);
-  const inventory = await loadWorkspaceInventory({ models, scope });
+  const inventory = await loadWorkspaceInventory({ models, scope, includeReportInventory: !!scope.groupId });
   const { selectedClinics, groups, campaigns: availableCampaigns } = inventory;
   const settings = await models.CampaignWorkspaceSetting.findAll({ where: { [Op.or]: [
     { scope_type: 'clinic', scope_id: { [Op.in]: scope.clinicIds } },
     ...(groups.length ? [{ scope_type: 'group', scope_id: { [Op.in]: groups } }] : []),
   ] }, raw: true });
-  let campaigns = availableCampaigns.filter(campaign => selectedByWorkspace(campaign, inventory, settings, scope));
+  const installations = await loadLandingInstallations({ models, selectedClinics, groups });
+  const groupRoutes = groupWebsiteRoutes({ scope, inventory, settings, installations, now });
+  let campaigns = availableCampaigns.filter(campaign => groupRoutes.has(campaign.id)
+    || selectedByWorkspace(campaign, inventory, settings, scope)).map(campaign => groupRoutes.has(campaign.id)
+    ? { ...campaign, groupClinicIds: groupRoutes.get(campaign.id).clinicIds } : campaign);
   const googleCampaigns = campaigns.filter(c => c.provider === 'google_ads');
   const metaCampaigns = campaigns.filter(c => c.provider === 'meta_ads');
   const dateWhere = { [Op.between]: [period.previousStart, period.end] };
@@ -269,14 +276,15 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
   facts.push(...deriveMetaCampaignSpendFacts({ campaigns, facts, ads }));
   await attachMetaSpendCurrencies({ models, scope, inventory, campaigns, facts });
   await attachLeadAdvertisingIdentities({ models, leads });
+  await attachGroupWebsiteLeadRoutes({ models, leads, routes: groupRoutes });
   leads = await loadReportingPatientContexts({ models, leads });
   // The budget reader still follows its explicit lead/appointment chain. A care lead
   // cannot supply a commercial origin, including when the lead predates the report.
   const commercialModels = { ...models, LeadIntake: { findAll: async options =>
     (await loadReportingPatientContexts({ models, leads: await models.LeadIntake.findAll(options) })).filter(isCommercialLead) } };
-  const budgetAttribution = await loadBudgetCampaignAttribution({ models: commercialModels, campaigns, ads, period });
+  const budgetAttribution = await loadBudgetCampaignAttribution({ models: commercialModels, campaigns, ads, period, groupRoutes });
   const metrics = aggregateCommercialWorkspace({ campaigns, facts, leads, appointments, ads, budgetAttribution, period, now });
-  const evidence = await loadWebEvidence({ models, campaigns, selectedClinics, groups, scope, now });
+  const evidence = await loadWebEvidence({ models, campaigns, selectedClinics, groups, scope, now, installations });
   const signals = await loadMetaSignalEvidence({ models, campaigns, selectedClinics, now });
   for (const [campaignId, delivery] of signals) evidence.set(campaignId, { ...evidence.get(campaignId), signals: delivery });
   const googleSignals = await loadGoogleSignalEvidence({ models, campaigns, selectedClinics, now });
@@ -293,8 +301,8 @@ async function loadCampaignWorkspace({ models, scope, days, now = new Date() }) 
   };
 }
 
-async function loadWebEvidence({ models, campaigns, selectedClinics, groups, scope = null, now, transaction = null }) {
-  const installations = await loadLandingInstallations({ models, selectedClinics, groups, transaction });
+async function loadWebEvidence({ models, campaigns, selectedClinics, groups, scope = null, now, transaction = null, installations: loadedInstallations }) {
+  const installations = loadedInstallations || await loadLandingInstallations({ models, selectedClinics, groups, transaction });
   const captureByClinic = new Map([...installations].map(([clinicId, { record }]) => [clinicId, {
     forms: record?.config?.features?.form_intercept_enabled === true,
     phone: record?.config?.features?.tel_modal_enabled === true,
