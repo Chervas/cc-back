@@ -63,6 +63,28 @@ test('historical recovery remains visible without proving automatic reception, e
   h.state.audits.push(receipt('50', { lead_intake_id: 80, received_at: '2026-09-10T12:30:00Z' }));
   assert.equal((await h.read()).get(h.state.campaign.id).reception.ready, true);
 });
+test('a deferred page check reports its schedule alongside the last exact automatic receipt', async () => {
+  const h = harness();
+  const env = { META_MARKETING_LEADGEN_ENABLED: 'true', META_APP_ID: '9' };
+  const [proof] = h.state.jobs;
+  const resumeAt = '2026-09-10T15:40:00.000Z';
+  h.state.jobs.unshift({ ...proof, id: 4, status: 'waiting', next_run_at: resumeAt, result_summary: null });
+  h.state.audits = [receipt(), receipt('51', { received_at: '2026-09-10T14:00:00Z' }),
+    receipt('50', { lead_intake_id: 99, received_at: '2026-09-10T14:30:00Z', historical_recovery: { source: 'accepted_receipt' } })];
+  const result = (await h.read()).get(h.state.campaign.id);
+  assert.deepEqual(result.metaFormReception, { lastReceivedAt: '2026-09-10T14:00:00.000Z', retryAt: resumeAt });
+  assert.equal(result.nativePageCheckPending, false);
+  assert.equal((await h.targets(env))[0].job.id, 4, 'the scheduler still owns the original job');
+  assert.equal(result.reception.ready, false);
+  assert.ok(result.forms.every(form => form.state === 'waiting' && form.pageCheckRetryAt === resumeAt));
+  h.state.campaign.nativeForms[1].metadataAccessible = false;
+  const withAccessIssue = (await h.read()).get(h.state.campaign.id);
+  assert.equal(withAccessIssue.reception.state, 'action_required');
+  assert.equal(withAccessIssue.metaFormReception.retryAt, null, 'the campaign surfaces permissions before the scheduled retry');
+  assert.equal(withAccessIssue.forms[0].pageCheckRetryAt, resumeAt);
+  h.state.jobs.shift();
+  assert.equal((await h.read()).get(h.state.campaign.id).metaFormReception.retryAt, null);
+});
 test('expired, revoked, wrong-group or missing page/account authorization cannot appear ready', async () => {
   for (const mutate of [h => { h.state.assignments = []; }, h => { h.state.connections[0].expiresAt = '2020-01-01'; },
     h => { h.state.connections[0].expiresAt = null; }, h => { h.state.connections[0].expiresAt = 'invalid'; },

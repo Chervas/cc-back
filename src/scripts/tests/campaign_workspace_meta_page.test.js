@@ -174,6 +174,11 @@ test('job status cannot leak another campaign or clinic and contains no payload 
   const h = harness(); h.state.job = { id: 3, type: JOB_TYPE, status: 'running', payload: h.payload(), requested_by: 1 };
   const args = { models: h.models, scope: h.state.scope, input: h.command, jobId: 3, loadInventory: h.loadInventory, reader: h.reader };
   const result = await getPageReceptionJob(args); assert.equal(result.job.status, 'running'); assert.equal(result.job.payload, undefined);
+  const next = new Date(Date.now() + 30 * 60000);
+  Object.assign(h.state.job, { status: 'waiting', next_run_at: next });
+  assert.equal((await getPageReceptionJob(args)).job.retryAt, next.toISOString());
+  h.state.job.next_run_at = new Date(Date.now() - 1);
+  assert.equal((await getPageReceptionJob(args)).job.retryAt, undefined);
   h.state.job.payload.campaign_id = '99'; await assert.rejects(getPageReceptionJob(args), /job_not_found/);
 });
 test('shared page subscriptions retain the existing all-clinic mutation guard', async () => {

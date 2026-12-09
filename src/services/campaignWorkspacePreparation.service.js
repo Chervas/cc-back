@@ -146,6 +146,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     const observation = evidence.get(campaign.id);
     return { ...assessCampaignPreparation(campaign, observation), configurationScope: observation?.configurationScope || null,
       ...(observation?.nativePageCheckPending ? { nativePageCheckPending: true } : {}),
+      ...(observation?.metaFormReception ? { metaFormReception: observation.metaFormReception } : {}),
       ...(observation?.webPages?.length ? { webPages: observation.webPages, webCheckPending: observation.webCheckPending } : {}) };
   });
   const assigned = checks.filter(row => row.campaign.assigned);
@@ -192,7 +193,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const installations = campaigns.map(campaign => evidence.get(campaign.id)?.installationRevision || null);
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
-  const approvalBody = { ...body, campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, ...check }) => ({ ...check,
+  const approvalBody = { ...body, campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, metaFormReception: _metaFormReception, ...check }) => ({ ...check,
     ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution,
       formCaptureDisabled: _captureDiagnostic, ...page }) => page) } : {}),
   })) };

@@ -3,7 +3,7 @@
 const { Op, Sequelize } = require('sequelize');
 const { metaAdvertisingIdentity } = require('./leadAdvertisingIdentity.service');
 const { graphId } = require('./campaignWorkspaceMetaDestination.service');
-const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, canAutomaticallyCheckPage } = require('./campaignWorkspaceMetaPage.service');
+const { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, canAutomaticallyCheckPage, pageReceptionRetryAt } = require('./campaignWorkspaceMetaPage.service');
 const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
 
 const RECEIPT_WINDOW = 7 * 86400000;
@@ -56,7 +56,7 @@ async function loadNativePageStates({ models, campaigns, selectedClinics, scope 
     value.job = await models.JobRequest.findOne({ where: { type: JOB_TYPE,
       payload: { asset_id: Number(value.page.id), account_asset_id: Number(value.account.id), fingerprint },
       [Op.or]: [{ updated_at: { [Op.gte]: new Date(+now - DESTINATION_WINDOW) } }, { status: { [Op.in]: ACTIVE_PAGE_JOBS } }],
-    }, attributes: ['id', 'status', 'result_summary', 'error_message'], raw: true, transaction, order: [['id', 'DESC']] });
+    }, attributes: ['id', 'status', 'next_run_at', 'result_summary', 'error_message'], raw: true, transaction, order: [['id', 'DESC']] });
   }
   return new Map(eligible.map(campaign => {
     const clinic = selectedClinics.find(row => Number(row.id_clinica) === campaign.clinicId);
@@ -134,10 +134,12 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
         && job.result_summary?.proof?.job_id === Number(job.id)
         && pageProof({ ...page, brokerProof: job.result_summary.proof }, now, pair.authority.page.appId);
       const pageWaiting = !!job && job.status !== 'completed';
+      const retryAt = pageReceptionRetryAt(job, now);
       const key = [campaign.clinicId, campaign.account_id, campaign.campaign_id, form.pageId, form.id].join(':');
       const received = receipts.get(key), recovered = recoveries.get(key);
       return { ...form, pageName: page?.metaAssetName || null, connected: !!page, receivedAt: received ? new Date(received).toISOString() : null,
         ...(recovered ? { recoveredAt: new Date(recovered).toISOString() } : {}),
+        ...(retryAt ? { pageCheckRetryAt: retryAt } : {}),
         pageScope: page ? scopeKey(page) : null, canCheckPage: !checkPending && !!page, subscription: proof || null,
         state: accessRequired || !form.metadataAccessible || proof?.state === 'access_required'
           || job?.error_message === 'workspace_meta_permissions_required' ? 'access_required'
@@ -150,7 +152,11 @@ async function loadNativeFormEvidence({ models, campaigns, selectedClinics, scop
     const ready = !!accountReady && fresh && forms.length > 0 && forms.every(form => form.state === 'receiving');
     const configured = !!accountReady && fresh && forms.length > 0 && forms.every(form => ['prepared', 'receiving'].includes(form.state));
     const actionRequired = !accountReady || forms.some(form => ['access_required', 'page_required', 'page_unknown', 'subscription_required'].includes(form.state));
-    return [campaign.id, { forms, nativePageCheckPending: automaticPageTargets(campaign, pageState, now).length > 0,
+    const lastReceivedAt = forms.map(form => form.receivedAt).filter(Boolean).sort().at(-1);
+    const retryAt = actionRequired ? null : forms.map(form => form.pageCheckRetryAt).filter(Boolean).sort()[0];
+    const nativePageCheckPending = automaticPageTargets(campaign, pageState, now).some(({ job }) => !pageReceptionRetryAt(job, now));
+    return [campaign.id, { forms, nativePageCheckPending,
+      ...(lastReceivedAt || retryAt ? { metaFormReception: { lastReceivedAt: lastReceivedAt || null, retryAt: retryAt || null } } : {}),
       reception: { checked: true, ready, configured,
       state: ready ? 'verified' : configured ? 'pending_confirmation' : actionRequired ? 'action_required' : 'unverified',
       checkedAt: ready ? forms.map(form => form.receivedAt).sort()[0] : null,

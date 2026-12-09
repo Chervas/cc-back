@@ -86,6 +86,19 @@ test('a review revision changes with settings or readiness but not with polling 
   f.state.setting.version--; f.state.evidence.clear();
   assert.notEqual((await f.read()).revision, first.revision); assert.equal((await f.read()).receptionReady, false);
 });
+test('a Meta page retry date and informational receipt do not invalidate an activation review', async () => {
+  const f = fixture();
+  const native = { ...campaign, id: 'meta_ads:123:7', provider: 'meta_ads', destination: 'native' };
+  f.state.campaigns = [native];
+  f.state.setting.accounts[0].provider = 'meta_ads';
+  const observation = { reception: { checked: true, ready: false, state: 'unverified' } };
+  f.state.evidence = new Map([[native.id, observation]]);
+  const before = await f.read();
+  observation.metaFormReception = { lastReceivedAt: '2026-09-10T12:00:00.000Z', retryAt: '2026-09-10T14:30:00.000Z' };
+  const after = await f.read();
+  assert.deepEqual(after.campaigns[0].metaFormReception, observation.metaFormReception);
+  assert.equal(after.revision, before.revision);
+});
 test('the workspace mode takes precedence only over its own reception contract', async () => {
   const f = fixture(); f.state.setting.activation = { schema_version: 2, mode: 'optimize', status: 'active' };
   f.state.clinicConfig = { assignment_scope: 'clinic', clinic_id: 1, config: { campaigns: {

@@ -72,8 +72,16 @@ async function pageContext({ models, scope, input, loadInventory, transaction = 
   return { ...context, pair, page: described, fingerprint: pageFingerprint(described) };
 }
 
+function pageReceptionRetryAt(job, now = new Date()) {
+  if (job?.status !== 'waiting' || !job.next_run_at) return null;
+  const retryAt = +new Date(job.next_run_at);
+  return retryAt > +now && retryAt - +now <= MAX_AGE ? new Date(retryAt).toISOString() : null;
+}
+
 function publicJob(job) {
+  const retryAt = pageReceptionRetryAt(job);
   return { id: job.id, status: job.status, action: job.payload?.action,
+    ...(retryAt ? { retryAt } : {}),
     error: job.status === 'failed' ? (job.error_message?.startsWith('workspace_meta_') ? job.error_message : 'workspace_meta_unavailable') : null };
 }
 
@@ -222,4 +230,4 @@ async function runPageReceptionJob(payload, job, overrides = {}) {
 }
 
 module.exports = { JOB_TYPE, ACTIVE_PAGE_JOBS, pageFingerprint, pageProof, pageCommand, pageContext, inspectPage, assertPageMutation,
-  requestPageReception, getPageReceptionJob, runPageReceptionJob, canAutomaticallyCheckPage, queueAutomaticPageReception };
+  requestPageReception, getPageReceptionJob, runPageReceptionJob, canAutomaticallyCheckPage, queueAutomaticPageReception, pageReceptionRetryAt };
