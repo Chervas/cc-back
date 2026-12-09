@@ -156,7 +156,7 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
 }
 
 async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
-  loadContext, loadEvidence, assess, proposalCampaignId }) {
+  loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead }) {
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
   const catalogue = new Map(listed.actions.map(action => [action.id, action]));
   const confirmed = new Map(actions.map(row => {
@@ -185,7 +185,7 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
       return replaceCurrentGoal || supportsBidding ? [{ result: { ...result, period: attribution.period }, fingerprint, replaceCurrentGoal, supportsBidding }] : [];
     });
     const leadId = listed.clinicaclick_mapping?.lead;
-    if (reviewGoal && campaign.destination === 'web' && !goal.actions.some(action => action.clinicaclick_event || action.id === leadId)
+    if (allowInitialLead && reviewGoal && campaign.destination === 'web' && !goal.actions.some(action => action.clinicaclick_event || action.id === leadId)
       && !inspectCanonicalConversion({ listed, customerId, conversionActionId: leadId, event: 'lead' })) {
       const fingerprint = conversionFingerprint(catalogue.get(leadId));
       if (confirmed.get(leadId) === fingerprint) signals.push({ result: { event: 'lead', clinic_id: campaign.clinicId,
@@ -284,7 +284,7 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     if (listed) {
       revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
         attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
-        proposalCampaignId: goalReview?.campaignId }).catch(() => {});
+        proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId) }).catch(() => {});
     }
     let review, candidate, goal;
     if (goalReview) {
