@@ -1103,6 +1103,90 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     assert.equal(await models.MetaSignalDelivery.count(), metaDeliveriesBeforeClicks);
     report.checks.push('a landing without a form or call needs an exact WhatsApp receiver even if another landing of its campaign is ready');
+
+    // Both clinics can approve one shared campaign. The worker checks the same
+    // installation and original signed receipt before handing anything to Google.
+    const sharedCampaignId = '3002';
+    const sites = await Promise.all(independentSites.map(installation => installation.reload()));
+    const sharedUrls = sites.map(installation => `https://${installation.domains[0]}/campana-compartida/`);
+    await models.ExternalCampaignInventory.update({ last_seen_at: new Date(), status: 'ENABLED', destination_detection: {
+      workspace_google: { version: 1, source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: new Date().toISOString(),
+        kind: 'web', urls: sharedUrls, forms: [] },
+    } }, { where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: sharedCampaignId } });
+    for (const [index, installation] of sites.entries()) {
+      await observePage(installation.clinic_id, sharedUrls[index], async () => ({ status: 'verified', form_probe: 'verified',
+        server_form: true, contact_actions: { form: true, phone: false, whatsapp: false } }));
+    }
+    const previousSettings = await ok(request('GET', '/configuration', undefined, groupScope));
+    await ok(request('PUT', '/configuration', { expected_version: previousSettings.configuration.version,
+      accounts: [{ ...google, include_future: false, campaign_ids: [sharedCampaignId] }] }, groupScope));
+    const checkedAtTime = Date.now() - 1500;
+    const grant = { connection: { id: 2, accessToken: 'offline-fixture' }, grantFingerprint: 'd'.repeat(64) };
+    const verify = async () => ({ destinationId: '900', grant });
+    const activationClinics = [];
+    partialSignalEvidence = {
+      loadEvidence: loadWebEvidence,
+      loadSignalReview: async () => ({
+        review: { enabled: true, ready: true, accounts: [{ ...google, ready: true, status: 'ready',
+          checked_at: new Date(checkedAtTime).toISOString(), expires_at: new Date(checkedAtTime + 86400000).toISOString(),
+          events: [{ event: 'lead', ready: true, destination_id: '900' }],
+        }] },
+        authorization: { schema_version: 1, clinic_ids: [81, 82],
+          destinations: [{ ...google, grant_fingerprint: grant.grantFingerprint, connection_id: 2,
+            events: [{ event: 'lead', destination_id: '900' }],
+          }] },
+      }),
+      resolveRoute: options => {
+        activationClinics.push(options.clinicId);
+        return resolveWorkspaceSignalRoute({ ...options, verify });
+      },
+    };
+    const beforeShared = await ok(request('GET', '/preparation', undefined, groupScope));
+    const [preparedShared] = beforeShared.campaigns;
+    assert.deepEqual(preparedShared.campaign.groupClinicIds, [81, 82]);
+    assert.equal(preparedShared.googleFormTestVerified, true);
+    assert.deepEqual(preparedShared.webPages.map(page => page.clinicId), [81, 82]);
+    const afterShared = await ok(request('PUT', '/activation', {
+      ...activation(beforeShared), signals: { enabled: true, accounts: [google] },
+    }, groupScope));
+    assert.deepEqual(activationClinics, [81, 82]);
+    assert.deepEqual(afterShared.configuration.activation.signals.accounts,
+      [{ ...google, shared_web_campaign_ids: [sharedCampaignId] }]);
+    const { runWebSignalJob } = require('../../services/campaignWorkspaceWebSignalJob.service');
+    const { resolveWorkspaceGoogleWebContext } = require('../../services/campaignWorkspaceGoogleConversion.service');
+    const { loadSharedGoogleReceipt } = require('../../services/campaignWorkspaceSharedGoogleReceipt.service');
+    for (const [index, installation] of sites.entries()) {
+      const clinicId = installation.clinic_id;
+      const pageUrl = sharedUrls[index];
+      const contact = await submit({ clinic_id: clinicId, source: 'web', source_detail: 'web_form', channel: 'paid',
+        event_id: `qa-google-shared-${clinicId}`, page_url: pageUrl,
+        attribution: { google_ads_customer_id: groupAccount, google_ads_campaign_id: sharedCampaignId, gclid: `click-qa-${clinicId}` },
+        consentimiento_canal: { marketing: true, ad_user_data: 'granted' },
+        form_submission: { form_id: 'shared-form', page_url: pageUrl, fields: {
+          nombre: 'Interesado ficticio del grupo', email: `campana-compartida-${clinicId}@example.invalid`,
+        } },
+      }, installation.hmac_key);
+      assert.equal(contact.status, 201, JSON.stringify(contact.body));
+      const originalLead = await models.LeadIntake.findByPk(contact.body.id, { raw: true });
+      assert.ok(await loadSharedGoogleReceipt({ models, lead: originalLead, recordId: Number(installation.id) }));
+      const jobs = await models.JobRequest.findAll({ where: { type: WEB_SIGNAL_JOB }, raw: true });
+      const job = jobs.find(row => row.payload.lead_id === Number(contact.body.id));
+      assert.ok(job);
+      const sent = await runWebSignalJob(job.payload, job, { models,
+        resolveGoogle: options => resolveWorkspaceGoogleWebContext({ ...options, verifyRoute: verify, readConnection: async () => ({
+          accessToken: 'offline-fixture', expiresAt: new Date(Date.now() + 600000),
+        }) }),
+        sendGoogle: async input => {
+          assert.equal(input.clinicId, clinicId);
+          assert.equal(input.customData.campaign_id, sharedCampaignId);
+          await input.dependencies.validateSource();
+          return { accepted: true, audit_id: 1 };
+        },
+      });
+      assert.equal(sent.status, 'completed', JSON.stringify(sent));
+    }
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    report.checks.push('the same shared campaign can authorize two clinic websites and the real intake and worker check each original receipt before sending');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }
