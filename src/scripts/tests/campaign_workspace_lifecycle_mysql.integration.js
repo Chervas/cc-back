@@ -564,6 +564,15 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       },
     });
     assert.deepEqual(backgroundCheck, { status: 'completed', checked: true });
+    const checkTime = Date.now();
+    const resumingTime = new Date(checkTime + 2 * 60 * 60 * 1000);
+    const recheck = { models, hasAccess, now: () => new Date(checkTime),
+      checkMeta: async () => ({ success: true, credential_recheck_at: resumingTime.toISOString(),
+        capi_access: { targets: [{ clinic_id: 82, verified: false, setup_pending: true, check_issue: 'check_unavailable' }] } }) };
+    assert.deepEqual(await runFirstCheck(metaCheck.payload, { ...metaCheck, attempts: 1 }, recheck),
+      { status: 'waiting', nextAllowedAt: resumingTime, reason: 'workspace_meta_credential_pending' });
+    assert.deepEqual(await runFirstCheck(metaCheck.payload, { ...metaCheck, attempts: metaCheck.max_attempts }, recheck),
+      { status: 'completed', checked: true });
     assert.deepEqual((await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true })).activation,
       activeGroup.activation);
     delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
@@ -617,7 +626,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const wrongAccount = await request('PUT', '/activation', { ...authorizeSignals, signals: { enabled: true, accounts: [meta] } }, groupScope);
     assert.equal(wrongAccount.status, 409);
     assert.equal(wrongAccount.body.error, 'workspace_signal_preparation_required');
-    const jobsBeforeActivation = await models.JobRequest.count();
+    const readJobs = () => models.JobRequest.findAll({ attributes: ['type', 'origin'], order: [['id', 'ASC']], raw: true });
+    const jobsBeforeActivation = await readJobs();
     if (browserWidth) {
       await new Promise((resolve, reject) => {
         const run = execFile(process.execPath, [path.join(__dirname, 'fixtures', 'campaign_workspace_chromium.fixture.cjs')],
@@ -648,7 +658,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
-    assert.equal(await models.JobRequest.count(), jobsBeforeActivation);
+    assert.deepEqual(await readJobs(), [...jobsBeforeActivation,
+      { type: 'google_data_manager_diagnostics', origin: 'marketing:google_measurement_activated' }]);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';
