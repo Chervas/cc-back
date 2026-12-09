@@ -13,6 +13,7 @@ const SOURCE = 'workspace_google_ads';
 const TTL_MS = 86400000;
 const CACHE_KEY = 'workspace_google';
 const CHECK_LEASE_MS = 120000;
+const MAX_PARALLEL_DESTINATION_READS = 3;
 const SITELINK_CHANNELS = new Set(['SEARCH', 'PERFORMANCE_MAX', 'VIDEO', 'DEMAND_GEN']);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value);
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value || null)).digest('hex');
@@ -192,23 +193,32 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   const campaignRows = await search('campaign');
   if (campaignRows.length !== 1 || String(campaignRows[0].campaign?.id) !== campaignId) fail('workspace_google_campaign_unavailable');
   const campaign = campaignRows[0].campaign;
-  const groups = await search('ad_groups');
-  const groupIds = new Set(groups.map(row => String(row.adGroup?.id)));
-  const campaignForms = await search('campaign_forms');
-  const accountForms = await search('account_forms');
-  const groupForms = await search('ad_group_forms');
-  const assetGroups = campaign.advertisingChannelType === 'PERFORMANCE_MAX' ? await search('asset_groups') : [];
-  const assetForms = campaign.advertisingChannelType === 'PERFORMANCE_MAX' ? await search('asset_group_forms') : [];
-  const ads = await search('ads');
+  const performanceMax = campaign.advertisingChannelType === 'PERFORMANCE_MAX';
+  const sections = ['ad_groups', 'campaign_forms', 'account_forms', 'ad_group_forms', 'ads'];
+  if (performanceMax) sections.push('asset_groups', 'asset_group_forms');
   const sitelinkSections = SITELINK_CHANNELS.has(campaign.advertisingChannelType)
     ? ['campaign_sitelinks', 'account_sitelinks', 'ad_group_sitelinks'] : [];
-  if (campaign.advertisingChannelType === 'PERFORMANCE_MAX') sitelinkSections.push('asset_group_sitelinks');
-  const sitelinks = [];
-  for (const section of sitelinkSections) {
-    const links = await search(section);
-    for (const row of links) sitelinks.push(destinationContract.project(row, { section, campaignId },
-      { customerId: accountId }, { projected: !!readSection }));
+  if (performanceMax) sitelinkSections.push('asset_group_sitelinks');
+  sections.push(...sitelinkSections);
+  const results = new Map();
+  // Wait for each batch to settle before persisting a proof or releasing the check lease.
+  for (let offset = 0; offset < sections.length; offset += MAX_PARALLEL_DESTINATION_READS) {
+    const batch = sections.slice(offset, offset + MAX_PARALLEL_DESTINATION_READS);
+    const responses = await Promise.allSettled(batch.map(search));
+    const failed = responses.find(result => result.status === 'rejected');
+    if (failed) throw failed.reason;
+    batch.forEach((section, index) => results.set(section, responses[index].value));
   }
+  const groups = results.get('ad_groups');
+  const groupIds = new Set(groups.map(row => String(row.adGroup?.id)));
+  const campaignForms = results.get('campaign_forms');
+  const accountForms = results.get('account_forms');
+  const groupForms = results.get('ad_group_forms');
+  const assetGroups = results.get('asset_groups') || [];
+  const assetForms = results.get('asset_group_forms') || [];
+  const ads = results.get('ads');
+  const sitelinks = sitelinkSections.flatMap(section => results.get(section).map(row =>
+    destinationContract.project(row, { section, campaignId }, { customerId: accountId }, { projected: !!readSection })));
   for (const row of [...groups, ...campaignForms, ...groupForms, ...ads]) if (String(row.campaign?.id) !== campaignId) fail('workspace_google_destination_identity_mismatch');
   for (const row of [...assetGroups, ...assetForms]) if (row.assetGroup?.campaign !== `customers/${accountId}/campaigns/${campaignId}`) fail('workspace_google_destination_identity_mismatch');
   if (groups.some(row => !id(String(row.adGroup?.id)))) fail('workspace_google_destination_identity_mismatch');
