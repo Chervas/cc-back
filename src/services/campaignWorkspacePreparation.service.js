@@ -194,9 +194,11 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   const { campaign_landing_checks: _landingChecks, ...intakeConfig } = intakeRecord?.config || {};
   const installation = intakeRecord ? { ...intakeRecord, config: intakeConfig } : null;
   // Availability of the optional Meta access check can differ inside the activation transaction.
-  const approvalSignals = { ...body.signals, accounts: (body.signals.accounts || []).map(({
-    meta_check_available: _metaCheckAvailable, meta_check_pending: _metaCheckPending, ...account
-  }) => account) };
+  const approvalSignals = { ...body.signals, accounts: (body.signals.accounts || []).map(account => {
+    if (account.error !== 'workspace_signal_rollout_pending') return account;
+    const { meta_check_available: _available, meta_check_pending: _pending, retry_at: _retry, ...review } = account;
+    return { ...review, status: 'pending' };
+  }) };
   const approvalBody = { ...body, signals: approvalSignals,
     campaigns: checks.map(({ webPages, nativePageCheckPending: _nativePageCheck, metaFormReception: _metaFormReception, ...check }) => ({ ...check,
     ...(webPages ? { webPages: webPages.map(({ contactActions: _inventory, attributed: _attribution,

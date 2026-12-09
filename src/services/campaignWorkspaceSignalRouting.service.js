@@ -20,7 +20,8 @@ async function loadSignalRoutingScope({ models, clinicId, transaction = null }) 
 // Resolve destinations from explicit workspace mandates, without using web/widget settings.
 async function resolveWorkspaceSignalRoute({ models, provider, accountId, campaignId, clinicId, eventName,
   crmEventSource = null, now = new Date(), transaction = null, loadScope = loadSignalRoutingScope,
-  verify = input => require('./campaignWorkspaceSignalAuthorization.service').verifySignalDestination(input) }) {
+  verify = input => require('./campaignWorkspaceSignalAuthorization.service').verifySignalDestination(input),
+  assertTransport = assertGoogleAdsGrantTransport }) {
   if (!['google_ads', 'meta_ads'].includes(provider) || !id(accountId)
     || !Number.isSafeInteger(clinicId) || clinicId < 1) fail('workspace_signal_route_invalid');
   const { clinic, owners, settings } = await loadScope({ models, clinicId, transaction });
@@ -45,7 +46,7 @@ async function resolveWorkspaceSignalRoute({ models, provider, accountId, campai
     const current = verified.grant;
     if (current?.brokerGrant) {
       if (provider !== 'google_ads') fail('workspace_signal_connection_changed');
-      await assertGoogleAdsGrantTransport(current.brokerGrant, { clinicId, transaction });
+      await assertTransport(current.brokerGrant, { clinicId, transaction });
     } else if (target.capiRevision) {
       if (!current?.brokerContext || !current.catalogueOnly || verified.capiRevision !== target.capiRevision) fail('workspace_signal_connection_changed');
     } else if (!current?.connection?.accessToken) fail('workspace_signal_connection_changed');

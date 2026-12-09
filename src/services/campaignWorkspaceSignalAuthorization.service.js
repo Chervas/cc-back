@@ -133,7 +133,7 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
     if (activationAvailable && !workspaceSignalAvailable(owner, account.provider, account.account_id)) {
       const review = { provider: account.provider, account_id: account.account_id, ready: false, status: 'pending',
         checked_at: null, expires_at: null, error: 'workspace_signal_rollout_pending', events: [] };
-      if (account.provider === 'meta_ads' && capiInspectionEnabled()) {
+      if (!transaction && account.provider === 'meta_ads' && capiInspectionEnabled()) {
         try {
           const context = await resolveGrant({ models, scope, account, events, now, transaction, inspectMeta: true });
           if (context.catalogueOnly && context.setting.id === setting.id && context.setting.version === setting.version) {
