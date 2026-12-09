@@ -3,6 +3,7 @@
 const { hash } = require('./googleAdsGoalPolicyJournal.service');
 const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGooglePreparation.service');
 const { settingScope, campaignIncluded } = require('./campaignWorkspaceSettings.service');
+const { workspaceSignalDecision } = require('./campaignWorkspaceSignalPolicy.service');
 const { normalizeConfiguredAccounts } = require('../../services/integrations-broker/src/google-goal-policy-plan');
 
 const CONFIRMATION_MS = 5 * 60 * 1000;
@@ -71,7 +72,7 @@ function createWorkspaceGoalAuthority({ models, now = Date.now, enabled = worksp
       || !Array.isArray(workspace.clinicIds) || !workspace.clinicIds.includes(workspace.clinicId)
       || account.campaign_ids.length !== 1 || account.campaign_ids[0] !== workspace.campaignId
       || account.strategy_ref !== `workspace:clinic:${workspace.clinicId}:campaign:${workspace.campaignId}`
-      || !['qualified_lead', 'schedule'].includes(account.policy_stage)) fail('GOAL_POLICY_WORKSPACE_CONFIRMATION_INVALID');
+      || !['lead', 'qualified_lead', 'schedule'].includes(account.policy_stage)) fail('GOAL_POLICY_WORKSPACE_CONFIRMATION_INVALID');
     const scope = { clinicIds: workspace.clinicIds, groupId: providerScope.group_id || null };
     const keys = intakeScope(scope);
     if (providerScope.clinic_id !== keys.clinic_id || providerScope.group_id !== keys.group_id) fail('GOAL_POLICY_WORKSPACE_SCOPE_CHANGED');
@@ -86,6 +87,10 @@ function createWorkspaceGoalAuthority({ models, now = Date.now, enabled = worksp
       accountReference: { provider: 'google_ads', account_id: account.customer_id } });
     const campaign = inventory.campaigns.find(row => hasCampaign(scope, context.setting, row, account.customer_id, workspace.campaignId, workspace.clinicId));
     if (!campaign) fail('GOAL_POLICY_WORKSPACE_SCOPE_CHANGED');
+    if (account.policy_stage === 'lead' && !workspaceSignalDecision({ setting: context.setting, provider: 'google_ads',
+      accountId: account.customer_id, campaignId: workspace.campaignId, eventName: 'lead' }).allowed) {
+      fail('GOAL_POLICY_WORKSPACE_PREPARATION_CHANGED');
+    }
     await assertOwnership({ models, setting: context.setting, scope, campaign, transaction });
 
     const intake = await models.IntakeConfig.findByPk(input.intakeConfigId, transaction

@@ -8485,12 +8485,17 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   }
   const { goal_review_campaign_id: campaignId, goal_review_action_id: actionId } = req.query;
   const formCampaignId = req.query.form_measurement_campaign_id;
+  const measurementCampaignId = req.query.measurement_campaign_id;
   const goalReview = campaignId !== undefined || actionId !== undefined;
   if (goalReview && ![campaignId, actionId].every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id))) {
     return res.status(400).json({ success: false, error: 'invalid_goal_review' });
   }
   if (formCampaignId !== undefined && (goalReview || typeof formCampaignId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(formCampaignId))) {
     return res.status(400).json({ success: false, error: 'invalid_form_measurement_campaign' });
+  }
+  if (measurementCampaignId !== undefined && (goalReview || formCampaignId !== undefined
+    || typeof measurementCampaignId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(measurementCampaignId))) {
+    return res.status(400).json({ success: false, error: 'invalid_measurement_campaign' });
   }
 
   const scope = await resolveScopeFromInput({
@@ -8549,7 +8554,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   const [attribution, effectiveGoals] = await Promise.all([
     attributionRead,
     goalReview || req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
-      models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead,
+      models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead, campaignId: measurementCampaignId,
       ...(goalReview ? { goalReview: { campaignId, actionId, capturePlan: value => { candidate = value; } } } : {}),
     }) : null,
   ]);

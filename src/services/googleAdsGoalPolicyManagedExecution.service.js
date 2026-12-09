@@ -7,6 +7,7 @@ const cp=x=>structuredClone(x);
 const fail=(code,id,packet)=>{throw failure(code,id,packet);};
 function createGoalPolicyAuthority({models,managed,guided,now=Date.now}){
  return async(input,{transaction}={})=>{
+  if(P.isWorkspaceLead(input.account))fail('GOAL_POLICY_JOURNAL_MODE_INVALID');
   const opt={...(transaction?{transaction,lock:transaction.LOCK.UPDATE}:{useMaster:true})};
   const policy=plain(await models.CampaignOptimizationPolicy.findByPk(input.policyId,opt));
   const lease=policy?.lifecycleState?.execution_lease;const leaseExpiry=Date.parse(lease?.expires_at);

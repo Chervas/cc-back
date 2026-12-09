@@ -10,7 +10,7 @@ async function reviewWorkspaceGoal({ runtime, campaignId, proposal, expectedActi
   previousActionIds, capturePlan,
   fetchSnapshot = input => require('./googleAdsClinicaclickGoalPolicy.service').fetchGoalPolicySnapshot(input) }) {
   if (!proposal || proposal.action_id !== expectedActionId || !expectedAction
-    || !['qualified_lead', 'schedule'].includes(proposal.event)) return { status: 'changed' };
+    || !['lead', 'qualified_lead', 'schedule'].includes(proposal.event)) return { status: 'changed' };
 
   const customerId = runtime.customerId;
   try {
@@ -34,7 +34,7 @@ async function reviewWorkspaceGoal({ runtime, campaignId, proposal, expectedActi
       && action.primary_for_goal && biddable.has(`${action.category}:${action.origin}`)).map(action => action.id).sort();
     if (JSON.stringify(currentIds) !== JSON.stringify([...previousActionIds].sort())) return { status: 'changed' };
 
-    const actions = Object.fromEntries(ALL_CANONICAL_KEYS.map(key => {
+    const actions = proposal.event === 'lead' ? { lead: expectedActionId } : Object.fromEntries(ALL_CANONICAL_KEYS.map(key => {
       const candidates = snapshot.conversion_actions.filter(action => action.name === CANONICAL_ACTIONS[key].name);
       return [key, candidates.length === 1 ? candidates[0].id : null];
     }));

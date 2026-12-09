@@ -14,10 +14,10 @@ const id = { type: 'string', pattern: '^[1-9][0-9]{0,19}$' };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const digest = { type: 'string', pattern: '^[a-f0-9]{64}$' };
 const strategy = { type: 'string', minLength: 1, maxLength: 100, pattern: '^[A-Za-z0-9_.:-]+$' };
-const stage = { enum: planner.BIDDING_SIGNAL_KEYS };
+const stage = { enum: ['lead', ...planner.BIDDING_SIGNAL_KEYS] };
 const campaigns = { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: id };
 const goal = { type: ['string', 'null'], pattern: '^customers/[0-9]{10}/customConversionGoals/[1-9][0-9]{0,19}$' };
-const actionIds = object(Object.fromEntries(planner.ALL_CANONICAL_KEYS.map(k => [k, id])));
+const actionIds = object(Object.fromEntries(planner.ALL_CANONICAL_KEYS.map(k => [k, { ...id, type: ['string', 'null'] }])));
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000, items: object({ assetRef: ref,
   strategyRef: strategy, stage, campaignIds: campaigns, canonicalActionIds: actionIds, ownedGoalResourceName: goal,
   allowCreate: { type: 'boolean' }, allowUpdate: { type: 'boolean' } }) } });
@@ -45,6 +45,9 @@ function resource(binding, assetRef, input) {
   const normalized = planner.normalizeConfiguredAccounts([{ customer_id: account.customerId, strategy_ref: policy.strategyRef,
     campaign_ids: policy.campaignIds, canonical_action_ids: policy.canonicalActionIds, bidding_action_key: policy.stage,
     owned_custom_goal_resource_name: policy.ownedGoalResourceName }])[0];
+  if (policy.stage === 'lead' ? !planner.isWorkspaceLead(normalized) || !normalized.canonical_action_ids.lead
+    || Object.entries(normalized.canonical_action_ids).some(([key, value]) => key !== 'lead' && value !== null)
+    : Object.values(normalized.canonical_action_ids).some(value => !value)) fail('invalid_request');
   return { ...account, policy, account: normalized };
 }
 function validateBinding(binding) {

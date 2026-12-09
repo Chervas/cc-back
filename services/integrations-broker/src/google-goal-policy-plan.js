@@ -31,6 +31,7 @@ const CANONICAL_ACTIONS = Object.freeze({
   purchase: Object.freeze({ key: 'purchase', name: 'Purchase - ClinicaClick' }),
 });
 const STAGE_LABELS = Object.freeze({
+  lead: 'Nuevo interesado',
   qualified_lead: 'Lead cualificado',
   schedule: 'Cita cerrada',
   purchase: 'Tratamiento aceptado',
@@ -215,7 +216,16 @@ function normalizeSupplementalActionIds(raw, customerId, canonicalActionIds) {
   return ids;
 }
 
-function normalizeBiddingSelection(raw, customerId) {
+function isWorkspaceCampaign(strategyRef, campaignIds) {
+  const ref = /^workspace:clinic:[1-9]\d*:campaign:([1-9]\d*)$/.exec(strategyRef || '');
+  return !!ref && campaignIds?.length === 1 && campaignIds[0] === ref[1];
+}
+
+function isWorkspaceLead(account) {
+  return account?.bidding_action_key === 'lead' && isWorkspaceCampaign(account.strategy_ref, account.campaign_ids);
+}
+
+function normalizeBiddingSelection(raw, customerId, workspaceCampaign = false) {
   const explicitlyMissing = raw === undefined || raw === null;
   const source = explicitlyMissing
     ? ['lead', 'contact', 'schedule']
@@ -244,10 +254,11 @@ function normalizeBiddingSelection(raw, customerId) {
     output.push(key);
   }
   output.sort((left, right) => ALL_CANONICAL_KEYS.indexOf(left) - ALL_CANONICAL_KEYS.indexOf(right));
-  const validSingleStage = output.length === 1 && BIDDING_SIGNAL_KEYS.includes(output[0]);
+  const workspaceLead = workspaceCampaign && output.length === 1 && output[0] === 'lead';
+  const validSingleStage = output.length === 1 && (workspaceLead || BIDDING_SIGNAL_KEYS.includes(output[0]));
   const migrationReasons = [];
   if (explicitlyMissing) migrationReasons.push('LEGACY_BIDDING_SELECTION_IMPLICIT');
-  if (output.some((key) => OBSERVATION_ACTION_KEYS.includes(key))) {
+  if (!workspaceLead && output.some((key) => OBSERVATION_ACTION_KEYS.includes(key))) {
     migrationReasons.push('LEGACY_OBSERVATION_ACTION_USED_FOR_BIDDING');
   }
   if (output.length !== 1) migrationReasons.push('MULTIPLE_BIDDING_SIGNALS_NOT_ALLOWED');
@@ -345,6 +356,7 @@ function normalizeConfiguredAccounts(configuredAccounts) {
         ?? raw?.bidding_action_keys
         ?? raw?.biddingActionKeys,
       customerId,
+      isWorkspaceCampaign(strategyRef, campaignIds),
     );
     const cohort = cohortKey({ strategyRef, campaignIds });
     return {
@@ -483,6 +495,10 @@ function canonicalActionState(account, snapshot, blockers) {
   for (const key of ALL_CANONICAL_KEYS) {
     const definition = CANONICAL_ACTIONS[key];
     const configuredId = account.canonical_action_ids[key];
+    if (isWorkspaceLead(account) && key !== 'lead') {
+      result[key] = { key, expected_name: definition.name, configured_id: null, action: null, included_in_goal: false };
+      continue;
+    }
     const nameMatches = actions.filter((action) => action.name === definition.name);
     const configuredMatch = configuredId
       ? actions.find((action) => action.id === configuredId) || null
@@ -536,6 +552,9 @@ function canonicalActionState(account, snapshot, blockers) {
         : null,
       action.type !== 'UPLOAD_CLICKS'
         ? blocker('CANONICAL_ACTION_TYPE_INVALID', `${definition.name} no es UPLOAD_CLICKS`, { action_key: key, observed: action.type })
+        : null,
+      isWorkspaceLead(account) && action.category !== 'SUBMIT_LEAD_FORM'
+        ? blocker('CANONICAL_ACTION_CATEGORY_INVALID', `${definition.name} no corresponde al envío de un formulario`, { action_key: key })
         : null,
       action.status !== 'ENABLED'
         ? blocker('CANONICAL_ACTION_NOT_ENABLED', `${definition.name} no está ENABLED`, { action_key: key, observed: action.status })
@@ -710,6 +729,9 @@ function configuredCampaignState(account, snapshot, goalState, blockers) {
       continue;
     }
     const current = matches[0];
+    if (isWorkspaceLead(account) && current.campaign_status !== 'ENABLED') {
+      blockers.push(blocker('CAMPAIGN_NOT_ACTIVE', 'La campaña debe estar activa para aplicar el objetivo', { campaign_id: campaignId }));
+    }
     const expectedResource = campaignConfigResourceName(account.customer_id, campaignId);
     if (
       current.resource_name !== expectedResource
@@ -878,7 +900,7 @@ function buildClinicaclickGoalPolicyPlan({ account, snapshot }) {
       { reasons: account.migration_reasons || [] },
     ));
   }
-  if (!account.bidding_action_key || !BIDDING_SIGNAL_KEYS.includes(account.bidding_action_key)) {
+  if (!isWorkspaceLead(account) && !BIDDING_SIGNAL_KEYS.includes(account.bidding_action_key)) {
     blockers.push(blocker(
       'GOAL_POLICY_SINGLE_BIDDING_SIGNAL_REQUIRED',
       'Cada policy/cohorte debe elegir exactamente una señal: qualified_lead, schedule o purchase',
@@ -1008,7 +1030,7 @@ function buildClinicaclickGoalPolicyPlan({ account, snapshot }) {
       conversion_actions: goalState.desired_conversion_actions,
       required_canonical_action_keys: account.bidding_action_key ? [account.bidding_action_key] : [],
       tracked_canonical_action_keys: DESIRED_ACTION_KEYS,
-      observation_only_action_keys: OBSERVATION_ACTION_KEYS,
+      observation_only_action_keys: OBSERVATION_ACTION_KEYS.filter(key => key !== account.bidding_action_key),
       supplemental_action_ids: [],
       single_bidding_signal: true,
       purchase_included: account.bidding_action_key === 'purchase',
@@ -1053,7 +1075,7 @@ function assertSafePlanOperations(account, plan) {
   }
   if (
     !account.bidding_action_key
-    || !BIDDING_SIGNAL_KEYS.includes(account.bidding_action_key)
+    || !isWorkspaceLead(account) && !BIDDING_SIGNAL_KEYS.includes(account.bidding_action_key)
     || account.migration_required
     || plan.desired_custom_goal?.name !== account.custom_goal_name
     || plan.desired_custom_goal?.name === GOAL_NAME
@@ -1080,6 +1102,7 @@ function assertSafePlanOperations(account, plan) {
     throw runtimeError('GOAL_POLICY_MEMBERSHIP_INVALID', `Falta ${CANONICAL_ACTIONS[account.bidding_action_key].name}`, 403);
   }
   for (const key of OBSERVATION_ACTION_KEYS) {
+    if (key === 'lead' && isWorkspaceLead(account)) continue;
     const resourceName = actionResourceName(account.customer_id, account.canonical_action_ids[key]);
     if (desired.includes(resourceName)) {
       throw runtimeError('GOAL_POLICY_OBSERVATION_ACTION_INCLUDED', `${CANONICAL_ACTIONS[key].name} debe ser solo observación`, 403);
@@ -1172,4 +1195,4 @@ function assertSafePlanOperations(account, plan) {
 }
 
 
-module.exports = { cleanCustomerId, cleanPositiveId, cleanString, objectValue, sortedUniqueIds, stableValue, stableStringify, sha256, cohortKey, stageGoalName, goalResourcePattern, actionResourceName, campaignResourceName, campaignConfigResourceName, campaignConversionGoalResourceName, normalizeOwnedGoalResource, normalizeCanonicalActionIds, normalizeSupplementalActionIds, normalizeBiddingSelection, normalizeConfiguredAccounts, providerObject, conversionActionFromRow, customGoalFromRow, campaignConfigFromRow, campaignGoalFromRow, customerGoalFromRow, conversionTrackingFromRows, blocker, canonicalActionState, supplementalActionState, ownedGoalState, isSmartCampaign, configuredCampaignState, campaignConversionGoalState, buildClinicaclickGoalPolicyPlan, assertSafePlanOperations, SCHEMA_VERSION, GOAL_NAME, GOAL_NAME_PREFIX, STRATEGY_KEY, OBSERVATION_ACTION_KEYS, BIDDING_SIGNAL_KEYS, ALL_CANONICAL_KEYS, DESIRED_ACTION_KEYS, CANONICAL_ACTIONS, STAGE_LABELS, CANONICAL_BY_NAME, MAX_CAMPAIGNS_PER_ACCOUNT, MAX_SUPPLEMENTAL_ACTIONS_PER_ACCOUNT, MAX_DIAGNOSTIC_ROWS, DEFAULT_DIAGNOSTIC_FRESHNESS_HOURS, NEW_GOAL_PLACEHOLDER };
+module.exports = { cleanCustomerId, cleanPositiveId, cleanString, objectValue, sortedUniqueIds, stableValue, stableStringify, sha256, cohortKey, stageGoalName, goalResourcePattern, actionResourceName, campaignResourceName, campaignConfigResourceName, campaignConversionGoalResourceName, normalizeOwnedGoalResource, normalizeCanonicalActionIds, normalizeSupplementalActionIds, normalizeBiddingSelection, normalizeConfiguredAccounts, providerObject, conversionActionFromRow, customGoalFromRow, campaignConfigFromRow, campaignGoalFromRow, customerGoalFromRow, conversionTrackingFromRows, blocker, canonicalActionState, supplementalActionState, ownedGoalState, isSmartCampaign, configuredCampaignState, campaignConversionGoalState, buildClinicaclickGoalPolicyPlan, assertSafePlanOperations, isWorkspaceLead, SCHEMA_VERSION, GOAL_NAME, GOAL_NAME_PREFIX, STRATEGY_KEY, OBSERVATION_ACTION_KEYS, BIDDING_SIGNAL_KEYS, ALL_CANONICAL_KEYS, DESIRED_ACTION_KEYS, CANONICAL_ACTIONS, STAGE_LABELS, CANONICAL_BY_NAME, MAX_CAMPAIGNS_PER_ACCOUNT, MAX_SUPPLEMENTAL_ACTIONS_PER_ACCOUNT, MAX_DIAGNOSTIC_ROWS, DEFAULT_DIAGNOSTIC_FRESHNESS_HOURS, NEW_GOAL_PLACEHOLDER };

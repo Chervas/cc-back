@@ -202,7 +202,63 @@ test('checking the proposal builds a single-campaign plan with the real policy p
   assert.equal(calls.length, 1);
   assert.deepEqual(calls[0].account, { customer_id: customer, campaign_ids: ['3'] });
   assert.equal(calls[0].runtime, input.runtime);
-  assert.equal(result.campaigns[1].proposal, undefined);
+  assert.deepEqual(result.campaigns.map(campaign => campaign.campaign_id), ['3']);
+});
+
+test('focuses a single campaign and distinguishes ClinicaClick actions by account, type and category', async () => {
+  const { input, data, calls } = fixture();
+  Object.assign(data.actions[1].conversionAction, { name: 'Lead - ClinicaClick', type: 'UPLOAD_CLICKS' });
+  const result = await readGoogleEffectiveGoals({ ...input, campaignId: '4' });
+  assert.deepEqual(result.campaigns.map(row => row.campaign_id), ['4']);
+  assert.equal(result.campaigns[0].actions[0].clinicaclick_event, 'lead');
+  assert.deepEqual(calls[0].payload.campaignIds, ['4']);
+  assert.deepEqual(await readGoogleEffectiveGoals({ ...input, campaignId: '5' }), { status: 'no_campaigns' });
+});
+
+test('suggests the initial form goal with a current test and an authorized campaign even before a real conversion', async () => {
+  const { input, data, target, proof } = proposalFixture();
+  const canonical = { id: '60', resource_name: ref('60'), name: CANONICAL_ACTIONS.lead.name, type: 'UPLOAD_CLICKS',
+    category: lead.category, status: 'ENABLED', counting_type: 'MANY_PER_CLICK', primary_for_goal: false };
+  data.actions.push(action(canonical.id, lead, false, { name: canonical.name, type: canonical.type, countingType: canonical.counting_type }));
+  target.destination = 'web';
+  input.listed = { clinicaclick_mapping: { lead: canonical.id }, actions: [canonical] };
+  input.attribution = Promise.resolve({ status: 'unavailable' });
+  input.campaignId = '3';
+  proof.events = [{ event: 'lead', action_id: canonical.id, action_fingerprint: conversionFingerprint(canonical), state: 'verified', error: null }];
+  const account = { provider: 'google_ads', account_id: customer, campaign_ids: ['3'] };
+  const loadContext = input.loadContext;
+  const activation = { schema_version: 2, status: 'active', mode: 'measurement', signals: { enabled: true, events: ['lead'] }, account_authorizations: [account] };
+  input.loadContext = async () => {
+    const context = await loadContext();
+    return { ...context, events: ['lead'], setting: { ...context.setting, accounts: [account], activation } };
+  };
+  let tested = true;
+  input.assess = () => ({ ready: false, googleFormTestVerified: tested });
+  const result = await readGoogleEffectiveGoals(input);
+  assert.deepEqual(result.campaigns[0].proposal, { event: 'lead', clinic_id: 12, action_id: '60', count: null, period: null });
+  tested = false;
+  assert.equal((await readGoogleEffectiveGoals(input)).campaigns[0].proposal, undefined);
+  tested = true;
+  activation.account_authorizations = [{ ...account, campaign_ids: ['4'] }];
+  assert.equal((await readGoogleEffectiveGoals(input)).campaigns[0].proposal, undefined);
+});
+
+test('prepares only the verified Lead action for the workspace campaign without editing unrelated settings', async () => {
+  const { snapshot, options } = reviewFixture();
+  const canonical = snapshot.conversion_actions.find(action => action.name === CANONICAL_ACTIONS.lead.name);
+  canonical.category = lead.category;
+  snapshot.conversion_actions = [canonical, snapshot.conversion_actions.at(-1)];
+  options.proposal = { event: 'lead', action_id: canonical.id, clinic_id: 12 };
+  options.expectedAction = canonical;
+  options.expectedActionId = canonical.id;
+  let candidate;
+  options.capturePlan = result => { candidate = result; };
+  assert.equal((await reviewWorkspaceGoal(options)).status, 'compatible');
+  assert.deepEqual(candidate.plan.desired_custom_goal.conversion_actions, [ref(canonical.id)]);
+  assert.deepEqual(candidate.plan.configured_campaign_ids, ['3']);
+  assert.deepEqual(candidate.plan.operations.conversion_actions, []);
+  assert.deepEqual(candidate.plan.operations.customer_conversion_goals, []);
+  assert(candidate.plan.operations.campaign_goal_configs.every(operation => operation.update.resourceName.endsWith('/3')));
 });
 
 test('goal review stops on changed evidence, an existing custom goal or an incomplete catalogue', async t => {

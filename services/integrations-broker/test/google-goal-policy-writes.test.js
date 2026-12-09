@@ -7,13 +7,16 @@ const C=require('../src/google-goal-policy-write-contract'),P=require('../src/go
 const {createGoogleGoalPolicyWrites}=require('../src/google-goal-policy-writes');
 const CUSTOMER='1234567890',ASSET='ads:'+CUSTOMER,GOAL=`customers/${CUSTOMER}/customConversionGoals/88`;
 const actionIds={lead:'1',contact:'2',qualified_lead:'3',schedule:'4',purchase:'5'};
-function setup(t,{owned=false}={}){
+function setup(t,{owned=false,workspaceLead=false}={}){
  const dir=fs.mkdtempSync(path.join(os.tmpdir(),'cc-goal-write-unit-'));const filename=path.join(dir,'ledger.sqlite');let store=new BrokerStore(filename),at=Date.now();
+ const stage=workspaceLead?'lead':'qualified_lead',strategyRef=workspaceLead?'workspace:clinic:9:campaign:10':'strategy:fictitious';
+ const canonicalActionIds=workspaceLead?{lead:actionIds.lead,contact:null,qualified_lead:null,schedule:null,purchase:null}:actionIds;
  const keys=generateKeyPairSync('ed25519'),binding={connectionRef:'connection:fictitious',provider:'google_ads',initialState:'active',googleSubject:'fictitious-subject',
-  googleAdsAccounts:[{assetRef:ASSET,customerId:CUSTOMER,loginCustomerId:null}],googleAdsGoalPolicy:{accounts:[{assetRef:ASSET,strategyRef:'strategy:fictitious',stage:'qualified_lead',campaignIds:['10'],canonicalActionIds:actionIds,ownedGoalResourceName:owned?GOAL:null,allowCreate:true,allowUpdate:true}]}};
+  googleAdsAccounts:[{assetRef:ASSET,customerId:CUSTOMER,loginCustomerId:null}],googleAdsGoalPolicy:{accounts:[{assetRef:ASSET,strategyRef,stage,campaignIds:['10'],canonicalActionIds,ownedGoalResourceName:owned?GOAL:null,allowCreate:true,allowUpdate:true}]}};
  const policy={audience:'broker:fictitious',version:'v1',maxBacklog:10000,principals:[{id:'principal:fictitious',keyId:'key:fictitious',enabled:true,publicKey:keys.publicKey.export({type:'spki',format:'pem'}),maxPerMinute:600}],
   connections:[binding],grants:[{principalId:'principal:fictitious',tenantRef:'clinic:9',connectionRef:binding.connectionRef,assetRef:ASSET,operations:Object.values(C.OPERATIONS)}]};
- const account=C.resource(binding,ASSET,{strategyRef:'strategy:fictitious',stage:'qualified_lead',campaignIds:['10']}).account;
+ const selector={strategyRef,stage,campaignIds:['10']};
+ const account=C.resource(binding,ASSET,selector).account;
  const state={calls:[],writes:0,validations:0,reads:0,afterWrite:null,onRead:null,onValidation:null,now:()=>at};
  state.snapshot={conversion_tracking:{customer_id:CUSTOMER,google_ads_conversion_customer:`customers/${CUSTOMER}`,conversion_customer_id:CUSTOMER,conversion_tracking_status:'CONVERSION_TRACKING_MANAGED_BY_SELF'},
   conversion_actions:Object.entries(actionIds).map(([key,id])=>({id,resource_name:`customers/${CUSTOMER}/conversionActions/${id}`,owner_customer:`customers/${CUSTOMER}`,name:P.CANONICAL_ACTIONS[key].name,type:'UPLOAD_CLICKS',status:'ENABLED',counting_type:'MANY_PER_CLICK',primary_for_goal:false,category:key==='schedule'?'BOOK_APPOINTMENT':key==='purchase'?'PURCHASE':'SUBMIT_LEAD_FORM',origin:'WEBSITE'})),
@@ -56,13 +59,33 @@ function setup(t,{owned=false}={}){
  };
  let engine,broker;const reset=()=>{engine=createGoogleGoalPolicyWrites({store,http,withDeveloperSecret:(_binding,work)=>work(Buffer.from('FICTITIOUS_DEVELOPER')),now:()=>at});for(const op of Object.values(engine.operations)){const original=op.execute;op.execute=async c=>{try{return await original(c);}catch(e){state.lastInternalError=e.stack;throw e;}};}broker=new Broker({store,policy,secrets:{withSecret:(_binding,work)=>work(Buffer.from('FICTITIOUS_ACCESS')),invalidate(){}},operations:engine.operations,now:()=>at,timeoutMs:state.timeoutMs||10000});};reset();
  const execute=(family,payload,id=randomUUID())=>{const request={version:1,requestId:id,operation:C.OPERATIONS[family],connectionRef:binding.connectionRef,tenantRef:'clinic:9',assetRef:ASSET,payload};const signed=signRequest(request,{keyId:'key:fictitious',privateKey:keys.privateKey,audience:policy.audience,now:at});return broker.execute(signed.raw,signed.headers).catch(e=>{e.fixtureInternal=state.lastInternalError;throw e;});};
- const prepare=()=>execute('prepare',{strategyRef:'strategy:fictitious',stage:'qualified_lead',campaignIds:['10'],expectedDigest:P.buildClinicaclickGoalPolicyPlan({account:C.resource(binding,ASSET,{strategyRef:'strategy:fictitious',stage:'qualified_lead',campaignIds:['10']}).account,snapshot:state.snapshot}).plan_digest});
+ const prepare=()=>execute('prepare',{...selector,expectedDigest:P.buildClinicaclickGoalPolicyPlan({account:C.resource(binding,ASSET,selector).account,snapshot:state.snapshot}).plan_digest});
  const phase=(planId,p,previous=null,ownership=null)=>({planId,phase:p,expectedPreviousAckSha256:previous,ownership});
  const witness=s=>({planId:s.planId,customerId:CUSTOMER,goalResourceName:GOAL,goalAckSha256:s.phases[0].receiptSha256,commitRefSha256:'a'.repeat(64),mandateSha256:'b'.repeat(64)});
  t.after(()=>{try{store.close();}finally{fs.rmSync(dir,{recursive:true,force:true});}});
  return{state,account,binding,policy,execute,prepare,phase,witness,get store(){return store;},reset,
   reopen(){store.close();store=new BrokerStore(filename);reset();},advance(ms){at+=ms;}};
 }
+test('the signed workspace grant applies only its verified form conversion and its exact campaign',async t=>{
+ const f=setup(t,{workspaceLead:true});
+ C.validateBinding(f.binding);
+ for(const change of [{strategyRef:'strategy:fictitious'},{campaignIds:['10','11']},{campaignIds:['11']}]) {
+  const foreign=structuredClone(f.binding);
+  Object.assign(foreign.googleAdsGoalPolicy.accounts[0],change);
+  assert.throws(()=>C.validateBinding(foreign));
+ }
+ await assert.rejects(f.execute('prepare',{strategyRef:'workspace:clinic:9:campaign:11',stage:'lead',campaignIds:['11'],expectedDigest:'a'.repeat(64)}),
+  {code:'scope_denied'});
+ const p=(await f.prepare()).data;
+ assert.equal(f.state.writes,0);
+ const a=(await f.execute('apply',f.phase(p.planId,'goal'))).data;
+ const b=(await f.execute('apply',f.phase(p.planId,'campaign_config',a.phases[0].receiptSha256,f.witness(a)))).data;
+ const c=(await f.execute('apply',f.phase(p.planId,'campaign_goals',b.phases[1].receiptSha256,f.witness(b)))).data;
+ assert.equal(c.state,'complete');
+ assert.deepEqual(f.state.snapshot.custom_goals[0].conversion_actions,[`customers/${CUSTOMER}/conversionActions/1`]);
+ assert.equal(f.state.snapshot.conversion_actions.find(row=>row.id==='1').primary_for_goal,false);
+ assert.equal(f.state.snapshot.customer_conversion_goals[0].biddable,true);
+});
 test('real signed Broker/SQLite executes three explicit phases; ownership required; no-op/status never replay',async t=>{
  const f=setup(t),p=(await f.prepare()).data;assert.equal(f.state.writes,0);
  const a=(await f.execute('apply',f.phase(p.planId,'goal'))).data;assert.equal(a.phases[0].state,'ack');assert.equal(a.phases[0].resources[0],GOAL);assert.equal(f.state.writes,1);
