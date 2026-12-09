@@ -2202,9 +2202,16 @@ class MetaSyncJobs {
           } catch (sectionError) {
             sectionErrors.push({ section: 'verification', message: sectionError.response?.data?.error?.message || sectionError.message });
           }
-          const metricRows = await this._syncBusinessProfileMetrics(location, accessToken, start, end);
-          const reviews = await this._syncBusinessProfileReviews(location, accessToken);
-          const posts = await this._syncBusinessProfilePosts(location, accessToken);
+          const synchronize = async (section, call) => {
+            try { return await call(); }
+            catch (error) {
+              sectionErrors.push({ section, message: error.response?.data?.error?.message || error.message });
+              return null;
+            }
+          };
+          const metricRows = await synchronize('metrics', () => this._syncBusinessProfileMetrics(location, accessToken, start, end));
+          const reviews = await synchronize('reviews', () => this._syncBusinessProfileReviews(location, accessToken));
+          const posts = await synchronize('posts', () => this._syncBusinessProfilePosts(location, accessToken));
           let media = null;
           try {
             media = await this._syncBusinessProfileMedia(location, accessToken);
@@ -2212,10 +2219,12 @@ class MetaSyncJobs {
             sectionErrors.push({ section: 'media', message: sectionError.response?.data?.error?.message || sectionError.message });
           }
 
-          report.processed += 1;
-          report.metricRows += metricRows;
-          report.reviews += reviews;
-          report.posts += posts;
+          const synchronized = [details, metricRows, reviews, posts, media].some(result => result !== null);
+          const coreSynchronized = [metricRows, reviews, posts].every(result => result !== null);
+          if (coreSynchronized) report.processed += 1;
+          report.metricRows += Number(metricRows || 0);
+          report.reviews += Number(reviews || 0);
+          report.posts += Number(posts || 0);
           report.media += Number(media || 0);
           for (const sectionError of sectionErrors) {
             report.errors.push({
@@ -2228,15 +2237,15 @@ class MetaSyncJobs {
           const completedAt = new Date();
           await this._mergeBusinessProfileLocation(location, {
             ...(details ? { clinicaclick_details_synced_at: completedAt.toISOString() } : {}),
-            clinicaclick_metrics_synced_at: completedAt.toISOString(),
-            clinicaclick_reviews_synced_at: completedAt.toISOString(),
-            clinicaclick_posts_synced_at: completedAt.toISOString(),
+            ...(metricRows !== null ? { clinicaclick_metrics_synced_at: completedAt.toISOString() } : {}),
+            ...(reviews !== null ? { clinicaclick_reviews_synced_at: completedAt.toISOString() } : {}),
+            ...(posts !== null ? { clinicaclick_posts_synced_at: completedAt.toISOString() } : {}),
             ...(media !== null ? { clinicaclick_content_synced_at: completedAt.toISOString() } : {})
           }, {
-            last_synced_at: completedAt,
-            sync_status: sectionErrors.length ? 'partial' : 'completed'
+            ...(synchronized ? { last_synced_at: completedAt } : {}),
+            sync_status: !synchronized ? 'error' : sectionErrors.length ? 'partial' : 'completed'
           });
-          await syncLog.update({ records_processed: report.processed, status_report: structuredClone(report) });
+          if (coreSynchronized) await syncLog.update({ records_processed: report.processed, status_report: structuredClone(report) });
 
           if (this.config.local.betweenLocationsSleepMs > 0) {
             await new Promise((resolve) => setTimeout(resolve, this.config.local.betweenLocationsSleepMs));

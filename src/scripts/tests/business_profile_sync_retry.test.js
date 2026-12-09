@@ -194,7 +194,8 @@ async function testBusinessProfileSyncRetriesWhenOneLocationFails() {
     jobs._syncBusinessProfileReviews = async () => 1;
     jobs._syncBusinessProfilePosts = async () => 2;
     jobs._syncBusinessProfileMedia = async () => 4;
-    jobs._mergeBusinessProfileLocation = async () => {};
+    const locationMerges = [];
+    jobs._mergeBusinessProfileLocation = async (location, rawPatch, columnPatch) => locationMerges.push({ location, rawPatch, columnPatch });
 
     const result = await jobs.executeBusinessProfileSync();
     assert.equal(result.status, 'failed');
@@ -204,7 +205,12 @@ async function testBusinessProfileSyncRetriesWhenOneLocationFails() {
     assert.equal(result.report.failedLocations, 1);
     assert.equal(result.report.errors.length, 1);
     assert.match(result.error_message, /1 de 2 ubicaciones/);
-    assert.deepEqual(locations[1].updates, [{ sync_status: 'error' }]);
+    assert.equal(result.report.errors[0].section, 'metrics');
+    const partial = locationMerges.find(row => row.location.id === 2);
+    assert.equal(partial.columnPatch.sync_status, 'partial');
+    assert.ok(partial.rawPatch.clinicaclick_reviews_synced_at);
+    assert.ok(partial.rawPatch.clinicaclick_posts_synced_at);
+    assert.equal(partial.rawPatch.clinicaclick_metrics_synced_at, undefined);
     assert.equal(syncLogUpdates.at(-1).status, 'failed');
     assert.equal(syncLogUpdates.at(-1).records_processed, 1);
     assert.deepEqual(syncLogUpdates.at(-1).status_report, result.report);
