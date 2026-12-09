@@ -109,7 +109,11 @@ function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,workspa
      // Preparing the broker plan only reads Google. If all mutating phases
      // are still reserved, another explicit confirmation may start later.
      const abandoned=await repository.abandonBeforeGoal(created.id).then(()=>true,()=>false);
-     if(abandoned)throw Object.assign(Error('GOAL_POLICY_WORKSPACE_NOT_APPLIED'),{code:'GOAL_POLICY_WORKSPACE_NOT_APPLIED',httpStatus:409});
+     if(abandoned){
+      const cause=typeof error?.code==='string'&&/^[A-Za-z0-9_]{1,100}$/.test(error.code)?error.code:'unclassified';
+      console.warn('[Google Ads campaign goals] Preparation failed',{journalId:created.id,cause});
+      throw Object.assign(Error('GOAL_POLICY_WORKSPACE_NOT_APPLIED'),{code:'GOAL_POLICY_WORKSPACE_NOT_APPLIED',httpStatus:409});
+     }
     }
     let outcome=goalPolicyFailureSummary(failure('GOAL_POLICY_MANUAL_RECOVERY_REQUIRED',created.id,error?.goalPolicyOutcome))?.outcome||lastKnownOutcome;
     if(outcome&&!outcome.ownGoalResourceName&&lastKnownOutcome?.ownGoalResourceName)outcome={...outcome,ownGoalResourceName:lastKnownOutcome.ownGoalResourceName};

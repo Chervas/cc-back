@@ -11,8 +11,9 @@ function status(planId,{phase='goal',count=1,state='ack',requestId=randomUUID()}
  for(const p of phases)if(p.state==='ack')p.receiptSha256=C.hash({planId,phase:p.phase,requestId:p.requestId,resources:p.resources,knownMutationCount:p.knownMutationCount,attemptedMutationCount:p.attemptedMutationCount});
  return{planId,state:'active',expiresAt:Date.now()+300000,planDigest:SHA,phases};
 }
-function fixture(){
+function fixture(connectionRef){
  const scoped=scopeFixture(),calls=[],state={enabled:true,after:null,receipt:null};
+ if(connectionRef)scoped.mapping.broker_read_connection_ref=scoped.binding.connection_ref=connectionRef;
  const client={execute:async command=>{calls.push(structuredClone(command));const result=command.operation===C.OPERATIONS.prepare?{...status(command.requestId),state:'prepared',phases:C.PHASES.map(p=>({phase:p,state:'pending',requestId:null,receiptSha256:null,resources:[],knownMutationCount:0,attemptedMutationCount:0}))}:status(command.payload.planId,{requestId:command.requestId});
   await state.after?.(command,result);return{requestId:command.requestId,data:result};}};
  const broker=createGoogleAdsBroker({...scoped.options,client:{execute:deny},goalPolicyClient:client,goalPolicyEnabled:()=>state.enabled,
@@ -24,6 +25,16 @@ test('genuine facade uses account + opaque Scope + family + payload; forged acco
  const p=await f.broker.goalPolicy(f.scoped.mapping,ctx,'prepare',input,f.options());assert.equal(p.state,'prepared');assert.equal(f.calls.length,1);assert.equal(f.calls[0].tenantRef,'clinic:59');assert.equal(f.calls[0].operation,C.OPERATIONS.prepare);
  await assert.rejects(f.broker.goalPolicy({...f.scoped.mapping,customerId:'9999999999'},ctx,'prepare',input,f.options()));
  await assert.rejects(f.broker.goalPolicy(f.scoped.mapping,{},'prepare',input,f.options()));assert.equal(f.calls.length,1);
+});
+test('prepares the selected goal using an enrolled Google Ads connection reference',async()=>{
+ const ref='cc-google-ads-conn-fictitious';
+ const f=fixture(ref),ctx=await f.context();
+ const payload={strategyRef:'workspace:clinic:59:campaign:10',stage:'lead',campaignIds:['10'],expectedDigest:SHA,
+  primaryActionIds:['123','456'],existingGoalResourceName:null};
+ const result=await f.broker.goalPolicy(f.scoped.mapping,ctx,'prepare',payload,f.options());
+ assert.equal(result.state,'prepared');
+ assert.equal(f.calls[0].connectionRef,ref);
+ assert.deepEqual(f.calls[0].payload,payload);
 });
 test('ownership proof is opaque, exact commit+readback required; UNKNOWN or invented boolean cannot bind',async()=>{
  const f=fixture(),ctx=await f.context(),planId=randomUUID(),s=status(planId),beforeExecute=async()=>true;

@@ -1,11 +1,13 @@
 'use strict';
 const C = require('../../services/integrations-broker/src/google-goal-policy-write-contract');
 const { canonical } = require('../../services/integrations-broker/src/canonical');
+const { ref } = require('../../services/integrations-broker/src/contracts');
 const fail = code => { throw Object.assign(Error(code),{code}); };
 const plain = x => x && Object.getPrototypeOf(x) === Object.prototype;
 const exact = (x,keys) => plain(x) && Object.keys(x).sort().join(',') === keys.split(',').sort().join(',');
 const uuid = x => typeof x === 'string' && /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(x);
 const sha = x => typeof x === 'string' && /^[a-f0-9]{64}$/.test(x);
+const connectionRef = new RegExp(ref.pattern);
 const SAFE = new Set(['scope_denied','invalid_request','operation_denied','outcome_unknown','idempotency_conflict','action_plan_conflict',
   'action_plan_expired','action_plan_busy','broker_timeout','broker_unavailable','broker_binding_invalid','broker_response_invalid',
   'broker_cohort_disabled','broker_configuration_invalid','asset_revoked','connection_blocked','credential_revoked','provider_failed','provider_timeout','audit_unavailable']);
@@ -41,7 +43,7 @@ function createGoogleAdsGoalPolicyBrokerClient({client,assertContext,confirmOwne
   async function capture(context) {
     const x=await assertContext(context);
     if(!plain(x)||x.discoveryOnly!==false||!/^clinic:[1-9][0-9]{0,9}$/.test(x.tenantRef||'')
-      ||!/^connection:[A-Za-z0-9_.:-]+$/.test(x.connectionRef||'')||!/^[0-9]{10}$/.test(x.customerId||'')
+      ||typeof x.connectionRef!=='string'||!connectionRef.test(x.connectionRef)||!/^[0-9]{10}$/.test(x.customerId||'')
       ||x.assetRef!=='ads:'+x.customerId||x.loginCustomerId!==null&&!/^[0-9]{10}$/.test(x.loginCustomerId||''))fail('broker_binding_invalid');
     return x;
   }
