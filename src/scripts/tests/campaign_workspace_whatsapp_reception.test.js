@@ -5,6 +5,7 @@ const assert = require('node:assert/strict');
 require('./fixtures/campaign_offline_runtime.cjs');
 const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution } = require('../../services/campaignWorkspaceWhatsappReception.service');
 const { destinationIdentifier } = require('../../services/campaignWorkspaceReception.service');
+const { externalCampaignIdentityKey } = require('../../services/externalCampaignAssignmentTargets.service');
 
 const page = 'https://clinic.example/ads/ficha?oferta=primera';
 const actualRef = 'abcdef123456';
@@ -29,12 +30,12 @@ function fixture(provider = 'google_ads') {
     assert.equal(options.lock, 'UPDATE');
     return origin;
   } }, Clinica: { findByPk: async () => clinic } };
-  const run = () => resolveWebWhatsappReception({ models, clinicId: 72, message, occurredAt: at, transaction,
+  const run = (overrides = {}) => resolveWebWhatsappReception({ models, clinicId: 72, message, occurredAt: at, transaction,
     loadInventory: async () => ({ campaigns: [campaign] }), resolveWeb: async ({ recordId }) => {
       assert.equal(recordId, 3);
       return { record: { domains: ['clinic.example'] }, records: {} };
-    }, resolveMeta: async ({ attribution }) => ({ provider, ...attribution }) });
-  return { message, origin, campaign, run };
+    }, resolveMeta: async ({ attribution }) => ({ provider, ...attribution }), ...overrides });
+  return { message, origin, campaign, clinic, models, run };
 }
 
 test('only the scoped server signature can record the installation and Meta identifiers', () => {
@@ -55,6 +56,36 @@ test('a fresh provider text from the announced page can certify a Google or Meta
   assert.equal(meta.fields.source, 'meta_ads');
   assert.equal(meta.identity.account_id, '22');
   assert.equal(meta.campaign.campaign_id, '100');
+});
+
+test('a received WhatsApp for a shared Google campaign stays with the clinic of its verified entry page', async () => {
+  const f = fixture();
+  const otherClinic = { id_clinica: 66, grupoClinicaId: 29, estado_clinica: true };
+  const records = [{ id: 3, assignment_scope: 'clinic', clinic_id: 72, domains: ['clinic.example'], config: {} },
+    { id: 4, assignment_scope: 'clinic', clinic_id: 66, domains: ['other.example'], config: {} }];
+  const shared = { ...f.campaign, id: externalCampaignIdentityKey(f.campaign), clinicId: null, assigned: false,
+    destinationCheckedAt: new Date(at - 1000).toISOString() };
+  const check = { version: 1, source: 'workspace_google_ads', status: 'checked', complete: true, kind: 'web',
+    checked_at: shared.destinationCheckedAt, urls: [page, 'https://other.example/ads/ficha'] };
+  const selectedClinics = [f.clinic, otherClinic];
+  f.models.Clinica.findAll = async () => selectedClinics;
+  f.models.IntakeConfig = { findAll: async () => records };
+  f.models.CampaignWorkspaceSetting = { findOne: async () => ({ scope_type: 'group', scope_id: 29,
+    accounts: [{ provider: 'google_ads', account_id: shared.account_id }] }) };
+  const run = () => f.run({ resolveWeb: async () => ({ record: records[0] }), loadInventory: async ({ scope }) => scope.groupId === 29
+    ? { campaigns: [shared], authorizedGroups: [29], selectedClinics, groups: [29],
+      accounts: [{ provider: 'google_ads', id: shared.account_id, shared: true, sharedOutsideScope: false }],
+      google: [{ customerId: shared.account_id, assignmentScope: 'group', grupoClinicaId: 29 }],
+      inventory: [{ ...shared, destination_detection: { workspace_google: check } }] } : { campaigns: [] } });
+  const receipt = await run();
+  assert.equal(receipt.fields.google_ads_campaign_id, shared.campaign_id);
+  assert.equal(receipt.recordId, records[0].id);
+  assert.equal(receipt.fields.consentimiento_canal, undefined);
+  f.origin.page_url = 'https://other.example/ads/ficha';
+  assert.equal(await run(), null);
+  f.origin.page_url = page;
+  check.urls[0] = 'https://clinic.example/otra-oferta';
+  assert.equal(await run(), null);
 });
 
 test('a group website reference bound to a receiving line requires that exact provider line', async () => {

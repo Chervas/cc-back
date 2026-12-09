@@ -3,6 +3,7 @@
 const { extractMetaWebAttribution } = require('../lib/meta-web-attribution');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
+const { confirmsGroupWebsiteClinic } = require('./campaignWorkspaceGroupWeb.service');
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
 const { loadPublicWhatsappAssets, publicWhatsappRoutes } = require('../lib/intakePublicWhatsapp');
@@ -96,7 +97,12 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
     accountReference: exact, transaction });
   const campaign = inventory.campaigns.find(row => row.provider === exact.provider && row.account_id === exact.account_id
     && row.campaign_id === exact.campaign_id && row.clinicId === clinicId && row.assigned && !row.paused);
-  if (!campaign?.destinationComplete || !campaign.urls.some(url => destinationKey(url) === page)) return null;
+  const clinicDestination = campaign?.destinationComplete && campaign.urls.some(url => destinationKey(url) === page);
+  if (!clinicDestination) {
+    if (!google || web.record.assignment_scope !== 'clinic' || origin.group_id == null
+      || !await confirmsGroupWebsiteClinic({ models, identity: exact, clinic, page, recordId: proof.record_id,
+        now: new Date(occurredAt), transaction, loadInventory })) return null;
+  }
   const consent = google && selectClickId(origin) && googleClickMeasurementGranted(proof.google_click_consent)
     ? proof.google_click_consent : null;
   return { originId: origin.id, recordId: proof.record_id, identity, page,

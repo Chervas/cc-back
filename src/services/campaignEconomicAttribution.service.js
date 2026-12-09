@@ -2,6 +2,7 @@
 
 const { Op } = require('sequelize');
 const { leadCampaign } = require('./campaignWorkspaceReport.service');
+const { attachGroupWebsiteLeadRoutes } = require('./campaignWorkspaceGroupWeb.service');
 const { canonicalLeadAdvertisingIdentity, attachLeadAdvertisingIdentities } = require('./leadAdvertisingIdentity.service');
 const { createLeadAdMatcher } = require('./campaignAdAttribution.service');
 const { externalCampaignIdentityKey } = require('./externalCampaignAssignmentTargets.service');
@@ -15,7 +16,7 @@ function budgetCampaignAttribution({ campaigns, budgets, appointments, leads, ad
   const coverage = { attributed: 0, unlinked: 0, ambiguous: 0, invalid: 0 };
   const result = { currency: 'EUR', supportedProviders: ['google_ads', 'meta_ads'], method: 'accepted_budget_single_campaign_via_linked_appointment', allocations, adAllocations, coverage };
   if (!budgets.length) return result;
-  const clinics = new Set(campaigns.filter(row => row.assigned).map(row => Number(row.clinicId)));
+  const clinics = new Set(campaigns.flatMap(row => row.assigned ? [Number(row.clinicId)] : row.groupClinicIds || []));
   const byLead = new Map(leads.map(lead => [id(lead.id), lead]));
   const byPatient = new Map();
   for (const appointment of appointments) {
@@ -55,7 +56,7 @@ function budgetCampaignAttribution({ campaigns, budgets, appointments, leads, ad
     for (const link of links) {
       const lead = byLead.get(id(link.lead_intake_id));
       const leadAt = time(lead?.created_at);
-      const valid = lead && canonicalLeadAdvertisingIdentity(lead)
+      const valid = lead && (lead.group_web_campaign_id || canonicalLeadAdvertisingIdentity(lead))
         && Number(lead.clinica_id) === Number(budget.clinic_id) && leadAt !== null && leadAt <= time(link.created_at);
       candidates.add(valid ? leadCampaign(lead, campaigns) : null);
     }
@@ -70,8 +71,8 @@ function budgetCampaignAttribution({ campaigns, budgets, appointments, leads, ad
   return result;
 }
 
-async function loadBudgetCampaignAttribution({ models, campaigns, ads = [], period }) {
-  const clinicIds = [...new Set(campaigns.filter(row => row.assigned).map(row => row.clinicId))];
+async function loadBudgetCampaignAttribution({ models, campaigns, ads = [], period, groupRoutes = new Map() }) {
+  const clinicIds = [...new Set(campaigns.flatMap(row => row.assigned ? [row.clinicId] : row.groupClinicIds || []))];
   const budgets = clinicIds.length ? await models.EconomicBudget.findAll({ where: {
     clinic_id: { [Op.in]: clinicIds }, status: { [Op.in]: ['accepted', 'partially_accepted'] },
     responded_at: { [Op.gte]: period.from, [Op.lt]: period.until },
@@ -83,9 +84,10 @@ async function loadBudgetCampaignAttribution({ models, campaigns, ads = [], peri
   attributes: ['id_cita', 'clinica_id', 'paciente_id', 'lead_intake_id', 'created_at', 'estado', 'es_provisional'], raw: true }) : [];
   const leadIds = [...new Set(appointments.map(row => row.lead_intake_id))];
   const leads = leadIds.length ? await models.LeadIntake.findAll({ where: { id: { [Op.in]: leadIds }, clinica_id: { [Op.in]: clinicIds } },
-    attributes: ['id', 'clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail',
-      'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'created_at'], raw: true }) : [];
+    attributes: ['id', 'clinica_id', 'grupo_clinica_id', 'source', 'channel', 'utm_source', 'utm_campaign', 'source_detail',
+      'google_ads_customer_id', 'google_ads_campaign_id', 'external_source', 'external_id', 'event_id', 'landing_url', 'page_url', 'created_at'], raw: true }) : [];
   await attachLeadAdvertisingIdentities({ models, leads });
+  await attachGroupWebsiteLeadRoutes({ models, leads, routes: groupRoutes });
   return budgetCampaignAttribution({ campaigns, budgets, appointments, leads, ads, period });
 }
 
