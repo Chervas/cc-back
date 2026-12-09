@@ -158,6 +158,9 @@ router.patch('/web-media/:mediaId', limitWebMediaWrites, webContentMediaControll
 
 // Informes de marketing agregados (front no orquesta fuentes externas una a una)
 router.get('/reports/overview', marketingReportsController.getOverview);
+router.post('/reports/business-profile/sync',
+  webRateLimit({ operation: 'business_profile_retry', limit: 6, windowMs: 5 * 60 * 1000 }),
+  marketingReportsController.retryBusinessProfileSync);
 router.get('/reports/competition', marketingCompetitionController.getCompetition);
 router.get('/reports/competition/suggestions', marketingCompetitionController.suggestCompetitors);
 router.get('/reports/competition/local-heatmap/searches', marketingCompetitionController.listLocalHeatmapSearches);

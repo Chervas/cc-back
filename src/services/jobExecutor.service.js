@@ -510,6 +510,14 @@ function buildScheduledJobHandlers() {
       if (definition.attachJobRequestId && jobRequest?.id) {
         executorPayload.jobRequestId = jobRequest.id;
       }
+      if (['business_profile_recent', 'business_profile_backfill'].includes(definition.type)
+        && Number(jobRequest?.attempts) > 1) {
+        const failures = jobRequest.result_summary?.report?.errors;
+        if (Array.isArray(failures) && failures.length && failures.every(row =>
+          Number.isSafeInteger(row.clinicaId) && row.clinicaId > 0 && typeof row.locationId === 'string' && row.locationId)) {
+          executorPayload.retryMappings = failures.map(({ clinicaId, locationId }) => ({ clinicId: clinicaId, locationId }));
+        }
+      }
       const result = ['meta_ads_recent', 'meta_ads_midday', 'meta_ads_backfill'].includes(definition.type)
         ? await executor.call(metaSyncJobs, executorPayload,
           jobRequest ? require('../lib/metaAdsSyncContinuation').contextForJob(jobRequest) : undefined)

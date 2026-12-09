@@ -2137,7 +2137,9 @@ class MetaSyncJobs {
       clinicId = null,
       locationIds = null,
       startDate = null,
-      endDate = null
+      endDate = null,
+      mappings = null,
+      retryMappings = null,
     } = options;
     const jobType = this._localBackfillMode ? 'business_profile_backfill' : 'business_profile_sync';
     const syncLog = await SyncLog.create({ job_type: jobType, status: 'running', start_time: new Date(), records_processed: 0 });
@@ -2151,8 +2153,17 @@ class MetaSyncJobs {
       if (Array.isArray(locationIds) && locationIds.length) {
         where.location_id = { [Op.in]: locationIds.map((id) => String(id)).filter(Boolean) };
       }
+      const locationConditions = [mappings, retryMappings].filter(Array.isArray).map(items => ({
+        [Op.or]: items
+          .filter(row => Number.isSafeInteger(row?.clinicId) && row.clinicId > 0 && typeof row.locationId === 'string' && row.locationId)
+          .map(({ clinicId, locationId }) => ({ clinica_id: clinicId, location_id: locationId })),
+      }));
+      if (locationConditions.length) where[Op.and] = locationConditions;
 
-      const locations = await ClinicBusinessLocation.findAll({ where });
+      const locations = await ClinicBusinessLocation.findAll({
+        where,
+        order: [['last_synced_at', 'ASC'], ['id', 'ASC']],
+      });
       report.locations = locations.length;
       const tokenByConnection = new Map();
 

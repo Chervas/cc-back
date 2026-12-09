@@ -52,6 +52,26 @@ function testMetaAndOrganicFallbacksRemainDistinct() {
   }), 'social_organic');
 }
 
+function testOrganicSearchRequiresEvidence() {
+  const webLead = { source: 'web', channel: 'organic' };
+  for (const referrer of ['https://www.google.es/', 'https://google.co.uk/search?q=clinic', 'https://www.bing.com/']) {
+    assert.equal(__testing.deriveChannelKey({ ...webLead, referrer }), 'seo');
+  }
+  assert.equal(__testing.deriveChannelKey({ ...webLead, utm_source: 'Google', utm_medium: 'organic' }), 'seo');
+  for (const overrides of [
+    { referrer: null },
+    { referrer: 'https://www.google.es.example.invalid/' },
+    { referrer: 'https://www.google.es/maps?test=true' },
+    { referrer: 'https://www.google.es/', utm_source: 'newsletter', utm_medium: 'email' },
+    { referrer: 'https://www.google.es/', utm_medium: 'cpc' },
+    { referrer: 'https://www.google.es/', channel: 'paid' },
+    { referrer: 'https://www.google.es/', ttclid: 'test-paid' },
+  ]) {
+    assert.equal(__testing.deriveChannelKey({ ...webLead, ...overrides }), 'web');
+  }
+  assert.equal(__testing.deriveChannelKey({ ...webLead, referrer: 'https://www.google.es/', gclid: 'test-click' }), 'google_ads');
+}
+
 function testSqlAggregationUsesCanonicalPaidSignals() {
   const sql = __testing.leadAcquisitionChannelSql;
   for (const field of [
@@ -174,6 +194,7 @@ function testGoogleSpendDeduplicatesLocalMappingsByRemoteFact() {
 async function run() {
   testGoogleAdsSignalsWinOverWebContactSurface();
   testMetaAndOrganicFallbacksRemainDistinct();
+  testOrganicSearchRequiresEvidence();
   testSqlAggregationUsesCanonicalPaidSignals();
   await testPaidCoverageStartsAtFirstAttributableLead();
   testPaidSpendUsesComparableWindowWithoutClippingOtherData();

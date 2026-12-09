@@ -324,9 +324,30 @@ function hasAttributionValue(value) {
   return String(value ?? '').trim().length > 0;
 }
 
+// Keep the report and its SQL aggregation on the same origin rules. Accept
+// known search hosts with an exact boundary, and keep Google Maps out of SEO.
+const SEARCH_ORIGIN = '(google[.](com|es|fr|cat|de|it|pt|co[.]uk|com[.]br)|bing[.]com|duckduckgo[.]com|search[.]yahoo[.]com|search[.]brave[.]com|ecosia[.]org|qwant[.]com)';
+const SEARCH_REFERRER_PATTERN = `^https?://(www[.])?${SEARCH_ORIGIN}(:[0-9]{1,5})?([/?#]|$)`;
+const GOOGLE_MAPS_REFERRER_PATTERN = `^https?://(www[.])?${SEARCH_ORIGIN}(:[0-9]{1,5})?/maps([/?#]|$)`;
+const SEARCH_SOURCE_PATTERN = `^((www[.])?${SEARCH_ORIGIN}|google|bing|duckduckgo|yahoo|brave|ecosia|qwant)$`;
+const ORGANIC_MEDIUMS = ['organic', 'organic search', 'organic_search', 'seo'];
+const searchReferrer = new RegExp(SEARCH_REFERRER_PATTERN);
+const mapsReferrer = new RegExp(GOOGLE_MAPS_REFERRER_PATTERN);
+const searchSource = new RegExp(SEARCH_SOURCE_PATTERN);
+
+function isOrganicWebSearch(row, utmSource) {
+  const medium = String(row.utm_medium || '').trim().toLowerCase();
+  const referrer = String(row.referrer || '').trim().toLowerCase();
+  return String(row.channel || '').trim().toLowerCase() !== 'paid' && !hasAttributionValue(row.ttclid)
+    && (!medium || ORGANIC_MEDIUMS.includes(medium))
+    && (!utmSource || searchSource.test(utmSource))
+    && !mapsReferrer.test(referrer)
+    && (searchReferrer.test(referrer) || (searchSource.test(utmSource) && ORGANIC_MEDIUMS.includes(medium)));
+}
+
 function deriveChannelKey(row) {
   const source = String(row.source || 'unknown').toLowerCase();
-  const utmSource = String(row.utm_source || '').toLowerCase();
+  const utmSource = String(row.utm_source || '').trim().toLowerCase();
   if (
     hasAttributionValue(row.google_ads_customer_id)
     || hasAttributionValue(row.google_ads_campaign_id)
@@ -341,6 +362,7 @@ function deriveChannelKey(row) {
   if (source === 'whatsapp') return 'whatsapp';
   if (source === 'call_click') return 'call_click';
   if (source === 'local_services') return 'local_services';
+  if (source === 'web' && isOrganicWebSearch(row, utmSource)) return 'seo';
   if (sourceMatchesSocialOrganic(utmSource)) return 'social_organic';
   if (source === 'direct') return 'direct';
   return 'web';
@@ -360,6 +382,17 @@ const LEAD_ACQUISITION_CHANNEL_SQL = `CASE
   WHEN LOWER(COALESCE(source, '')) = 'whatsapp' THEN 'whatsapp'
   WHEN LOWER(COALESCE(source, '')) = 'call_click' THEN 'call_click'
   WHEN LOWER(COALESCE(source, '')) = 'local_services' THEN 'local_services'
+  WHEN LOWER(COALESCE(source, '')) = 'web'
+    AND LOWER(TRIM(COALESCE(channel, ''))) <> 'paid'
+    AND NULLIF(TRIM(COALESCE(ttclid, '')), '') IS NULL
+    AND LOWER(TRIM(COALESCE(utm_medium, ''))) IN ('', ${ORGANIC_MEDIUMS.map(medium => `'${medium}'`).join(', ')})
+    AND (NULLIF(TRIM(COALESCE(utm_source, '')), '') IS NULL
+      OR LOWER(TRIM(utm_source)) REGEXP '${SEARCH_SOURCE_PATTERN}')
+    AND LOWER(TRIM(COALESCE(referrer, ''))) NOT REGEXP '${GOOGLE_MAPS_REFERRER_PATTERN}'
+    AND (LOWER(TRIM(COALESCE(referrer, ''))) REGEXP '${SEARCH_REFERRER_PATTERN}'
+      OR (LOWER(TRIM(COALESCE(utm_source, ''))) REGEXP '${SEARCH_SOURCE_PATTERN}'
+        AND NULLIF(TRIM(COALESCE(utm_medium, '')), '') IS NOT NULL))
+    THEN 'seo'
   WHEN LOWER(COALESCE(utm_source, '')) LIKE '%instagram%'
     OR LOWER(COALESCE(utm_source, '')) LIKE '%facebook%'
     OR LOWER(COALESCE(utm_source, '')) LIKE '%linkedin%'
@@ -444,7 +477,12 @@ function channelLabel(key) {
   const map = {
     google_ads: { name: 'Google Ads', icon: 'brand:google-ads', source: 'Google Ads' },
     meta_ads: { name: 'Meta Ads (Facebook / Instagram)', icon: 'brand:meta', source: 'Meta Ads' },
-    seo: { name: 'SEO (búsqueda orgánica)', icon: 'brand:google', source: 'Search Console' },
+    seo: {
+      name: 'Búsqueda orgánica',
+      icon: 'brand:google',
+      source: 'ClinicaClick',
+      helpText: 'Interesados que llegaron desde un buscador sin señales de un anuncio. Las citas de esta fila corresponden a esos interesados.',
+    },
     web: {
       name: 'Web propia (sin campaña)',
       icon: 'heroicons_outline:globe-alt',
@@ -3162,6 +3200,9 @@ function normalizeSourceSyncErrorMessage(label, detail) {
   }
 
   const lower = message.toLowerCase();
+  if (lower === 'rate_limited') {
+    return `Google ha limitado temporalmente las consultas de ${label}. Las fichas con datos recientes siguen disponibles.`;
+  }
   if (lower.includes('google my business api') && lower.includes('disabled')) {
     const projectMatch = message.match(/project\s+(\d+)/i);
     const project = projectMatch?.[1] || null;
@@ -3513,7 +3554,20 @@ async function buildSyncStatus(scope, { seo, googleAds, metaAds, ga, businessPro
   ]);
 
   const businessPending = businessLocations.filter((row) => row.sync_status === 'pending' || !row.last_synced_at).length;
-  const businessErrors = businessLocations.filter((row) => row.sync_status === 'error').length;
+  const businessErrors = businessLocations.filter((row) => ['error', 'partial'].includes(row.sync_status)).length;
+  const businessSync = buildSourceSyncState({
+    config: SOURCE_SYNC_CONFIG.business_profile,
+    mapped: businessLocations.length > 0,
+    lastSync: businessProfile.lastSync,
+    jobs: businessProfileJobs,
+    pendingRecords: businessPending,
+    errorRecords: businessErrors,
+  });
+  if (businessSync) {
+    businessSync.locationCount = businessLocations.length;
+    businessSync.locationsToReview = businessLocations.filter(row =>
+      !row.last_synced_at || ['error', 'partial', 'pending'].includes(row.sync_status)).length;
+  }
   const mappingCounts = {
     search_console: searchConsoleMappings,
     analytics: analyticsMappings,
@@ -3537,14 +3591,7 @@ async function buildSyncStatus(scope, { seo, googleAds, metaAds, ga, businessPro
       lastSync: ga.lastSync,
       jobs: analyticsJobs,
     }),
-    buildSourceSyncState({
-      config: SOURCE_SYNC_CONFIG.business_profile,
-      mapped: businessLocations.length > 0,
-      lastSync: businessProfile.lastSync,
-      jobs: businessProfileJobs,
-      pendingRecords: businessPending,
-      errorRecords: businessErrors,
-    }),
+    businessSync,
     buildSourceSyncState({
       config: SOURCE_SYNC_CONFIG.google_ads,
       mapped: googleAdsMappings > 0,
@@ -4246,6 +4293,47 @@ function overviewNavigationResponse(req, payload, identityKey) {
     ? { success: true, notModified: true, snapshotId, cache }
     : { ...payload, snapshotId };
 }
+
+exports.retryBusinessProfileSync = async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  try {
+    const scope = await resolveReportScope(req);
+    const userId = Number(req.userData?.userId || 0);
+    if (scope.isAll || !await hasMarketingClinicScopeAccess({ userId, clinicIds: scope.clinicIds, access: 'write' })) {
+      return res.status(403).json({ success: false, error: 'scope_forbidden' });
+    }
+
+    const pending = await ClinicBusinessLocation.findAll({
+      attributes: ['id', 'clinica_id', 'location_id'],
+      where: {
+        ...scopedWhere('clinica_id', scope),
+        is_active: true,
+        [Op.or]: [
+          { last_synced_at: null },
+          { sync_status: { [Op.in]: ['error', 'partial', 'pending'] } },
+        ],
+      },
+      order: [['id', 'ASC']],
+      raw: true,
+    });
+    if (!pending.length) return res.json({ success: true, scheduled: 0 });
+
+    const { enqueueUniqueJobRequest } = require('../services/jobRequests.service');
+    const { job } = await enqueueUniqueJobRequest({
+      type: 'business_profile_recent',
+      origin: 'business-profile:retry-report',
+      priority: 'normal',
+      requestedBy: userId,
+      dedupeScope: `business_profile:report:${scope.clinicIds.slice().sort((a, b) => a - b).join(',')}`,
+      payload: { mappings: pending.map(row => ({ clinicId: row.clinica_id, locationId: row.location_id })) },
+    });
+    require('../services/jobScheduler.service').triggerImmediate(job.id).catch(() => {});
+    return res.status(202).json({ success: true, scheduled: pending.length });
+  } catch (error) {
+    const status = [400, 404].includes(error.status) ? error.status : 503;
+    return res.status(status).json({ success: false, error: status === 503 ? 'business_profile_sync_unavailable' : 'invalid_report_scope' });
+  }
+};
 
 exports.getOverview = async (req, res) => {
   if (req.query.snapshotProtocol === '1') res.set?.('Cache-Control', 'no-store');
