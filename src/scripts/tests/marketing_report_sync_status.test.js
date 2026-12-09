@@ -133,6 +133,21 @@ function testMatchingFreshJobStillReportsSyncing() {
   assert.equal(state.jobId, 100);
 }
 
+function testBusinessProfileReviewListsOnlyPendingProfilesAndOnlySelectableClinics() {
+  const lastSync = '2026-08-23T12:00:00Z';
+  const result = __testing.businessProfileLocationsToReview([
+    { clinic_id: 35, name: ' Nou Barris ', last_synced_at: lastSync, sync_status: 'error', location_id: 'private' },
+    { clinic_id: 56, name: 'Sant Martí', last_synced_at: lastSync, sync_status: 'completed' },
+    { clinic_id: 81, name: 'Ficha compartida', last_synced_at: lastSync, sync_status: 'partial' },
+    { clinica_id: 72, location_name: 'BS Medical', sync_status: 'pending' },
+  ], { clinicIds: [35, 56, 72] });
+  assert.deepEqual(result, [
+    { name: 'Nou Barris', clinicId: 35, lastSync },
+    { name: 'Ficha compartida', clinicId: null, lastSync },
+    { name: 'BS Medical', clinicId: 72, lastSync: null },
+  ]);
+}
+
 async function testMetaAttributionPendingUsesUnassignedRowsOnly() {
   let receivedWhere = null;
   const result = await __testing.resolveMetaAttributionStatus(clinicScope, {
@@ -174,6 +189,7 @@ async function run() {
   testSyncErrorsRequireReviewButAreNotActiveWork();
   testNoJobAndNoFactsIsPendingNotSyncing();
   testMatchingFreshJobStillReportsSyncing();
+  testBusinessProfileReviewListsOnlyPendingProfilesAndOnlySelectableClinics();
   await testMetaAttributionPendingUsesUnassignedRowsOnly();
   console.log('marketing_report_sync_status.test.js OK');
 }
