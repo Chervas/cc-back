@@ -185,7 +185,7 @@ async function fixture(t, { env = {}, preparation = { success: true, campaigns: 
     return response;
   }
   const clear = () => { state.scopes.length = 0; state.calls.length = 0; state.accesses.length = 0; };
-  return { state, request, clear };
+  return { state, request, clear, results };
 }
 
 test('every registered workspace route rejects missing, expired and foreign signatures before scope or data access', async t => {
@@ -247,6 +247,58 @@ test('write routes bind the session actor and resolved scope instead of client-s
     assert.deepEqual(call.input.scope.clinicIds, [1, 2]);
     if (suffix.includes('run-test')) assert.equal(call.input.runId, 'run-test');
   }
+});
+
+test('saving the selected accounts, measurement plan or clinic starts reception without opening preparation', async t => {
+  const f = await fixture(t);
+  const configuration = { accounts: [{ provider: 'meta_ads', account_id: '20' }], preferences: { mode: 'measurement' } };
+  const mutations = [
+    ['PUT', '/configuration', 'saveWorkspaceAccounts', { changed: true, configuration }],
+    ['PUT', '/preferences', 'saveWorkspacePreferences', { changed: true, configuration }],
+    ['PUT', '/assignment', 'assignWorkspaceCampaign', { assignment: { clinic_id: 1 } }],
+    ['POST', '/shared-account/assignment', 'assignSharedAccountCampaigns', { included: 1 }],
+  ];
+  for (const [method, path, operation, result] of mutations) {
+    f.clear();
+    f.results[operation] = { success: true, ...result };
+    const response = await f.request(method, path);
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, f.results[operation]);
+    assert.deepEqual(f.state.calls.map(call => call.name), [operation, 'requestSetupChecks']);
+    const args = f.state.calls[1].input;
+    assert.equal(args.actorId, 701);
+    assert.deepEqual(args.scope.clinicIds, [1, 2]);
+    assert.equal(args.scope.groupId, 5);
+    assert.deepEqual(Object.keys(args.input), []);
+  }
+});
+
+test('reception is queued only after a successful change and a queue failure preserves the saved selection', async t => {
+  const f = await fixture(t);
+  const configuration = { accounts: [{ provider: 'google_ads', account_id: '20' }], preferences: { mode: 'measurement' } };
+  const saved = { success: true, changed: true, configuration };
+  f.results.saveWorkspaceAccounts = { ...saved, changed: false };
+  assert.equal((await f.request('PUT', '/configuration')).status, 200);
+  assert.deepEqual(f.state.calls.map(call => call.name), ['saveWorkspaceAccounts']);
+
+  f.clear();
+  f.results.saveWorkspaceAccounts = { ...saved, configuration: { ...configuration, preferences: null } };
+  assert.equal((await f.request('PUT', '/configuration')).status, 200);
+  assert.deepEqual(f.state.calls.map(call => call.name), ['saveWorkspaceAccounts']);
+
+  f.clear();
+  f.state.errors.set('saveWorkspaceAccounts', Object.assign(new Error('conflict'), { code: 'workspace_version_conflict', status: 409 }));
+  assert.equal((await f.request('PUT', '/configuration')).status, 409);
+  assert.deepEqual(f.state.calls.map(call => call.name), ['saveWorkspaceAccounts']);
+
+  f.clear();
+  f.state.errors.delete('saveWorkspaceAccounts');
+  f.state.errors.set('requestSetupChecks', Object.assign(new Error('queue unavailable'), { status: 503 }));
+  f.results.saveWorkspaceAccounts = saved;
+  const response = await f.request('PUT', '/configuration');
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, saved);
+  assert.deepEqual(f.state.calls.map(call => call.name), ['saveWorkspaceAccounts', 'requestSetupChecks']);
 });
 
 test('the real activation validator and closed gate reject even a permitted writer without DB mutations', async t => {

@@ -371,16 +371,18 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const groupScope = { scope: 'group:6' };
     const groupSelection = [{ provider: 'google_ads', account_id: groupAccount, include_future: true, campaign_ids: [] }];
     await ok(request('PUT', '/configuration', { expected_version: 0, accounts: groupSelection }, groupScope));
-    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, groupScope));
     process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
     const resumedCampaign = await models.ExternalCampaignInventory.findOne({
       where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: '3001' },
     });
     await resumedCampaign.update({ status: 'PAUSED' });
+    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, groupScope));
+    assert.equal(await models.JobRequest.count(), 1);
+    assert.equal(scheduledChecks.length, 1);
+    report.checks.push('saving the measurement draft persists a reception job before the browser visits preparation');
     const groupPreparation = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(groupPreparation.automaticReceptionCheck, true);
     assert.equal(groupPreparation.receptionReady, false);
-    assert.equal(await models.JobRequest.count(), 0);
     const concurrentChecks = await Promise.all([1, 2].map(() => ok(request('POST', '/preparation/reception-check', {}, groupScope))));
     assert.deepEqual(concurrentChecks, Array(2).fill({ success: true, pending: 1 }));
     const jobs = await models.JobRequest.findAll({ raw: true });
@@ -829,8 +831,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       campaign_name: name, status: 'ENABLED', last_seen_at: new Date() })));
     const selected = [{ provider: 'google_ads', account_id: assignmentAccount, include_future: false, campaign_ids: ['1701', '1702'] }];
     await ok(request('PUT', '/configuration', { expected_version: 0, accounts: selected }, assignmentScope));
-    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, assignmentScope));
     process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+    await ok(request('PUT', '/preferences', { expected_version: 1, preferences }, assignmentScope));
     const beforeAssignment = await ok(request('GET', '/preparation', undefined, assignmentScope));
     assert.deepEqual(beforeAssignment.campaigns.map(item => [item.campaign.campaign_id, item.automaticReceptionCheck]), [['1701', true], ['1702', false]]);
     assert.deepEqual(await ok(request('POST', '/preparation/reception-check', {}, assignmentScope)), { success: true, pending: 1 });

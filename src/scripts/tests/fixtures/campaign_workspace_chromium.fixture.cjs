@@ -263,8 +263,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     const attributionPanel = '[data-qa="health-google-attribution"]';
     const openAttribution = async () => {
       await page.locator('[data-health-block="signals"] footer button').click();
-      await page.waitForSelector(attributionPanel + ' summary', { visible: true });
-      await page.locator(attributionPanel + ' summary').click();
+      await page.locator(attributionPanel + ' button::-p-text(Consultar Google Ads)').click();
     };
     check('viewing Health does not request Google attribution', attributionReads === 0);
     await openAttribution();
@@ -283,7 +282,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.waitForSelector(attributionPanel, { hidden: true });
     attributionScenario = 'unavailable';
     await openAttribution();
-    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Falta acceso'), {}, attributionPanel);
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('ClinicaClick necesita permiso'), {}, attributionPanel);
     check('lack of access is shown as unavailable and never as zero', await page.$eval(attributionPanel, panel =>
       !panel.innerText.includes('Google no ha registrado conversiones') && !panel.querySelector('dl, button')));
     await page.keyboard.press('Escape');
@@ -337,13 +336,14 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.keyboard.press('Escape');
     await page.waitForSelector(dialog, { hidden: true });
     catalogueScenario = { datasets: [], capi_access: { status: 'checked', targets: [
-      { clinic_id: clinics[0], clinic_name: 'Sede ficticia A', dataset_id: '31', verified: true },
+      { clinic_id: clinics[0], clinic_name: 'Sede ficticia A', dataset_id: '31', verified: true, eligible_events: [] },
       { clinic_id: clinics[1], clinic_name: 'Sede ficticia B', dataset_id: '32', verified: false, check_issue: 'access_required' },
     ] } };
     await openPixels();
     check('the permissions receipt distinguishes an already checked clinic from a pending sender', await page.$eval(dialog, panel =>
-      panel.innerText.includes('Comprobado') && panel.innerText.includes('Permiso de envío pendiente')
-      && panel.innerText.includes('seguir recibiendo interesados') && !panel.querySelector('button.mat-primary')));
+      panel.innerText.includes('Píxel comprobado') && panel.innerText.includes('Permiso de envío pendiente')
+      && panel.querySelector('[data-qa="meta-eligible-events"]')?.innerText.includes('Sin conversiones disponibles')
+      && panel.innerText.includes('pueden seguir llegando a Interesados') && !panel.querySelector('button.mat-primary')));
     check('viewing both cases performs no pixel mutations', attemptedPixelWrites === 0);
     await capture('permiso-envio-meta');
     await page.keyboard.press('Escape');

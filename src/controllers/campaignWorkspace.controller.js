@@ -97,6 +97,21 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     res.set('Cache-Control', 'private, no-store');
     return { scope, actorId };
   }
+  async function queueReceptionAfterSave(context) {
+    try { await requestReception({ models, ...context, input: {}, hasAccess, loadInventory }); }
+    catch (error) {
+      // The save has committed. Preparation can also be started in the wizard or by its scheduled refresh.
+      const code = /^(workspace_[a-z_]{1,65}|marketing_scope_forbidden)$/.test(error?.code || '')
+        ? error.code : 'workspace_reception_queue_unavailable';
+      console.warn('campaign_workspace_reception_not_scheduled', { code });
+    }
+  }
+  async function sendConfiguration(res, context, result) {
+    if (result.changed && result.configuration?.preferences?.mode === 'measurement' && result.configuration.accounts?.length) {
+      await queueReceptionAfterSave(context);
+    }
+    return res.json(result);
+  }
   return {
     resolveOptimization: async (req, res) => {
       const context = await authorize(req, res, 'write');
@@ -168,7 +183,11 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     assignSharedAccount: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await assignSharedAccount({ models, ...context, hasAccess, input: req.body })); }
+      try {
+        const result = await assignSharedAccount({ models, ...context, hasAccess, input: req.body });
+        if (result.included > 0 || req.body?.automatic_enabled === true) await queueReceptionAfterSave(context);
+        return res.json(result);
+      }
       catch (error) {
         const status = error.status || error.httpStatus;
         if (status >= 400 && status < 500) return res.status(status).json({ success: false, error: error.code });
@@ -242,7 +261,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     preferences: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await savePreferences({ models, ...context, input: req.body, loadInventory })); }
+      try { return await sendConfiguration(res, context, await savePreferences({ models, ...context, input: req.body, loadInventory })); }
       catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;
@@ -305,7 +324,11 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     assign: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await assign({ models, ...context, input: req.body })); }
+      try {
+        const result = await assign({ models, ...context, input: req.body });
+        if (result.assignment) await queueReceptionAfterSave(context);
+        return res.json(result);
+      }
       catch (error) {
         const status = error.status || error.httpStatus;
         if (status >= 400 && status < 500) return res.status(status).json({ success: false, error: error.code });
@@ -366,7 +389,7 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
       const context = await authorize(req, res, 'write');
       if (!context) return;
       try {
-        return res.json(await save({ models, ...context, input: req.body, loadInventory }));
+        return await sendConfiguration(res, context, await save({ models, ...context, input: req.body, loadInventory }));
       } catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code || error.message });
         throw error;
