@@ -119,6 +119,16 @@ function createGoogleGoalPolicyWrites({ store, http, withDeveloperSecret, now = 
         context.assertActive();
         if (family === 'prepare') {
           const target = C.resource(context.binding,context.assetRef,context.payload);
+          if (target.policy.workspaceActionIds && !target.account.workspace_primary_action_ids) fail('scope_denied');
+          if (context.payload.existingGoalResourceName && context.payload.existingGoalResourceName !== target.policy.ownedGoalResourceName) {
+            const owned = store.db.prepare(`SELECT id FROM google_goal_policy_plans
+              WHERE principal=? AND tenant=? AND connection=? AND asset=? AND state='complete'
+                AND json_extract(input_json,'$.strategyRef')=?
+                AND json_extract(phases_json,'$[0].state')='ack'
+                AND json_extract(phases_json,'$[0].resources[0]')=? LIMIT 1`).get(context.principalId, context.tenantRef,
+              context.binding.connectionRef, context.assetRef, target.account.strategy_ref, context.payload.existingGoalResourceName);
+            if (!owned) fail('scope_denied');
+          }
           const snapshot = await inventory(context,target,developerToken);
           const plan = P.buildClinicaclickGoalPolicyPlan({ account: target.account,snapshot });
           P.assertSafePlanOperations(target.account,plan);
@@ -148,10 +158,11 @@ function createGoogleGoalPolicyWrites({ store, http, withDeveloperSecret, now = 
         const send = async validateOnly => {
           const body = { operations:ops,validateOnly,
             ...(context.payload.phase !== 'campaign_goals' ? {responseContentType:'RESOURCE_NAME_ONLY'} : {}) };
-          C.validateMutation(C.endpoint(target.customerId,context.payload.phase),context.payload.phase,body);
+          const workspaceSelection = !!target.account.workspace_primary_action_ids;
+          C.validateMutation(C.endpoint(target.customerId,context.payload.phase),context.payload.phase,body,workspaceSelection);
           return http({ hostname:'googleads.googleapis.com',path:C.endpoint(target.customerId,context.payload.phase),
             token:context.secret,developerToken,loginCustomerId:target.loginCustomerId,signal:context.signal,
-            goalPolicyMutation:context.payload.phase,json:body });
+            goalPolicyMutation:context.payload.phase,goalPolicyWorkspaceSelection:workspaceSelection,json:body });
         };
         await drift();
         if (family === 'validate') {

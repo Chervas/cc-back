@@ -41,7 +41,7 @@ function setup(t,{owned=false,workspaceLead=false}={}){
    const from=req.json.query.match(/ FROM (\w+)/)[1],map={customer:'tracking',conversion_action:'actions',custom_conversion_goal:'custom_goals',conversion_goal_campaign_config:'campaign_configs',campaign_conversion_goal:'campaign_goals',customer_conversion_goal:'customer_goals'};
    return state.responseOverride?.(map[from],req)||{results:structuredClone(rows(map[from]))};
   }
-  C.validateMutation(req.path,req.goalPolicyMutation,req.json);
+  C.validateMutation(req.path,req.goalPolicyMutation,req.json,req.goalPolicyWorkspaceSelection);
   if(req.json.validateOnly){state.validations++;await state.onValidation?.(req);return {};}
   state.writes++;
   const names=req.json.operations.map(op=>{
@@ -66,6 +66,40 @@ function setup(t,{owned=false,workspaceLead=false}={}){
  return{state,account,binding,policy,execute,prepare,phase,witness,get store(){return store;},reset,
   reopen(){store.close();store=new BrokerStore(filename);reset();},advance(ms){at+=ms;}};
 }
+test('a campaign selection preserves calls, accepts a revision on the owned goal, and rejects other actions and goals', async t => {
+ const f=setup(t,{workspaceLead:true});
+ f.binding.googleAdsGoalPolicy.accounts[0].workspaceActionIds=['1','2','6','7'];
+ const resource=id=>`customers/${CUSTOMER}/conversionActions/${id}`;
+ f.state.snapshot.conversion_actions.push(...['6','7'].map(id=>({
+  ...f.state.snapshot.conversion_actions[0],id,resource_name:resource(id),name:'Phone call '+id,
+  category:'PHONE_CALL_LEAD',origin:'CALL_FROM_ADS',type:'AD_CALL',primary_for_goal:true,
+ })));
+ f.reset();
+ const selector={strategyRef:'workspace:clinic:9:campaign:10',stage:'lead',campaignIds:['10']};
+ const prepare=async(primaryActionIds,existingGoalResourceName=null)=>{
+  const input={...selector,primaryActionIds,existingGoalResourceName};
+  const plan=P.buildClinicaclickGoalPolicyPlan({account:C.resource(f.binding,ASSET,input).account,snapshot:f.state.snapshot});
+  return (await f.execute('prepare',{...input,expectedDigest:plan.plan_digest})).data;
+ };
+ await assert.rejects(f.execute('prepare',{...selector,primaryActionIds:['1','5'],existingGoalResourceName:null,expectedDigest:'a'.repeat(64)}),{code:'scope_denied'});
+ await assert.rejects(f.execute('prepare',{...selector,primaryActionIds:['1'],existingGoalResourceName:GOAL,expectedDigest:'a'.repeat(64)}),{code:'scope_denied'});
+ const apply=async p=>{
+  for(const [index,name] of C.PHASES.entries()) {
+   const payload=f.phase(p.planId,name,index?p.phases[index-1].receiptSha256:null,index?f.witness(p):null);
+   await f.execute('validate',payload);
+   p=(await f.execute('apply',payload)).data;
+  }
+  assert.equal(p.state,'complete');
+ };
+ await apply(await prepare(['1','6','7']));
+ assert.deepEqual(f.state.snapshot.custom_goals[0].conversion_actions,['1','6','7'].map(resource));
+ assert.equal(f.state.snapshot.conversion_actions.find(action=>action.id==='6').primary_for_goal,true);
+ f.reopen();
+ await apply(await prepare(['2','7'],GOAL));
+ assert.deepEqual(f.state.snapshot.custom_goals[0].conversion_actions,['2','7'].map(resource));
+ assert.equal(f.state.snapshot.conversion_actions.find(action=>action.id==='6').primary_for_goal,true);
+ assert.equal(f.state.snapshot.campaign_configs[0].custom_conversion_goal,GOAL);
+});
 test('the signed workspace grant applies only its verified form conversion and its exact campaign',async t=>{
  const f=setup(t,{workspaceLead:true});
  C.validateBinding(f.binding);

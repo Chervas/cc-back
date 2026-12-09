@@ -40,17 +40,24 @@ function withoutOwnership(account) {
   return rest;
 }
 
+function staticAccount(account) {
+  const { workspace_primary_action_ids, ...rest } = withoutOwnership(account);
+  return rest;
+}
+
 function boundAccount(intake, account) {
   const items = intake?.config?.google_ads?.goal_policy?.accounts;
   if (!Array.isArray(items)) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
   const matches = items.filter(row => row?.customer_id === account.customer_id && row.strategy_ref === account.strategy_ref);
   if (matches.length !== 1) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
   const [selected] = normalizeConfiguredAccounts(matches);
-  if (hash(withoutOwnership(selected)) !== hash(withoutOwnership(account))) fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
+  const allowed = matches[0].workspace_allowed_action_ids;
+  if (hash(staticAccount(selected)) !== hash(staticAccount(account)) || account.workspace_primary_action_ids
+    ?.some(id => !Array.isArray(allowed) || !allowed.includes(id))) fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
   return selected;
 }
 
-async function workspaceGoalBinding({ models, scope, account, clinicId }) {
+async function findWorkspaceGoalBinding({ models, scope, account, clinicId }) {
   const scopes = campaignBindingScopes(scope, account, clinicId);
   const matches = await Promise.all(scopes.map(where => models.IntakeConfig.findAll({
     where, attributes: ['id', 'config'], raw: true, useMaster: true, limit: 2,
@@ -61,8 +68,14 @@ async function workspaceGoalBinding({ models, scope, account, clinicId }) {
     return Array.isArray(accounts) && accounts.some(item => item?.customer_id === account.customer_id && item.strategy_ref === account.strategy_ref);
   });
   if (candidates.length !== 1) fail('GOAL_POLICY_WORKSPACE_BINDING_UNAVAILABLE');
-  const [row] = candidates;
-  if (boundAccount(row, account).owned_custom_goal_resource_name) fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
+  return candidates[0];
+}
+
+async function workspaceGoalBinding({ models, scope, account, clinicId }) {
+  const row = await findWorkspaceGoalBinding({ models, scope, account, clinicId });
+  if (boundAccount(row, account).owned_custom_goal_resource_name !== account.owned_custom_goal_resource_name) {
+    fail('GOAL_POLICY_WORKSPACE_BINDING_CHANGED');
+  }
   return row.id;
 }
 
@@ -107,6 +120,12 @@ function createWorkspaceGoalAuthority({ models, now = Date.now, enabled = worksp
       accountId: account.customer_id, campaignId: workspace.campaignId, eventName: 'lead' }).allowed) {
       fail('GOAL_POLICY_WORKSPACE_PREPARATION_CHANGED');
     }
+    if (account.workspace_primary_action_ids && (workspace.selectedEvents || []).some(({ event, action_id, action_fingerprint }) =>
+      !proof.events.some(row => row.event === event && row.action_id === action_id && row.action_fingerprint === action_fingerprint
+        && row.state === 'verified' && row.error === null) || !workspaceSignalDecision({ setting: context.setting, provider: 'google_ads',
+        accountId: account.customer_id, campaignId: workspace.campaignId, eventName: event }).allowed)) {
+      fail('GOAL_POLICY_WORKSPACE_PREPARATION_CHANGED');
+    }
     await assertOwnership({ models, setting: context.setting, scope, campaign, transaction });
 
     const intake = await models.IntakeConfig.findByPk(input.intakeConfigId, transaction
@@ -139,6 +158,7 @@ async function confirmWorkspaceGoal({ models, scope, actor, runtime, fresh, requ
     context: { policyId: null, intakeConfigId, actorUserId: actor.userId, leaseToken: requestId,
       workspace: { settingId: setting.id, settingVersion: setting.version, fingerprint, clinicIds: [...scope.clinicIds].sort((a, b) => a - b),
         clinicId: fresh.proposal.clinic_id, campaignId: fresh.account.campaign_ids[0], actionFingerprint: fresh.actionFingerprint,
+        ...(fresh.selectedEvents ? { selectedEvents: fresh.selectedEvents } : {}),
         previewDigest: requestedDigest, confirmedAt, expiresAt } },
     previewGoalPolicy: async () => ({ ready: true, digest: requestedDigest, accounts: [{ plan: fresh.plan }] }),
     beforeExternalMutation: async () => {
@@ -147,4 +167,4 @@ async function confirmWorkspaceGoal({ models, scope, actor, runtime, fresh, requ
   });
 }
 
-module.exports = { createWorkspaceGoalAuthority, confirmWorkspaceGoal, workspaceGoalBinding, workspaceGoalConfirmationEnabled };
+module.exports = { createWorkspaceGoalAuthority, confirmWorkspaceGoal, findWorkspaceGoalBinding, workspaceGoalBinding, workspaceGoalConfirmationEnabled };

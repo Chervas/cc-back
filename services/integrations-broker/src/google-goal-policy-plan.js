@@ -41,6 +41,7 @@ const CANONICAL_BY_NAME = new Map(
 );
 const MAX_CAMPAIGNS_PER_ACCOUNT = 200;
 const MAX_SUPPLEMENTAL_ACTIONS_PER_ACCOUNT = 20;
+const MAX_WORKSPACE_ACTIONS = 20;
 const MAX_DIAGNOSTIC_ROWS = 200;
 const DEFAULT_DIAGNOSTIC_FRESHNESS_HOURS = 6;
 const NEW_GOAL_PLACEHOLDER = '@clinicaclick/new-custom-conversion-goal';
@@ -359,6 +360,11 @@ function normalizeConfiguredAccounts(configuredAccounts) {
       isWorkspaceCampaign(strategyRef, campaignIds),
     );
     const cohort = cohortKey({ strategyRef, campaignIds });
+    const workspaceIds = raw.workspace_primary_action_ids;
+    if (workspaceIds !== undefined && (!isWorkspaceCampaign(strategyRef, campaignIds) || biddingSelection.bidding_action_key !== 'lead'
+      || !Array.isArray(workspaceIds) || !workspaceIds.length)) {
+      throw runtimeError('GOAL_POLICY_WORKSPACE_SELECTION_INVALID', 'Se requiere una selección para esta campaña', 400);
+    }
     return {
       customer_id: customerId,
       strategy_key: STRATEGY_KEY,
@@ -378,6 +384,9 @@ function normalizeConfiguredAccounts(configuredAccounts) {
         ...(supplementalActionIds.length ? ['SUPPLEMENTAL_BIDDING_ACTIONS_NOT_SUPPORTED'] : []),
       ],
       supplemental_action_ids: supplementalActionIds,
+      ...(workspaceIds === undefined ? {} : { workspace_primary_action_ids: sortedUniqueIds(workspaceIds, {
+        label: 'Conversiones principales de la campaña', maximum: MAX_WORKSPACE_ACTIONS,
+      }) }),
       owned_custom_goal_resource_name: normalizeOwnedGoalResource(
         customerId,
         raw?.owned_custom_goal_resource_name ?? raw?.ownedCustomGoalResourceName,
@@ -694,7 +703,16 @@ function ownedGoalState(account, snapshot, desiredActions, supplementalActions, 
     ));
   }
 
-  const desiredResourceNames = account.bidding_action_key
+  const desiredResourceNames = account.workspace_primary_action_ids
+    ? account.workspace_primary_action_ids.map(id => {
+        const matches = snapshot.conversion_actions.filter(action => action.id === id);
+        const resource = actionResourceName(account.customer_id, id);
+        if (matches.length !== 1 || matches[0].resource_name !== resource || matches[0].owner_customer !== `customers/${account.customer_id}`
+          || matches[0].status !== 'ENABLED') {
+          blockers.push(blocker('WORKSPACE_ACTION_UNAVAILABLE', 'Una conversión seleccionada ya no está disponible en esta cuenta', { action_id: id }));
+        }
+        return resource;
+      }) : account.bidding_action_key
     ? [desiredActions[account.bidding_action_key]?.action?.resource_name].filter(Boolean)
     : [];
   return {
@@ -1032,7 +1050,7 @@ function buildClinicaclickGoalPolicyPlan({ account, snapshot }) {
       tracked_canonical_action_keys: DESIRED_ACTION_KEYS,
       observation_only_action_keys: OBSERVATION_ACTION_KEYS.filter(key => key !== account.bidding_action_key),
       supplemental_action_ids: [],
-      single_bidding_signal: true,
+      single_bidding_signal: goalState.desired_conversion_actions.length === 1,
       purchase_included: account.bidding_action_key === 'purchase',
       legacy_generic_goal_forbidden: true,
     },
@@ -1073,21 +1091,22 @@ function assertSafePlanOperations(account, plan) {
   if (!plan?.ready) {
     throw runtimeError('GOAL_POLICY_PLAN_BLOCKED', 'El plan contiene bloqueos y no puede aplicarse', 409);
   }
+  const workspaceSelection = isWorkspaceLead(account) && Array.isArray(account.workspace_primary_action_ids);
   if (
     !account.bidding_action_key
     || !isWorkspaceLead(account) && !BIDDING_SIGNAL_KEYS.includes(account.bidding_action_key)
     || account.migration_required
     || plan.desired_custom_goal?.name !== account.custom_goal_name
     || plan.desired_custom_goal?.name === GOAL_NAME
-    || plan.desired_custom_goal?.single_bidding_signal !== true
+    || !workspaceSelection && plan.desired_custom_goal?.single_bidding_signal !== true
     || plan.desired_custom_goal?.legacy_generic_goal_forbidden !== true
   ) {
     throw runtimeError('GOAL_POLICY_PLAN_NOT_CANONICAL', 'El plan no conserva el contrato canónico', 403);
   }
   const desired = plan.desired_custom_goal.conversion_actions || [];
-  const expectedDesired = [
-    actionResourceName(account.customer_id, account.canonical_action_ids[account.bidding_action_key]),
-  ];
+  const expectedDesired = workspaceSelection
+    ? account.workspace_primary_action_ids.map(id => actionResourceName(account.customer_id, id))
+    : [actionResourceName(account.customer_id, account.canonical_action_ids[account.bidding_action_key])];
   if (
     desired.length !== expectedDesired.length
     || stableStringify(desired.slice().sort()) !== stableStringify(expectedDesired.slice().sort())
@@ -1098,10 +1117,10 @@ function assertSafePlanOperations(account, plan) {
       403,
     );
   }
-  if (desired.length !== 1 || !desired.includes(expectedDesired[0])) {
+  if (!workspaceSelection && (desired.length !== 1 || !desired.includes(expectedDesired[0]))) {
     throw runtimeError('GOAL_POLICY_MEMBERSHIP_INVALID', `Falta ${CANONICAL_ACTIONS[account.bidding_action_key].name}`, 403);
   }
-  for (const key of OBSERVATION_ACTION_KEYS) {
+  for (const key of workspaceSelection ? [] : OBSERVATION_ACTION_KEYS) {
     if (key === 'lead' && isWorkspaceLead(account)) continue;
     const resourceName = actionResourceName(account.customer_id, account.canonical_action_ids[key]);
     if (desired.includes(resourceName)) {

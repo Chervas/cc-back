@@ -94,7 +94,9 @@ function createGoogleAdsGoalPolicyManagedExecutor({models,managed,guided,workspa
     const local=runtime.broker.withGoalPolicyOwnership?.(confirmOwnership);
     if(!local)fail('GOAL_POLICY_JOURNAL_OWNERSHIP_ADAPTER_UNAVAILABLE',created.id);
     runtime={...runtime,broker:local};
-    let observed=await call('prepare',{strategyRef:account.strategy_ref,stage:account.policy_stage,campaignIds:account.campaign_ids,expectedDigest:plan.plan_digest});
+    let observed=await call('prepare',{strategyRef:account.strategy_ref,stage:account.policy_stage,campaignIds:account.campaign_ids,expectedDigest:plan.plan_digest,
+      ...(account.workspace_primary_action_ids ? { primaryActionIds: account.workspace_primary_action_ids,
+        existingGoalResourceName: account.owned_custom_goal_resource_name } : {})});
     key='goal';observed=await call('apply',{planId:created.id,phase:key,expectedPreviousAckSha256:null});
     proof=await runtime.broker.goalPolicyOwnership(runtime.account,runtime.brokerContext,{status:observed,mandateSha256:created.mandateSha256,beforeExecute:verify});
     key='campaign_config';observed=await call('apply',{planId:created.id,phase:key,expectedPreviousAckSha256:observed.phases[0].receiptSha256});

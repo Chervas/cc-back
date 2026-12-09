@@ -9,22 +9,26 @@ const COHORT = 'google-ads-goal-policy-write-v1';
 const OPERATIONS = Object.freeze(Object.fromEntries(['prepare', 'validate', 'apply', 'status'].map(k => [k, `google.ads.goal_policy.${k}.v1`])));
 const PHASES = Object.freeze(['goal', 'campaign_config', 'campaign_goals']);
 const TTL_MS = 300000;
-const object = properties => ({ type: 'object', additionalProperties: false, properties, required: Object.keys(properties) });
+const object = (properties, optional = []) => ({ type: 'object', additionalProperties: false, properties,
+  required: Object.keys(properties).filter(key => !optional.includes(key)) });
 const id = { type: 'string', pattern: '^[1-9][0-9]{0,19}$' };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const digest = { type: 'string', pattern: '^[a-f0-9]{64}$' };
 const strategy = { type: 'string', minLength: 1, maxLength: 100, pattern: '^[A-Za-z0-9_.:-]+$' };
 const stage = { enum: ['lead', ...planner.BIDDING_SIGNAL_KEYS] };
 const campaigns = { type: 'array', minItems: 1, maxItems: 200, uniqueItems: true, items: id };
+const workspaceActions = { ...campaigns, maxItems: 20 };
 const goal = { type: ['string', 'null'], pattern: '^customers/[0-9]{10}/customConversionGoals/[1-9][0-9]{0,19}$' };
 const actionIds = object(Object.fromEntries(planner.ALL_CANONICAL_KEYS.map(k => [k, { ...id, type: ['string', 'null'] }])));
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000, items: object({ assetRef: ref,
   strategyRef: strategy, stage, campaignIds: campaigns, canonicalActionIds: actionIds, ownedGoalResourceName: goal,
-  allowCreate: { type: 'boolean' }, allowUpdate: { type: 'boolean' } }) } });
+  allowCreate: { type: 'boolean' }, allowUpdate: { type: 'boolean' }, workspaceActionIds: workspaceActions }, ['workspaceActionIds']) } });
 const ownershipSchema = object({ planId: uuid, customerId: { type: 'string', pattern: '^[0-9]{10}$' },
   goalResourceName: goal, goalAckSha256: digest, commitRefSha256: digest, mandateSha256: digest });
+const prepareFields = { strategyRef: strategy, stage, campaignIds: campaigns, expectedDigest: digest };
+const prepareSelection = schema({ ...prepareFields, primaryActionIds: workspaceActions, existingGoalResourceName: goal });
 const checks = {
-  prepare: schema({ strategyRef: strategy, stage, campaignIds: campaigns, expectedDigest: digest }),
+  prepare: schema(prepareFields),
   validate: schema({ planId: uuid, phase: { enum: PHASES }, expectedPreviousAckSha256: { ...digest, type: ['string', 'null'] },
     ownership: { anyOf: [{ type: 'null' }, ownershipSchema] } }),
   status: schema({ planId: uuid }),
@@ -33,7 +37,9 @@ checks.apply = checks.validate;
 const hash = value => createHash('sha256').update(canonical(value)).digest('hex');
 function validate(operation, payload) {
   const family = Object.keys(OPERATIONS).find(k => OPERATIONS[k] === operation);
-  if (!family) fail('operation_denied'); checks[family](payload); return payload;
+  if (!family) fail('operation_denied');
+  if (family === 'prepare' && Object.hasOwn(payload || {}, 'primaryActionIds')) return prepareSelection(payload);
+  checks[family](payload); return payload;
 }
 const checkBinding = schema({ value: bindingSchema });
 function resource(binding, assetRef, input) {
@@ -42,9 +48,13 @@ function resource(binding, assetRef, input) {
     && r.stage === input.stage && hash([...r.campaignIds].sort()) === hash([...input.campaignIds].sort())) || [];
   if (matches.length !== 1) fail('scope_denied');
   const policy = matches[0];
+  const selection = input.primaryActionIds;
+  if (selection && (!policy.workspaceActionIds || selection.some(id => !policy.workspaceActionIds.includes(id)))
+    || !selection && Object.hasOwn(input, 'existingGoalResourceName') || input.existingGoalResourceName && !policy.allowUpdate) fail('scope_denied');
   const normalized = planner.normalizeConfiguredAccounts([{ customer_id: account.customerId, strategy_ref: policy.strategyRef,
     campaign_ids: policy.campaignIds, canonical_action_ids: policy.canonicalActionIds, bidding_action_key: policy.stage,
-    owned_custom_goal_resource_name: policy.ownedGoalResourceName }])[0];
+    owned_custom_goal_resource_name: input.existingGoalResourceName || policy.ownedGoalResourceName,
+    ...(selection ? { workspace_primary_action_ids: selection } : {}) }])[0];
   if (policy.stage === 'lead' ? !planner.isWorkspaceLead(normalized) || !normalized.canonical_action_ids.lead
     || Object.entries(normalized.canonical_action_ids).some(([key, value]) => key !== 'lead' && value !== null)
     : Object.values(normalized.canonical_action_ids).some(value => !value)) fail('invalid_request');
@@ -58,6 +68,7 @@ function validateBinding(binding) {
     const target = resource(binding, row.assetRef, { strategyRef: row.strategyRef, stage: row.stage, campaignIds: row.campaignIds });
     if (!row.allowCreate && !row.allowUpdate || row.ownedGoalResourceName && !row.allowUpdate
       || !row.ownedGoalResourceName && !row.allowCreate) fail('invalid_request');
+    if (row.workspaceActionIds && (row.stage !== 'lead' || !row.workspaceActionIds.includes(row.canonicalActionIds.lead))) fail('invalid_request');
     const key = row.assetRef + ':' + row.strategyRef;
     if (keys.has(key)) fail('invalid_request'); keys.add(key);
     for (const id of row.campaignIds) { const k = target.customerId + ':' + id; if (owned.has(k)) fail('invalid_request'); owned.add(k); }
@@ -95,18 +106,20 @@ function endpoint(customer, phase) {
 }
 // A second transport boundary: this selector is built inside the typed operation,
 // never accepted from the application. Only the exact three endpoint/mask sets.
-function validateMutation(path, phase, body) {
+function validateMutation(path, phase, body, workspaceSelection = false) {
   const match = typeof path === 'string' && path.match(/^\/v24\/customers\/([0-9]{10})\//);
   if (!match || endpoint(match[1], phase) !== path || !body || Object.getPrototypeOf(body) !== Object.prototype
     || Object.keys(body).sort().join(',') !== (phase === 'campaign_goals' ? 'operations,validateOnly' : 'operations,responseContentType,validateOnly')
     || typeof body.validateOnly !== 'boolean' || phase !== 'campaign_goals' && body.responseContentType !== 'RESOURCE_NAME_ONLY'
     || !Array.isArray(body.operations) || !body.operations.length || body.operations.length > (phase === 'goal' ? 1 : phase === 'campaign_config' ? 200 : 2000)) fail('invalid_request');
+  const validActions = actions => Array.isArray(actions) && actions.length >= 1 && actions.length <= (workspaceSelection ? 20 : 1)
+    && new Set(actions).size === actions.length && actions.every(action =>
+      new RegExp(`^customers/${match[1]}/conversionActions/[1-9][0-9]{0,19}$`).test(action));
   for (const op of body.operations) {
     if (phase === 'goal' && op.create) {
       if (Object.keys(op).join(',') !== 'create' || Object.keys(op.create).sort().join(',') !== 'conversionActions,name,status'
         || op.create.status !== 'ENABLED' || typeof op.create.name !== 'string' || !op.create.name.startsWith(planner.GOAL_NAME_PREFIX + ' · ')
-        || op.create.name.length > 255 || !Array.isArray(op.create.conversionActions) || op.create.conversionActions.length !== 1
-        || !new RegExp(`^customers/${match[1]}/conversionActions/[1-9][0-9]{0,19}$`).test(op.create.conversionActions[0])) fail('invalid_request');
+        || op.create.name.length > 255 || !validActions(op.create.conversionActions)) fail('invalid_request');
       continue;
     }
     if (Object.keys(op).sort().join(',') !== 'update,updateMask' || !op.update || Object.getPrototypeOf(op.update) !== Object.prototype) fail('invalid_request');
@@ -116,8 +129,7 @@ function validateMutation(path, phase, body) {
     const ownGoal = x => new RegExp(`^customers/${match[1]}/customConversionGoals/[1-9][0-9]{0,19}$`).test(x);
     if (Object.keys(op.update).sort().join(',') !== fields[phase] || op.updateMask !== masks[phase]
       || !new RegExp(`^customers/${match[1]}/${types[phase]}$`).test(op.update.resourceName)
-      || phase === 'goal' && (!Array.isArray(op.update.conversionActions) || op.update.conversionActions.length !== 1
-        || !new RegExp(`^customers/${match[1]}/conversionActions/[1-9][0-9]{0,19}$`).test(op.update.conversionActions[0]))
+      || phase === 'goal' && !validActions(op.update.conversionActions)
       || phase === 'campaign_config' && !ownGoal(op.update.customConversionGoal)
       || phase === 'campaign_goals' && op.update.biddable !== false) fail('invalid_request');
   }

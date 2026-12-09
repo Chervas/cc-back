@@ -96,11 +96,19 @@ function effectiveActions(campaign, { configs, customerGoals, campaignGoals, cus
   }
   const list = [...chosen.values()].map(conversionAction => mapConversionActionRow({ conversionAction }));
   const signals = existingGoogleMeasurement(list.map(action => ({ ...action, primary_for_goal: true })), activity, customerId, now);
+  const catalogEvent = action => Object.keys(EVENT_CATALOG).find(key => action.name === EVENT_CATALOG[key].name
+    && action.category === EVENT_CATALOG[key].category && action.type === 'UPLOAD_CLICKS'
+    && action.resource_name === `customers/${customerId}/conversionActions/${action.id}`);
+  const secondary = active.filter(action => !chosen.has(action.resourceName)).flatMap(action => {
+    const event = catalogEvent(mapConversionActionRow({ conversionAction: action }));
+    return event || targetPairs.has(pair(action)) && action.primaryForGoal === false
+      ? [{ id: action.id, name: action.name, ...(event ? { clinicaclick_event: event } : {}) }] : [];
+  });
   return { campaign_id: campaign.id, name: campaign.name, source: customerLevel ? 'account' : 'campaign',
+    ...(campaign.googleMaximizesClicks ? { bidding_strategy: 'maximize_clicks' } : {}),
+    secondary_actions: secondary,
     actions: list.map(action => {
-      const event = Object.keys(EVENT_CATALOG).find(key => action.name === EVENT_CATALOG[key].name
-        && action.category === EVENT_CATALOG[key].category && action.type === 'UPLOAD_CLICKS'
-        && action.resource_name === `customers/${customerId}/conversionActions/${action.id}`);
+      const event = catalogEvent(action);
       const signal = signals.actions.find(signal => signal.id === action.id)
         || { id: action.id, name: action.name || action.id, status: 'unverified', last_tag_date: null, last_conversion_date: null };
       return { ...signal, ...(event ? { clinicaclick_event: event } : {}) };
@@ -156,7 +164,7 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
 }
 
 async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
-  loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead }) {
+  loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead, editableCampaignId }) {
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
   const catalogue = new Map(listed.actions.map(action => [action.id, action]));
   const confirmed = new Map(actions.map(row => {
@@ -167,8 +175,9 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
     if (proposalCampaignId && goal.campaign_id !== proposalCampaignId) return [];
     const campaign = byCampaign.get(goal.campaign_id);
     if (!campaign || goal.source === 'unavailable') return [];
+    const editable = goal.campaign_id === editableCampaignId;
     const allInactive = goal.actions.length > 0 && goal.actions.every(action => action.status === 'stale_tag');
-    const reviewGoal = !!goal.no_conversions || allInactive;
+    const reviewGoal = editable || !!goal.no_conversions || allInactive;
     if (!reviewGoal && (!goal.bidding || proposalCampaignId)) return [];
     const signals = ['qualified_lead', 'schedule'].flatMap(event => {
       const actionId = listed.clinicaclick_mapping?.[event];
@@ -185,10 +194,10 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
       return replaceCurrentGoal || supportsBidding ? [{ result: { ...result, period: attribution.period }, fingerprint, replaceCurrentGoal, supportsBidding }] : [];
     });
     const leadId = listed.clinicaclick_mapping?.lead;
-    if (allowInitialLead && reviewGoal && campaign.destination === 'web' && !goal.actions.some(action => action.clinicaclick_event || action.id === leadId)
+    if (allowInitialLead && reviewGoal && campaign.destination === 'web' && (editable || !goal.actions.some(action => action.clinicaclick_event || action.id === leadId))
       && !inspectCanonicalConversion({ listed, customerId, conversionActionId: leadId, event: 'lead' })) {
       const fingerprint = conversionFingerprint(catalogue.get(leadId));
-      if (confirmed.get(leadId) === fingerprint) signals.push({ result: { event: 'lead', clinic_id: campaign.clinicId,
+      if (confirmed.get(leadId) === fingerprint) signals.unshift({ result: { event: 'lead', clinic_id: campaign.clinicId,
         action_id: leadId, count: null, period: goal.no_conversions || null }, fingerprint, replaceCurrentGoal: true, supportsBidding: false });
     }
     return signals.length ? [{ goal, campaign, signals }] : [];
@@ -219,13 +228,14 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
         : reception.ready))?.result;
     if (!reception.ready && !result) continue;
     if (result) goal.proposal = { event: result.event, clinic_id: result.clinic_id, action_id: result.action_id,
-      count: result.count, period: result.period };
+      count: result.count, period: result.period, ...(goal.campaign_id === editableCampaignId ? { editable: true } : {}) };
     // Both views must still recommend the same conversion when a replacement is proposed.
     const biddingSignal = reception.ready && signals.find(signal => signal.supportsBidding && (!result || signal.result === result))?.result;
     if (biddingSignal) goal.bidding = { state: 'consider_conversions', clinic_id: campaign.clinicId,
       event: biddingSignal.event, count: biddingSignal.count, period: biddingSignal.period };
   }
-  return { settingId: current.setting.id, settingVersion: current.setting.version, fingerprint: current.fingerprint };
+  return { settingId: current.setting.id, settingVersion: current.setting.version, fingerprint: current.fingerprint,
+    verifiedEvents: proof.events.filter(row => row.state === 'verified' && row.error === null), setting: current.setting };
 }
 
 async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date(), listed, attribution,
@@ -280,24 +290,51 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     });
     // Older brokers and incomplete website inspections leave only this evidence pending.
     if (!goalReview && !campaignId) await addWebTagChecks(report, selection, { models, actions, read, now }).catch(() => {});
+    const focus = campaigns.find(item => item.id === (goalReview?.campaignId || campaignId));
+    let binding;
+    if (focus && models.IntakeConfig) {
+      const account = { customer_id: customerId, campaign_ids: [focus.id], strategy_ref: `workspace:clinic:${focus.clinicId}:campaign:${focus.id}` };
+      const row = await require('./googleAdsWorkspaceGoalConfirmation.service').findWorkspaceGoalBinding({ models, scope, account, clinicId: focus.clinicId })
+        .catch(() => null);
+      binding = row?.config?.google_ads?.goal_policy?.accounts?.find(record => record.customer_id === customerId && record.strategy_ref === account.strategy_ref);
+    }
+    const ownedGoal = binding?.owned_custom_goal_resource_name || null;
+    const editableCampaignId = ownedGoal && Array.isArray(binding.workspace_allowed_action_ids)
+      && configs.some(row => row.campaign.id === focus?.id && row.conversionGoalCampaignConfig.customConversionGoal === ownedGoal) ? focus.id : null;
+    if (editableCampaignId) {
+      const current = report.find(goal => goal.campaign_id === editableCampaignId);
+      if (current?.secondary_actions) {
+        const shown = new Set([...current.actions, ...current.secondary_actions].map(action => action.id));
+        current.secondary_actions.push(...actions.map(row => row.conversionAction)
+          .filter(action => action.status === 'ENABLED' && binding.workspace_allowed_action_ids.includes(action.id) && !shown.has(action.id))
+          .map(({ id, name }) => ({ id, name })));
+      }
+    }
     let revision;
     if (listed) {
       revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
         attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
-        proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId) }).catch(() => {});
+        proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId), editableCampaignId }).catch(() => {});
     }
     let review, candidate, goal;
     if (goalReview) {
       const { campaignId, actionId } = goalReview;
       goal = report.find(goal => goal.campaign_id === campaignId);
+      const membership = goal?.proposal?.event === 'lead' && models.IntakeConfig
+        ? Array.isArray(binding?.workspace_allowed_action_ids) && revision ? { allowedIds: binding.workspace_allowed_action_ids, ownedGoal,
+            verifiedEvents: revision.verifiedEvents.filter(row => workspaceSignalDecision({ setting: revision.setting, provider: 'google_ads',
+              accountId: customerId, campaignId, eventName: row.event }).allowed) } : null
+        : undefined;
       review = await reviewGoal({ runtime, campaignId, proposal: goal?.proposal, expectedActionId: actionId,
+        membership, requestedPrimaryIds: goalReview.primaryIds,
         previousActionIds: goal?.actions.map(action => action.id),
         expectedAction: listed?.actions.find(action => action.id === actionId),
         previousConfig: configs.find(row => row.campaign.id === campaignId)?.conversionGoalCampaignConfig,
         capturePlan: value => { candidate = value; } });
     }
     if (JSON.stringify(campaigns) !== JSON.stringify((await selectedCampaigns(scopeQuery)).campaigns)) return { status: 'unavailable' };
-    if (review?.status === 'compatible' && candidate && revision) goalReview.capturePlan?.({ ...candidate, proposal: goal.proposal, revision });
+    if (review?.status === 'compatible' && candidate && revision) goalReview.capturePlan?.({ ...candidate, proposal: goal.proposal,
+      revision: { settingId: revision.settingId, settingVersion: revision.settingVersion, fingerprint: revision.fingerprint } });
     return { status: 'checked', campaigns: report, ...(review ? { goal_change_review: review } : {}) };
   } catch (error) {
     return { status: 'unavailable', reason: safe(error) };

@@ -8484,10 +8484,15 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     return res.status(400).json({ success: false, error: 'scope_required' });
   }
   const { goal_review_campaign_id: campaignId, goal_review_action_id: actionId } = req.query;
+  const selectedIds = req.query.goal_review_primary_action_ids;
+  const primaryIds = typeof selectedIds === 'string' && selectedIds.length <= 420 ? selectedIds.split(',') : null;
   const formCampaignId = req.query.form_measurement_campaign_id;
   const measurementCampaignId = req.query.measurement_campaign_id;
   const goalReview = campaignId !== undefined || actionId !== undefined;
   if (goalReview && ![campaignId, actionId].every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id))) {
+    return res.status(400).json({ success: false, error: 'invalid_goal_review' });
+  }
+  if (selectedIds !== undefined && (!goalReview || !validWorkspaceGoalSelection(primaryIds))) {
     return res.status(400).json({ success: false, error: 'invalid_goal_review' });
   }
   if (formCampaignId !== undefined && (goalReview || typeof formCampaignId !== 'string' || !/^[1-9][0-9]{0,19}$/.test(formCampaignId))) {
@@ -8555,16 +8560,22 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     attributionRead,
     goalReview || req.query.include_effective_goals === 'true' ? require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
       models: db, scope: workspaceScope, runtime, listed: result, attribution: attributionRead, campaignId: measurementCampaignId,
-      ...(goalReview ? { goalReview: { campaignId, actionId, capturePlan: value => { candidate = value; } } } : {}),
+      ...(goalReview ? { goalReview: { campaignId, actionId, primaryIds: primaryIds ?? undefined, capturePlan: value => { candidate = value; } } } : {}),
     }) : null,
   ]);
   if (candidate) {
     const { workspaceGoalConfirmationEnabled, workspaceGoalBinding } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
-    if (workspaceGoalConfirmationEnabled() && await hasMarketingClinicScopeAccess({ userId, clinicIds: scope.clinic_ids, access: 'write' })) {
-      const current = effectiveGoals.campaigns.find(row => row.campaign_id === campaignId);
+    const current = effectiveGoals.campaigns.find(row => row.campaign_id === campaignId);
+    if (!candidate.account.workspace_primary_action_ids && current?.actions.some(action => action.id !== actionId)) {
+      effectiveGoals.goal_change_review = { status: 'selection_unavailable' };
+    } else if (!workspaceGoalConfirmationEnabled()) effectiveGoals.goal_change_review.blocked_reason = 'not_enabled';
+    else if (!await hasMarketingClinicScopeAccess({ userId, clinicIds: scope.clinic_ids, access: 'write' })) {
+      effectiveGoals.goal_change_review.blocked_reason = 'permissions';
+    } else {
       const binding = await workspaceGoalBinding({ models: db, scope: workspaceScope, account: candidate.account,
         clinicId: current?.proposal?.clinic_id }).catch(() => null);
       if (binding) effectiveGoals.goal_change_review.can_confirm = true;
+      else effectiveGoals.goal_change_review.blocked_reason = 'campaign_binding';
     }
   }
   if ((attribution || effectiveGoals) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
@@ -8584,6 +8595,11 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   });
 });
 
+function validWorkspaceGoalSelection(ids) {
+  return Array.isArray(ids) && ids.length > 0 && ids.length <= 20 && new Set(ids).size === ids.length
+    && ids.every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id));
+}
+
 exports.confirmWorkspaceGoogleGoal = asyncHandler(async (req, res) => {
   const { confirmWorkspaceGoal, workspaceGoalConfirmationEnabled } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
   const { googleConversionRequestContext } = require('../lib/googleConversionRequestContext');
@@ -8591,11 +8607,14 @@ exports.confirmWorkspaceGoogleGoal = asyncHandler(async (req, res) => {
   const body = req.body;
   res.set('Cache-Control', 'private, no-store');
   const scopeFields = ['clinic_id', 'group_id'].filter(key => Object.hasOwn(body || {}, key));
-  const keys = [...scopeFields, 'customer_id', 'campaign_id', 'action_id', 'digest', 'request_id', 'confirmed'];
+  const selection = Object.hasOwn(body || {}, 'primary_action_ids');
+  const keys = [...scopeFields, 'customer_id', 'campaign_id', 'action_id', 'digest', 'request_id', 'confirmed',
+    ...(selection ? ['primary_action_ids'] : [])];
   if (!body || Object.getPrototypeOf(body) !== Object.prototype || Object.keys(req.query || {}).length || scopeFields.length !== 1
     || keys.length !== Object.keys(body).length || keys.some(key => !Object.hasOwn(body, key))
     || !Number.isSafeInteger(body[scopeFields[0]]) || body[scopeFields[0]] < 1 || body.confirmed !== true
     || ![body.campaign_id, body.action_id].every(id => typeof id === 'string' && /^[1-9][0-9]{0,19}$/.test(id))
+    || selection && !validWorkspaceGoalSelection(body.primary_action_ids)
     || typeof body.customer_id !== 'string' || !/^[0-9]{10}$/.test(body.customer_id) || body.customer_id === '0000000000'
     || typeof body.digest !== 'string' || !/^[0-9a-f]{64}$/.test(body.digest)
     || typeof body.request_id !== 'string' || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(body.request_id)) {
@@ -8621,10 +8640,15 @@ exports.confirmWorkspaceGoogleGoal = asyncHandler(async (req, res) => {
       models: db, scope: workspaceScope, runtime, listed,
     });
     let fresh;
-    await require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
+    const goals = await require('../services/googleAdsEffectiveGoals.service').readGoogleEffectiveGoals({
       models: db, scope: workspaceScope, runtime, listed, attribution,
-      goalReview: { campaignId: body.campaign_id, actionId: body.action_id, capturePlan: value => { fresh = value; } },
+      goalReview: { campaignId: body.campaign_id, actionId: body.action_id, primaryIds: body.primary_action_ids,
+        capturePlan: value => { fresh = value; } },
     });
+    const existing = goals.campaigns?.find(row => row.campaign_id === body.campaign_id);
+    if (!fresh?.account.workspace_primary_action_ids && existing?.actions.some(action => action.id !== body.action_id)) {
+      return res.status(409).json({ success: false, error: 'goal_policy_workspace_selection_unavailable' });
+    }
     const result = await confirmWorkspaceGoal({ models: db, scope: workspaceScope, actor, runtime, fresh,
       requestedDigest: body.digest, requestId: body.request_id, beforeExecute });
     return res.json({ success: true, outcome: result.outcome, campaign_id: body.campaign_id, verified: result.verification?.healthy === true });

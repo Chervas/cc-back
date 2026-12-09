@@ -6,7 +6,7 @@ const HOSTS = new Set(['mybusiness.googleapis.com', 'businessprofileperformance.
   'mybusinessbusinessinformation.googleapis.com', 'mybusinessverifications.googleapis.com', 'mybusinessaccountmanagement.googleapis.com']);
 // This transport is private to reviewed operations. It never accepts consumer headers or URLs.
 function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidateAnalyticsCatalogue = false, dataManagerEnabled = false, actionManagementEnabled = false, businessProfileWritesEnabled = false, optimizationEnabled = false, goalPolicyEnabled = false } = {}) {
-  return async function googleHttp({ hostname, path, token, form, json, signal, developerToken, loginCustomerId, quotaProjectId, businessProfileMutation, optimizationMutation, goalPolicyMutation }) {
+  return async function googleHttp({ hostname, path, token, form, json, signal, developerToken, loginCustomerId, quotaProjectId, businessProfileMutation, optimizationMutation, goalPolicyMutation, goalPolicyWorkspaceSelection = false }) {
     // A private operation selector, never a consumer-controlled HTTP method.
     const gbpMethods = { replyUpdate: 'PUT', replyDelete: 'DELETE', photo: 'POST', hours: 'PATCH' };
     const gbpWrite = businessProfileMutation !== undefined;
@@ -36,7 +36,7 @@ function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidate
     const goalWrite = goalPolicyMutation !== undefined;
     if (goalWrite) {
       if (goalPolicyEnabled !== true || optimizationWrite || hostname !== 'googleads.googleapis.com') fail('invalid_request');
-      require('./google-goal-policy-write-contract').validateMutation(path, goalPolicyMutation, json);
+      require('./google-goal-policy-write-contract').validateMutation(path, goalPolicyMutation, json, goalPolicyWorkspaceSelection === true);
     }
     const adsWrite = goalWrite || optimizationWrite || actionManagementEnabled === true && hostname === 'googleads.googleapis.com'
       && /^\/v24\/customers\/[0-9]{10}\/conversionActions:mutate$/.test(path);
