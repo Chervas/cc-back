@@ -1,0 +1,9 @@
+[Unit]
+Description=Recepción local de tiempos de respuesta de Nginx
+[Socket]
+ListenDatagram=/run/clinicaclick-host-load.sock
+SocketUser=www-data
+SocketMode=0600
+ReceiveBuffer=256K
+[Install]
+WantedBy=sockets.target
