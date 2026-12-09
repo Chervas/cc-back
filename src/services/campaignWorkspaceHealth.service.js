@@ -57,6 +57,9 @@ function savedSignalConfiguration(campaign, clinic, settings) {
         || !Array.isArray(signals.authorization.destinations)) return false;
       const accounts = accountsByOwner[index];
       if (accounts.length !== 1) return false;
+      if (campaign.groupClinicIds?.length && setting.scope_type === 'group'
+        && !accounts[0].shared_web_campaigns?.some(row => row.campaign_id === campaign.campaign_id
+          && row.clinics.some(site => site.clinic_id === campaign.clinicId))) return false;
       const target = signalTarget(accounts[0], campaign.clinicId, eventName, signals.events, campaign.campaign_id);
       if (!target) return false;
       firstTarget ||= target;
@@ -65,6 +68,14 @@ function savedSignalConfiguration(campaign, clinic, settings) {
   });
   if (!configured.length) return 'pending';
   return capi && configured.length < applicableEvents.length ? 'partial' : 'authorized';
+}
+
+function savedCampaignSignalConfiguration(campaign, clinics, settings) {
+  if (!campaign.groupClinicIds?.length) return savedSignalConfiguration(campaign, clinics.get(campaign.clinicId), settings);
+  const states = campaign.groupClinicIds.map(clinicId => savedSignalConfiguration({ ...campaign, clinicId, assigned: true },
+    clinics.get(clinicId), settings));
+  if (states.every(state => state === states[0])) return states[0];
+  return states.includes('authorized') ? 'partial' : 'pending';
 }
 
 function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { selectedClinics = [], settings = [] } = {}) {
@@ -179,7 +190,7 @@ function buildWorkspaceHealth(report, evidence = new Map(), now = new Date(), { 
       if (!signals.ready && !waitingForGoogle) add(row, 'signals', 'Hay envíos que necesitan revisión', signals.detail,
         'Revisa los registros de entrega antes de cambiar las conversiones.', signals.key);
     }
-    const saved = savedSignalConfiguration(row.campaign, clinics.get(row.campaign.clinicId), settingsByOwner);
+    const saved = savedCampaignSignalConfiguration(row.campaign, clinics, settingsByOwner);
     if (saved) signalSetup[saved]++;
   }
   findings.sort((a, b) => Number(b.technical) - Number(a.technical) || Number(a.severity !== 'critical') - Number(b.severity !== 'critical'));

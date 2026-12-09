@@ -13,13 +13,16 @@ const { googleWorkspaceRouteDeliveryContext } = require('./googleWorkspaceDelive
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
 const { eventName: canonicalEventName } = require('../../services/integrations-broker/src/google-conversion-events');
 const { GOOGLE_EVENTS: WORKSPACE_ONLY_EVENTS } = require('./campaignWorkspacePreferences.service');
+const { confirmsGroupWebsiteClinic } = require('./campaignWorkspaceGroupWeb.service');
+const { loadSharedGoogleReceipt } = require('./campaignWorkspaceSharedGoogleReceipt.service');
 
+const READ_RECEIPT = Symbol('read_google_delivery_receipt');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const reason = error => /^workspace_[a-z_]+$/.test(error.code || '') ? error.code : 'workspace_signal_authorization_unavailable';
 
-function googleWebAuthorizationKey({ route, web, config }) {
+function googleWebAuthorizationKey({ route, web, config, sharedReceipt }) {
   return createHash('sha256').update(JSON.stringify([route.destinationKey, web.fingerprint,
-    route.authorization.policyRefs, config])).digest('hex');
+    route.authorization.policyRefs, config, ...(sharedReceipt ? [sharedReceipt] : [])])).digest('hex');
 }
 
 async function assertGoogleCampaignClinic({ models, clinic, accountId, campaignId }) {
@@ -39,8 +42,23 @@ async function assertGoogleCampaignClinic({ models, clinic, accountId, campaignI
   if (assignedClinicId !== clinicId || !coversClinic) fail('workspace_google_campaign_clinic_mismatch');
 }
 
+async function assertSharedGoogleCampaignClinic({ models, clinic, accountId, campaignId, recordId, lead, now,
+  readReceipt = loadSharedGoogleReceipt, verifyClinic = confirmsGroupWebsiteClinic }) {
+  if (!lead || Number(lead.clinica_id) !== Number(clinic.id_clinica)
+    || Number(lead.grupo_clinica_id) !== Number(clinic.grupoClinicaId)) fail('workspace_google_group_receipt_required');
+  const { customerId, campaignId: originalCampaignId } = extractGoogleLeadIdentity(lead);
+  if (customerId !== accountId || originalCampaignId !== campaignId) fail('workspace_google_group_receipt_required');
+  const receipt = await readReceipt({ models, lead, recordId });
+  if (!receipt) fail('workspace_google_group_receipt_required');
+  const identity = { provider: 'google_ads', account_id: accountId, campaign_id: campaignId };
+  if (!await verifyClinic({ models, identity, clinic, page: receipt.landing, recordId, now,
+    loadInventory: require('./campaignWorkspace.service').loadWorkspaceInventory })) fail('workspace_google_group_destination_changed');
+  return receipt.signature;
+}
+
 async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, customData = {}, eventName, crmEventSource = null,
-  now = new Date(), routingScope = null, verifyRoute, webRecords = null, verifyCampaignClinic = assertGoogleCampaignClinic,
+  now = new Date(), routingScope = null, verifyRoute, webRecords = null, originalLead = null, purpose = null,
+  verifyCampaignClinic = assertGoogleCampaignClinic, verifySharedCampaignClinic = assertSharedGoogleCampaignClinic,
   readConnection = id => loadGoogleAdsLegacyConnection(models, id) }) {
   const scope = routingScope || await loadSignalRoutingScope({ models, clinicId });
   const mandates = scope.settings.filter(row => row.activation && row.activation.schema_version !== 1);
@@ -54,7 +72,26 @@ async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, cu
   const route = await resolveWorkspaceSignalRoute({ models, provider: 'google_ads', clinicId, accountId: eligible[0],
     campaignId: identity.campaignId, eventName, crmEventSource, now, loadScope: async () => scope, verify: verifyRoute });
   if (!route) fail('workspace_signal_authorization_unavailable');
-  await verifyCampaignClinic({ models, clinic: scope.clinic, accountId: eligible[0], campaignId: identity.campaignId });
+  const campaignContext = { models, clinic: scope.clinic, accountId: eligible[0], campaignId: identity.campaignId };
+  const sharedSites = mandates.find(setting => setting.scope_type === 'group')?.activation?.signals?.authorization?.destinations
+    ?.find(account => account.provider === 'google_ads' && account.account_id === eligible[0])?.shared_web_campaigns;
+  const shared = sharedSites?.find(row => row.campaign_id === identity.campaignId);
+  let sharedReceipt = null;
+  if (shared) {
+    if (shared.clinics.filter(row => row.clinic_id === clinicId && row.record_id === Number(recordId)).length !== 1) {
+      fail('workspace_google_group_site_not_authorized');
+    }
+    if (purpose === READ_RECEIPT) {
+      const { loadWorkspaceInventory } = require('./campaignWorkspace.service');
+      const identity = { provider: 'google_ads', account_id: campaignContext.accountId, campaign_id: campaignContext.campaignId };
+      if (!await confirmsGroupWebsiteClinic({ models, clinic: scope.clinic, identity, recordId: Number(recordId), now,
+        loadInventory: loadWorkspaceInventory })) fail('workspace_google_group_destination_changed');
+    } else {
+      sharedReceipt = await verifySharedCampaignClinic({ ...campaignContext, recordId: Number(recordId), lead: originalLead, now });
+    }
+  } else {
+    await verifyCampaignClinic(campaignContext);
+  }
   const web = await resolveWorkspaceWebSignalContext({ models, clinic: scope.clinic, recordId, records: webRecords });
   if (route.brokerGrant) {
     await assertGoogleAdsGrantTransport(route.brokerGrant, { clinicId });
@@ -71,7 +108,12 @@ async function resolveWorkspaceGoogleWebContext({ models, clinicId, recordId, cu
     enhanced_conversions: tracking.enhanced_conversions, phone_country_code: tracking.phone_country_code,
     events: { [key]: { enabled: true, conversion_action_id: route.destinationId,
       user_data_enabled: tracking.events?.[key]?.user_data_enabled === true } } };
-  return { route, web, config: structuredClone(config), accountId: eligible[0], campaignId: identity.campaignId };
+  return { route, web, config: structuredClone(config), accountId: eligible[0], campaignId: identity.campaignId,
+    isSharedWebsite: !!shared, sharedReceipt };
+}
+
+function resolveWorkspaceGoogleDeliveryReceipt(input) {
+  return resolveWorkspaceGoogleWebContext({ ...input, purpose: READ_RECEIPT });
 }
 
 async function maybeUploadCampaignGoogleConversion(options = {}) {
@@ -97,7 +139,8 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
       return existingUpload();
     }
     context = await resolveWorkspaceGoogleWebContext({ models, clinicId: options.clinicId, recordId: options.cfgRecord?.id,
-      customData: options.customData, eventName: options.eventName, crmEventSource: options.crmEventSource, now: now() });
+      customData: options.customData, eventName: options.eventName, crmEventSource: options.crmEventSource, now: now(),
+      originalLead: dependencies.originalLead });
   } catch (error) {
     if (/^workspace_/.test(error.code || '')) return { sent: false, reason: reason(error) };
     throw error;
@@ -116,10 +159,11 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
       googleDeliveryContext: binding,
       resolveWorkspaceSignalPolicy: async () => {
         try {
-          await dependencies.validateSource?.();
+          const currentLead = await dependencies.validateSource?.();
           const fresh = await resolveWorkspaceGoogleWebContext({ models, clinicId: options.clinicId, recordId: web.record.id,
-            customData: options.customData, eventName, crmEventSource: options.crmEventSource, now: now() });
+            customData: options.customData, eventName, crmEventSource: options.crmEventSource, now: now(), originalLead: currentLead });
           if (!fresh || fresh.route.destinationKey !== route.destinationKey || fresh.web.fingerprint !== web.fingerprint
+            || fresh.sharedReceipt !== context.sharedReceipt
             || JSON.stringify(fresh.config) !== JSON.stringify(config)
             || JSON.stringify(fresh.route.authorization.policyRefs) !== JSON.stringify(route.authorization.policyRefs)) fail('workspace_signal_connection_changed');
           return fresh.route.authorization;
@@ -137,4 +181,5 @@ async function maybeUploadCampaignGoogleConversion(options = {}) {
     } });
 }
 
-module.exports = { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion, assertGoogleCampaignClinic };
+module.exports = { resolveWorkspaceGoogleWebContext, googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion,
+  resolveWorkspaceGoogleDeliveryReceipt, assertGoogleCampaignClinic, assertSharedGoogleCampaignClinic };

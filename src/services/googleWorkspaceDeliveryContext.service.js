@@ -43,7 +43,7 @@ function googleWorkspaceRouteDeliveryContext({ context, campaignId }) {
     || !/^[a-f0-9]{64}$/.test(web?.fingerprint || '')) return null;
   return { schema_version: 2, campaign_id: campaignId,
     fingerprint: hash({ route: route.destinationKey, web: web.fingerprint, policies: route.authorization.policyRefs,
-      userPolicy: context.config }) };
+      userPolicy: context.config, ...(context.isSharedWebsite ? { sharedWebsite: true } : {}) }) };
 }
 
 function googleWorkspaceNativeDeliveryContext({ context }) {

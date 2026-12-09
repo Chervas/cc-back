@@ -18,6 +18,7 @@ const formResponses = require('./leadFormWhatsappChoice.service');
 const reactivation = require('./inboundLeadReactivation.service');
 const webWhatsapp = require('./campaignWorkspaceWhatsappReception.service');
 const webSignals = require('./campaignWorkspaceWebSignalJob.service');
+const { receivedWhatsappGoogleReceipt } = require('./campaignWorkspaceSharedGoogleReceipt.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 
 function whatsappEntry(claim, message, thread) {
@@ -425,6 +426,7 @@ function create({
                 raw_payload: { message_id: message.id },
                 attribution_steps: {
                   ...(webReceipt ? { ...webWhatsapp.receiptAttribution(webReceipt),
+                    ...receivedWhatsappGoogleReceipt(lead, webReceipt),
                     ...(webReceipt.identity ? { advertising_identity: webReceipt.identity } : {}) } : {}),
                   inbound_capture: {
                     channel: entry.channel,

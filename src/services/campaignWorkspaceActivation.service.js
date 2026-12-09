@@ -106,7 +106,8 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     if (preparation.existing && preparation.existing.mode !== CAMPAIGN_MODES.MEASURE
       && !(previousWorkspaceOptimization && preparation.existing.mode === CAMPAIGN_MODES.IMPROVE)) fail('workspace_mode_transition_required');
     const separateSites = new Set();
-    for (const { campaign, configurationScope: site } of preparation.campaigns) {
+    for (const { campaign, configurationScope: site, sharedSites = [] } of preparation.campaigns) {
+      if (groupMeasurement) sharedSites.forEach(value => separateSites.add(value.clinic_id));
       if (!campaign.assigned || !site || (site.scope_type === where.scope_type && Number(site.scope_id) === where.scope_id)) continue;
       if (!groupMeasurement || site.scope_type !== 'clinic' || Number(site.scope_id) !== campaign.clinicId
         || !scope.clinicIds.includes(campaign.clinicId)) fail('workspace_shared_web_scope_required');
@@ -135,17 +136,20 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       inventory, setting);
     const signalReview = input.signals.enabled ? await loadSignalReview({ models, scope, setting, transaction, now: now() }) : null;
     const previous = setting.activation || null;
-    const scopedConversions = input.mode === 'measurement' && input.signals.enabled && preparation.partialSignalCoverage;
+    const scopedConversions = input.mode === 'measurement' && input.signals.enabled
+      && (preparation.partialSignalCoverage || preparation.campaigns.some(row => row.sharedSites?.length));
     const plan = partialReception || scopedConversions ? verifiedMeasurementPlan({ accounts, checks: preparation.campaigns,
       events: input.signals.enabled ? setting.preferences.signals.events : [],
       authorization: signalReview?.readyAuthorization || signalReview?.authorization, restrictToVerified: partialReception }) : null;
-    if (plan && input.signals.enabled && !input.signals.accounts) fail('workspace_signal_preparation_required');
+    if (plan && input.signals.enabled && !input.signals.accounts && (partialReception || preparation.partialSignalCoverage)) {
+      fail('workspace_signal_preparation_required');
+    }
     const displayedCoverage = preparation.partialReception?.signals ?? preparation.partialSignalCoverage;
     if (displayedCoverage && JSON.stringify([...displayedCoverage.campaignRefs].sort())
       !== JSON.stringify(plan?.campaigns.map(campaign => campaign.id).sort())) fail('workspace_preparation_changed');
     const signals = input.signals.enabled
       ? selectActivationSignals({ requested: input.signals.accounts, preparation,
-        signalReview: plan ? { readyAuthorization: plan.authorization } : signalReview,
+        signalReview: plan ? { ...signalReview, readyAuthorization: plan.authorization, authorization: plan.authorization } : signalReview,
         accounts: plan?.accounts || accounts, previous }) : null;
     if (signals?.accounts.some(account => !workspaceSignalAvailable(where, account.provider, account.account_id))) {
       fail('workspace_signal_rollout_pending');
@@ -207,8 +211,9 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       // Validate the effective clinic/group intersection before committing the mandate.
       const covered = new Map(signals.accounts.map(account => [accountKey(account), account]));
       const verifiedCapi = new Set();
-      for (const { campaign } of preparation.campaigns.filter(row => row.campaign.assigned
-        && (!input.signals.accounts || accountIncludes(covered.get(accountKey(row.campaign)), row.campaign.campaign_id)))) {
+      const coveredCampaigns = preparation.campaigns.flatMap(({ campaign, sharedSites = [] }) => campaign.assigned ? [campaign]
+        : sharedSites.map(site => ({ ...campaign, clinicId: site.clinic_id })));
+      for (const campaign of coveredCampaigns.filter(row => accountIncludes(covered.get(accountKey(row)), row.campaign_id))) {
         const account = signals.authorization.destinations.find(row => accountKey(row) === accountKey(campaign));
         for (const eventName of activation.signals.events) {
           if (account?.transport === CAPI && (!campaignSupportsCapiEvent(campaign, eventName)
