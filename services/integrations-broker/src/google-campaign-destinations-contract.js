@@ -40,8 +40,8 @@ function query({ section, campaignId }, { customerId } = {}) {
   if (Object.hasOwn(SITELINK_SECTIONS, section)) {
     const [resource] = SITELINK_SECTIONS[section];
     const scopes = { account_sitelinks: ['', ''], campaign_sitelinks: ['campaign.id, ', `${campaign} AND `],
-      ad_group_sitelinks: ['campaign.id, ad_group.id, ', `${campaign} AND ad_group.status = 'ENABLED' AND `],
-      asset_group_sitelinks: ['asset_group.id, asset_group.campaign, ', `${assetGroup} AND asset_group.status = 'ENABLED' AND `] };
+      ad_group_sitelinks: ['campaign.id, ad_group.id, ad_group.status, ', `${campaign} AND ad_group.status = 'ENABLED' AND `],
+      asset_group_sitelinks: ['asset_group.id, asset_group.campaign, asset_group.status, ', `${assetGroup} AND asset_group.status = 'ENABLED' AND `] };
     const [fields, filter] = scopes[section];
     return `SELECT customer.id, ${fields}${resource}.status, asset.id, asset.final_urls, asset.final_mobile_urls, asset.final_url_suffix FROM ${resource} WHERE ${filter}${resource}.field_type = 'SITELINK' AND ${resource}.status = 'ENABLED' LIMIT ${MAX_ROWS + 1}`;
   }

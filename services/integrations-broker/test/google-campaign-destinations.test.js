@@ -11,6 +11,15 @@ test('fixed destination queries preserve canonical customer IDs that start with 
   assert.match(contract.query('campaign_destinations', payload('asset_groups'), { customerId: '0123456789' }), /customers\/0123456789\/campaigns\/30/);
 });
 
+test('active sitelink groups include their referenced status in the Google Ads query projection', () => {
+  for (const resource of ['ad_group', 'asset_group']) {
+    const query = contract.query('campaign_destinations', payload(`${resource}_sitelinks`), { customerId: CUSTOMER });
+    const [projection, filters] = query.split(' WHERE ');
+    assert.ok(projection.includes(`${resource}.status,`));
+    assert.ok(filters.includes(`${resource}.status = 'ENABLED'`));
+  }
+});
+
 test('tracking suffixes are classified and revalidated without disclosing their contents', async t => {
   const f = adsFixture(t);
   const campaign = destinationRows().campaign[0];
