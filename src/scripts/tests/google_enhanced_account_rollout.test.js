@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { buildAccountRolloutPlan, readAccountRolloutRecords } = require('../../services/googleEnhancedConversionRollout.service');
 const { resolveDocumentedEnhancedConversionAuthorization, resolveUserDataPolicy } = require('../../services/googleAdsConversionUpload.service');
+const { forDestination } = require('../../../services/integrations-broker/src/google-enhanced-default');
 
 const now = new Date('2026-12-09T12:00:00Z');
 const authority = {
@@ -62,4 +63,22 @@ test('a pending account cannot block another, and withdrawing authorization disa
   assert.equal(removed.status, 'deactivate');
   assert.equal(removed.config.google_ads.user_data_enabled, false);
   assert.deepEqual(removed.config.google_ads.enhanced_conversions.allowlist, []);
+});
+
+test('an enrolled manager supplies the default for a newly connected CookieYes site', () => {
+  const { scopeType, scopeId, customerId, ...evidence } = authority;
+  const proof = { ...evidence, loginCustomerId: '2863224233', googleGuidanceAt: '2026-12-08T10:00:00.000Z',
+    advertiserAuthorizedAt: '2026-12-08T11:00:00.000Z', expiresAt: '2027-01-08T11:00:00.000Z' };
+  const intakeRecord = { ...record, config: { ...record.config, features: { ...record.config.features,
+    consent_provider: 'external_cmp', external_cmp_provider: 'cookieyes' } } };
+  const options = { intakeRecord, authorities: [], accounts: [{ ...account, enhanced_default: proof }] };
+  const plan = run(options);
+  assert.equal(plan.status, 'activate');
+  const target = { customer_id: customerId, event_name: 'lead' };
+  assert.equal(resolveDocumentedEnhancedConversionAuthorization(plan.config.google_ads, target, { now }).authorization.digest,
+    forDestination(proof, customerId, 'lead').digest);
+  assert.equal(run({ ...options, accounts: [account], intakeRecord: { ...intakeRecord, config: plan.config } }).status, 'deactivate');
+  assert.equal(run({ ...options, intakeRecord: { ...intakeRecord, config: { ...intakeRecord.config,
+    features: { ...intakeRecord.config.features, external_cmp_provider: 'complianz' } } } }).status, 'blocked');
+  assert.equal(run({ ...options, accounts: [{ ...account, enhanced_default: proof, mapped_to_scope: false }] }).status, 'blocked');
 });

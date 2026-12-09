@@ -1,6 +1,7 @@
 'use strict';
 
 const { createHash } = require('node:crypto');
+const { accountAuthorization } = require('../../services/integrations-broker/src/google-enhanced-default');
 const {
   GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE,
   GOOGLE_ENHANCED_CONVERSION_PROPDENTAL_EVENTS,
@@ -34,25 +35,9 @@ function accountScopeInput(record) {
     : { assignmentScopeRaw: 'clinic', groupIdRaw: null, clinicIdRaw: record.scopeId };
 }
 
-function accountAuthorization(record, eventName) {
-  return {
-    policyMode: GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE,
-    customerId: record.customerId,
-    eventName,
-    googleEvidenceRef: record.googleEvidenceRef,
-    advertiserAuthorizationRef: record.advertiserAuthorizationRef,
-    googleGuidanceAt: record.googleGuidanceAt,
-    advertiserAuthorizedAt: record.advertiserAuthorizedAt,
-    expiresAt: record.expiresAt || null,
-    permittedIdentifiers: ['email', 'phone'],
-    policyAmbiguityAcknowledged: true,
-    formalPolicyExceptionClaimed: false,
-    measurementOnly: true,
-    customerMatchEnabled: false,
-    conversionBasedCustomerListsEnabled: false,
-    remarketingEnabled: false,
-    adPersonalizationSource: 'visitor_consent',
-  };
+function supportsEnhancedConsent(features) {
+  return features?.consent_mode_enabled === true && (features.consent_provider === 'clinicaclick'
+    || features.consent_provider === 'external_cmp' && features.external_cmp_provider === 'cookieyes');
 }
 
 function buildAccountRolloutPlan({ scope, intakeRecord, authorities, accounts, readiness, now }) {
@@ -66,11 +51,14 @@ function buildAccountRolloutPlan({ scope, intakeRecord, authorities, accounts, r
     return { status: 'blocked', reason: 'intake_config_scope_mismatch' };
   }
   const features = plain(config.features);
-  const canActivate = features.consent_mode_enabled === true && features.consent_provider === 'clinicaclick'
-    && (readiness.ready || readiness.runtime_configuration_ready);
+  const canActivate = supportsEnhancedConsent(features) && (readiness.ready || readiness.runtime_configuration_ready);
   const accountById = new Map(accounts.map(account => [account.customer_id, account]));
+  const explicit = authorities.filter(record => record.scopeType === scopeType && record.scopeId === Number(scopeId));
+  const explicitCustomers = new Set(explicit.map(record => record.customerId));
+  const defaults = accounts.filter(account => account.delivery_mode === 'broker' && account.enhanced_default
+    && !explicitCustomers.has(account.customer_id)).map(account => ({ ...account.enhanced_default, customerId: account.customer_id }));
   const pending = [];
-  const eligible = (canActivate ? authorities : []).filter(record => record.scopeType === scopeType && record.scopeId === Number(scopeId))
+  const eligible = (canActivate ? [...explicit, ...defaults] : [])
     .sort((a, b) => a.customerId.localeCompare(b.customerId))
     .flatMap(record => {
       const account = accountById.get(record.customerId);
@@ -83,7 +71,7 @@ function buildAccountRolloutPlan({ scope, intakeRecord, authorities, accounts, r
         return [];
       }
       return [...record.events].sort().flatMap(eventName => {
-        const authorization = accountAuthorization(record, eventName);
+        const authorization = accountAuthorization(record, record.customerId, eventName);
         const checked = validateEnhancedConversionAuthorization({
           authorization, customerId: record.customerId, eventName,
           consentStatus: 'GRANTED', adPersonalizationStatus: 'DENIED', now,
@@ -151,4 +139,4 @@ function buildAccountRolloutPlan({ scope, intakeRecord, authorities, accounts, r
   };
 }
 
-module.exports = { readAccountRolloutRecords, accountScopeInput, buildAccountRolloutPlan };
+module.exports = { readAccountRolloutRecords, accountScopeInput, buildAccountRolloutPlan, supportsEnhancedConsent };

@@ -65,6 +65,9 @@ function family(operation) {
 }
 function validate(operation, payload) {
   const name = family(operation);
+  if (name === 'conversion_settings' && Object.hasOwn(payload || {}, 'includeEnhancedDefault')) {
+    return schema({ includeEnhancedDefault: { const: true } })(payload);
+  }
   if (name === 'campaign_quality') return campaignQuality.validate(payload);
   if (name === 'campaign_attribution') return attribution.validate(payload);
   if (name === 'effective_goals') return effectiveGoals.validate(payload);
@@ -315,9 +318,17 @@ function projectPage(name, raw, payload, account, options) {
 // This metadata is added by the broker from its validated binding, never read
 // from Google's response. Presence of configuration is not provider validation.
 function dataManagerConfiguration(value) {
-  if (!plain(value) || Object.keys(value).join(',') !== 'quotaProjectConfigured'
+  if (!plain(value) || Object.keys(value).some(key => !['quotaProjectConfigured', 'enhancedDefault'].includes(key))
     || typeof value.quotaProjectConfigured !== 'boolean') fail('provider_failed');
-  return { quotaProjectConfigured: value.quotaProjectConfigured };
+  const { enhancedDefault, quotaProjectConfigured } = value;
+  if (enhancedDefault === undefined) return { quotaProjectConfigured };
+  const rules = require('./google-enhanced-default');
+  if (!plain(enhancedDefault)) fail('provider_failed');
+  const { events, ...authority } = enhancedDefault;
+  schema({ authority: rules.authoritySchema, events: { type: 'array', minItems: 1, uniqueItems: true,
+    items: { enum: rules.EVENTS } } })({ authority, events });
+  if (!rules.datesValid(authority)) fail('provider_failed');
+  return { quotaProjectConfigured, enhancedDefault: { ...authority, events } };
 }
 module.exports = { PROVIDER, PREFIX, API_VERSION, SCOPES, FAMILIES, OPERATIONS, REVOKE_OPERATION,
   PROVIDER_PAGE_SIZE, PAGE_SIZE, MAX_ROWS, resource, customer, family, validate, query, projectPage, rowKey, rowLimit,

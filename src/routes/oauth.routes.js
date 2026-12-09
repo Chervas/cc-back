@@ -3180,6 +3180,10 @@ router.post('/google/ads/map-accounts', async (req, res) => {
                     origin: 'google:map-accounts', requestedBy: claims.userId });
                 jobScheduler.triggerImmediate(job.id).catch(() => console.error('google_ads_mapping_sync_queue_unavailable'));
             } catch { console.error('google_ads_mapping_sync_queue_unavailable'); }
+            const { enqueueGoogleDataManagerControlPlaneReconciliation } = require('../services/googleDataManagerDiagnosticsEnqueue.service');
+            await enqueueGoogleDataManagerControlPlaneReconciliation({
+                origin: 'google:map-accounts', requestedBy: claims.userId,
+            }).catch(() => console.warn('google_ads_mapping_measurement_reconciliation_not_scheduled'));
             return res.json(result);
         } catch (error) { return res.status(googleAdsMapping.status(error)).json({ success: false, error: googleAdsMapping.safe(error) }); }
     }

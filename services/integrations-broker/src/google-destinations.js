@@ -2,6 +2,8 @@
 const C = require('./google-destination-contract');
 const A = require('./google-action-management-contract');
 const D = require('./google-data-manager-contract');
+const enhancedDefault = require('./google-enhanced-default');
+const ads = require('./google-ads-contract');
 const { fail } = require('./errors');
 
 function createGoogleDestinations({ store, actionManagement, now = Date.now }) {
@@ -132,10 +134,14 @@ function createGoogleDestinations({ store, actionManagement, now = Date.now }) {
     const account = binding.googleDataManagerEnrollment.accounts.find(item => item.assetRef === assetRef);
     const enhanced = account?.enhancedPolicies?.find(grant => grant.tenantRef === tenantRef && grant.conversionActionId === selected.conversionActionId
       && grant.event === selected.event && grant.sources.includes(payload.eventSource));
-    return resolved(binding, assetRef, row, selected, enhanced?.policy);
+    const { customerId, loginCustomerId } = ads.resource(binding, assetRef);
+    const policy = enhancedDefault.forDestination(enhancedDefault.forAccount(binding, assetRef, loginCustomerId), customerId, selected.event);
+    // Keep existing authorizations usable while consumers migrate to the manager default.
+    return resolved(binding, assetRef, row, selected, enhanced && payload.event?.enhancedPolicyDigest !== policy?.digest
+      ? enhanced.policy : policy);
   }
   function resolved(binding, assetRef, row, selected, enhancedPolicy = null) {
-    return { ...require('./google-ads-contract').resource(binding, assetRef), quotaProjectId: binding.googleDataManager.quotaProjectId,
+    return { ...ads.resource(binding, assetRef), quotaProjectId: binding.googleDataManager.quotaProjectId,
       authorizationId: row.id, authorizationDigest: row.scope_digest,
       destination: { assetRef, conversionActionId: selected.conversionActionId, events: [selected.event], sources: selected.sources, enhancedPolicy } };
   }

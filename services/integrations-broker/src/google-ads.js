@@ -87,8 +87,11 @@ function createGoogleAdsOperations({ http, cursor, withDeveloperSecret, now = Da
         const nextPageToken = end < entry.rows.length || entry.nextPageToken
           ? cursor.seal(JSON.stringify({ id: entry.id, offset: end }), scope) : null;
         if (name === 'leads' && nextPageToken === null) drop(entry.id);
+        const enhancedDefault = name === 'conversion_settings' && payload.includeEnhancedDefault === true
+          ? require('./google-enhanced-default').forAccount(binding, assetRef, account.loginCustomerId) : null;
         return { results, nextPageToken, ...(name === 'conversion_settings' ? {
-          dataManagerConfiguration: { quotaProjectConfigured: Boolean(binding.googleDataManager?.quotaProjectId) },
+          dataManagerConfiguration: { quotaProjectConfigured: Boolean(binding.googleDataManager?.quotaProjectId),
+            ...(enhancedDefault ? { enhancedDefault } : {}) },
         } : {}) };
       }, { signal });
     },

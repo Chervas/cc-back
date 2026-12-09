@@ -47,7 +47,7 @@ function enrollmentFixture(t) {
       return request.path.startsWith('/v1/requestStatus:retrieve')
         ? { requestStatusPerDestination: [{ destination: f.state.dataManagerCalls.find(call => call.json?.validateOnly === false).json.destinations[0],
           requestStatus: 'SUCCESS', eventsIngestionStatus: { recordCount: '1' } }] }
-        : request.json.validateOnly ? {} : { requestId: 'fictitious-receipt' };
+        : request.json.validateOnly ? {} : { requestId: request.json.events[0].userData ? 'fictitious-enhanced-receipt' : 'fictitious-receipt' };
     } });
     const secrets = { ...f.secrets, withSecret: (binding, work, options) => options.requiredScopes.includes(DataManager.SCOPES[0])
       ? work(Buffer.from(ACCESS)) : f.secrets.withSecret(binding, work, options) };
@@ -299,6 +299,51 @@ test('enrolled click delivery requires explicit grants, keeps an existing destin
   await assert.rejects(invoke(DataManager.OPERATIONS.ingest, click, { requestId }), { code: 'scope_denied' });
   assert.equal(f.state.dataManagerCalls.length, 4);
 });
+test('a manager default augments an already authorized destination and withdraws independently of clicks', async t => {
+  const f = enrollmentFixture(t), config = createConversionConfig(f);
+  const enhanced = require('../src/google-enhanced-default');
+  const enrollment = config.policy.connections[0].googleDataManagerEnrollment;
+  const now = new Date();
+  const authority = { loginCustomerId: MANAGER, googleEvidenceRef: 'fixture-google-reference',
+    advertiserAuthorizationRef: 'fixture-advertiser-reference', googleGuidanceAt: new Date(+now - 1000).toISOString(),
+    advertiserAuthorizedAt: new Date(+now - 500).toISOString(), expiresAt: new Date(+now + 60000).toISOString() };
+  enrollment.accounts[0].allowClickDelivery = true;
+  enrollment.enhancedDefaults = [authority];
+  config.policy.grants.at(-1).operations.push(DataManager.OPERATIONS.ingest, DataManager.OPERATIONS.status);
+  validateConfig(config);
+  let { broker } = f.make(f.store, config.policy);
+  const invoke = async (operation, payload, changes = {}) =>
+    (await f.execute(operation, payload, { assetRef: 'ads:' + NEW, ...changes }, broker, 'read')).data;
+  const intent = f.intent();
+  await f.execute('prepare', intent, {}, broker);
+  await f.execute('activate', intent, {}, broker);
+  f.state.response = request => request.path.endsWith('/googleAds:search')
+    ? { results: /conversion_tracking_setting/.test(request.json.query) ? [{ customer: { id: NEW } }] : [] }
+    : request.json.validateOnly ? {} : { results: [{ resourceName: 'customers/' + NEW + '/conversionActions/456' }] };
+  assert.equal((await invoke('google.ads.conversion_settings.read.v1', {})).dataManagerConfiguration.enhancedDefault, undefined);
+  const settings = await invoke('google.ads.conversion_settings.read.v1', { includeEnhancedDefault: true });
+  assert.deepEqual(settings.dataManagerConfiguration.enhancedDefault, { ...authority, events: enrollment.accounts[0].events });
+  const policy = enhanced.forDestination({ ...authority, events: ['lead'] }, NEW, 'lead');
+  const payload = { conversionActionId: '456', eventName: 'lead', eventSource: 'WEB', event: {
+    timestamp: now.toISOString(), transactionId: 'FICTITIOUS-ENHANCED', value: 0, currency: 'EUR',
+    advertisingConsent: 'GRANTED', adUserData: 'GRANTED', adPersonalization: 'DENIED', clickId: null,
+    userIdentifiers: [{ type: 'email', sha256: 'b'.repeat(64) }], enhancedPolicyDigest: policy.digest,
+  } };
+  await assert.rejects(invoke(DataManager.OPERATIONS.ingest, payload), { code: 'scope_denied' });
+  const { planId } = await invoke(Action.OPERATIONS.prepare, { mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] });
+  await invoke(Action.OPERATIONS.apply, { planId });
+  await invoke(Destination.OPERATIONS.authorize, { planId, targets: [{ event: 'lead', sources: ['WEB'] }] });
+  await assert.rejects(invoke(DataManager.OPERATIONS.ingest, payload, { tenantRef: 'clinic:999' }), { code: 'scope_denied' });
+  await assert.rejects(invoke(DataManager.OPERATIONS.ingest, { ...payload, event: { ...payload.event, adUserData: 'DENIED' } }), { code: 'invalid_request' });
+  assert.equal((await invoke(DataManager.OPERATIONS.ingest, payload)).accepted, true);
+  delete enrollment.enhancedDefaults;
+  ({ broker } = f.make(f.store, config.policy));
+  await assert.rejects(invoke(DataManager.OPERATIONS.ingest, payload), { code: 'scope_denied' });
+  const click = { ...payload, event: { ...payload.event, userIdentifiers: [], enhancedPolicyDigest: null,
+    clickId: { type: 'gclid', value: 'FICTITIOUS-CLICK' }, transactionId: 'FICTITIOUS-CLICK-EVENT' } };
+  assert.equal((await invoke(DataManager.OPERATIONS.ingest, click)).accepted, true);
+});
+
 test('enrollment discovers unregistered children from a pinned root without exporting secrets or provider payloads', async t => {
   const f = enrollmentFixture(t); f.state.response.results[0].customerClient.ignored = ACCESS;
   const result = await f.execute('discover', { pageToken: null });

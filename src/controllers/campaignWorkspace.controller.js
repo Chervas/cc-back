@@ -338,7 +338,17 @@ function createWorkspaceConfigurationHandlers({ models = db, resolveScope = reso
     activate: async (req, res) => {
       const context = await authorize(req, res, 'write');
       if (!context) return;
-      try { return res.json(await activate({ models, ...context, input: req.body, hasAccess })); }
+      try {
+        const result = await activate({ models, ...context, input: req.body, hasAccess });
+        if (result.configuration?.activation?.signals?.enabled
+          && result.configuration.accounts?.some(account => account.provider === 'google_ads')) {
+          const { enqueueGoogleDataManagerControlPlaneReconciliation } = require('../services/googleDataManagerDiagnosticsEnqueue.service');
+          await enqueueGoogleDataManagerControlPlaneReconciliation({
+            origin: 'marketing:google_measurement_activated', requestedBy: context.actorId,
+          }).catch(() => console.warn('workspace_google_measurement_reconciliation_not_scheduled'));
+        }
+        return res.json(result);
+      }
       catch (error) {
         if (error.status >= 400 && error.status < 500) return res.status(error.status).json({ success: false, error: error.code });
         throw error;

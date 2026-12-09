@@ -50,9 +50,13 @@ function createGoogleAdsOnboardingBroker({ runtime, models, clinicIds, beforeExe
     remaining(15000); return true;
   };
   return {
-    async settings() {
-      const rows = await broker.read(account, brokerContext, 'conversion_settings', {},
+    async settings({ includeEnhancedDefault = false } = {}) {
+      const read = payload => broker.read(account, brokerContext, 'conversion_settings', payload,
         { timeoutMs: remaining(15000), beforeExecute: current => guard(false, current) });
+      const rows = includeEnhancedDefault ? await read({ includeEnhancedDefault: true }).catch(error => {
+        if (error.code !== 'invalid_request') throw error;
+        return read({});
+      }) : await read({});
       if (rows.length !== 1) fail('broker_response_invalid');
       return structuredClone(rows[0]);
     },

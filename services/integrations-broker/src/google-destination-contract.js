@@ -2,6 +2,7 @@
 const { schema, ref } = require('./contracts');
 const A = require('./google-action-management-contract');
 const { enhancedPolicySchema, validateEnhancedPolicyWindow } = require('./google-data-manager-contract');
+const enhancedDefault = require('./google-enhanced-default');
 const { fail } = require('./errors');
 const OPERATIONS = Object.freeze(Object.fromEntries(['authorize', 'status', 'revoke']
   .map(name => [name, 'google.ads.conversion_destinations.' + name + '.v1'])));
@@ -14,7 +15,9 @@ const enhancedPolicies = { type: 'array', minItems: 1, maxItems: 10, items: obje
 }) };
 const uuid = { type: 'string', pattern: '^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$' };
 const bindingSchema = object({ accounts: { type: 'array', minItems: 1, maxItems: 1000,
-  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true }, enhancedPolicies }, ['assetRef', 'events', 'sources']) } });
+  items: object({ assetRef: ref, events, sources, allowClickDelivery: { const: true }, enhancedPolicies }, ['assetRef', 'events', 'sources']) },
+  enhancedDefaults: { type: 'array', minItems: 1, maxItems: 30, items: enhancedDefault.authoritySchema },
+}, ['accounts']);
 const authorizationInput = { planId: uuid,
   targets: { type: 'array', minItems: 1, maxItems: 5, items: object({ event: { enum: A.EVENTS }, sources }) } };
 const revokeWithInput = schema({ authorizationId: uuid, input: object(authorizationInput) });
@@ -32,6 +35,9 @@ const validateShape = schema({ value: bindingSchema });
 function validateBinding(binding) {
   validateShape({ value: binding.googleDataManagerEnrollment });
   if (!binding.googleDataManager || binding.provider !== 'google_ads') fail('invalid_request');
+  const defaults = binding.googleDataManagerEnrollment.enhancedDefaults || [];
+  if (new Set(defaults.map(row => row.loginCustomerId)).size !== defaults.length
+    || defaults.some(row => !enhancedDefault.datesValid(row))) fail('invalid_request');
   const seen = new Set();
   for (const row of binding.googleDataManagerEnrollment.accounts) {
     const policy = binding.googleAdsActionManagement?.accounts.find(item => item.assetRef === row.assetRef);

@@ -3103,6 +3103,7 @@ async function enrichGoogleAdsAccountsWithConversionTracking({
   accounts,
   beforeExecute = null,
   finalGuards = null,
+  includeEnhancedDefault = false,
 }) {
   const rows = Array.isArray(accounts) ? accounts : [];
   const deadlineAt = Date.now() + 15000;
@@ -3142,12 +3143,14 @@ async function enrichGoogleAdsAccountsWithConversionTracking({
     try {
       if (runtime.deliveryMode === 'broker') {
         const managed = await onboardingBrokerForScope({ runtime, userId, scope, beforeExecute, deadlineAt });
-        const response = await managed.settings();
+        const response = await managed.settings({ includeEnhancedDefault });
         finalGuards?.push(options => managed.assert(options));
         return {
           ...account, ...runtimeMetadata,
           ...readGoogleConversionTrackingSettings({ results: [response] }, customerId),
           data_manager_quota_project_configured: response.dataManagerConfiguration.quotaProjectConfigured,
+          ...(includeEnhancedDefault && response.dataManagerConfiguration.enhancedDefault
+            ? { enhanced_default: response.dataManagerConfiguration.enhancedDefault } : {}),
           data_manager_delivery_enabled: process.env.GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED === 'true'
             && String(process.env.RUNTIME_ROLE || '').toLowerCase() !== 'gateway',
           conversion_tracking_settings_available: true,
@@ -4182,7 +4185,7 @@ async function reconcileEnhancedConversionsInternalActivation(options = {}) {
 }
 
 async function reconcileEnhancedConversionAccountRollouts({ now = new Date(), dependencies = {} } = {}) {
-  const { readAccountRolloutRecords, accountScopeInput, buildAccountRolloutPlan } =
+  const { readAccountRolloutRecords, accountScopeInput, buildAccountRolloutPlan, supportsEnhancedConsent } =
     require('../services/googleEnhancedConversionRollout.service');
   const { GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE } = require('../services/googleDataManagerConversion.service');
   const authorities = (dependencies.readAccountRolloutRecords || readAccountRolloutRecords)();
@@ -4200,14 +4203,17 @@ async function reconcileEnhancedConversionAccountRollouts({ now = new Date(), de
     grouped.get(key).push(authority);
     scopes.set(key, accountScopeInput(authority));
   }
-  // An account authorization removed from the rollout must also be removed
-  // from previously materialized web configurations.
+  // Discover newly configured sites and revisit existing permissions so their
+  // broker authorization can be withdrawn independently of their web setup.
   const intakeRows = await intakeModel.findAll({ attributes: ['assignment_scope', 'clinic_id', 'group_id', 'config'], raw: true });
   for (const record of intakeRows) {
-    const enhanced = readIntakeRecordConfig(record).google_ads?.enhanced_conversions;
-    if (enhanced?.enabled !== true || enhanced.policy_mode !== GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE) continue;
+    const config = readIntakeRecordConfig(record);
+    const enhanced = config.google_ads?.enhanced_conversions;
+    if (!supportsEnhancedConsent(config.features)
+      && !(enhanced?.enabled === true && enhanced.policy_mode === GOOGLE_ENHANCED_CONVERSION_ACCOUNT_POLICY_MODE)) continue;
     const scopeType = record.assignment_scope;
     const scopeId = Number(scopeType === 'group' ? record.group_id : record.clinic_id);
+    if (!Number.isSafeInteger(scopeId) || scopeId < 1) continue;
     const key = `${scopeType}:${scopeId}`;
     if (!grouped.has(key)) grouped.set(key, []);
     if (!scopes.has(key)) scopes.set(key, accountScopeInput({ scopeType, scopeId }));
@@ -4219,12 +4225,13 @@ async function reconcileEnhancedConversionAccountRollouts({ now = new Date(), de
       const scope = await resolveScope(input);
       const marketing = await loadMarketing(input);
       const intakeRecord = (input.assignmentScopeRaw === 'group' ? marketing.records?.groupRecord : marketing.records?.clinicRecord);
-      const ids = new Set(records.map(record => record.customerId));
       const candidates = (marketing.google?.available_accounts || []).filter(account =>
-        account.mapped_to_scope === true && ids.has(account.customer_id));
+        account.mapped_to_scope === true);
       const finalGuards = [];
-      const accounts = candidates.length ? await enrich({ userId: null, scope, accounts: candidates, finalGuards }) : [];
-      const plan = buildAccountRolloutPlan({ scope, intakeRecord, authorities: records, accounts, readiness: assess(marketing), now });
+      const readiness = assess(marketing);
+      const accounts = candidates.length && (readiness.ready || readiness.runtime_configuration_ready)
+        ? await enrich({ userId: null, scope, accounts: candidates, finalGuards, includeEnhancedDefault: true }) : [];
+      const plan = buildAccountRolloutPlan({ scope, intakeRecord, authorities: records, accounts, readiness, now });
       if (!plan.config) {
         results.push({ scope: key, status: plan.status, reason: plan.reason, pending: plan.pending || [] });
         continue;
