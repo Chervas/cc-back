@@ -36,6 +36,38 @@ final class CCW_Intake_Bridge
         $this->cache = $cache ?: new CCW_Cache();
     }
 
+    /** Consent fragment for custom form receivers using the signed intake endpoint. */
+    public static function signed_form_google_consent(array $context, string $scope_type, int $scope_id): array
+    {
+        $grant = $context['google_ads_consent'] ?? null;
+        if ($scope_id < 1 || !in_array($scope_type, array('clinic', 'group'), true)
+            || ($context['version'] ?? null) !== 1 || ($context['marketing'] ?? null) !== true
+            || ($context['external_cmp'] ?? null) !== null || !is_array($grant)
+            || ($grant['ad_user_data'] ?? null) !== 'granted'
+            || !in_array($grant['ad_personalization'] ?? null, array('granted', 'denied'), true)
+            || ($grant['disclosure_version'] ?? null) !== 'google_ads_user_data_marketing_v6'
+            || ($grant['disclosure_sha256'] ?? null) !== '970dd3ef92cd5018d8274d08a0ada8cca5f0fce5d5dfa95b37d408f2798d1b1b') {
+            return array();
+        }
+        $measurement = CCW_Config::runtime_configuration()['measurement'] ?? array();
+        if (($measurement['enabled'] ?? null) !== true || ($measurement['consent_mode_enabled'] ?? null) !== true
+            || ($measurement['consent_provider'] ?? null) !== 'clinicaclick'
+            || ($measurement['scope_type'] ?? null) !== $scope_type || (int) ($measurement['scope_id'] ?? 0) !== $scope_id) {
+            return array();
+        }
+
+        return array(
+            'ad_user_data' => 'granted',
+            'ad_personalization' => $grant['ad_personalization'],
+            'google_ads_user_data' => 'granted',
+            'google_ads_user_data_disclosure' => array(
+                'version' => $grant['disclosure_version'],
+                'sha256' => $grant['disclosure_sha256'],
+                'status' => 'granted',
+            ),
+        );
+    }
+
     public function register()
     {
         add_action('elementor_pro/forms/new_record', array($this, 'capture_elementor'), 20);
