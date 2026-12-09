@@ -7,6 +7,7 @@ const { DISPATCH_TYPE, JOB_TYPE, ORIGIN, SETUP_ORIGIN, PAGE_SIZE, enqueueDestina
   setupProviderEnabled } = require('../../services/campaignWorkspaceDestinationRefresh.service');
 const { workspaceActivationAvailable, workspaceSignalAvailable, workspaceSignalWorkerEnabled } = require('../../lib/campaignWorkspaceRollout');
 const { adsDestinationReaderEnabled } = require('../../services/campaignWorkspaceMetaDestination.service');
+const googleFirstCheck = require('../../services/campaignWorkspaceGoogleFirstCheck.service');
 
 const NOW = new Date('2026-09-11T01:15:00.000Z');
 const uid = index => `11111111-1111-4111-8111-${String(index).padStart(12, '0')}`;
@@ -91,6 +92,62 @@ function setupHarness(provider = 'google_ads') {
     loadInventory: async () => ({ campaigns: state.campaigns }), now: state.now, input: {},
     scope: { groupId: null, clinicIds: [1] }, actorId: 7, schedule: async id => { started.push(id); }, ...overrides }) };
 }
+
+test('saving measurement enqueues a first Google conversion check once, separate from reception', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  state.campaigns.forEach(row => { row.destinationCheckedAt = NOW.toISOString(); });
+  state.setting.preferences.signals = { enabled: false, events: [] };
+  assert.deepEqual(await h.request(), { success: true, pending: 0 });
+  assert.equal(h.jobs.size, 0);
+  state.setting.preferences.signals = { enabled: true, events: ['lead', 'schedule'] };
+  const otherAccount = { ...account('google_ads', '99'), include_future: false, campaign_ids: [] };
+  state.setting.accounts.push(otherAccount);
+  for (let count = 0; count < 2; count++) assert.deepEqual(await h.request(), { success: true, pending: 0 });
+  const [work] = h.jobs.values();
+  assert.equal(h.jobs.size, 1);
+  assert.deepEqual(h.started, [1]);
+  assert.equal(work.type, googleFirstCheck.JOB_TYPE);
+  assert.equal(work.payload.account_id, '20');
+  assert.deepEqual(work.payload.clinic_ids, [1]);
+  assert.equal(state.calls.length, 0);
+  state.setting.version = 3;
+  let verified = 0;
+  const run = () => googleFirstCheck.runGoogleFirstCheck(work.payload, work, {
+    ...deps, checkGoogle: async ({ input, actorId, scope, hasAccess }) => {
+      assert.deepEqual(input, { account_id: '20', expected_version: 3 });
+      assert.equal(actorId, 7);
+      assert.deepEqual(scope.clinicIds, [1]);
+      assert.equal(await hasAccess({ userId: 7, clinicIds: [1], access: 'write' }), true);
+      verified++;
+      state.setting.signal_preparation = { google_ads: { '20': { status: 'checked' } } };
+      return { success: true };
+    },
+  });
+  assert.deepEqual(await run(), { status: 'completed', checked: true });
+  assert.equal((await run()).reason, 'already_checked');
+  assert.equal(verified, 1);
+});
+
+test('the first Google conversion check revalidates the selected events, campaign, scope and actor', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  state.setting.preferences.signals = { enabled: true, events: ['lead'] };
+  await h.request();
+  const [work] = h.jobs.values();
+  const run = () => googleFirstCheck.runGoogleFirstCheck(work.payload, work, {
+    ...deps, checkGoogle: async () => assert.fail('invalid authority reached provider verification'),
+  });
+  state.setting.preferences.signals.events = ['schedule'];
+  assert.equal((await run()).reason, 'selection_changed');
+  state.setting.preferences.signals.events = ['lead'];
+  state.access = false;
+  assert.equal((await run()).reason, 'marketing_scope_forbidden');
+  state.access = true;
+  state.campaigns.forEach(row => { row.status = 'PAUSED'; });
+  assert.equal((await run()).reason, 'no_active_campaign');
+  assert.equal((await googleFirstCheck.runGoogleFirstCheck({ ...work.payload, clinic_ids: [1, 2] }, work, deps)).reason, 'clinic_scope_changed');
+});
 
 test('preparation checks each known Meta Page once even when another ad destination is unknown', async () => {
   const h = setupHarness('meta_ads');

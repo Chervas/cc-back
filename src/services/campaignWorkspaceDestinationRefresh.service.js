@@ -12,6 +12,7 @@ const { CHECK_VERSION, loadLandingInstallations, pendingLandingChecks, refreshLa
 const { loadNativePageStates, automaticPageTargets } = require('./campaignWorkspaceNativeReception.service');
 const { canAutomaticallyCheckPage, queueAutomaticPageReception } = require('./campaignWorkspaceMetaPage.service');
 const { createBrokerCooldownWait } = require('../lib/metaLeadBrokerCooldown');
+const googleFirstCheck = require('./campaignWorkspaceGoogleFirstCheck.service');
 
 const DISPATCH_TYPE = 'campaign_workspace_destinations_refresh';
 const JOB_TYPE = 'campaign_workspace_destination_check';
@@ -232,6 +233,13 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
       const key = `${account.provider}:${account.account_id}`;
       const campaigns = activeByAccount.get(key);
       if (!campaigns?.length || !id(account.account_id)) continue;
+      const conversionCheck = account.provider === 'google_ads' && googleFirstCheck.googleFirstCheckRequest({
+        setting, accountId: account.account_id, campaigns, clinicIds: scope.clinicIds, actorId, now, env, origin: SETUP_ORIGIN });
+      if (conversionCheck) {
+        const result = await enqueue(conversionCheck, { transaction, sequelizeInstance: models.sequelize,
+          JobRequestModel: models.JobRequest, activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] });
+        results.push({ ...result, conversionCheck: true });
+      }
       const assignmentCheck = campaigns.some(row => assignments.has(campaignKey(row)));
       const providerCheck = setupProviderEnabled(where, account.provider, account.account_id, env)
         && (assignmentCheck || campaigns.some(row => needsSetupCheck(row, now, env, where)));
@@ -265,7 +273,7 @@ async function requestSetupChecks({ models, scope, actorId, input, hasAccess, lo
   for (const result of queue) {
     if (result.created) void Promise.resolve().then(() => schedule(result.job.id)).catch(() => { /* The regular worker can pick this up. */ });
   }
-  return { success: true, pending: queue.filter(({ job }) => ACTIVE_STATUSES.includes(job.status)).length };
+  return { success: true, pending: queue.filter(({ job, conversionCheck }) => !conversionCheck && ACTIVE_STATUSES.includes(job.status)).length };
 }
 
 function cacheOutcome(context, provider) {
@@ -334,6 +342,12 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       }
     }
     const assignmentResult = assigned ? { automatically_assigned: assigned } : {};
+    if (setup && payload.provider === 'google_ads') {
+      const request = googleFirstCheck.googleFirstCheckRequest({ setting, accountId: payload.account_id,
+        campaigns: inventory.campaigns.filter(row => row.provider === payload.provider && row.account_id === payload.account_id
+          && campaignIncluded(row, setting)), clinicIds: scope.clinicIds, actorId, now: instant(deps), env, origin: SETUP_ORIGIN });
+      if (request) await enqueueFor(deps)(request, { activeStatuses: [...ACTIVE_STATUSES, 'completed', 'failed', 'cancelled'] });
+    }
     const setupMode = initialGoogle ? { initial_google: true } : initialMeta ? { initial_meta: true } : landingOnly ? { landing_only: true } : {};
     if (setup && assigned) {
       const remaining = await pendingSetupAssignments({ models, scope, inventory, setting, now: instant(deps) });

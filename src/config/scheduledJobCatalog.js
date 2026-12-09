@@ -299,6 +299,7 @@ const TARGETED_INTEGRATION_JOB_TYPES = Object.freeze([
   'campaign_workspace_optimization_check',
   'campaign_workspace_optimization_evaluate',
   'campaign_workspace_destination_check',
+  'campaign_workspace_google_first_check',
   // Provider destination mutations and their compensating rollback must use
   // the same distributed integration lease as Google Ads sync/mutations.
   'marketing_campaign.destination_apply.v1',

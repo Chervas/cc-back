@@ -527,7 +527,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const draft = await ok(request('GET', '/configuration', undefined, groupScope));
     await ok(request('PUT', '/preferences', { expected_version: draft.configuration.version,
       preferences: { ...preferences, signals: { enabled: true, events: ['lead'] } } }, groupScope));
-    const metaSetup = await models.JobRequest.findByPk(scheduledChecks.at(-1), { raw: true });
+    const savedSetupJobs = await models.JobRequest.findAll({ where: { origin: SETUP_ORIGIN }, raw: true });
+    const metaSetup = savedSetupJobs.find(job => job.payload.initial_meta);
     assert.equal(metaSetup.payload.account_id, metaId);
     assert.equal(metaSetup.payload.initial_meta, true);
     assert.equal(metaSetup.origin, SETUP_ORIGIN);
@@ -535,6 +536,12 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     delete process.env.META_MARKETING_ADS_SYNC_ENABLED;
     delete process.env.META_MARKETING_LEADGEN_ENABLED;
     report.checks.push('adding a Meta Ads account starts first destination discovery through the selected clinic without enabling any delivery');
+    const googleSetup = savedSetupJobs.find(job => job.type === 'campaign_workspace_google_first_check');
+    assert.equal(googleSetup.payload.account_id, groupAccount);
+    assert.deepEqual(googleSetup.payload.clinic_ids, [81, 82]);
+    assert.equal(googleSetup.requested_by, actor);
+    assert.equal(scheduledChecks.at(-1), googleSetup.id);
+    report.checks.push('saving conversion preferences queues the first Google conversion check without waiting for a browser or changing delivery');
     const routeChecks = [];
     const checkedAt = Date.now() - 1500;
     partialSignalEvidence = {
@@ -613,7 +620,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(replay.status, 409);
     assert.equal(replay.body.error, 'workspace_version_conflict');
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
-    assert.equal(await models.JobRequest.count(), 3);
+    assert.equal(await models.JobRequest.count(), 4);
     report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';
