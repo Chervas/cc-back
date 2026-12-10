@@ -1,6 +1,6 @@
 'use strict';
 
-const { extractMetaWebAttribution } = require('../lib/meta-web-attribution');
+const { canUseMetaCampaignTags, extractMetaWebAttribution } = require('../lib/meta-web-attribution');
 const { canonicalizeIntakeDomain, canonicalizeIntakeDomains } = require('../lib/intake-verification-attestation');
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { confirmsGroupWebsiteClinic } = require('./campaignWorkspaceGroupWeb.service');
@@ -39,7 +39,10 @@ function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl
   if (Number(config?.id) > 0 && signedConfig.has(authentication)) {
     metadata[PROOF] = { version: 1, record_id: Number(config.id),
       meta: extractMetaWebAttribution({ cc_meta_account_id: body.cc_meta_account_id,
-        cc_meta_campaign_id: body.cc_meta_campaign_id, page_url: pageUrl }) };
+        cc_meta_campaign_id: body.cc_meta_campaign_id, page_url: pageUrl,
+        utm_source: body.utm_source, utm_medium: body.utm_medium, utm_campaign: body.utm_campaign,
+        utm_source_platform: body.utm_source_platform, utm_id: body.utm_id, campaign_id: body.campaign_id,
+      }, { allowCampaignTags: canUseMetaCampaignTags(body.consent, [selectClickId(body), body.google_ads_campaign_id, body.cc_gads_campaign_id]) }) };
     if (receivingPhoneId) metadata[PROOF].receiving_phone_id = receivingPhoneId;
     const analyticsGranted = body.consent?.analytics === true && body.consent.analytics_storage !== 'denied';
     if (analyticsGranted && !hasPaidOrigin(body) && isOrganicWebSearch(body)) {

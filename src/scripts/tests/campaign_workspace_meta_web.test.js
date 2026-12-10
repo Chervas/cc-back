@@ -156,6 +156,22 @@ test('Meta web attribution accepts named IDs, not names, placeholders, conflicts
   }
 });
 
+test('Meta campaign tags can identify a paid visit without a configured account tag', () => {
+  const tags = { utm_source: 'meta', utm_medium: 'paid_social', utm_campaign: '120250554307870677' };
+  const options = { allowCampaignTags: true };
+  const expected = { account_id: null, campaign_id: tags.utm_campaign };
+  assert.deepEqual(extractMetaWebAttribution(tags, options), expected);
+  assert.deepEqual(extractMetaWebAttribution({ page_url: 'https://example.com/?utm_source=ig&utm_medium=paid'
+    + `&utm_id=${tags.utm_campaign}&utm_campaign=Cirug%C3%ADa` }, options), expected);
+  assert.deepEqual(extractMetaWebAttribution({ utm_source_platform: 'Meta Ads', utm_medium: 'paid', campaign_id: tags.utm_campaign }, options), expected);
+  assert.equal(extractMetaWebAttribution(tags), null);
+  for (const input of [{ ...tags, utm_medium: 'organic' }, { ...tags, utm_source: 'google' }, { fbclid: 'click' },
+    { ...tags, utm_id: '31' }, { ...tags, utm_campaign: '{{campaign.id}}' },
+    { ...tags, page_url: 'https://example.com/?utm_source=meta&utm_medium=paid&utm_id=30' }]) {
+    assert.equal(extractMetaWebAttribution(input, options), null, JSON.stringify(input));
+  }
+});
+
 test('Meta web capture, CRM milestones, delivery records and Health reuse the prepared destination', async () => {
   for (const group of [false, true]) {
     const h = await harness(group); const original = structuredClone(h.state.record);

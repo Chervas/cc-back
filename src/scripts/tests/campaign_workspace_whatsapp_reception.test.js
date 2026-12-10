@@ -47,6 +47,33 @@ test('only the scoped server signature can record the installation and Meta iden
   });
 });
 
+test('a consented Meta landing tag can follow a WhatsApp to its verified campaign and clinic', async () => {
+  const f = fixture('meta_ads');
+  const body = { utm_source: 'meta', utm_medium: 'paid_social', utm_campaign: f.campaign.campaign_id,
+    consent: { marketing: true, ad_storage: 'granted' }, fbclid: 'sample' };
+  const metadata = (payload, authentication = 'intake_config_hmac') => workspaceWhatsappOriginMetadata({
+    body: payload, config: { id: 3 }, authentication, pageUrl: page, receivingPhoneId: '44',
+  });
+  f.origin.metadata = metadata(body);
+  f.message.metadata.phone_number_id = '44';
+  assert.equal(f.origin.metadata.campaign_web_origin.meta.account_id, null);
+  const resolveMeta = async ({ attribution, clinicId }) => {
+    assert.equal(clinicId, f.clinic.id_clinica);
+    return { ...attribution, account_id: f.campaign.account_id, provider: 'meta_ads' };
+  };
+  const receipt = await f.run({ resolveMeta });
+  assert.equal(receipt.fields.source, 'meta_ads');
+  assert.equal(receipt.campaign.campaign_id, f.campaign.campaign_id);
+  assert.equal(receipt.fields.consentimiento_canal, undefined);
+  assert.equal(await f.run({ resolveMeta: async () => null }), null);
+  assert.equal(await f.run({ resolveMeta, loadInventory: async () => ({ campaigns: [] }) }), null);
+  for (const payload of [{ ...body, consent: { marketing: false } }, { ...body, consent: { marketing: true, ad_storage: 'denied' } },
+    { ...body, gclid: 'competing-click' }, { ...body, utm_source: null }]) {
+    assert.equal(metadata(payload).campaign_web_origin.meta, null);
+  }
+  assert.equal(metadata(body, 'server_hmac'), null);
+});
+
 test('a fresh provider text from the announced page can certify a Google or Meta acquisition', async () => {
   const google = await fixture().run();
   assert.equal(google.fields.page_url, page);

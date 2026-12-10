@@ -34,7 +34,7 @@ const WhatsAppWebOrigin = db.WhatsAppWebOrigin;
 const { enqueueInboundFormSubmissionResume } = require('../services/automationsV2Resume.service');
 const { buildUserData: buildMetaUserData } = require('../services/metaCapi.service');
 const { sendCampaignMetaWebEvent: sendMetaEvent, resolveMetaWebAdvertisingIdentity } = require('../services/campaignWorkspaceMetaWeb.service');
-const { extractMetaWebAttribution, WEB_LEAD_SOURCES } = require('../lib/meta-web-attribution');
+const { canUseMetaCampaignTags, extractMetaWebAttribution, WEB_LEAD_SOURCES } = require('../lib/meta-web-attribution');
 const { resolveWorkspaceWebAdIdentity } = require('../services/campaignWorkspaceWebAdAttribution.service');
 const { resolveMetaWebLeadIdentity } = require('../services/leadAdvertisingIdentity.service');
 const { normalizeCallState, leadCallStateWhere, countLeadCallStates, enrichLeadCallState } = require('../services/leadCallState.service');
@@ -3567,8 +3567,10 @@ exports.ingestLead = asyncHandler(async (req, res) => {
   let metaWebIdentity = null;
   if (WEB_LEAD_SOURCES.includes(normalizedSource) && externalSource !== 'meta_leadgen' && clinicaIdParsed && !isDirectQuickChatSummary) {
     try {
+      const allowCampaignTags = ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source)
+        && canUseMetaCampaignTags(consentValue, [gclidValue, gbraidValue, wbraidValue, googleAdsCampaignIdValue]);
       metaWebIdentity = await resolveMetaWebAdvertisingIdentity({ models: db, clinicId: clinicaIdParsed, recordId: cfg?.id,
-        attribution: extractMetaWebAttribution(body), eventSourceUrl: pageUrlValue || landingUrlValue });
+        attribution: extractMetaWebAttribution(body, { allowCampaignTags }), eventSourceUrl: pageUrlValue || landingUrlValue });
     } catch (error) {
       // Attribution is optional for reception. Never drop a form because its advertising context is unresolved.
       console.warn('Meta web attribution unavailable:', /^workspace_/.test(error.code || '') ? error.code : 'workspace_meta_attribution_unavailable');
