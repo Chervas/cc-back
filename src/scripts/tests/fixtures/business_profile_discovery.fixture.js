@@ -8,6 +8,7 @@ const pureDependencies = {
   '../lib/review-care-snapshot': require('../../../lib/review-care-snapshot'),
   '../lib/delegatedOperationPolicy': require('../../../lib/delegatedOperationPolicy'),
   '../lib/lead-patient-context': require('../../../lib/lead-patient-context'),
+  '../lib/web-search-origin': require('../../../lib/web-search-origin'),
   '../services/businessProfileHistoryScope.service': require('../../../services/businessProfileHistoryScope.service'),
 };
 function loadDiscoverySource(relative, dependencies, { env = {}, logs = [] } = {}) {
