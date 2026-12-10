@@ -11,7 +11,7 @@ function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidate
     const gbpMethods = { replyUpdate: 'PUT', replyDelete: 'DELETE', photo: 'POST', hours: 'PATCH' };
     const gbpWrite = businessProfileMutation !== undefined;
     if (businessProfileDetails && (gbpWrite || hostname !== 'mybusinessbusinessinformation.googleapis.com'
-      || typeof path !== 'string' || !/^\/v1\/locations\/[1-9]\d{0,29}\?readMask=[A-Za-z,%]+$/.test(path))) fail('invalid_request');
+      || typeof path !== 'string' || !/^\/v1\/locations\/[1-9]\d{0,29}\?readMask=[A-Za-z]+(?:(?:,|%2C)[A-Za-z]+)*$/.test(path))) fail('invalid_request');
     if (gbpWrite && (businessProfileWritesEnabled !== true || !Object.hasOwn(gbpMethods, businessProfileMutation)
       || typeof path !== 'string'
       || (businessProfileMutation === 'hours'
