@@ -12,6 +12,7 @@ const {
   __test,
 } = require('../../jobs/sync.jobs');
 const jobExecutor = require('../../services/jobExecutor.service');
+const { profileBinding, profileUnavailable } = require('../../lib/businessProfileSyncAvailability');
 
 const NOW_MS = new Date('2026-07-15T12:00:00.000Z').getTime();
 const GOOGLE_ENV = {
@@ -245,6 +246,75 @@ async function testBusinessProfileSyncRetriesOnPartialLocation() {
   });
 }
 
+async function testUnavailableProfileStopsOnlyItsOwnSyncAndRetries() {
+  const missing = buildLocation(1);
+  const healthy = buildLocation(2);
+  await withBusinessProfilePersistence([missing, healthy], async () => {
+    const jobs = new MetaSyncJobs();
+    jobs.config.local.betweenLocationsSleepMs = 0;
+    jobs._ensureGoogleAccessToken = async () => ({ accessToken: 'token' });
+    jobs._syncBusinessProfileLocationDetails = async (location) => {
+      if (location.id === missing.id) {
+        await location.update({ sync_status: 'error', raw_payload: { clinicaclick_unavailable_profile_binding: profileBinding(location) } });
+        throw Object.assign(new Error('unavailable provider details'), { response: { status: 404, data: { error: { status: 'NOT_FOUND' } } } });
+      }
+      return {};
+    };
+    const seen = [];
+    for (const [section, method] of [['verification', '_syncBusinessProfileVoiceOfMerchantState'], ['metrics', '_syncBusinessProfileMetrics'],
+      ['reviews', '_syncBusinessProfileReviews'], ['posts', '_syncBusinessProfilePosts'], ['media', '_syncBusinessProfileMedia']]) {
+      jobs[method] = async location => { seen.push([location.id, section]); return 0; };
+    }
+    jobs._mergeBusinessProfileLocation = async (location, rawPatch, columns) => location.update(columns || {});
+    const result = await jobs.executeBusinessProfileSync();
+    assert.equal(result.status, 'failed');
+    assert.equal(result.retryable, false);
+    assert.equal(result.processed, 1);
+    assert.equal(healthy.sync_status, 'completed');
+    assert.equal(profileUnavailable(missing), true);
+    assert.equal(missing.last_synced_at, undefined);
+    assert.deepEqual(result.report.errors.map(error => [error.locationId, error.section, error.requiresConnection]),
+      [[missing.location_id, 'details', true]]);
+    assert.deepEqual(seen, ['verification', 'metrics', 'reviews', 'posts', 'media'].map(section => [healthy.id, section]));
+
+    seen.length = 0;
+    const reviews = await jobs.executeBusinessProfileReviewsSync();
+    assert.deepEqual(seen, [[healthy.id, 'reviews']]);
+    assert.equal(reviews.retryable, false);
+    assert.equal(reviews.processed, 1);
+    assert.equal(reviews.report.errors[0].requiresConnection, true);
+  });
+}
+
+async function testJobRetryRevisitsOnlyTransientProfileFailures() {
+  const missing = { clinicaId: 65, locationId: 'locations/missing', requiresConnection: true };
+  const delayed = { clinicaId: 66, locationId: 'locations/delayed', section: 'reviews' };
+  const expected = [{ clinicId: 66, locationId: 'locations/delayed' }];
+  const types = {
+    business_profile_recent: 'executeBusinessProfileSync',
+    business_profile_backfill: 'executeBusinessProfileBackfill',
+    business_profile_reviews_recent: 'executeBusinessProfileReviewsSync',
+    business_profile_backfill_locations: 'executeBusinessProfileBackfillForLocations',
+  };
+  for (const [type, method] of Object.entries(types)) {
+    const original = metaSyncJobs[method];
+    let received;
+    metaSyncJobs[method] = async (...args) => { received = args; return { status: 'completed' }; };
+    try {
+      const request = { id: 1001, type, attempts: 2, payload: { mappings: [] },
+        result_summary: { report: { errors: [missing, delayed] } } };
+      await jobExecutor.runJob(request);
+      assert.deepEqual(Array.isArray(received[0]) ? received[1] : received[0].retryMappings, expected);
+      request.result_summary.report.errors = [missing];
+      await jobExecutor.runJob(request);
+      assert.deepEqual(Array.isArray(received[0]) ? received[1] : received[0].retryMappings, []);
+      request.result_summary.report.errors.push({ scope: 'job' });
+      await jobExecutor.runJob(request);
+      assert.equal(Array.isArray(received[0]) ? received[1] : received[0].retryMappings ?? null, null);
+    } finally { metaSyncJobs[method] = original; }
+  }
+}
+
 async function testBusinessProfileReviewsSyncRetriesWhenOneLocationFails() {
   const locations = [buildLocation(1), buildLocation(2)];
   await withBusinessProfilePersistence(locations, async (syncLogUpdates) => {
@@ -379,6 +449,11 @@ async function testTargetedBackfillPropagatesEveryInternalFailure() {
     { clinicId: 67, locationIds: ['locations/c'] },
     { clinicId: 68, locationIds: ['locations/d'] },
   ]);
+  calls.length = 0;
+  await jobs.executeBusinessProfileBackfillForLocations(mappings, [
+    { clinicId: 66, locationId: 'locations/b' }, { clinicId: 66, locationId: 'locations/other' },
+  ]);
+  assert.deepEqual(calls, [{ clinicId: 66, locationIds: ['locations/b'] }]);
 
   const original = metaSyncJobs.executeBusinessProfileBackfillForLocations;
   metaSyncJobs.executeBusinessProfileBackfillForLocations = async () => result;
@@ -402,6 +477,8 @@ async function run() {
   await testAccessTokenRefreshContract();
   await testBusinessProfileSyncRetriesWhenOneLocationFails();
   await testBusinessProfileSyncRetriesOnPartialLocation();
+  await testUnavailableProfileStopsOnlyItsOwnSyncAndRetries();
+  await testJobRetryRevisitsOnlyTransientProfileFailures();
   await testBusinessProfileReviewsSyncRetriesWhenOneLocationFails();
   await testOldReviewsStopBeingNewWithoutProviderChanges();
   await testTargetedBackfillPropagatesEveryInternalFailure();

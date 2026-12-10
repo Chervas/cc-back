@@ -4316,13 +4316,16 @@ exports.retryBusinessProfileSync = async (req, res) => {
     if (!retryable.length) return res.json({ success: true, scheduled: 0, requiresConnection });
 
     const { enqueueUniqueJobRequest } = require('../services/jobRequests.service');
+    const mappings = retryable.map(row => ({ clinicId: row.clinica_id, locationId: row.location_id }));
+    const scopeKey = require('node:crypto').createHash('sha256')
+      .update(JSON.stringify([scope.clinicIds.slice().sort((a, b) => a - b), mappings])).digest('hex');
     const { job } = await enqueueUniqueJobRequest({
       type: 'business_profile_recent',
       origin: 'business-profile:retry-report',
       priority: 'normal',
       requestedBy: userId,
-      dedupeScope: `business_profile:report:${scope.clinicIds.slice().sort((a, b) => a - b).join(',')}`,
-      payload: { mappings: retryable.map(row => ({ clinicId: row.clinica_id, locationId: row.location_id })) },
+      dedupeScope: `business_profile:report:${scopeKey}`,
+      payload: { mappings },
     });
     require('../services/jobScheduler.service').triggerImmediate(job.id).catch(() => {});
     return res.status(202).json({ success: true, scheduled: retryable.length, requiresConnection });
