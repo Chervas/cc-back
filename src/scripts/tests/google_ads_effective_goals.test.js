@@ -313,8 +313,14 @@ test('focuses a single campaign and distinguishes ClinicaClick actions by accoun
   assert.deepEqual(await readGoogleEffectiveGoals({ ...input, campaignId: '5' }), { status: 'no_campaigns' });
 });
 
-test('suggests the initial form goal with a current test and an authorized campaign even before a real conversion', async () => {
+test('suggests the initial form goal with a current test and an authorized campaign even before a real conversion', async t => {
   const { input, data, target, proof } = proposalFixture();
+  const priorRollout = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+  t.after(() => {
+    if (priorRollout === undefined) delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+    else process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = priorRollout;
+  });
+  process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = `group:10:google_ads:${customer}`;
   const canonical = { id: '60', resource_name: ref('60'), name: CANONICAL_ACTIONS.lead.name, type: 'UPLOAD_CLICKS',
     category: lead.category, status: 'ENABLED', counting_type: 'MANY_PER_CLICK', primary_for_goal: false };
   data.actions.push(action(canonical.id, lead, false, { name: canonical.name, type: canonical.type, countingType: canonical.counting_type }));
@@ -328,7 +334,7 @@ test('suggests the initial form goal with a current test and an authorized campa
   const activation = { schema_version: 2, status: 'active', mode: 'measurement', signals: { enabled: true, events: ['lead'] }, account_authorizations: [account] };
   input.loadContext = async () => {
     const context = await loadContext();
-    return { ...context, events: ['lead'], setting: { ...context.setting, accounts: [account], activation } };
+    return { ...context, events: ['lead'], setting: { ...context.setting, scope_type: 'group', scope_id: 10, accounts: [account], activation } };
   };
   let tested = true;
   input.assess = () => ({ ready: false, googleFormTestVerified: tested });
