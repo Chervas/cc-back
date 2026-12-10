@@ -71,6 +71,7 @@ const webPublicationHealthMonitorService = require('../services/webPublicationHe
 const googleReviewMatchService = require('../services/googleReviewMatch.service');
 const businessProfileBroker = require('../services/businessProfileBroker.service');
 const businessProfileCache = require('../services/businessProfileCache.service');
+const { profileBinding } = require('../lib/businessProfileSyncAvailability');
 const googleLegacyCredentials = require('../services/googleLegacyCredentials.service');
 const searchConsoleBroker = require('../services/searchConsoleBroker.service');
 const scIngest = require('../lib/searchConsoleIngest');
@@ -3239,12 +3240,25 @@ class MetaSyncJobs {
       throw new Error('Ubicación Google Business Profile sin accountName para sincronizar detalles');
     }
 
-    const response = businessProfileBroker.managed(location, accessToken)
-      ? await businessProfileBroker.read(location, accessToken, 'details', {})
-      : await syncHttp.get(`${GOOGLE_BUSINESS_INFORMATION_API}/locations/${locationId}`, {
-      params: { readMask: GOOGLE_BUSINESS_LOCATION_READ_MASK },
-      headers: { Authorization: `Bearer ${accessToken}` }
-    });
+    const managed = businessProfileBroker.managed(location, accessToken);
+    let response;
+    try {
+      response = managed
+        ? await businessProfileBroker.read(location, accessToken, 'details', {})
+        : await syncHttp.get(`${GOOGLE_BUSINESS_INFORMATION_API}/locations/${locationId}`, {
+          params: { readMask: GOOGLE_BUSINESS_LOCATION_READ_MASK },
+          headers: { Authorization: `Bearer ${accessToken}` }
+        });
+    } catch (error) {
+      const unavailable = managed ? error.code === 'business_profile_location_unavailable'
+        : error.response?.status === 404 && error.response?.data?.error?.status === 'NOT_FOUND';
+      if (unavailable) {
+        await businessProfileCache.commit(observation, transaction => this._mergeBusinessProfileLocation(location, {
+          clinicaclick_unavailable_profile_binding: profileBinding(location),
+        }, {}, { transaction }));
+      }
+      throw error;
+    }
     const details = response.data || {};
     const primaryCategory = details.primaryCategory?.displayName
       || details.categories?.primaryCategory?.displayName
@@ -3256,7 +3270,8 @@ class MetaSyncJobs {
     await businessProfileCache.commit(observation, transaction => this._mergeBusinessProfileLocation(location, {
       ...details,
       accountName,
-      accountDisplayName: rawPayload.accountDisplayName || rawPayload.account_display_name || null
+      accountDisplayName: rawPayload.accountDisplayName || rawPayload.account_display_name || null,
+      clinicaclick_unavailable_profile_binding: null,
     }, {
       location_name: details.title || details.locationName || location.location_name || null,
       store_code: details.storeCode || location.store_code || null,

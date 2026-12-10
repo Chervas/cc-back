@@ -6,10 +6,12 @@ const HOSTS = new Set(['mybusiness.googleapis.com', 'businessprofileperformance.
   'mybusinessbusinessinformation.googleapis.com', 'mybusinessverifications.googleapis.com', 'mybusinessaccountmanagement.googleapis.com']);
 // This transport is private to reviewed operations. It never accepts consumer headers or URLs.
 function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidateAnalyticsCatalogue = false, dataManagerEnabled = false, actionManagementEnabled = false, businessProfileWritesEnabled = false, optimizationEnabled = false, goalPolicyEnabled = false } = {}) {
-  return async function googleHttp({ hostname, path, token, form, json, signal, developerToken, loginCustomerId, quotaProjectId, businessProfileMutation, optimizationMutation, goalPolicyMutation, goalPolicyWorkspaceSelection = false }) {
+  return async function googleHttp({ hostname, path, token, form, json, signal, developerToken, loginCustomerId, quotaProjectId, businessProfileMutation, businessProfileDetails = false, optimizationMutation, goalPolicyMutation, goalPolicyWorkspaceSelection = false }) {
     // A private operation selector, never a consumer-controlled HTTP method.
     const gbpMethods = { replyUpdate: 'PUT', replyDelete: 'DELETE', photo: 'POST', hours: 'PATCH' };
     const gbpWrite = businessProfileMutation !== undefined;
+    if (businessProfileDetails && (gbpWrite || hostname !== 'mybusinessbusinessinformation.googleapis.com'
+      || typeof path !== 'string' || !/^\/v1\/locations\/[1-9]\d{0,29}\?readMask=[A-Za-z,%]+$/.test(path))) fail('invalid_request');
     if (gbpWrite && (businessProfileWritesEnabled !== true || !Object.hasOwn(gbpMethods, businessProfileMutation)
       || typeof path !== 'string'
       || (businessProfileMutation === 'hours'
@@ -103,6 +105,7 @@ function createGoogleHttp({ request = https.request, timeoutMs = 8000, candidate
             }
             if (oauth && res.statusCode === 400 && value.error === 'invalid_grant') fail('credential_revoked');
             if ([401, 403].includes(res.statusCode)) fail('provider_unauthorized');
+            if (businessProfileDetails && res.statusCode === 404 && value.error?.status === 'NOT_FOUND') fail('business_profile_location_unavailable');
             if (res.statusCode !== 200) fail('provider_failed');
             finish(null, value);
           } catch (error) { finish(error instanceof BrokerError ? error : new BrokerError('provider_failed')); }

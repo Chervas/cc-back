@@ -18,7 +18,7 @@ const SAFE_CODES = new Set(['invalid_request', 'invalid_signature', 'scope_denie
   'provider_timeout', 'provider_unauthorized', 'credential_revoked', 'secret_unavailable', 'audit_unavailable', 'internal_error',
   'secret_version_changed', 'oauth_state_invalid', 'oauth_identity_mismatch', 'oauth_credentials_incomplete',
   'oauth_flow_busy', 'oauth_flow_interrupted', 'meta_lead_receipt_review_required',
-  'business_profile_mutation_busy', 'business_profile_regular_hours_required',
+  'business_profile_mutation_busy', 'business_profile_regular_hours_required', 'business_profile_location_unavailable',
   'optimization_conflict', 'optimization_expired', 'optimization_busy', 'optimization_cooldown',
   'optimization_reviewed', 'optimization_review_pending',
   ...Object.values(require('../../services/integrations-broker/src/whatsapp-provider-errors').PROVIDER_ERRORS),

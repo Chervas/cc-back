@@ -1,5 +1,7 @@
 'use strict';
 
+const { profileUnavailable } = require('../lib/businessProfileSyncAvailability');
+
 const { Op, fn, col, literal } = require('sequelize');
 const { REFERENCE_PREFIX: EMAIL_WHATSAPP_REFERENCE_PREFIX } = require('../services/marketingEmailWhatsappAttribution.service');
 const db = require('../../models');
@@ -3480,6 +3482,7 @@ function businessProfileLocationsToReview(locations, scope) {
         name: String(row.name || row.location_name || '').trim() || null,
         clinicId: selectableClinics.has(clinicId) ? clinicId : null,
         lastSync: row.last_synced_at || null,
+        ...(row.profile_unavailable === true || profileUnavailable(row) ? { requiresConnection: true } : {}),
       };
     });
 }
@@ -4295,7 +4298,8 @@ exports.retryBusinessProfileSync = async (req, res) => {
     }
 
     const pending = await ClinicBusinessLocation.findAll({
-      attributes: ['id', 'clinica_id', 'location_id'],
+      attributes: ['id', 'clinica_id', 'location_id', 'google_connection_id', 'broker_read_connection_ref', 'broker_read_asset_ref',
+        'sync_status', 'raw_payload'],
       where: {
         ...scopedWhere('clinica_id', scope),
         is_active: true,
@@ -4307,7 +4311,9 @@ exports.retryBusinessProfileSync = async (req, res) => {
       order: [['id', 'ASC']],
       raw: true,
     });
-    if (!pending.length) return res.json({ success: true, scheduled: 0 });
+    const retryable = pending.filter(row => !profileUnavailable(row));
+    const requiresConnection = pending.length - retryable.length;
+    if (!retryable.length) return res.json({ success: true, scheduled: 0, requiresConnection });
 
     const { enqueueUniqueJobRequest } = require('../services/jobRequests.service');
     const { job } = await enqueueUniqueJobRequest({
@@ -4316,10 +4322,10 @@ exports.retryBusinessProfileSync = async (req, res) => {
       priority: 'normal',
       requestedBy: userId,
       dedupeScope: `business_profile:report:${scope.clinicIds.slice().sort((a, b) => a - b).join(',')}`,
-      payload: { mappings: pending.map(row => ({ clinicId: row.clinica_id, locationId: row.location_id })) },
+      payload: { mappings: retryable.map(row => ({ clinicId: row.clinica_id, locationId: row.location_id })) },
     });
     require('../services/jobScheduler.service').triggerImmediate(job.id).catch(() => {});
-    return res.status(202).json({ success: true, scheduled: pending.length });
+    return res.status(202).json({ success: true, scheduled: retryable.length, requiresConnection });
   } catch (error) {
     const status = [400, 404].includes(error.status) ? error.status : 503;
     return res.status(status).json({ success: false, error: status === 503 ? 'business_profile_sync_unavailable' : 'invalid_report_scope' });
