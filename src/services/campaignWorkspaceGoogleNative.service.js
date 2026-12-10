@@ -12,7 +12,9 @@ const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.s
 const { googleWorkspaceNativeDeliveryContext } = require('./googleWorkspaceDeliveryContext.service');
 const { ensureGoogleConnectionAccessToken, GOOGLE_ADS_SCOPE, GOOGLE_DATA_MANAGER_SCOPE } = require('./googleAdsScopedRuntime.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
-const { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
+const { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS,
+  googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
+const { confirmedTreatmentValue, PAYMENT_PENDING, PAYMENT_CHANGED } = require('./googleTreatmentValue.service');
 
 const hash = value => crypto.createHash('sha256').update(JSON.stringify(value)).digest('hex');
 const fail = code => { throw Object.assign(new Error(code), { code }); };
@@ -56,7 +58,7 @@ async function nativeLifecycleContext(input, dependencies = {}) {
   const now = (dependencies.now || (() => new Date()))();
   const time = +new Date(input.occurredAt);
   if (!positive(input.leadId) || !positive(input.clinicId) || !supportedEvent(input.eventName)
-    || !Number.isFinite(time) || time > +now + 300000 || time < +now - 7 * 86400000) fail('workspace_google_native_milestone_invalid');
+    || !Number.isFinite(time) || time > +now + 300000 || time < +now - GOOGLE_CRM_MILESTONE_MAX_AGE_MS) fail('workspace_google_native_milestone_invalid');
   const appointmentId = googleAppointmentId(input);
   const requireCare = appointmentId && input.eventName !== 'schedule';
   if (input.eventName === 'qualified_lead' ? input.eventId !== `lead-${input.leadId}-qualified` : !positive(appointmentId)) fail('workspace_google_native_milestone_invalid');
@@ -76,18 +78,20 @@ async function nativeLifecycleContext(input, dependencies = {}) {
   if (appointmentId ? !appointments.length : lead.status_lead !== 'cualificado' && !appointments.length) fail('workspace_google_native_milestone_not_current');
   if (requireCare && !matchesGoogleCareEvent(appointments[0], input)) fail('workspace_google_native_milestone_not_current');
   const context = await resolveWorkspaceGoogleNativeRoute({ models, clinicId: Number(input.clinicId), identity, eventName: input.eventName, now, transaction });
-  const treatmentValue = input.eventName === 'treatment_completed'
-    ? await require('./googleTreatmentValue.service').confirmedTreatmentValue(appointments[0], {
-      models, occurredAt: input.occurredAt, transaction,
-    }) : null;
+  const isTreatment = input.eventName === 'treatment_completed';
+  const treatmentValue = isTreatment
+    ? await confirmedTreatmentValue(appointments[0], { models, valuationAt: now, transaction }) : null;
   const consent = lead.consentimiento_canal && typeof lead.consentimiento_canal === 'object' && !Array.isArray(lead.consentimiento_canal)
     ? structuredClone(lead.consentimiento_canal) : null;
   const contact = { email: lead.email || null, phone: lead.telefono || null };
   const gclid = typeof lead.gclid === 'string' && lead.gclid.length <= 128 && !/\s/.test(lead.gclid) ? lead.gclid : null;
-  return { ...context, consent, contact, gclid, treatmentValue,
-    sourceFingerprint: hash([lead.id, identity, context.route.destinationKey, context.route.authorization.policyRefs,
-      context.config, consent, contact, gclid, input.eventName, input.eventId, time,
-      ...(input.eventName === 'treatment_completed' ? [treatmentValue] : [])]) };
+  const source = [lead.id, identity, context.route.destinationKey, context.route.authorization.policyRefs,
+    context.config, consent, contact, gclid, input.eventName, input.eventId, time];
+  // Jobs already queued before payment rechecks stored the value as of the clinical event.
+  const legacyTreatmentFingerprints = isTreatment && dependencies.readLegacyPaymentFingerprint
+    ? [null, await confirmedTreatmentValue(appointments[0], { models, occurredAt: input.occurredAt, transaction })]
+      .map(value => hash([...source, value])) : [];
+  return { ...context, consent, contact, gclid, treatmentValue, sourceFingerprint: hash(source), legacyTreatmentFingerprints };
 }
 
 async function maybeUploadNativeGoogleLifecycleConversion(input, dependencies = {}) {
@@ -103,11 +107,13 @@ async function maybeUploadNativeGoogleLifecycleConversion(input, dependencies = 
   if (input.expectedSourceFingerprint && input.expectedSourceFingerprint !== context.sourceFingerprint) {
     return { sent: false, reason: 'workspace_google_native_source_changed' };
   }
+  if (input.eventName === 'treatment_completed' && !context.treatmentValue) return { sent: false, reason: PAYMENT_PENDING };
   const revalidate = async () => {
     try {
       if (!enabled(dependencies)) fail('workspace_activation_disabled');
       const fresh = await nativeLifecycleContext(input, dependencies);
       if (context.sourceFingerprint !== fresh.sourceFingerprint) fail('workspace_google_native_source_changed');
+      if (hash(context.treatmentValue) !== hash(fresh.treatmentValue)) fail(PAYMENT_CHANGED);
       return fresh.route.authorization;
     } catch (error) { return { applicable: true, allowed: false, reason: reason(error) }; }
   };

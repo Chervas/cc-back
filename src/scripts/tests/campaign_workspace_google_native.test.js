@@ -17,16 +17,18 @@ const { maybeUploadGoogleConversion } = require('../../services/googleAdsConvers
 const { loadGoogleSignalEvidence } = require('../../services/campaignWorkspaceGoogleSignalEvidence.service');
 const { maybeUploadQualifiedLeadStatusTransition, uploadScheduleForLinkedAppointment } = require('../../services/leadQualificationMilestone.service');
 const { enqueueGoogleLeadLifecycleSignal, runGoogleLeadLifecycleSignalJob, JOB_TYPE, ORIGIN } = require('../../services/googleLeadLifecycleJob.service');
+const { installTreatmentPaymentModels } = require('./fixtures/google_treatment_payment.fixture');
 
 mock.method(require('../../../models').sequelize, 'query', async () => assert.fail('Native Google CRM tests must not access the real database'));
 
-function harness({ group = false } = {}) {
+function harness({ group = false, treatment = false } = {}) {
   const accountId = '5992356722';
   const scope = { clinicIds: [5], groupId: group ? 28 : null };
   const owner = { scope_type: group ? 'group' : 'clinic', scope_id: group ? 28 : 5 };
+  const events = ['qualified_lead', 'schedule', ...(treatment ? ['treatment_completed'] : [])];
   const state = { now: new Date('2026-09-11T01:00:00Z'), clinic: { id_clinica: 5, grupoClinicaId: 28, estado_clinica: 1 },
     setting: { id: 'native-setting', ...owner, version: 1, accounts: [{ provider: 'google_ads', account_id: accountId, include_future: true, campaign_ids: [] }],
-      preferences: { mode: 'measurement', signals: { enabled: true, events: ['qualified_lead', 'schedule'] } } },
+      preferences: { mode: 'measurement', signals: { enabled: true, events } } },
     connection: { id: 20, accessToken: 'private-token', refreshToken: 'private-refresh', googleUserId: 'private-principal',
       scopes: 'https://www.googleapis.com/auth/adwords https://www.googleapis.com/auth/datamanager', expiresAt: '2027-01-01' },
     assignments: [{ id: 30, scopeKey: `${owner.scope_type}:${owner.scope_id}`, googleConnectionId: 20, status: 'active', connectedAt: '2026-09-01' }],
@@ -73,10 +75,11 @@ function harness({ group = false } = {}) {
   installGoogleAdsLegacyModels(models);
   const campaign = { id: `google_ads:${accountId}:200`, provider: 'google_ads', account_id: accountId,
     campaign_id: '200', clinicId: 5, assigned: true, destination: 'native' };
-  const googleActions = ['qualified_lead', 'schedule'].map((event, i) => ({ id: String(101 + i),
-    name: event === 'schedule' ? 'Schedule - ClinicaClick' : 'Qualified Lead - ClinicaClick',
+  const catalog = require('../../../services/integrations-broker/src/google-conversion-events').CATALOG;
+  const googleActions = events.map((event, i) => ({ id: String(101 + i),
+    name: catalog[event][0],
     resource_name: `customers/${accountId}/conversionActions/${101 + i}`, type: 'UPLOAD_CLICKS', status: 'ENABLED',
-    category: event === 'schedule' ? 'BOOK_APPOINTMENT' : 'QUALIFIED_LEAD', counting_type: 'MANY_PER_CLICK', primary_for_goal: false }));
+    category: catalog[event][1], counting_type: 'MANY_PER_CLICK', primary_for_goal: false }));
   const dependencies = { models, env: state.env, now: () => state.now,
     ensureToken: async () => { state.onToken?.(); return { accessToken: 'test-token' }; },
     uploadConversion: async row => { state.uploads.push(row); return { requestId: `receipt-${state.uploads.length}` }; } };
@@ -170,6 +173,40 @@ function nativeQueue(h) {
     crmEventSource: CRM_MILESTONE_SOURCE, ...extra }, { ...dependencies, ...options }),
   run: (job = jobs[0], options = {}) => runGoogleLeadLifecycleSignalJob(structuredClone(job.payload), job, { ...dependencies, ...options }) };
 }
+
+test('a late native treatment payment keeps the original event, amount and idempotency', async () => {
+  const h = harness({ treatment: true });
+  await h.initialize();
+  const occurredAt = h.state.now;
+  const appointment = { id_cita: 9, lead_intake_id: 1, clinica_id: 5, paciente_id: 720, tratamiento_id: 12,
+    estado: 'completada', inicio: occurredAt, care_schedule_start: occurredAt,
+    arrived_at: occurredAt, care_started_at: occurredAt, care_completed_at: occurredAt };
+  h.state.appointments = [appointment];
+  const ledger = installTreatmentPaymentModels(h.models, appointment);
+  const queue = nativeQueue(h);
+  const event = { eventName: 'treatment_completed', eventId: 'appointment-9-treatment-completed' };
+  assert.equal((await queue.enqueue(event)).queued, true);
+  const [job] = queue.jobs;
+  assert.equal(job.payload.schema_version, 2);
+  const { nativeLifecycleContext } = require('../../services/campaignWorkspaceGoogleNative.service');
+  const previous = await nativeLifecycleContext(job.payload, { ...h.dependencies, readLegacyPaymentFingerprint: true });
+  const oldJob = structuredClone(job);
+  oldJob.payload.schema_version = 1;
+  oldJob.payload.source_fingerprint = previous.legacyTreatmentFingerprints[0];
+  assert.equal((await queue.run(job)).status, 'waiting');
+  assert.equal(h.state.uploads.length, 0);
+  h.state.now = new Date(+occurredAt + 6 * 3600000);
+  ledger.payments.push({ id: 17, status: 'confirmed', paidAt: new Date(+occurredAt + 3600000), amount: 240 });
+  assert.equal((await queue.run(oldJob)).status, 'completed');
+  assert.equal((await queue.run(job)).status, 'completed');
+  assert.equal(h.state.uploads.length, 1);
+  const { buildDataManagerEventRequest } = require('../../services/googleDataManagerConversion.service');
+  const [payload] = buildDataManagerEventRequest(h.state.uploads[0]).events;
+  assert.equal(payload.transactionId, event.eventId);
+  assert.equal(Date.parse(payload.eventTimestamp), +occurredAt);
+  assert.equal(payload.conversionValue, 240);
+  assert.equal(h.state.attempts[0].requestMetadata.value_provenance, 'payment');
+});
 
 test('native Google jobs survive process state loss and preserve minimal payloads and idempotent delivery', async () => {
   for (const group of [false, true]) {
