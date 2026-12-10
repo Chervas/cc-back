@@ -7,7 +7,7 @@ const { settingScope } = require('./campaignWorkspaceSettings.service');
 const { loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
 const { deliveryEnabled } = require('./metaWorkspaceCapiBroker.service');
-const { workspaceActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
+const { workspaceSelectionActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
 
 const TTL_MS = 86400000;
 const id = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value);
@@ -126,7 +126,7 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
   }
   const accounts = []; const destinations = [];
   const owner = settingScope(scope);
-  const activationAvailable = workspaceActivationAvailable(owner);
+  const activationAvailable = workspaceSelectionActivationAvailable(owner, setting.accounts);
   for (const account of setting.accounts) {
     const events = eventsForProvider(signals.events, account.provider);
     if (!events.length) continue;

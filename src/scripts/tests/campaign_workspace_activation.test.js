@@ -5,7 +5,8 @@ const assert = require('node:assert/strict');
 const { activateWorkspace } = require('../../services/campaignWorkspaceActivation.service');
 const { workspaceSignalDecision } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { normalizeCampaignConfig } = require('../../services/campaignMode.service');
-const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../../lib/campaignWorkspaceRollout');
+const { workspaceActivationAvailable, workspaceSelectionActivationAvailable, workspaceSignalAvailable,
+  workspaceSignalWorkerEnabled, workspaceOptimizationEnabled } = require('../../lib/campaignWorkspaceRollout');
 
 function fixture() {
   const calls = []; const transaction = { LOCK: { UPDATE: 'UPDATE' } };
@@ -84,6 +85,39 @@ test('a scoped rollout opens only the selected owner and cannot open optimizatio
   process.env[key] = 'clinic:1:google_ads:123';
   const allowed = fixture();
   assert.equal((await allowed.run({ deploymentReady: undefined })).configuration.activation.mode, 'measurement');
+});
+test('Google self-service opens measurement with a selected Google account, independently of Meta and optimization', async t => {
+  const flag = 'CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED';
+  const pilot = 'CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES';
+  const original = Object.fromEntries([flag, pilot].map(key => [key, process.env[key]]));
+  t.after(() => {
+    for (const [key, value] of Object.entries(original)) {
+      if (value === undefined) delete process.env[key]; else process.env[key] = value;
+    }
+  });
+  process.env[flag] = 'true';
+  process.env[pilot] = 'group:29:google_ads:987';
+  const owner = { scope_type: 'clinic', scope_id: 1 };
+  const f = fixture();
+  assert.equal(workspaceActivationAvailable(owner), false);
+  assert.equal(workspaceSelectionActivationAvailable(owner, f.setting.accounts), true);
+  assert.equal(workspaceSignalAvailable(owner, 'google_ads', '123'), true);
+  assert.equal(workspaceSignalAvailable(owner, 'meta_ads', '456'), false);
+  assert.equal(workspaceSignalAvailable(owner, 'meta_ads', '456', { [flag]: 'true' }), false);
+  assert.equal(workspaceSignalWorkerEnabled('meta_ads'), false);
+  assert.equal(workspaceOptimizationEnabled(), false);
+  assert.equal((await f.run({ deploymentReady: undefined })).configuration.activation.mode, 'measurement');
+
+  const metaOnly = fixture();
+  metaOnly.setting.accounts = [{ provider: 'meta_ads', account_id: '456', include_future: true, campaign_ids: [] }];
+  await assert.rejects(metaOnly.run({ deploymentReady: undefined }), /workspace_activation_deployment_pending/);
+  assert.equal(metaOnly.setting.activation, null);
+  const withoutProof = fixture();
+  withoutProof.input.signals.enabled = true;
+  withoutProof.setting.preferences.signals = { enabled: true, events: ['lead', 'schedule'] };
+  await assert.rejects(withoutProof.run({ deploymentReady: undefined,
+    loadSignalReview: async () => ({ review: { ready: false }, authorization: null }) }), /workspace_signal_preparation_required/);
+  assert.equal(withoutProof.setting.activation, null);
 });
 test('an authorized account selection never substitutes for explicit activation confirmation', async () => {
   for (const patch of [{ confirmed: false }, { mode: 'unknown' }, { mutate_budget: true }, { expected_version: 0 }]) {

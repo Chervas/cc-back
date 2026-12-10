@@ -12,7 +12,8 @@ const { assertGoogleAdsGrantTransport } = require('./googleAdsGrantTransport.ser
 const { resolveWorkspaceSignalRoute, loadSignalRoutingScope } = require('./campaignWorkspaceSignalRouting.service');
 const { accountIncludes, CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview, assertNoOptimizationOverlap, createOptimizationMandate } = require('./campaignWorkspaceOptimizationAuthorization.service');
-const { workspaceActivationAvailable, workspaceSignalAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
+const { googleSelfServiceEnabled, workspaceActivationAvailable, workspaceSelectionActivationAvailable,
+  workspaceSignalAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
 const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 
 const validate = new Ajv({ allErrors: true }).compile({
@@ -66,7 +67,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
   if (!Number.isSafeInteger(actorId) || actorId <= 0) fail('unauthenticated', 401);
   if (!validate(input) || input.signals.accounts && (input.mode !== 'measurement' || !input.signals.enabled)) fail('invalid_workspace_activation', 400);
   const where = settingScope(scope);
-  if (!(deploymentReady ?? workspaceActivationAvailable(where))) fail('workspace_activation_deployment_pending');
+  if (!(deploymentReady ?? (workspaceActivationAvailable(where) || googleSelfServiceEnabled()))) fail('workspace_activation_deployment_pending');
   if (input.mode === 'optimize' && !optimizationDeploymentReady) fail('workspace_optimization_deployment_pending');
   const permitted = async () => {
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'write' })) fail('marketing_scope_forbidden', 403);
@@ -82,6 +83,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       !== JSON.stringify([...scope.clinicIds].sort((a, b) => a - b)) || members.some(row => ![true, 1, '1'].includes(row.estado_clinica))) fail('workspace_scope_changed');
     const setting = await models.CampaignWorkspaceSetting.findOne({ where, transaction, lock: transaction.LOCK.UPDATE });
     if (!setting || Number(setting.version) !== input.expected_version) fail('workspace_version_conflict');
+    if (!(deploymentReady ?? workspaceSelectionActivationAvailable(where, setting.accounts))) fail('workspace_activation_deployment_pending');
     if (!setting.preferences || setting.preferences.mode !== input.mode
       || setting.preferences.signals?.enabled !== input.signals.enabled
       || (input.mode === 'optimize' ? !setting.preferences.optimization : setting.preferences.optimization)) fail('workspace_preferences_mismatch');

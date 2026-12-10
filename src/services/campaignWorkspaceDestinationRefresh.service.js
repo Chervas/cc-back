@@ -2,7 +2,7 @@
 
 const { createHash } = require('node:crypto');
 const { Op } = require('sequelize');
-const { scopedDestinationRefreshTargets, scopedDestinationRefreshAllowed } = require('../lib/campaignWorkspaceRollout');
+const { googleSelfServiceRefreshEnabled, scopedDestinationRefreshTargets, scopedDestinationRefreshAllowed } = require('../lib/campaignWorkspaceRollout');
 const { reconcileAutomaticSharedAssignments, setupAssignmentCandidates, campaignKey } = require('./campaignWorkspaceSharedAccount.service');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { freshObservation } = require('./campaignWorkspaceReport.service');
@@ -29,8 +29,14 @@ const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value
 const enabled = env => env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED === 'true';
 const providerEnabled = (provider, env) => enabled(env) && (provider === 'google_ads'
   || provider === 'meta_ads' && env.CAMPAIGN_WORKSPACE_META_DESTINATION_REFRESH_ENABLED === 'true');
+const googleRefresh = (provider, env) => provider === 'google_ads' && googleSelfServiceRefreshEnabled(env);
+function scheduledProviderEnabled(owner, provider, accountId, env) {
+  return providerEnabled(provider, env) || owner.preferences?.mode === 'measurement'
+    && (googleRefresh(provider, env) || scopedDestinationRefreshAllowed(owner, provider, accountId, env));
+}
 function setupProviderEnabled(owner, provider, accountId, env = process.env) {
-  return providerEnabled(provider, env) || scopedDestinationRefreshAllowed(owner, provider, accountId, env);
+  return providerEnabled(provider, env) || (owner?.preferences?.mode === 'measurement' && googleRefresh(provider, env))
+    || scopedDestinationRefreshAllowed(owner, provider, accountId, env);
 }
 function initialDiscoveryEnabled(provider, env) {
   return env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED !== 'false'
@@ -68,7 +74,7 @@ function cycleTime(value, now) {
 // The cron only fans out IDs. Provider work belongs to the serialized integration lane.
 async function enqueueDestinationRefreshes(payload = {}, deps = {}) {
   const env = deps.env || process.env;
-  const globalRefresh = enabled(env);
+  const globalRefresh = enabled(env) || googleSelfServiceRefreshEnabled(env);
   const scopedTargets = scopedDestinationRefreshTargets(env);
   if (!globalRefresh && !scopedTargets.length) return { status: 'completed', disabled: true, queued: 0 };
   try {
@@ -90,9 +96,7 @@ async function enqueueDestinationRefreshes(payload = {}, deps = {}) {
       if (!uuid(setting.id)) fail('workspace_destination_setting_invalid');
       const seen = new Set();
       for (const account of Array.isArray(setting.accounts) ? setting.accounts : []) {
-        const allowed = globalRefresh ? providerEnabled(account.provider, env) : setting.preferences?.mode === 'measurement'
-          && scopedDestinationRefreshAllowed(setting, account.provider, account.account_id, env);
-        if (!allowed || !id(account.account_id)) continue;
+        if (!id(account.account_id) || !scheduledProviderEnabled(setting, account.provider, account.account_id, env)) continue;
         const key = `${account.provider}:${account.account_id}`;
         if (seen.has(key)) continue;
         seen.add(key);
@@ -312,11 +316,11 @@ async function runDestinationRefresh(payload, job, deps = {}) {
   const initialMeta = setup && payload?.provider === 'meta_ads' && payload?.initial_meta === true && !landingOnly;
   const initialDiscovery = initialGoogle || initialMeta;
   const scopedRefresh = scopedDestinationRefreshTargets(env).some(target => target.provider === payload?.provider);
-  if (!landingOnly && !initialDiscovery && !enabled(env) && !scopedRefresh) return { status: 'completed', disabled: true };
+  const googleRefreshEnabled = googleRefresh(payload?.provider, env);
+  if (!landingOnly && !initialDiscovery && !enabled(env) && !scopedRefresh && !googleRefreshEnabled) return { status: 'completed', disabled: true };
   const providerAllowed = owner => initialDiscovery
     ? initialDiscoveryEnabled(payload.provider, env) && owner.preferences?.mode === 'measurement'
-    : providerEnabled(payload.provider, env)
-      || (owner.preferences?.mode === 'measurement' && scopedDestinationRefreshAllowed(owner, payload.provider, payload.account_id, env));
+    : scheduledProviderEnabled(owner, payload.provider, payload.account_id, env);
   try {
     if (job?.type !== JOB_TYPE || (!setup && job.origin !== ORIGIN)
       || (setup ? !Number.isSafeInteger(Number(job.requested_by)) || Number(job.requested_by) <= 0 : job.requested_by != null)
@@ -329,7 +333,7 @@ async function runDestinationRefresh(payload, job, deps = {}) {
       || setup && (typeof payload.selection_revision !== 'string' || !/^[a-f0-9]{64}$/.test(payload.selection_revision))
       || !uuid(payload.setting_id) || !['google_ads', 'meta_ads'].includes(payload.provider)
       || !id(payload.account_id) || payload.after_campaign_id != null && !id(payload.after_campaign_id)) fail('workspace_destination_job_invalid');
-    if (!landingOnly && !initialDiscovery && !providerEnabled(payload.provider, env) && !scopedRefresh) return { status: 'completed', disabled: true };
+    if (!landingOnly && !initialDiscovery && !providerEnabled(payload.provider, env) && !scopedRefresh && !googleRefreshEnabled) return { status: 'completed', disabled: true };
     cycleTime(payload.cycle_at, instant(deps));
     const models = modelsFor(deps); const loadInventory = inventoryFor(deps);
     const hasAccess = deps.hasAccess || require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess;
