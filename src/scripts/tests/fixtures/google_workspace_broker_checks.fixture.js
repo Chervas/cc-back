@@ -78,6 +78,22 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     assert.equal(writes(), beforeValidation);
     report.checks.push('workspace distinguishes denied catalogue access from denied destination checks without stale green status, raw errors or event ingestion');
 
+    B.forModels = requested => {
+      assert.equal(requested, models);
+      return { ...broker, conversion: async (account, context, family, payload, options) => {
+        if (payload.eventName === 'schedule' && payload.eventSource === 'WEB') return deny();
+        return broker.conversion(account, context, family, payload, options);
+      } };
+    };
+    const partial = (await prepare()).preparation.events.find(row => row.event === 'schedule');
+    assert.equal(partial.state, 'failed');
+    assert.deepEqual(partial.verified_sources, ['OTHER']);
+    assert.equal(partial.error, 'workspace_google_delivery_permission_pending');
+    B.forModels = requested => { assert.equal(requested, models); return broker; };
+    await prepare();
+    assert.equal(writes(), beforeValidation);
+    report.checks.push('one rejected origin keeps the event pending and preserves the exact positive origin for the next permission decision');
+
     await require('./google_onboarding_broker_checks.fixture')({ models, sql, report, broker, mapping, writes, calls, validations, setAfterRemote });
 
     const context = await preparation.googlePreparationContext({ models, scope, accountId: mapping.customerId });
