@@ -1,6 +1,7 @@
 'use strict';
 
 const { reportPeriod } = require('./campaignWorkspaceReport.service');
+const { isValidTimeZone } = require('../lib/availability-calendar');
 const { inspectCanonicalConversion, VALID_EVENTS } = require('./googleAdsConversionPreparation.service');
 const { safe } = require('./googleAdsBrokerReader.service');
 
@@ -23,7 +24,8 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
   const authorized = await campaignScope();
   if (!authorized.size) return { status: 'no_campaigns' };
   const campaignIds = [...authorized.keys()];
-  const { start, end } = reportPeriod(30, now);
+  const timeZone = runtime.account?.timeZone;
+  const { start, end } = reportPeriod(30, now, isValidTimeZone(timeZone) ? timeZone : undefined);
   const deadline = Date.now() + 18000;
   const rows = [];
   const actionIds = [...actionEvents.keys()];

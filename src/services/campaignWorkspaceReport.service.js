@@ -26,15 +26,15 @@ function freshObservation(value, now = new Date()) {
   return time !== null && +now - time < 36 * 3600000;
 }
 
-function reportPeriod(days = 30, now = new Date()) {
+function reportPeriod(days = 30, now = new Date(), timeZone = TIME_ZONE) {
   if (![7, 30].includes(Number(days))) throw Object.assign(new Error('invalid_period'), { status: 400 });
-  const end = dateShift(formatDateLocal(now, TIME_ZONE), -1);
+  const end = dateShift(formatDateLocal(now, timeZone), -1);
   const start = dateShift(end, 1 - Number(days));
   const previousStart = dateShift(start, -Number(days));
   return {
-    days: Number(days), timeZone: TIME_ZONE, start, end, previousStart, previousEnd: dateShift(start, -1),
-    from: localDateTimeToUtc(previousStart, '00:00', TIME_ZONE),
-    until: localDateTimeToUtc(dateShift(end, 1), '00:00', TIME_ZONE),
+    days: Number(days), timeZone, start, end, previousStart, previousEnd: dateShift(start, -1),
+    from: localDateTimeToUtc(previousStart, '00:00', timeZone),
+    until: localDateTimeToUtc(dateShift(end, 1), '00:00', timeZone),
   };
 }
 
