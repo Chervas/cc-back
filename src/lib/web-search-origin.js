@@ -26,4 +26,19 @@ function isOrganicWebSearch(row) {
     && (searchReferrer.test(referrer) || (searchSource.test(utmSource) && ORGANIC_MEDIUMS.includes(medium)));
 }
 
-module.exports = { hasAttributionValue, isOrganicWebSearch, SEARCH_REFERRER_PATTERN, GOOGLE_MAPS_REFERRER_PATTERN, SEARCH_SOURCE_PATTERN, ORGANIC_MEDIUMS };
+function organicWebSearchSql(column = name => name) {
+  const normalized = name => `LOWER(TRIM(COALESCE(${column(name)}, '')))`;
+  const referrer = normalized('referrer');
+  const source = normalized('utm_source');
+  const medium = normalized('utm_medium');
+  const organicMediums = ORGANIC_MEDIUMS.map(value => `'${value}'`).join(', ');
+  return `${normalized('channel')} <> 'paid'
+    AND ${normalized('ttclid')} = ''
+    AND ${medium} IN ('', ${organicMediums})
+    AND (${source} = '' OR ${source} REGEXP '${SEARCH_SOURCE_PATTERN}')
+    AND ${referrer} NOT REGEXP '${GOOGLE_MAPS_REFERRER_PATTERN}'
+    AND (${referrer} REGEXP '${SEARCH_REFERRER_PATTERN}'
+      OR (${source} REGEXP '${SEARCH_SOURCE_PATTERN}' AND ${medium} <> ''))`;
+}
+
+module.exports = { hasAttributionValue, isOrganicWebSearch, organicWebSearchSql };

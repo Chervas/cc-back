@@ -7,8 +7,7 @@ const { REFERENCE_PREFIX: EMAIL_WHATSAPP_REFERENCE_PREFIX } = require('../servic
 const db = require('../../models');
 const { resolveClinicScope, buildAssetScopeWhere } = require('../lib/clinicScope');
 const webEventsService = require('../services/webEvents.service');
-const { hasAttributionValue, isOrganicWebSearch, SEARCH_REFERRER_PATTERN, GOOGLE_MAPS_REFERRER_PATTERN,
-  SEARCH_SOURCE_PATTERN, ORGANIC_MEDIUMS } = require('../lib/web-search-origin');
+const { hasAttributionValue, isOrganicWebSearch, organicWebSearchSql } = require('../lib/web-search-origin');
 const {
   resolveEffectiveMarketingAssetInventory,
 } = require('../services/effectiveMarketingAssets.service');
@@ -361,17 +360,7 @@ const LEAD_ACQUISITION_CHANNEL_SQL = `CASE
   WHEN LOWER(COALESCE(source, '')) = 'whatsapp' THEN 'whatsapp'
   WHEN LOWER(COALESCE(source, '')) = 'call_click' THEN 'call_click'
   WHEN LOWER(COALESCE(source, '')) = 'local_services' THEN 'local_services'
-  WHEN LOWER(COALESCE(source, '')) = 'web'
-    AND LOWER(TRIM(COALESCE(channel, ''))) <> 'paid'
-    AND NULLIF(TRIM(COALESCE(ttclid, '')), '') IS NULL
-    AND LOWER(TRIM(COALESCE(utm_medium, ''))) IN ('', ${ORGANIC_MEDIUMS.map(medium => `'${medium}'`).join(', ')})
-    AND (NULLIF(TRIM(COALESCE(utm_source, '')), '') IS NULL
-      OR LOWER(TRIM(utm_source)) REGEXP '${SEARCH_SOURCE_PATTERN}')
-    AND LOWER(TRIM(COALESCE(referrer, ''))) NOT REGEXP '${GOOGLE_MAPS_REFERRER_PATTERN}'
-    AND (LOWER(TRIM(COALESCE(referrer, ''))) REGEXP '${SEARCH_REFERRER_PATTERN}'
-      OR (LOWER(TRIM(COALESCE(utm_source, ''))) REGEXP '${SEARCH_SOURCE_PATTERN}'
-        AND NULLIF(TRIM(COALESCE(utm_medium, '')), '') IS NOT NULL))
-    THEN 'seo'
+  WHEN LOWER(COALESCE(source, '')) = 'web' AND (${organicWebSearchSql()}) THEN 'seo'
   WHEN LOWER(COALESCE(utm_source, '')) LIKE '%instagram%'
     OR LOWER(COALESCE(utm_source, '')) LIKE '%facebook%'
     OR LOWER(COALESCE(utm_source, '')) LIKE '%linkedin%'
