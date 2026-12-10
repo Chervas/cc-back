@@ -8,6 +8,7 @@ const { JOB_TYPE, ORIGIN, prepareWebSignals, persistLeadAndWebSignals, persistWe
 const { CRM_MILESTONE_SOURCE } = require('../../services/campaignWorkspaceSignalPolicy.service');
 const { metaWebDestinationKey } = require('../../services/campaignWorkspaceMetaWeb.service');
 const { googleWebAuthorizationKey, maybeUploadCampaignGoogleConversion } = require('../../services/campaignWorkspaceGoogleConversion.service');
+const { installTreatmentPaymentModels } = require('./fixtures/google_treatment_payment.fixture');
 
 const now = new Date('2026-12-05T00:00:40.000Z');
 const refs = [{ setting_id: 'setting', scope_type: 'clinic', scope_id: 1, version: 3 }];
@@ -226,7 +227,37 @@ test('qualified Google web leads and appointments use the durable worker with th
   assert.equal((await enqueue({ eventName: 'treatment_completed', eventId: 'appointment-19-treatment-completed' })).created, true);
   assert.equal((await run(h.jobs[3])).error_message, 'workspace_google_crm_milestone_not_current');
   Object.assign(appointment, { estado: 'completada', care_started_at: now, care_completed_at: now });
-  assert.equal((await run(h.jobs[3])).status, 'completed');
+  const ledger = installTreatmentPaymentModels(h.models, appointment);
+  const treatment = h.jobs[3];
+  assert(treatment.maxAttempts > 8);
+  const unpaid = await run(treatment, () => assert.fail('A completed visit without a confirmed payment must wait'));
+  assert.equal(unpaid.status, 'waiting');
+  assert.equal(+unpaid.nextAllowedAt, +now + 6 * 3600000);
+  const paidAt = new Date(+now + 2 * 3600000);
+  ledger.payments.push({ id: 99, status: 'pending', paidAt, amount: 125 });
+  let recheckedAt = new Date(+now + 7 * 3600000);
+  const recheck = sendGoogle => h.run(treatment, { loadScope: scope, now: () => recheckedAt, sendGoogle });
+  assert.equal((await recheck(() => assert.fail('Unconfirmed payment'))).status, 'waiting');
+  ledger.payments[0].status = 'confirmed';
+  const valueChanged = await recheck(async input => {
+    ledger.payments[0].status = 'voided';
+    await input.dependencies.validateSource();
+    assert.fail('Payment voided before transmission');
+  });
+  assert.equal(valueChanged.status, 'waiting');
+  ledger.payments[0].status = 'confirmed';
+  assert.equal((await recheck(async input => {
+    assert.equal(input.eventId, 'appointment-19-treatment-completed');
+    assert.equal(+input.customData.conversion_time, +now);
+    assert.equal(input.customData.value, 125);
+    assert.equal(input.customData.value_is_fallback, false);
+    assert.equal(input.customData.value_provenance, 'payment');
+    await input.dependencies.validateSource();
+    return { accepted: true, audit_id: 47 };
+  })).status, 'completed');
+  ledger.duplicate = true;
+  recheckedAt = new Date(+now + 7 * 86400000 - 60000);
+  assert.equal((await recheck(() => assert.fail('Ambiguous budget association'))).retryable, false);
   appointment.care_schedule_start = new Date(+now - 1000);
   assert.equal((await run(h.jobs[2])).error_message, 'workspace_google_crm_milestone_not_current');
   h.available.lead.consentimiento_canal.ad_user_data = 'denied';

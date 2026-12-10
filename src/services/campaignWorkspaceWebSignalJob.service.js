@@ -15,6 +15,8 @@ const { resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.servic
 const { isPatientCareRequest } = require('../lib/lead-request-purpose');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
 const { CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
+const { confirmedTreatmentValue, waitForTreatmentPayment, TREATMENT_MAX_ATTEMPTS,
+  PAYMENT_PENDING, PAYMENT_CHANGED } = require('./googleTreatmentValue.service');
 
 const JOB_TYPE = 'campaign_web_signal';
 const ORIGIN = 'campaign_web_intake';
@@ -177,7 +179,8 @@ const WEB_JOB_DEDUPE_STATUSES = ['pending', 'queued', 'waiting', 'running', 'com
 
 function webSignalRequest(lead, { provider, eventName, clinicId, recordId, authorizationKey, milestone = null }) {
   const leadId = Number(lead.id);
-  return { type: JOB_TYPE, origin: ORIGIN, priority: 'normal', maxAttempts: 8,
+  return { type: JOB_TYPE, origin: ORIGIN, priority: 'normal',
+    maxAttempts: milestone && eventName === 'treatment_completed' ? TREATMENT_MAX_ATTEMPTS : 8,
     dedupeScope: `web_signal:${hash([leadId, provider, eventName, ...(milestone ? [milestone.eventId] : [])])}`,
     payload: { schema_version: milestone ? 2 : 1, provider, event_name: eventName, lead_id: leadId, clinic_id: clinicId, record_id: recordId,
       source_key: sourceKey(lead, provider), authorization_key: authorizationKey,
@@ -227,6 +230,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
     || !checkedHash(payload.source_key) || !checkedHash(payload.authorization_key)) return stopped('workspace_web_signal_job_invalid');
   const models = dependencies.models || require('../../models');
   const now = dependencies.now || (() => new Date());
+  const treatment = crm && payload.event_name === 'treatment_completed';
   let milestone = null;
   if (crm) {
     try {
@@ -270,12 +274,13 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
         originalLead: lead,
       });
       if (!context) return stopped('workspace_web_signal_authorization_changed');
-      const readValue = async currentAppointment => eventName === 'treatment_completed'
-        ? require('./googleTreatmentValue.service').confirmedTreatmentValue(currentAppointment, { models, occurredAt: milestone.occurredAt }) : null;
+      const readValue = async currentAppointment => treatment
+        ? confirmedTreatmentValue(currentAppointment, { models, valuationAt: now() }) : null;
       const treatmentValue = await readValue(appointment);
+      if (treatment && !treatmentValue) return waitForTreatmentPayment(milestone.occurredAt, now());
       const validateGoogleSource = async () => {
         const current = await validateSource();
-        if (hash(await readValue(current.appointment)) !== hash(treatmentValue)) fail('workspace_google_crm_milestone_not_current');
+        if (treatment && hash(await readValue(current.appointment)) !== hash(treatmentValue)) fail(PAYMENT_CHANGED);
         return current.lead;
       };
       delivery = await (dependencies.sendGoogle || maybeUploadCampaignGoogleConversion)({ cfgRecord: { id: payload.record_id },
@@ -287,6 +292,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
       if ((delivery.accepted && delivery.audit_id) || ['duplicate_already_succeeded', 'duplicate_already_accepted'].includes(delivery.reason)) {
         return { status: 'completed', delivery_id: delivery.audit_id || null };
       }
+      if (treatment && [PAYMENT_PENDING, PAYMENT_CHANGED].includes(delivery.reason)) return waitForTreatmentPayment(milestone.occurredAt, now());
     } else {
       const identity = await resolveMetaWebLeadIdentity({ models, lead });
       if (!identity || identity.intake_config_id !== payload.record_id) return stopped('workspace_meta_web_identity_required');
@@ -328,6 +334,7 @@ async function runWebSignalJob(payload, job, dependencies = {}) {
     return stopped(code, retryable);
   } catch (error) {
     if (error?.conversionAccepted === true) return stopped('workspace_web_signal_receipt_pending');
+    if (treatment && milestone && error.code === PAYMENT_CHANGED) return waitForTreatmentPayment(milestone.occurredAt, now());
     if (error?.isGoogleAdsProviderError) {
       const status = Number(error.response?.status || error.status);
       return stopped('workspace_web_signal_provider_error', status === 408 || status === 429 || status >= 500);

@@ -30,7 +30,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     'ExternalCampaignInventory', 'ExternalCampaignAssignment', 'ExternalCampaignAssignmentAudit', 'GoogleAdsAdInventory', 'GoogleAdsAdInsightsDaily',
     'GoogleAdsAdSyncDay', 'GoogleAdsInsightsDaily', 'CampaignWorkspaceSetting', 'CampaignWorkspaceEvent',
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
-    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget', 'CitaPaciente',
+    'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget',
+    'EconomicBudgetVersion', 'EconomicBudgetEvent', 'EconomicFundingPart', 'EconomicPayment', 'EconomicConceptAdjustment', 'CitaPaciente',
     'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation', 'WhatsAppWebOrigin',
     'AutomationFlowTemplateV2', 'FlowExecutionV2', 'Conversation', 'Message', 'AutomationInboundMessageClaim'];
   await sql.query('ALTER DATABASE campaign_optimization_qa CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
@@ -43,6 +44,29 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     model.refreshAttributes(); await model.sync();
   }
   const clinic = 59, group = 5, actor = 91002, account = '1234567890';
+  const { confirmedTreatmentValue } = require('../../services/googleTreatmentValue.service');
+  const occurredAt = new Date('2026-12-01T10:00:00Z');
+  const paidAt = new Date('2026-12-02T10:00:00Z');
+  const paymentScope = { clinic_id: clinic, patient_id: 710 };
+  const appointment = { id_cita: 101, clinica_id: clinic, paciente_id: 710, tratamiento_id: 9, estado: 'completada' };
+  const budget = await models.EconomicBudget.create({ ...paymentScope, public_id: randomUUID(), number: 'QA-paid-care',
+    status: 'accepted', accepted_amount: 385 });
+  const link = { budget_id: budget.id, version_number: 1 };
+  await models.EconomicBudgetVersion.create({ ...link, lines: [{ key: 'paid-care', treatment_id: 9, total: 385 }],
+    totals: {}, payment_proposal: {}, design_config: {}, clinic_snapshot: {}, patient_snapshot: {} });
+  await models.EconomicBudgetEvent.create({ ...link, event_type: 'appointment_linked', from_status: 'accepted', to_status: 'accepted', metadata: {
+    appointment_id: appointment.id_cita, line_key: 'paid-care', budget_version: 1,
+  } });
+  const payment = await models.EconomicPayment.create({ ...paymentScope, budget_id: budget.id, budget_version: 1,
+    public_id: randomUUID(), amount: 240, method: 'card', paid_at: paidAt, application: {} });
+  await models.EconomicFundingPart.create({ ...paymentScope, budget_id: budget.id, budget_version: 1,
+    line_key: 'paid-care', source_kind: 'payment', payment_id: payment.id, amount: 240, id: randomUUID() });
+  assert.equal(await confirmedTreatmentValue(appointment, { models, occurredAt }), null);
+  assert.deepEqual(await confirmedTreatmentValue(appointment, { models, valuationAt: paidAt }),
+    { value: 240, currency: 'EUR', value_provenance: 'payment', value_is_fallback: false });
+  await payment.update({ status: 'voided' });
+  assert.equal(await confirmedTreatmentValue(appointment, { models, valuationAt: paidAt }), null);
+  report.checks.push('late payments use the real MySQL budget allocation and voided payments are excluded');
   await sql.query('ALTER TABLE ClinicGoogleAdsAccounts MODIFY COLUMN clinicaId INT NOT NULL');
   const groupRepair = require('../../../migrations/20260928180000-repair-google-ads-group-account-nullability');
   await groupRepair.up(sql.getQueryInterface());

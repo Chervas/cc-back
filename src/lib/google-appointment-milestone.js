@@ -3,6 +3,8 @@
 const { careState, hasCompletedAppointmentCare } = require('./appointment-care');
 const { hasAttendedAppointment } = require('./status-catalog');
 
+const GOOGLE_CRM_MILESTONE_MAX_AGE_MS = 7 * 86400000;
+
 const APPOINTMENT_EVENTS = Object.freeze({
   schedule: /^appointment-([1-9][0-9]*)$/,
   appointment_attended: /^appointment-([1-9][0-9]*)-attended$/,
@@ -31,4 +33,5 @@ function matchesGoogleCareEvent(appointment, milestone) {
   return !!eventTime && Math.floor(+new Date(eventTime) / 1000) === Math.floor(+new Date(milestone.occurredAt) / 1000);
 }
 
-module.exports = { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, googleAppointmentId, currentGoogleCareEventTime, matchesGoogleCareEvent };
+module.exports = { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS,
+  googleAppointmentId, currentGoogleCareEventTime, matchesGoogleCareEvent };

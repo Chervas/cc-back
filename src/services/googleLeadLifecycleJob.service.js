@@ -5,11 +5,11 @@ const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.servic
 const { nativeLifecycleContext, maybeUploadNativeGoogleLifecycleConversion } = require('./campaignWorkspaceGoogleNative.service');
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
-const { APPOINTMENT_EVENTS, googleAppointmentId } = require('../lib/google-appointment-milestone');
+const { APPOINTMENT_EVENTS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS: MAX_AGE_MS, googleAppointmentId } = require('../lib/google-appointment-milestone');
+const { waitForTreatmentPayment, TREATMENT_MAX_ATTEMPTS, PAYMENT_PENDING, PAYMENT_CHANGED } = require('./googleTreatmentValue.service');
 
 const JOB_TYPE = 'campaign_google_crm_signal';
 const ORIGIN = 'campaign_crm_milestone';
-const MAX_AGE_MS = 7 * 86400000;
 const enabled = dependencies => workspaceSignalWorkerEnabled('google_ads', dependencies.env);
 const fail = code => { throw Object.assign(new Error(code), { code }); };
 const safeReason = error => /^(workspace_|google_lead_|google_crm_)[a-z0-9_]{1,90}$/.test(error?.code || '')
@@ -41,8 +41,10 @@ async function enqueueGoogleLeadLifecycleSignal(input, dependencies = {}) {
     const context = await (dependencies.resolve || nativeLifecycleContext)(event, dependencies);
     if (normalizeGoogleConsent(context.consent) !== 'GRANTED') return { queued: false, reason: 'google_crm_consent_required' };
     const enqueue = dependencies.enqueue || require('./jobRequests.service').enqueueUniqueJobRequest;
-    const result = await enqueue({ type: JOB_TYPE, origin: ORIGIN, priority: 'normal', maxAttempts: 8,
-      payload: { schema_version: 1, ...event, source_fingerprint: context.sourceFingerprint },
+    const treatment = event.eventName === 'treatment_completed';
+    const result = await enqueue({ type: JOB_TYPE, origin: ORIGIN, priority: 'normal',
+      maxAttempts: treatment ? TREATMENT_MAX_ATTEMPTS : 8,
+      payload: { schema_version: treatment ? 2 : 1, ...event, source_fingerprint: context.sourceFingerprint },
       dedupeScope: `google_crm:${hash([event.clinicId, event.leadId, event.eventId])}` },
     dependencies.transaction ? { transaction: dependencies.transaction } : {});
     return { queued: true, created: result.created, jobId: result.job.id };
@@ -57,18 +59,25 @@ async function runGoogleLeadLifecycleSignalJob(payload, job, dependencies = {}) 
   if (!enabled(dependencies)) return failed('workspace_activation_disabled');
   if (job?.type !== JOB_TYPE || job?.origin !== ORIGIN || job?.requested_by != null) return failed('google_crm_internal_job_required');
   try {
-    if (payload?.schema_version !== 1 || !/^[a-f0-9]{64}$/.test(payload.source_fingerprint || '')) fail('google_crm_job_invalid');
-    const input = milestone(payload, (dependencies.now || (() => new Date()))());
+    const treatment = payload?.eventName === 'treatment_completed';
+    const legacy = payload?.schema_version === 1;
+    if (!(legacy || treatment && payload.schema_version === 2)
+      || !/^[a-f0-9]{64}$/.test(payload.source_fingerprint || '')) fail('google_crm_job_invalid');
+    const now = (dependencies.now || (() => new Date()))();
+    const input = milestone(payload, now);
     if (input.occurredAt !== payload.occurredAt) fail('google_crm_job_invalid');
-    const context = await (dependencies.resolve || nativeLifecycleContext)(input, dependencies);
-    if (context.sourceFingerprint !== payload.source_fingerprint) fail('google_crm_source_changed');
+    const context = await (dependencies.resolve || nativeLifecycleContext)(input, { ...dependencies, readLegacyPaymentFingerprint: legacy && treatment });
+    const fingerprints = legacy && treatment ? context.legacyTreatmentFingerprints : [context.sourceFingerprint];
+    if (!fingerprints.includes(payload.source_fingerprint)) fail('google_crm_source_changed');
     if (normalizeGoogleConsent(context.consent) !== 'GRANTED') fail('google_crm_consent_required');
+    if (treatment && !context.treatmentValue) return waitForTreatmentPayment(input.occurredAt, now);
     const delivery = await (dependencies.send || maybeUploadNativeGoogleLifecycleConversion)({ ...input,
-      expectedSourceFingerprint: payload.source_fingerprint, crmEventSource: CRM_MILESTONE_SOURCE }, dependencies);
+      expectedSourceFingerprint: context.sourceFingerprint, crmEventSource: CRM_MILESTONE_SOURCE }, dependencies);
     // Acceptance hands over to the existing Data Manager diagnostics job, not a new upload.
     if ((delivery.accepted && delivery.audit_id) || ['duplicate_already_succeeded', 'duplicate_already_accepted'].includes(delivery.reason)) {
       return { status: 'completed', audit_id: delivery.audit_id, delivery_status: delivery.reason };
     }
+    if (treatment && [PAYMENT_PENDING, PAYMENT_CHANGED].includes(delivery.reason)) return waitForTreatmentPayment(input.occurredAt, now);
     const retryable = ['duplicate_upload_in_progress', 'scoped_connection_unavailable'].includes(delivery.reason);
     const code = DELIVERY_REASONS.has(delivery.reason) || safeReason({ code: delivery.reason }) !== 'google_crm_unavailable'
       ? delivery.reason : 'google_crm_delivery_not_sent';
