@@ -1308,6 +1308,13 @@ async function maybeUploadGoogleConversion(options) {
     ? normalizeGoogleAdsConfig(options.googleAdsConfig)
     : normalizeGoogleAdsConfig(cfgObject.google_ads || {});
   const configuredEventConfigs = getGoogleAdsEventConfigs(googleConfig, options?.eventName);
+  if (configuredEventConfigs.some(config => config.enabled && config.event_name === 'purchase')) {
+    const data = options.customData;
+    if (options.crmEventSource !== CRM_MILESTONE_SOURCE || data?.value_provenance !== 'payment'
+      || data?.value_is_fallback !== false || !Number.isFinite(data?.value) || data.value <= 0) {
+      return { sent: false, accepted: false, reason: 'confirmed_treatment_payment_required' };
+    }
+  }
   const destinationSelection = selectConfiguredEventConfigs(
     configuredEventConfigs,
     options?.customData || {}
