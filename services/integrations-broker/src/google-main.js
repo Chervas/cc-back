@@ -92,7 +92,8 @@ function validateConfig(config) {
     || goalPolicy && config.policy.connections.some(c => !c.googleAdsGoalPolicy || c.oauth || c.googleAdsEnrollmentScopes)) fail('invalid_request');
   if (!optimization && config.policy.connections.some(c => c.googleAdsOptimization)
     || optimization && config.policy.connections.some(c => !c.googleAdsOptimization || c.oauth || c.googleAdsEnrollmentScopes)) fail('invalid_request');
-  if (!conversions && config.policy.connections.some(c => c.googleDataManager || c.googleAdsActionManagement || c.googleDataManagerEnrollment)) fail('invalid_request');
+  if (!conversions && config.policy.connections.some(c => c.googleDataManager || c.googleAdsActionManagement || c.googleDataManagerEnrollment
+    || c.googleAdsEnrollmentScopes?.some(scope => scope.measurement))) fail('invalid_request');
   if (config.cohort === 'google-ads-read-v1' || conversions || optimization || goalPolicy) {
     if (!config.policy.connections.length || config.policy.connections.some(c => c.provider !== adsContract.PROVIDER || !c.secretArn || !c.clientSecretArn
       || !c.developerSecretArn || !require('./google-oauth-secrets').subject(c.googleSubject) || !(c.googleAdsAccounts?.length || c.googleAdsEnrollmentScopes?.length)
@@ -261,8 +262,10 @@ async function connectAws() {
 }
 async function main(filename, { awsFactory = connectAws, http } = {}) {
   const config = validateConfig(JSON.parse(privateFile(filename)));
+  const enrollsMeasurement = config.policy.connections.some(c => c.googleAdsEnrollmentScopes?.some(scope => scope.measurement));
+  const managesActions = config.policy.connections.some(c => c.googleAdsActionManagement) || enrollsMeasurement;
   http ||= createGoogleHttp({ dataManagerEnabled: config.cohort === dmContract.COHORT,
-    actionManagementEnabled: config.cohort === dmContract.COHORT && config.policy.connections.some(c => c.googleAdsActionManagement),
+    actionManagementEnabled: config.cohort === dmContract.COHORT && managesActions,
     optimizationEnabled: config.cohort === optimizationContract.COHORT,
     goalPolicyEnabled: config.cohort === goalContract.COHORT,
     businessProfileWritesEnabled: config.cohort === gbpWriteContract.COHORT });
@@ -287,15 +290,15 @@ async function main(filename, { awsFactory = connectAws, http } = {}) {
       adsEngine = createGoogleAdsOperations({ http, cursor, withDeveloperSecret });
       if (config.cohort === goalContract.COHORT) goalWrites = createGoogleGoalPolicyWrites({ store, http, withDeveloperSecret });
       if (config.cohort === optimizationContract.COHORT) optimizationWrites = createGoogleOptimizationWrites({ store, http, withDeveloperSecret });
-      if (config.cohort === dmContract.COHORT && config.policy.connections.some(c => c.googleAdsActionManagement)) {
-        actionManagement = createGoogleActionManagement({ store, http, withDeveloperSecret });
-      }
-      if (config.cohort === dmContract.COHORT) {
-        if (config.policy.connections.some(c => c.googleDataManagerEnrollment)) destinations = createGoogleDestinations({ store, actionManagement });
-        dataManager = createDataManagerOperations({ store, http, destinations });
-      }
       if (config.policy.connections.some(c => c.googleAdsEnrollmentScopes?.length)) {
         adsEnrollment = createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret });
+      }
+      if (config.cohort === dmContract.COHORT) {
+        if (managesActions) actionManagement = createGoogleActionManagement({ store, http, withDeveloperSecret });
+        if (enrollsMeasurement || config.policy.connections.some(c => c.googleDataManagerEnrollment)) {
+          destinations = createGoogleDestinations({ store, actionManagement });
+        }
+        dataManager = createDataManagerOperations({ store, http, destinations, enrollment: adsEnrollment });
       }
       const invalidate = secrets.invalidate;
       secrets.invalidate = ref => { invalidate(ref); adsEngine.invalidate(ref); adsEnrollment?.invalidate(ref); };

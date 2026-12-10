@@ -17,6 +17,7 @@ const conversionOperations = Object.freeze([
   'google.ads.goal_policy.read.v1',
   dm.OPERATIONS.validate,
 ]);
+const measurementOperations = new Set([...conversionOperations, dm.OPERATIONS.ingest, dm.OPERATIONS.status]);
 function allowsConversionOperation(binding, assetRef, operation) {
   if (conversionOperations.includes(operation)) return true;
   return [dm.OPERATIONS.ingest, dm.OPERATIONS.status].includes(operation)
@@ -34,6 +35,8 @@ const scopeSchema = object({
   maxAssets: { type: 'integer', minimum: 1, maximum: 1000 },
   managerAccess: { enum: ['exclusive', 'shared'] },
   allowedCustomerIds: { type: 'array', minItems: 1, maxItems: 1000, uniqueItems: true, items: customer },
+  measurement: object({ currencies: { type: 'array', minItems: 1, maxItems: 20, uniqueItems: true,
+    items: { type: 'string', pattern: '^[A-Z]{3}$' } } }),
 }, ['assetRef', 'tenantRef', 'rootCustomerId', 'loginCustomerId', 'readPrincipalId', 'controlPrincipalId', 'readOperations', 'maxAssets']);
 const identity = { enrollmentId: id, customerId: customer, clinicCount: { type: 'integer', minimum: 1, maximum: 1000 },
   clinicSetDigest: { type: 'string', pattern: '^[a-f0-9]{64}$' } };
@@ -53,6 +56,19 @@ function scopeFor(binding, assetRef, tenantRef) {
   return scope;
 }
 const allowsCustomer = (scope, id) => scope.managerAccess !== 'shared' || scope.allowedCustomerIds.includes(id);
+function measurementPolicies(binding, scope, assetRef) {
+  if (!scope?.measurement || !binding.googleDataManager
+    || binding.googleAdsActionManagement?.accounts.some(row => row.assetRef === assetRef)
+    || binding.googleDataManagerEnrollment?.accounts.some(row => row.assetRef === assetRef)) return null;
+  const events = ['lead', 'contact', 'qualified_lead', 'schedule'];
+  const { ADDITIONAL_EVENTS } = require('./google-conversion-events');
+  return {
+    action: { assetRef, events, additionalEvents: ADDITIONAL_EVENTS, currencies: scope.measurement.currencies,
+      allowCreate: true, allowNormalize: false, enrollmentScopeRef: scope.assetRef },
+    delivery: { assetRef, events, additionalEvents: ADDITIONAL_EVENTS, sources: ['WEB', 'OTHER'], allowClickDelivery: true },
+  };
+}
+const allowsMeasurementOperation = operation => measurementOperations.has(operation);
 function digestFor(binding, scope) {
   // Public-key rotation and unrelated policy edits do not change ownership. A
   // change to a connection identity, scope or delegated rights must fail closed.
@@ -140,4 +156,5 @@ function project(raw, selected = null) {
     return page.results[0].customer;
   }).filter(c => !['CLOSED', 'CANCELED'].includes(c.status));
 }
-module.exports = { PREFIX, OPERATIONS, REVOKE_OPERATION, allowsConversionOperation, scopeSchema, validators, scopeFor, allowsCustomer, digestFor, ownerFor, validatePolicy, query, project };
+module.exports = { PREFIX, OPERATIONS, REVOKE_OPERATION, allowsConversionOperation, allowsMeasurementOperation, measurementPolicies,
+  scopeSchema, validators, scopeFor, allowsCustomer, digestFor, ownerFor, validatePolicy, query, project };

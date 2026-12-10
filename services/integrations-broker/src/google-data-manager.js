@@ -1,7 +1,7 @@
 'use strict';
 const C = require('./google-data-manager-contract');
 const { fail } = require('./errors');
-function createDataManagerOperations({ store, http, destinations, now = Date.now }) {
+function createDataManagerOperations({ store, http, destinations, enrollment, now = Date.now }) {
   const resource = (binding, assetRef, payload, principal, tenantRef) => destinations
     ? destinations.resolve(binding, assetRef, payload, principal, tenantRef) : C.resource(binding, assetRef, payload);
   // Only operational receipt metadata. No conversion body, identifiers or tokens.
@@ -84,9 +84,17 @@ function createDataManagerOperations({ store, http, destinations, now = Date.now
       verify();
       const result = C.ingestResult(raw, requestId, operation === C.OPERATIONS.validate);
       if (operation === C.OPERATIONS.validate && payload.checkDelivery) {
-        result.deliveryAuthorized = [C.OPERATIONS.ingest, C.OPERATIONS.status].every(required =>
-          context.policy.grants.some(grant => grant.principalId === principalId && grant.tenantRef === tenantRef
-            && grant.connectionRef === binding.connectionRef && grant.assetRef === assetRef && grant.operations.includes(required)));
+        result.deliveryAuthorized = [C.OPERATIONS.ingest, C.OPERATIONS.status].every(required => {
+          const route = { operation: required, tenantRef, connectionRef: binding.connectionRef, assetRef };
+          try {
+            const policy = enrollment?.resolve(route, principal, context.policy) || context.policy;
+            return policy.grants.some(grant => grant.principalId === principalId && grant.tenantRef === tenantRef
+              && grant.connectionRef === binding.connectionRef && grant.assetRef === assetRef && grant.operations.includes(required));
+          } catch (error) {
+            if (['scope_denied', 'asset_revoked'].includes(error?.code)) return false;
+            throw error;
+          }
+        });
       }
       return result;
     },

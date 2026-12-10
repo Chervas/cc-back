@@ -65,7 +65,8 @@ function validate(operation, payload) {
 }
 function validateBinding(binding) {
   validateBindingShape({ value: binding.googleDataManager });
-  if (binding.provider !== PROVIDER || !binding.googleDataManager.destinations.length && !binding.googleDataManagerEnrollment) fail('invalid_request');
+  if (binding.provider !== PROVIDER || !binding.googleDataManager.destinations.length && !binding.googleDataManagerEnrollment
+    && !binding.googleAdsEnrollmentScopes?.some(scope => scope.measurement)) fail('invalid_request');
   const seen = new Set();
   for (const row of binding.googleDataManager.destinations) {
     ads.resource(binding, row.assetRef);

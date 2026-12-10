@@ -4,7 +4,7 @@ const { test } = require('node:test'), assert = require('node:assert/strict');
 const { randomUUID } = require('node:crypto');
 const { createGoogleAdsBroker } = require('../../services/googleAdsBroker.service');
 const { scopeFixture } = require('./fixtures/google_ads_broker_scope.fixture');
-const { actionsEnabled, destinationsEnabled } = require('../../services/googleAdsActionManagementAvailability');
+const { actionsEnabled, destinationsEnabled, activeMeasurementEnrollment } = require('../../services/googleAdsActionManagementAvailability');
 const C = require('../../../services/integrations-broker/src/google-action-management-contract');
 const input = () => ({ mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] });
 test('a configured CRM pilot exposes action creation and destinations only for its exact account', () => {
@@ -17,8 +17,28 @@ test('a configured CRM pilot exposes action creation and destinations only for i
   assert.equal(destinationsEnabled('2222222222', env), true);
   assert.equal(actionsEnabled('3333333333', env), false);
   assert.equal(destinationsEnabled('3333333333', env), false);
+  assert.equal(destinationsEnabled('3333333333', env, true), false);
+  const selfService = { ...env, CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED: 'true' };
+  assert.equal(destinationsEnabled('3333333333', selfService), false);
+  assert.equal(destinationsEnabled('3333333333', selfService, true), true);
+  assert.equal(actionsEnabled('3333333333', { ...selfService, GOOGLE_ADS_ACTION_MANAGEMENT_CUSTOMER_IDS: 'invalid' }, true), false);
   assert.equal(actionsEnabled('2222222222', { ...env, GOOGLE_ADS_ACTION_MANAGEMENT_CUSTOMER_IDS: '2222222222,invalid' }), false);
   assert.equal(destinationsEnabled('2222222222', { ...env, RUNTIME_ROLE: 'gateway' }), false);
+});
+test('measurement enrolment checks the exact active CRM mapping and group before allowing setup', async () => {
+  const captured = { id: 8, customerId: '3333333333', scopeKey: 'group:23', googleConnectionId: 7,
+    googleSubject: 'fictitious', connectionRef: 'ads:fictitious', tenantRef: 'clinic:31', loginCustomerId: '2222222222', clinicIds: [31, 44] };
+  const row = { mapping_id: 8, customer_id: '3333333333', scope_key: 'group:23', scope_ref: 'ads-enroll:group:23',
+    google_connection_id: 7, google_user_id: 'fictitious', connection_ref: 'ads:fictitious', tenant_clinic_id: 31,
+    login_customer_id: '2222222222', clinic_ids: '[31,44]', state: 'active' };
+  const models = { GoogleAdsEnrollmentRequest: { findOne: async ({ where }) => {
+    assert.deepEqual(Object.keys(where).sort(), Object.keys(row).sort());
+    return Object.entries(where).every(([key, value]) => value === row[key]) ? { enrollment_id: randomUUID() } : null;
+  } } };
+  assert.equal(await activeMeasurementEnrollment(models, captured), true);
+  assert.equal(await activeMeasurementEnrollment(models, { ...captured, clinicIds: [31] }), false);
+  row.state = 'revoke_pending';
+  assert.equal(await activeMeasurementEnrollment(models, captured), false);
 });
 async function fixture() {
   const f = scopeFixture(), local = { at: 1, enabled: true, allowed: true, calls: [], guards: 0 };

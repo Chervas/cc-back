@@ -91,6 +91,7 @@ function createGoogleAdsOperations({ http, cursor, withDeveloperSecret, now = Da
           ? require('./google-enhanced-default').forAccount(binding, assetRef, account.loginCustomerId) : null;
         return { results, nextPageToken, ...(name === 'conversion_settings' ? {
           dataManagerConfiguration: { quotaProjectConfigured: Boolean(binding.googleDataManager?.quotaProjectId),
+            ...(binding.measurementEnrolled === true ? { enrolledMeasurement: true } : {}),
             ...(enhancedDefault ? { enhancedDefault } : {}) },
         } : {}) };
       }, { signal });

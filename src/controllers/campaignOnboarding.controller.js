@@ -8527,10 +8527,11 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     });
   }
 
-  let result;
+  let result, managed;
   try {
+    if (runtime.deliveryMode === 'broker') managed = await onboardingBrokerForScope({ runtime, userId, scope });
     result = runtime.deliveryMode === 'broker'
-      ? await (await onboardingBrokerForScope({ runtime, userId, scope })).list({ includeAllTypes: req.query.all_types === 'true' })
+      ? await managed.list({ includeAllTypes: req.query.all_types === 'true' })
       : await listConversionActionsInternal({
       accessToken: runtime.accessToken,
       customerId,
@@ -8542,7 +8543,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       error: String(error.code || 'google_ads_query_failed').toLowerCase(),
       message: 'No se han podido consultar las conversiones de Google. No se ha cambiado ninguna accion.' });
   }
-  const { actionsEnabled, destinationsEnabled } = require('../services/googleAdsActionManagementAvailability');
+  const { actionsEnabled, destinationsEnabled, activeMeasurementEnrollment } = require('../services/googleAdsActionManagementAvailability');
   const workspaceScope = { clinicIds: scope.clinic_ids, groupId: scope.assignment_scope === 'group' ? scope.group_id : null };
   if (formCampaignId) {
     const measurement = await require('../services/campaignWorkspaceGoogleFormMeasurement.service').readGoogleFormMeasurement({
@@ -8578,7 +8579,16 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       else effectiveGoals.goal_change_review.blocked_reason = 'campaign_binding';
     }
   }
-  if ((attribution || effectiveGoals) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
+  let enrolled = false;
+  if (managed && !actionsEnabled(customerId) && actionsEnabled(customerId, undefined, true)) {
+    enrolled = await (async () => {
+      const captured = await runtime.broker.assert(runtime.account, runtime.brokerContext);
+      if (!await activeMeasurementEnrollment(db, captured)) return false;
+      const { dataManagerConfiguration } = await managed.settings();
+      return dataManagerConfiguration.enrolledMeasurement === true;
+    })().catch(() => false);
+  }
+  if ((attribution || effectiveGoals || enrolled) && !(await requireMarketingClinicScope(req, res, scope.clinic_ids, 'read'))) return;
   return res.json({
     success: true,
     customer_id: customerId,
@@ -8590,8 +8600,8 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     ...(effectiveGoals ? { effective_goals: effectiveGoals } : {}),
     action_management: { mode: runtime.deliveryMode === 'broker' ? 'broker' : 'legacy',
       receipts_enabled: runtime.deliveryMode === 'broker' && require('../services/googleConversionReceiptReview.service').reviewEnabled(),
-      destinations_enabled: runtime.deliveryMode === 'broker' && destinationsEnabled(customerId),
-      enabled: runtime.deliveryMode !== 'broker' || actionsEnabled(customerId) }
+      destinations_enabled: runtime.deliveryMode === 'broker' && destinationsEnabled(customerId, undefined, enrolled),
+      enabled: runtime.deliveryMode !== 'broker' || actionsEnabled(customerId, undefined, enrolled) }
   });
 });
 

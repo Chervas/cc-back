@@ -41,7 +41,7 @@ function enrollmentFixture(t) {
     engines.push(engine);
     const actions = createGoogleActionManagement({ store, http: f.http, now: () => at, withDeveloperSecret });
     const destinations = createGoogleDestinations({ store, actionManagement: actions, now: () => at });
-    const dataManager = createDataManagerOperations({ store, destinations, now: () => at, http: async request => {
+    const dataManager = createDataManagerOperations({ store, destinations, enrollment: engine, now: () => at, http: async request => {
       assert.equal(request.hostname, 'datamanager.googleapis.com');
       f.state.dataManagerCalls.push(request);
       return request.path.startsWith('/v1/requestStatus:retrieve')
@@ -223,6 +223,77 @@ test('enrollment conversion configurations reject misplaced grants and permissio
     const config = createConversionConfig(f); change(config);
     assert.throws(() => validateConfig(config));
   }
+});
+test('measurement enrolment prepares, authorizes and delivers only the active account and its destinations', async t => {
+  const f = enrollmentFixture(t);
+  const config = structuredClone(f.config);
+  const binding = config.policy.connections[0];
+  const scope = binding.googleAdsEnrollmentScopes[0];
+  Object.assign(scope, { managerAccess: 'shared', allowedCustomerIds: [NEW], measurement: { currencies: ['EUR'] } });
+  assert.throws(() => validateConfig(config)); // Read-only deployment.
+  config.cohort = DataManager.COHORT;
+  binding.googleDataManager = { quotaProjectId: 'fictitious-project', destinations: [] };
+  validateConfig(config);
+  const { broker } = f.make(f.store, config.policy);
+  const call = (operation, payload, changes = {}, role = 'read', instance = broker) => f.execute(operation, payload,
+    { assetRef: 'ads:' + NEW, ...changes }, instance, role).then(result => result.data);
+  const input = { mode: 'create', currency: 'EUR', targets: [{ event: 'appointment_attended', actionId: null }] };
+  const intent = f.intent();
+  await assert.rejects(call(Action.OPERATIONS.prepare, input), { code: 'scope_denied' });
+  await f.execute('prepare', intent, {}, broker);
+  await assert.rejects(call(Action.OPERATIONS.prepare, input), { code: 'scope_denied' });
+  await f.execute('activate', intent, {}, broker);
+  for (const [changes, role] of [[{ assetRef: 'ads:' + OTHER }, 'read'], [{ tenantRef: 'clinic:999' }, 'read'], [{}, 'control']]) {
+    await assert.rejects(call(Action.OPERATIONS.prepare, input, changes, role), { code: 'scope_denied' });
+  }
+  const staticOnly = createConversionConfig(f);
+  staticOnly.policy.connections[0].googleAdsEnrollmentScopes[0].measurement = { currencies: ['EUR'] };
+  const exact = f.make(f.store, validateConfig(staticOnly).policy).broker;
+  await assert.rejects(call(Action.OPERATIONS.prepare, input, {}, 'read', exact), { code: 'scope_denied' });
+  for (const invalid of [{ ...input, currency: 'USD' }, { ...input, targets: [{ event: 'purchase', actionId: null }] },
+    { mode: 'normalize', currency: null, targets: [{ event: 'appointment_attended', actionId: '456' }] }]) {
+    await assert.rejects(call(Action.OPERATIONS.prepare, invalid), { code: 'scope_denied' });
+  }
+  let created = 0;
+  f.state.response = request => {
+    if (/conversion_tracking_setting/.test(request.json.query || '')) return { results: [{ customer: { id: NEW } }] };
+    if (request.path.endsWith('/googleAds:search')) return { results: [] };
+    assert.equal(request.path, '/v24/customers/' + NEW + '/conversionActions:mutate');
+    assert.equal(request.loginCustomerId, MANAGER);
+    const [{ create }] = request.json.operations;
+    assert.equal(create.name, Action.CATALOG.appointment_attended[0]);
+    assert.equal(create.primaryForGoal, false);
+    if (request.json.validateOnly) return {};
+    created++;
+    return { results: [{ resourceName: 'customers/' + NEW + '/conversionActions/456' }] };
+  };
+  const { dataManagerConfiguration } = await call('google.ads.conversion_settings.read.v1', { includeEnhancedDefault: true });
+  assert.equal(dataManagerConfiguration.quotaProjectConfigured, true);
+  assert.equal(dataManagerConfiguration.enrolledMeasurement, true);
+  assert.deepEqual(dataManagerConfiguration.enhancedDefault.events, ['lead', 'contact', 'qualified_lead', 'schedule']);
+  const { planId } = await call(Action.OPERATIONS.prepare, input);
+  const target = { conversionActionId: '456', eventName: 'appointment_attended', eventSource: 'WEB' };
+  const check = { ...target, checkDelivery: true };
+  await assert.rejects(call(DataManager.OPERATIONS.validate, check), { code: 'scope_denied' });
+  await call(Action.OPERATIONS.apply, { planId });
+  assert.equal(created, 1);
+  await assert.rejects(call(DataManager.OPERATIONS.validate, check), { code: 'scope_denied' });
+  const { authorizationId } = await call(Destination.OPERATIONS.authorize,
+    { planId, targets: [{ event: 'appointment_attended', sources: ['WEB'] }] });
+  assert.deepEqual(await call(DataManager.OPERATIONS.validate, check), { validated: true, warningCount: 0, deliveryAuthorized: true });
+  assert.equal(f.state.dataManagerCalls[0].json.validateOnly, true);
+  const click = { ...target, event: { timestamp: new Date().toISOString(), transactionId: 'FICTITIOUS-MEASUREMENT', value: 0,
+    currency: 'EUR', advertisingConsent: 'GRANTED', adUserData: 'GRANTED', adPersonalization: 'DENIED',
+    clickId: { type: 'gclid', value: 'FICTITIOUS-CLICK' }, userIdentifiers: [], enhancedPolicyDigest: null } };
+  await assert.rejects(call(DataManager.OPERATIONS.ingest, { ...click, eventSource: 'OTHER' }), { code: 'scope_denied' });
+  await assert.rejects(call(DataManager.OPERATIONS.ingest, { ...click, eventName: 'schedule' }), { code: 'scope_denied' });
+  const { submissionId } = await call(DataManager.OPERATIONS.ingest, click);
+  assert.equal((await call(DataManager.OPERATIONS.status, { submissionId })).requestStatusPerDestination[0].requestStatus, 'SUCCESS');
+  await call(Destination.OPERATIONS.revoke, { authorizationId });
+  await assert.rejects(call(DataManager.OPERATIONS.ingest, click), { code: 'scope_denied' });
+  await f.revoke(NEW, broker);
+  await assert.rejects(call(Action.OPERATIONS.prepare, input), { code: 'asset_revoked' });
+  assert.equal(f.state.dataManagerCalls.filter(request => request.json?.validateOnly === false).length, 1);
 });
 test('enrolled click delivery requires explicit grants, keeps an existing destination, and reads only its own receipt', async t => {
   const f = enrollmentFixture(t);
