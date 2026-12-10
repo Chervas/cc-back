@@ -199,6 +199,9 @@ test('a shared conversion requires the original consented receipt, installation 
   await assert.rejects(assertSharedGoogleCampaignClinic({ ...params, recordId: 1 }), { code: 'workspace_google_group_receipt_required' });
   await assert.rejects(assertSharedGoogleCampaignClinic({ ...params, verifyClinic: async () => false }), { code: 'workspace_google_group_destination_changed' });
   assert.deepEqual(receivedWhatsappGoogleReceipt(lead, { campaign: identity, recordId: 22, page: first }), {});
+  const whatsapp = receivedWhatsappGoogleReceipt({ ...lead, source: 'google_ads', source_detail: 'whatsapp_dm' },
+    { campaign: identity, recordId: 22, page: destinationKey(lead.page_url), landing: destinationKey(second) });
+  assert.match(whatsapp.group_google_web_receipt, /^[a-f0-9]{64}$/);
 });
 
 test('group reporting uses the original clinic receipt, de-duplicates the investment and keeps individual clinic results separate', async () => {
@@ -211,7 +214,7 @@ test('group reporting uses the original clinic receipt, de-duplicates the invest
     create(3, 1, second, { external_source: 'wordpress_appointment' }),
     create(4, 1, first, { external_source: 'wordpress_appointment' }),
     create(5, 1, 'https://first.example/otra/', { external_source: 'wordpress_appointment' }),
-    create(6, 2, second, { source: 'google_ads', source_detail: 'whatsapp_dm', page_url: second }),
+    create(6, 2, second, { source: 'google_ads', source_detail: 'whatsapp_dm', page_url: 'https://second.example/pedir-cita/' }),
     create(7, 2, second, { external_source: 'wordpress_appointment', channel: 'organic' })];
   const models = { FormSubmissionEvent: { findAll: async () => [
     { lead_intake_id: 1, clinic_id: 2, group_id: 5, page_url: 'https://second.example/pedir-cita/', event_id: 'event-1' },

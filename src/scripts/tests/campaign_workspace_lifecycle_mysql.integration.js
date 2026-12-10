@@ -1374,9 +1374,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       enqueueJob: require('../../services/jobRequests.service').enqueueUniqueJobRequest,
       classify: async () => ({ kind: 'interest', privateRequested: false }),
     });
+    const whatsappContactPage = `https://${campaignWebsite.domains[0]}/pedir-cita/`;
     const createReference = async (ref, campaignId = sharedCampaignId) => {
       const state = await sendOrigin({ ref, clinic_id: whatsappClinic, domain: campaignWebsite.domains[0],
-        page_url: `${sharedUrls[0]}?gad_campaignid=${campaignId}`, gclid: 'click-whatsapp-qa',
+        page_url: whatsappContactPage, landing_url: `${sharedUrls[0]}?gad_campaignid=${campaignId}`, gclid: 'click-whatsapp-qa',
         cc_gads_customer_id: groupAccount, cc_gads_campaign_id: campaignId,
         consent: { ...clickConsent, google_ads_click_measurement: 'denied' }, metadata: { wa_phone: campaignPhone },
       }, campaignWebsite.hmac_key);
@@ -1406,6 +1407,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     const observed = await resolveWebWhatsappReception({ models, message: inbound.message, clinicId: whatsappClinic,
       occurredAt: Number(inbound.message.sent_at) });
     assert.equal(observed?.campaign?.campaign_id, sharedCampaignId);
+    const { destinationKey } = require('../../services/campaignWorkspaceReception.service');
+    assert.equal(observed.landing, destinationKey(sharedUrls[0]));
     const { campaignWebWhatsappSelection } = require('../../services/campaignWorkspaceWhatsappReception.service');
     assert.ok(await campaignWebWhatsappSelection({ models, thread: inbound.conversation, receipt: observed }));
     const queued = await capture.enqueue(inbound);
@@ -1415,6 +1418,8 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.ok(scopedReceipt.leadId, JSON.stringify(scopedReceipt));
     const whatsappLead = await models.LeadIntake.findByPk(scopedReceipt.leadId);
     assert.equal(whatsappLead.google_ads_campaign_id, sharedCampaignId);
+    assert.equal(whatsappLead.landing_url, destinationKey(sharedUrls[0]));
+    assert.equal(whatsappLead.page_url, destinationKey(whatsappContactPage));
     assert.equal(whatsappLead.consentimiento_canal, null);
     assert.equal(scopedExecution.context.trigger.data.campaign_web, true);
     assert.equal((await allowed.reload()).used_message_id, inbound.message.id);

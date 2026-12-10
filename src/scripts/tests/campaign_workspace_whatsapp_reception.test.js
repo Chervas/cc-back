@@ -86,6 +86,27 @@ test('a fresh provider text from the announced page can certify a Google or Meta
   assert.equal(meta.campaign.campaign_id, '100');
 });
 
+test('a contact on another page keeps the verified campaign landing and the actual contact page', async () => {
+  const f = fixture();
+  const contactPage = 'https://clinic.example/pedir-cita';
+  f.origin.page_url = contactPage;
+  const config = { id: 3, config: { features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' } } };
+  const metadata = (landing, consent = clickConsent) => workspaceWhatsappOriginMetadata({
+    body: { landing_url: landing, consent, gclid: 'fictitious' }, config,
+    authentication: 'intake_config_hmac', pageUrl: contactPage,
+  });
+  f.origin.metadata = metadata(page + '&gclid=discarded-from-page');
+  const receipt = await f.run();
+  assert.equal(receipt.fields.page_url, contactPage);
+  assert.equal(receipt.fields.landing_url, page);
+  assert.equal(receiptAttribution(receipt).web_whatsapp_destination, destinationIdentifier(page));
+  for (const [landing, consent] of [['https://other.example/ads/ficha', clickConsent], [page, { marketing: false }]]) {
+    f.origin.metadata = metadata(landing, consent);
+    assert.equal(f.origin.metadata.campaign_web_origin.landing, undefined);
+    assert.equal(await f.run(), null);
+  }
+});
+
 test('automatic WhatsApp capture uses the selection that owns the campaign and honours individual clinic exclusions', () => {
   const { campaign } = fixture();
   const group = { scope_type: 'group', scope_id: 29, accounts: [
@@ -163,6 +184,11 @@ test('only an explicitly consented website click can follow a new WhatsApp conta
   const receipt = await allowed.run();
   assert.equal(receipt.recordId, 3);
   assert.deepEqual(receipt.fields.consentimiento_canal, clickConsent);
+
+  const enhanced = { ...input, consent: { ...clickConsent, google_ads_click_measurement: undefined,
+    ad_user_data: 'granted', google_ads_user_data: 'granted', ad_personalization: 'granted' } };
+  allowed.origin.metadata = metadata(enhanced);
+  assert.deepEqual((await allowed.run()).fields.consentimiento_canal, clickConsent);
 
   const absent = [metadata({ consent: clickConsent }), metadata(input, 'server_hmac'),
     metadata(input, 'intake_config_hmac', { id: 3 }), metadata({ ...input, consent: { whatsapp: true, marketing: true } }),

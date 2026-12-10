@@ -138,7 +138,7 @@ async function attachGroupWebsiteLeadRoutes({ models, leads, routes }) {
         && receipt.phone_event === destinationIdentifier(lead.event_id) && receipt.phone_destination === destinationIdentifier(page)) {
         lead.group_web_campaign_id = campaignId;
       }
-      if (receipt.channel === 'whatsapp_web' && lead.source_detail === 'whatsapp_dm' && landing === page
+      if (receipt.channel === 'whatsapp_web' && lead.source_detail === 'whatsapp_dm'
         && receipt.whatsapp_destination === destinationIdentifier(landing)) {
         let identity = receipt.whatsapp_campaign;
         if (typeof identity === 'string') { try { identity = JSON.parse(identity); } catch { continue; } }

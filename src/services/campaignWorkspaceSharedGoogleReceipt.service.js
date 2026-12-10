@@ -48,7 +48,7 @@ function signedIntakeGoogleReceipt({ lead, config, authentication, domain, form,
 function receivedWhatsappGoogleReceipt(lead, receipt) {
   if (receipt?.campaign?.provider !== 'google_ads') return {};
   const binding = sharedGoogleWebReceipt(lead, receipt.recordId);
-  if (!binding || binding.landing !== receipt.page) return {};
+  if (!binding || binding.landing !== (receipt.landing || receipt.page)) return {};
   return { [RECEIPT]: binding.signature };
 }
 
