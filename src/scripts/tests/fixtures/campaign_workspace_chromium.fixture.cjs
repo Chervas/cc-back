@@ -49,8 +49,6 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     let attemptedPixelWrites = 0;
     let whatsappScenario = false;
     const whatsappWrites = [];
-    let attributionScenario = 'checked';
-    let attributionReads = 0;
     page.on('request', async request => {
       const url = new URL(request.url()), method = request.method();
       if (['data:', 'blob:'].includes(url.protocol)) return request.continue();
@@ -60,24 +58,6 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       const read = method === 'GET' && [workspace, workspace + '/configuration', workspace + '/preparation'].includes(url.pathname);
       const write = method === 'PUT' && url.pathname === workspace + '/activation';
       try {
-        if (method === 'GET' && url.pathname === '/api/marketing/google-ads/conversion-actions') {
-          attributionReads++;
-          const account = expected.signals.accounts.find(row => row.provider === 'google_ads')?.account_id;
-          assert.equal(url.searchParams.get('customer_id'), account);
-          assert.equal(url.searchParams.get('group_id'), String(group));
-          assert.equal(url.searchParams.get('include_attribution'), 'true');
-          assert.equal(url.searchParams.has('include_effective_goals'), false);
-          if (attributionScenario === 'unavailable') {
-            return await request.respond({ status: 403, contentType: 'application/json', body: '{"success":false,"error":"scope_denied"}' });
-          }
-          const conversions = attributionScenario === 'empty' ? [] : [
-            { campaign_id: '3000', clinic_id: attributionScenario === 'changed' ? clinics[1] : clinics[0], event: 'lead', count: 2 },
-            { campaign_id: '3000', clinic_id: clinics[0], event: 'schedule', count: 1 },
-            { campaign_id: '99999', clinic_id: clinics[0], event: 'lead', count: 999 },
-          ];
-          return await respond({ success: true, customer_id: account, attribution: { status: 'checked',
-            period: { start: '2026-10-10', end: '2026-11-08' }, campaigns_checked: 3, conversions } });
-        }
         if (read || write) {
           const response = await fetch(localApi + url.pathname + url.search, { method, redirect: 'error', signal: AbortSignal.timeout(15000),
             headers: { authorization: request.headers().authorization || '', ...(write ? { 'content-type': 'application/json' } : {}) },
@@ -181,28 +161,36 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('returning to the report restores Health and its original date range', returned.get('vista') === 'salud'
       && returned.get('periodo') === '7' && !returned.has('configurar') && !returned.has('paso'));
     await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
-    await page.waitForSelector('.preparation-campaign .landing-contact-actions');
-    check('contact actions and received contacts display separate, consistent evidence',
-      await page.$$eval('.landing-contact-actions', (rows, fullReception) => {
-        const hasStatus = (label, status) => rows.some(row => row.textContent.trim() === label
-          && row.closest('li').textContent.includes(status));
-        const otherPage = 'Teléfono · WhatsApp · Enlace de cita pendiente de comprobar';
-        return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto de esta campaña')
-          && (fullReception ? hasStatus(otherPage, 'Contacto recibido desde esta página') && hasStatus(otherPage, 'Campaña de origen por confirmar')
-            : hasStatus(otherPage, 'Esperando un contacto'));
-      }, fullReception));
+    await page.waitForSelector('.preparation-campaign .landing-technical dd');
+    const landingEvidence = await page.$$eval('.preparation-campaign .landing-technical dd', rows => rows.map(row => {
+      let term = row.previousElementSibling;
+      while (term && term.tagName !== 'DT') term = term.previousElementSibling;
+      const link = [...row.closest('.preparation-campaign').querySelectorAll('.landing-checks li > a')].find(item =>
+        item.getAttribute('href')?.replace(/^https?:\/\//i, '').replace(/\/$/, '') === term?.textContent.trim());
+      return { actions: row.textContent.trim(), status: link?.closest('li').querySelector('.landing-state')?.textContent.trim() };
+    }));
+    const hasStatus = (actions, status) => landingEvidence.some(page => page.actions === actions && page.status?.includes(status));
+    const otherPage = 'Teléfono · WhatsApp · Enlace de cita pendiente de comprobar';
+    check(`contact actions and received contacts display separate evidence: ${JSON.stringify(landingEvidence)}`,
+      hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto de esta campaña')
+        && (fullReception ? hasStatus(otherPage, 'Contacto recibido desde esta página') && hasStatus(otherPage, 'Campaña de origen por confirmar')
+          : hasStatus(otherPage, 'Página comprobada') && !hasStatus(otherPage, 'Contacto')));
     await page.waitForFunction(() => {
-      const rows = [...document.querySelectorAll('.preparation-campaign .landing-contact-actions')];
-      if (!rows.length) return false;
-      const campaignList = rows[0].closest('.reception-campaigns');
+      const technicalDetails = [...document.querySelectorAll('.preparation-campaign .landing-technical')];
+      if (!technicalDetails.length) return false;
+      const campaignList = technicalDetails[0].closest('.reception-campaigns');
       if (campaignList) campaignList.open = true;
-      for (const row of rows) row.closest('.preparation-campaign').open = true;
-      const destinations = rows.map(row => row.closest('li'));
-      const target = destinations.find(row => row.textContent.includes('Campaña de origen por confirmar')) || destinations[0];
+      for (const details of technicalDetails) {
+        details.closest('.preparation-campaign').open = true;
+        const pages = details.closest('.campaign-destination-pages');
+        if (pages) pages.open = true;
+        details.open = true;
+      }
+      const target = technicalDetails[0];
       target.scrollIntoView({ block: 'center', behavior: 'instant' });
       return true;
     });
-    check('the action inventory renders inside its page row at the tested width', await page.$$eval('.landing-contact-actions', rows =>
+    check('the action inventory fits the technical details at the tested width', await page.$$eval('.landing-technical dd', rows =>
       rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
     await capture('acciones');
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
@@ -253,46 +241,25 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await capture('resumen');
     await page.click('.workspace-tabs a[href*="vista=salud"]');
     await page.waitForSelector('[data-health-block="signals"]');
-    check('Health retains six real blocks and never shows delivery without a receipt', await page.evaluate(() => {
-      const block = document.querySelector('[data-health-block="signals"]');
-      return document.querySelectorAll('[data-health-block]').length === 6 && block.dataset.tone !== 'good'
-        && !block.querySelector('.block-state').innerText.includes('Entrega comprobada');
-    }));
-    await page.$eval('[data-health-block="signals"]', block => block.scrollIntoView({ block: 'center' }));
+    const healthSignal = '[data-health-block="signals"]';
+    check('Health retains six real blocks and makes no unverified delivery claim', await page.$eval(healthSignal, block =>
+      document.querySelectorAll('[data-health-block]').length === 6 && block.dataset.tone !== 'good'
+      && !block.innerText.includes('Entrega comprobada')));
+    await page.$eval(healthSignal, block => block.scrollIntoView({ block: 'center' }));
     await capture('salud');
-    const attributionPanel = '[data-qa="health-google-attribution"]';
-    const openAttribution = async () => {
-      await page.locator('[data-health-block="signals"] footer button').click();
-      await page.locator(attributionPanel + ' button::-p-text(Consultar Google Ads)').click();
-    };
-    check('viewing Health does not request Google attribution', attributionReads === 0);
-    await openAttribution();
-    await page.waitForSelector(attributionPanel + ' dl', { visible: true });
-    check('Google totals include exact campaigns from this scope, with their own dates', await page.$eval(attributionPanel, panel =>
-      panel.innerText.includes('10/10/2026') && panel.innerText.includes('08/11/2026')
-      && panel.querySelector('dl div:first-child dd').innerText.trim() === '2'
-      && panel.querySelector('dl div:last-child dd').innerText.trim() === '1' && !panel.innerText.includes('999')));
-    await capture('atribucion-google');
-    await page.keyboard.press('Escape');
-    await page.waitForSelector(attributionPanel, { hidden: true });
-    attributionScenario = 'empty';
-    await openAttribution();
-    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Google no ha registrado conversiones'), {}, attributionPanel);
-    await page.keyboard.press('Escape');
-    await page.waitForSelector(attributionPanel, { hidden: true });
-    attributionScenario = 'unavailable';
-    await openAttribution();
-    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('ClinicaClick necesita permiso'), {}, attributionPanel);
-    check('lack of access is shown as unavailable and never as zero', await page.$eval(attributionPanel, panel =>
-      !panel.innerText.includes('Google no ha registrado conversiones') && !panel.querySelector('dl, button')));
-    await page.keyboard.press('Escape');
-    await page.waitForSelector(attributionPanel, { hidden: true });
-    attributionScenario = 'changed';
-    await openAttribution();
-    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('No se pudo consultar'), {}, attributionPanel);
-    check('a changed campaign clinic discards the attribution response', attributionReads === 4 && await page.$eval(attributionPanel, panel => !panel.querySelector('dl')));
-    await page.keyboard.press('Escape');
-    await page.waitForSelector(attributionPanel, { hidden: true });
+    await page.locator(healthSignal + ' footer button[aria-label="Revisar medición"]').click();
+    const measurement = '[data-qa="campaign-measurement"]';
+    await page.waitForSelector(measurement + ' .measurement-list-card', { visible: true });
+    check('Health opens a single measurement page with both providers and the saved Google authorization', await page.$eval(measurement, panel => {
+      const blocks = [...panel.querySelectorAll('.measurement-platform')];
+      const google = blocks.find(block => block.querySelector('h3')?.textContent.trim() === 'Google Ads');
+      const meta = blocks.find(block => block.querySelector('h3')?.textContent.trim() === 'Meta Ads');
+      const permissions = block => [...(block?.querySelectorAll('.measurement-status dd') || [])].map(value => value.innerText.trim());
+      return permissions(google).includes('Autorizado') && !!meta && !permissions(meta).includes('Autorizado')
+        && !document.querySelector('.setup-section, mat-dialog-container');
+    }));
+    check('the measurement URL keeps the active Health report', new URL(page.url()).searchParams.get('vista') === 'salud');
+    await capture('medicion');
     previewMeta = true;
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector(details + ' [data-provider="meta_ads"]');
