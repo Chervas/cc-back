@@ -49,6 +49,10 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     let pixelSelectionScenario = false;
     let configuration;
     let attemptedPixelWrites = 0;
+    let goalScenario = false;
+    let googleCampaign = null;
+    let selectedGoalReview = null;
+    let attemptedGoalWrites = 0;
     let whatsappScenario = false;
     const whatsappWrites = [];
     page.on('request', async request => {
@@ -66,6 +70,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             ...(write ? { body: request.postData() } : {}) });
           let data = await response.text();
           if (response.ok && url.pathname === workspace + '/configuration') configuration = JSON.parse(data).configuration;
+          if (response.ok && url.pathname === workspace + '/preparation') {
+            googleCampaign = JSON.parse(data).campaigns.find(row => row.campaign.campaign_id === '3000')?.campaign ?? googleCampaign;
+          }
           if (previewMeta && response.ok && url.pathname === workspace + '/preparation') {
             const preparation = JSON.parse(data);
             const meta = preparation.signals.accounts.find(row => row.provider === 'meta_ads');
@@ -110,6 +117,42 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
           if (write) updates.push(JSON.parse(request.postData()));
           return await request.respond({ status: response.status, contentType: 'application/json',
             headers: { 'cache-control': response.headers.get('cache-control') || 'no-store' }, body: data });
+        }
+        if (goalScenario && url.pathname === '/api/marketing/google-ads/campaign-goal-confirmation' && method === 'POST') {
+          attemptedGoalWrites++;
+          return await request.abort('blockedbyclient');
+        }
+        if (goalScenario && url.pathname === '/api/marketing/google-ads/conversion-actions' && method === 'GET') {
+          const accountId = googleCampaign.account_id;
+          assert.equal(url.searchParams.get('customer_id'), accountId);
+          assert.equal(url.searchParams.get('group_id'), String(group));
+          const options = [
+            { id: '60', name: 'Lead - ClinicaClick', event: 'lead', current: true },
+            { id: '61', name: 'Llamadas desde anuncios', current: true },
+            { id: '62', name: 'Schedule - ClinicaClick', event: 'schedule', current: false },
+          ];
+          const measuredAt = Date.now() - 1500;
+          const period = { start: new Date(measuredAt - 29 * 86400000).toISOString().slice(0, 10), end: new Date(measuredAt).toISOString().slice(0, 10) };
+          const focused = url.searchParams.get('goal_review_campaign_id');
+          const selected = url.searchParams.get('goal_review_primary_action_ids');
+          if (focused) assert.equal(focused, googleCampaign.campaign_id);
+          if (selected) {
+            assert.equal(url.searchParams.get('goal_review_action_id'), '60');
+            assert.deepEqual(selected.split(',').sort(), ['61', '62']);
+            selectedGoalReview = selected;
+          }
+          return await respond({ success: true, customer_id: accountId, actions: [], action_management: { mode: 'broker', enabled: false },
+            attribution: { status: 'checked', period, conversions: [{ campaign_id: googleCampaign.campaign_id,
+              clinic_id: googleCampaign.clinicId, action_id: '62', event: 'schedule', count: 18 }] },
+            effective_goals: { status: 'checked', campaigns: [{ campaign_id: googleCampaign.campaign_id, name: googleCampaign.name,
+              source: 'campaign', actions: [{ id: '60', name: 'Lead - ClinicaClick', clinicaclick_event: 'lead',
+                status: 'observed', last_tag_date: null, last_conversion_date: null },
+              { id: '61', name: 'Llamadas desde anuncios', status: 'observed', last_tag_date: null, last_conversion_date: null }],
+              proposal: { action_id: '60', event: 'lead', count: null, period: null, clinic_id: googleCampaign.clinicId, editable: true },
+              bidding: { state: 'consider_conversions', event: 'schedule', count: 18, clinic_id: googleCampaign.clinicId, period, requires_goal: true },
+            }], ...(focused ? { goal_change_review: { status: 'compatible', digest: 'c'.repeat(64), can_confirm: true,
+              options, primary_action_ids: selected ? ['61', '62'] : ['60', '61'], changed: !!selected, already_applied: true } } : {}) },
+          });
         }
         if (url.pathname.startsWith(workspace)) {
           if (method === 'POST' && url.pathname === workspace + '/preparation/reception-check') {
@@ -287,6 +330,25 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     }));
     check('the measurement URL keeps the active Health report', new URL(page.url()).searchParams.get('vista') === 'salud');
     await capture('medicion');
+    assert.ok(googleCampaign?.id);
+    goalScenario = true;
+    await page.goto(origin + route + '?vista=salud&medicion=' + encodeURIComponent(googleCampaign.id), { waitUntil: 'domcontentloaded' });
+    const recommend = '[data-qa="review-recommended-goal"]';
+    await page.waitForSelector(recommend, { visible: true });
+    check('the stage recommendation shows booked appointments and the proposed roles before confirmation', await page.$eval(
+      '.suggested-objective', section => section.innerText.includes('Cita agendada') && section.innerText.includes('18 conversiones atribuidas')
+        && [...section.querySelectorAll('.proposed-roles li')].some(item => item.innerText.includes('Llamadas desde anuncios') && item.innerText.includes('Mantener principal'))
+        && [...section.querySelectorAll('.proposed-roles li')].some(item => item.innerText.includes('Formulario recibido') && item.innerText.includes('Pasar a secundaria'))
+        && [...section.querySelectorAll('.proposed-roles li')].some(item => item.innerText.includes('Cita agendada') && item.innerText.includes('Añadir como principal'))));
+    await page.$eval(recommend, button => button.scrollIntoView({ block: 'center', behavior: 'instant' }));
+    await capture('pujar-por-cita-agendada');
+    await page.locator(recommend).click();
+    await page.waitForSelector('.goal-confirmation', { visible: true });
+    check('reviewing the stage only previews the exact new roles and leaves the bidding strategy in place',
+      !!selectedGoalReview && attemptedGoalWrites === 0 && await page.$eval('.goal-confirmation', section =>
+        section.innerText.includes('La estrategia de puja seguirá igual.') && section.innerText.includes('Aplicar a esta campaña')));
+    await capture('confirmar-cita-agendada');
+    goalScenario = false;
     previewMeta = true;
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
     await page.waitForSelector(details + ' [data-provider="meta_ads"]');

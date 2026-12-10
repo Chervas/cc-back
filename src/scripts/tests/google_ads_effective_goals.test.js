@@ -6,7 +6,7 @@ const { Op } = require('sequelize');
 const { readGoogleEffectiveGoals } = require('../../services/googleAdsEffectiveGoals.service');
 const { conversionFingerprint } = require('../../services/googleAdsConversionPreparation.service');
 const { reviewWorkspaceGoal } = require('../../services/googleAdsWorkspaceGoalReview.service');
-const { CANONICAL_ACTIONS } = require('../../../services/integrations-broker/src/google-goal-policy-plan');
+const { CANONICAL_ACTIONS, normalizeConfiguredAccounts } = require('../../../services/integrations-broker/src/google-goal-policy-plan');
 const { preparationRevision } = require('../../lib/intake-campaign-preparation');
 const { CHECK_VERSION, landingPages } = require('../../services/campaignWorkspaceLandingChecks.service');
 
@@ -204,6 +204,61 @@ test('only recommends value-based bidding with enough attributed treatments and 
   assert.equal(await review(), undefined);
 });
 
+test('a managed campaign recommends the next authorized stage without replacing the lead plan binding', async () => {
+  const { input, data, target, attribution, proof, schedule } = proposalFixture();
+  target.destination = 'web';
+  input.assess = () => ({ ready: true });
+  target.googleBidsForConversions = true;
+  target.channelType = 'SEARCH';
+  const ownerGoal = data.custom_goals[0].customConversionGoal;
+  data.campaign_configs[0].conversionGoalCampaignConfig = { goalConfigLevel: 'CAMPAIGN', customConversionGoal: ownerGoal.resourceName };
+  data.campaign_goals.push({ campaign: { id: '3' }, campaignConversionGoal: { ...lead, biddable: false } });
+  const enrolled = [schedule.id];
+  input.models.IntakeConfig = { findAll: async ({ where }) => where.assignment_scope === 'clinic' ? [{
+    config: { google_ads: { goal_policy: { accounts: [{ customer_id: customer,
+      strategy_ref: 'workspace:clinic:12:campaign:3', owned_custom_goal_resource_name: ownerGoal.resourceName,
+      workspace_allowed_action_ids: enrolled }] } } },
+  }] : [] };
+  const form = { ...schedule, id: '59', resource_name: ref('59'), name: CANONICAL_ACTIONS.lead.name, category: 'SUBMIT_LEAD_FORM' };
+  const attended = { ...schedule, id: '60', resource_name: ref('60'), name: 'Appointment Attended - ClinicaClick', category: 'CONVERTED_LEAD' };
+  for (const [event, item] of [['lead', form], ['appointment_attended', attended]]) {
+    data.actions.push(action(item.id, { category: item.category, origin: 'WEBSITE' }, false,
+      { name: item.name, type: item.type, countingType: item.counting_type }));
+    input.listed.actions.push(item);
+    input.listed.clinicaclick_mapping[event] = item.id;
+    proof.events.push({ event, action_id: item.id, action_fingerprint: conversionFingerprint(item), state: 'verified', error: null });
+  }
+  enrolled.push(form.id, attended.id);
+  const originalContext = input.loadContext;
+  const account = { provider: 'google_ads', account_id: customer, campaign_ids: ['3'] };
+  const events = ['lead', 'schedule', 'appointment_attended'];
+  input.loadContext = async () => {
+    const context = await originalContext();
+    return { ...context, events, setting: { ...context.setting, accounts: [account], activation: {
+      schema_version: 2, status: 'active', mode: 'measurement', signals: { enabled: true, events }, account_authorizations: [account],
+    } } };
+  };
+  const evidence = await input.attribution;
+  attribution.count = 15;
+  evidence.conversions.push({ ...attribution, event: 'appointment_attended', action_id: attended.id, count: 40 });
+  const read = async () => (await readGoogleEffectiveGoals({ ...input, campaignId: '3' })).campaigns[0];
+  ownerGoal.conversionActions = [form.resource_name];
+  let review = await read();
+  assert.equal(review.proposal?.event, 'lead');
+  assert.equal(review.bidding?.event, 'schedule');
+  assert.equal(review.bidding?.requires_goal, true);
+
+  ownerGoal.conversionActions = [schedule.resource_name];
+  review = await read();
+  assert.equal(review.bidding?.event, 'appointment_attended');
+  enrolled.pop();
+  assert.equal((await read()).bidding, undefined);
+  enrolled.push(attended.id);
+
+  ownerGoal.conversionActions = [attended.resource_name];
+  assert.equal((await read()).bidding, undefined);
+});
+
 function reviewFixture() {
   const { input, schedule } = proposalFixture();
   const accountRef = `customers/${customer}`;
@@ -302,6 +357,40 @@ test('prepares only the verified Lead action for the workspace campaign without 
   assert.deepEqual(candidate.plan.operations.conversion_actions, []);
   assert.deepEqual(candidate.plan.operations.customer_conversion_goals, []);
   assert(candidate.plan.operations.campaign_goal_configs.every(operation => operation.update.resourceName.endsWith('/3')));
+});
+
+test('the goal writer can promote a verified attendance action within an existing campaign selection', async () => {
+  const { snapshot, options } = reviewFixture();
+  const form = snapshot.conversion_actions.find(action => action.name === CANONICAL_ACTIONS.lead.name);
+  form.category = lead.category;
+  const owned = `customers/${customer}/customConversionGoals/61`;
+  const booked = options.expectedAction;
+  const attended = { ...booked, id: '60', resource_name: ref('60'), owner_customer: `customers/${customer}`,
+    name: 'Appointment Attended - ClinicaClick', category: 'CONVERTED_LEAD' };
+  const call = { ...booked, id: '61', resource_name: ref('61'), owner_customer: `customers/${customer}`,
+    name: 'Calls from ads', type: 'AD_CALL', category: 'PHONE_CALL_LEAD' };
+  snapshot.conversion_actions.push(attended, call);
+  const [binding] = normalizeConfiguredAccounts([{ customer_id: customer, strategy_ref: 'workspace:clinic:12:campaign:3',
+    campaign_ids: ['3'], canonical_action_ids: { lead: form.id }, bidding_action_key: 'lead' }]);
+  snapshot.custom_goals = [{ resource_name: owned, status: 'ENABLED', name: binding.custom_goal_name,
+    conversion_actions: [booked.resource_name, call.resource_name] }];
+  Object.assign(snapshot.campaign_configs[0], { goal_config_level: 'CAMPAIGN', custom_conversion_goal: owned });
+  snapshot.campaign_conversion_goals.forEach(goal => { goal.biddable = false; });
+  Object.assign(options, {
+    proposal: { action_id: form.id, event: 'lead', clinic_id: 12 }, expectedActionId: form.id, expectedAction: form,
+    previousConfig: { goalConfigLevel: 'CAMPAIGN', customConversionGoal: owned }, previousActionIds: [booked.id, call.id],
+    membership: { allowedIds: [form.id, booked.id, attended.id, call.id], ownedGoal: owned,
+      verifiedEvents: [{ event: 'appointment_attended', action_id: attended.id, action_fingerprint: conversionFingerprint(attended) }] },
+    requestedPrimaryIds: [attended.id, call.id],
+  });
+  let candidate;
+  options.capturePlan = result => { candidate = result; };
+  assert.equal((await reviewWorkspaceGoal(options)).status, 'compatible');
+  assert.deepEqual(candidate.plan.desired_custom_goal.conversion_actions, [attended.resource_name, call.resource_name]);
+  assert.deepEqual(candidate.plan.configured_campaign_ids, ['3']);
+  assert.deepEqual(candidate.plan.operations.conversion_actions, []);
+  options.membership.verifiedEvents = [];
+  assert.equal((await reviewWorkspaceGoal(options)).status, 'selection_invalid');
 });
 
 test('goal review stops on changed evidence, an existing custom goal or an incomplete catalogue', async t => {
