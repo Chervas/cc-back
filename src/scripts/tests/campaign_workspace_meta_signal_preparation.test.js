@@ -122,6 +122,52 @@ test('the broker catalogue identifies each configured clinic pixel and hides IDs
   assert.deepEqual(h.state.audits, []);
 });
 
+test('a writable clinic can select an existing account pixel without granting consent or delivery', async () => {
+  const h = harness();
+  h.scope.groupId = 8; h.scope.clinicIds = [1, 2, 3];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 }, { id_clinica: 3, grupoClinicaId: 8 });
+  h.state.connection = { id: 4, credentials_external: true, broker_app_id: '42' };
+  const authority = { id: '20', clinicIds: [1, 2], enrollmentId: 'original-connection' };
+  const checks = [];
+  let canReadPixel = false;
+  const options = { capiEnabled: () => true,
+    recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }, { clinicId: 2, datasetId: null }, { clinicId: 3, datasetId: null }],
+    adsReader: { prepare: async () => ({}), assert: async () => authority, read: async () => ({
+      results: [{ id: '30', name: 'Sede A' }, { id: '31', name: 'Sede B' }], nextPageToken: null,
+    }) },
+    capiBroker: { check: async (_context, clinicId, datasetId) => {
+      checks.push([clinicId, datasetId]);
+      if (clinicId !== 1 && !(clinicId === 2 && datasetId === '31' && canReadPixel)) {
+        throw Object.assign(Error(), { code: 'scope_denied' });
+      }
+      return { clinicId, datasetId, datasetReadVerified: true, deliveryVerified: false };
+    } },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version }, options);
+  const select = (clinic_id, dataset_id, expected_version = h.state.setting.version) =>
+    h.run({ account_id: '20', clinic_id, dataset_id, expected_version }, options);
+  await run();
+  assert.deepEqual((await h.load(options)).selectable_clinic_ids, [2]);
+  await assert.rejects(select(2, '999'), { code: 'workspace_meta_dataset_not_available' });
+  await assert.rejects(select(2, '30'), { code: 'workspace_meta_dataset_selection_unavailable' });
+  await assert.rejects(select(3, '31'), { code: 'workspace_meta_dataset_selection_unavailable' });
+  await assert.rejects(select(2, '31', h.state.setting.version - 1), { code: 'workspace_version_conflict' });
+  h.state.allowed = false;
+  await assert.rejects(select(2, '31'), { code: 'marketing_scope_forbidden' });
+  h.state.allowed = true;
+  checks.length = 0;
+  const selected = await select(2, '31');
+  assert.deepEqual(selected.capi_access.targets[1], { clinic_id: 2, dataset_id: '31', verified: false, check_issue: 'access_required' });
+  assert.ok(checks.some(([clinicId, datasetId]) => clinicId === 2 && datasetId === '31'));
+  assert.equal(h.state.audits.filter(row => row.event_type === 'meta_capi_dataset_selected').length, 1);
+  assert.equal(h.state.setting.activation, null);
+  canReadPixel = true;
+  assert.equal((await run()).capi_access.targets[1].verified, true);
+  assert.deepEqual((await h.load(options)).selectable_clinic_ids, undefined);
+  authority.enrollmentId = 'new-connection';
+  assert.equal((await h.load(options)).capi_access.targets[1].dataset_id, null);
+});
+
 test('setup resumes when credential custody becomes available and does not retry revoked access', async () => {
   const h = harness();
   h.state.connection = { id: 4, credentials_external: true, broker_app_id: '42' };

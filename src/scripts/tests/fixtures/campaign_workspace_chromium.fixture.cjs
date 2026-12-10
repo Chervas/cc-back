@@ -45,6 +45,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     const updates = [];
     let previewMeta = false;
     let catalogueScenario = null;
+    let pixelSelectionScenario = false;
     let configuration;
     let attemptedPixelWrites = 0;
     let whatsappScenario = false;
@@ -83,6 +84,11 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             coverage.campaignRefs.push(affected.campaign.id);
             data = JSON.stringify(preparation);
           }
+          if (pixelSelectionScenario && response.ok && url.pathname === workspace + '/preparation') {
+            const preparation = JSON.parse(data);
+            preparation.signals.accounts.find(row => row.provider === 'meta_ads').meta_check_available = true;
+            data = JSON.stringify(preparation);
+          }
           if (whatsappScenario && response.ok && url.pathname === workspace + '/preparation') {
             const preparation = JSON.parse(data);
             const campaign = preparation.campaigns.find(row => row.campaign.clinicId === clinics[1] && row.webPages?.length);
@@ -115,7 +121,21 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
             return await respond({ success: true, configuration,
               preparation: { account_id: accountId, status: 'checked', events: [], existing_measurement: { status: 'unavailable' } } });
           }
-          if (url.pathname === workspace + '/meta-signals/check') attemptedPixelWrites++;
+          if (url.pathname === workspace + '/meta-signals/check') {
+            attemptedPixelWrites++;
+            if (pixelSelectionScenario && method === 'POST') {
+              const { version, preferences } = configuration;
+              assert.equal(url.searchParams.get('scope'), `group:${group}`);
+              assert.deepEqual(JSON.parse(request.postData()), { account_id: '8812345678', clinic_id: clinics[1],
+                dataset_id: '32', expected_version: version });
+              const target = catalogueScenario.capi_access.targets[1];
+              target.dataset_id = '32';
+              target.check_issue = 'access_required';
+              return await respond({ success: true, configuration, catalogue_only: true, capi_access: catalogueScenario.capi_access,
+                preparation: { account_id: '8812345678', status: 'unchecked', state: null, error: null,
+                  dataset_id: null, dataset_name: null, checked_at: null, expires_at: null, events: preferences.signals.events } });
+            }
+          }
           if (method === 'GET' && url.pathname === workspace + '/meta-signals' && catalogueScenario && configuration) {
             const accountId = url.searchParams.get('account_id');
             assert.equal(accountId, '8812345678');
@@ -323,6 +343,38 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await capture('permiso-envio-meta');
     await page.keyboard.press('Escape');
     await page.waitForSelector(dialog, { hidden: true });
+
+    pixelSelectionScenario = true;
+    catalogueScenario = { datasets: [], account_pixels: [
+      { id: '31', name: 'Píxel Sede A' }, { id: '32', name: 'Píxel Sede B' }, { id: '33', name: 'Píxel antiguo' },
+    ], selectable_clinic_ids: [clinics[1]], capi_access: { status: 'checked', targets: [
+      { clinic_id: clinics[0], clinic_name: 'Sede ficticia A', dataset_id: '31', verified: true, eligible_events: [] },
+      { clinic_id: clinics[1], clinic_name: 'Sede ficticia B', dataset_id: null, verified: false, check_issue: 'pixel_required' },
+    ] } };
+    await openPixels();
+    const savePixel = '[data-qa="meta-save-clinic-pixel"]';
+    await page.waitForSelector(savePixel, { visible: true });
+    check('only the unresolved clinic can choose a pixel, and saving requires a selection', await page.$eval(dialog, panel => {
+      const chooser = panel.querySelector('mat-select[aria-label="Píxel de Sede ficticia B"]');
+      return !!chooser && panel.querySelectorAll('mat-select').length === 1
+        && panel.querySelector('[data-qa="meta-save-clinic-pixel"]').disabled;
+    }));
+    await capture('elegir-pixel-meta');
+    await page.locator(dialog + ' mat-select').click();
+    check('the selector excludes the pixel already linked to the other clinic', await page.$$eval('mat-option', rows =>
+      rows.length === 2 && rows.every(row => !row.innerText.includes('Sede A'))));
+    await page.locator('mat-option::-p-text(Píxel Sede B)').click();
+    await page.locator(savePixel).click();
+    await page.waitForFunction(() => document.querySelector('mat-snack-bar-container')?.innerText.includes('Píxel guardado'));
+    await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Píxel Sede B'), {}, dialog);
+    check('saving keeps the clinic visible and links straight to its pending permission', await page.$eval(dialog, panel =>
+      panel.innerText.includes('Permiso de envío pendiente')
+      && panel.querySelector('.clinic-pixel-link')?.href === 'https://business.facebook.com/events_manager2/list/dataset/32/settings'));
+    check('one explicit confirmation sends one clinic-specific request', attemptedPixelWrites === 1);
+    await capture('pixel-meta-guardado');
+    await page.keyboard.press('Escape');
+    await page.waitForSelector(dialog, { hidden: true });
+    pixelSelectionScenario = false;
     whatsappScenario = true;
     await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
     const whatsappAction = 'button::-p-text(Activar captación por WhatsApp)';

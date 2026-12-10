@@ -10,6 +10,16 @@ const { canonicalExternalCampaignIdentity, externalCampaignIdentityKey } = requi
 
 const DAY_MS = 86400000;
 
+function withMetaDatasetChoices(targets, { setting, accountId, grantFingerprint }) {
+  const choices = setting.signal_preparation?.meta_capi_choices?.[accountId];
+  if (!grantFingerprint || choices?.grant_fingerprint !== grantFingerprint) return targets;
+  return targets.map(target => {
+    const datasetId = choices.clinics?.[target.clinicId];
+    return !target.blockedReason && !target.datasetId && graphId(datasetId)
+      ? { ...target, datasetId, selectedDataset: true } : target;
+  });
+}
+
 function selectedActiveCampaigns(inventory, accountId, setting) {
   const account = inventory.accounts.find(row => row.provider === 'meta_ads' && row.id === accountId);
   if (!account || account.sharedOutsideScope !== false) return [];
@@ -145,4 +155,4 @@ async function loadRecommendedMetaDestinations(input) {
   }));
 }
 
-module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset, loadRecommendedMetaDestinations, selectConfiguredDestinations };
+module.exports = { loadRecommendedMetaDataset, selectConfiguredDataset, loadRecommendedMetaDestinations, selectConfiguredDestinations, withMetaDatasetChoices };

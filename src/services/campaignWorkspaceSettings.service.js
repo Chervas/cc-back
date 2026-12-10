@@ -87,7 +87,10 @@ async function saveWorkspaceAccounts({ models, scope, actorId, input, loadInvent
     }
     const previous = current?.accounts || [];
     const version = Number(current?.version || 0) + 1;
-    const row = current ? await current.update({ accounts, version, signal_preparation: null, updated_by_user_id: actorId }, { transaction })
+    const choices = Object.fromEntries(Object.entries(current?.signal_preparation?.meta_capi_choices || {})
+      .filter(([accountId]) => accounts.some(row => row.provider === 'meta_ads' && row.account_id === accountId)));
+    const signal_preparation = Object.keys(choices).length ? { meta_capi_choices: choices } : null;
+    const row = current ? await current.update({ accounts, version, signal_preparation, updated_by_user_id: actorId }, { transaction })
       : await models.CampaignWorkspaceSetting.create({ id: crypto.randomUUID(), ...where, version, accounts,
         activation: null, updated_by_user_id: actorId }, { transaction });
     await models.CampaignWorkspaceEvent.create({ id: crypto.randomUUID(), setting_id: row.id, version,
