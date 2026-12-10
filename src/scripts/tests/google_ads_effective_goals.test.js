@@ -122,6 +122,22 @@ test('builds a proposal from current reception, the technical proof and the attr
   assert(calls.every(call => ['effective_goals', 'conversion_actions'].includes(call.family)));
 });
 
+test('only shows zero bookings after checking the exact campaign, clinic and action', async () => {
+  const { input, target, attribution, period } = proposalFixture();
+  target.googleMaximizesClicks = true;
+  const read = async () => (await readGoogleEffectiveGoals({ ...input, campaignId: '3' })).campaigns[0].bidding_progress;
+  assert.deepEqual(await read(), { event: 'schedule', clinic_id: 12, status: 'attribution_unavailable' });
+  const report = await input.attribution;
+  report.coverage = { campaigns: new Map([['3', 12]]), actions: new Map([['18', 'schedule']]) };
+  assert.deepEqual(await read(), { event: 'schedule', clinic_id: 12, status: 'measured', count: 3, minimum: 15, period });
+  report.conversions = [{ ...attribution, campaign_id: '9', count: 50 }];
+  assert.deepEqual(await read(), { event: 'schedule', clinic_id: 12, status: 'measured', count: 0, minimum: 15, period });
+  report.coverage.campaigns.set('3', 15);
+  assert.equal((await read()).status, 'attribution_unavailable');
+  delete input.listed.clinicaclick_mapping.schedule;
+  assert.equal((await read()).status, 'needs_setup');
+});
+
 test('advises each search campaign known to maximize clicks using enough exact verified conversions', async t => {
   for (const [label, change, expected, proposed] of [
     ['healthy objective unrelated to the attributed conversions', ({ data, attribution }) => {
@@ -240,7 +256,9 @@ test('a managed campaign recommends the next authorized stage without replacing 
   };
   const evidence = await input.attribution;
   attribution.count = 15;
-  evidence.conversions.push({ ...attribution, event: 'appointment_attended', action_id: attended.id, count: 40 });
+  const attendance = { ...attribution, event: 'appointment_attended', action_id: attended.id, count: 40 };
+  evidence.conversions.push(attendance);
+  evidence.coverage = { campaigns: new Map([['3', 12]]), actions: new Map([[schedule.id, 'schedule'], [attended.id, 'appointment_attended']]) };
   const read = async () => (await readGoogleEffectiveGoals({ ...input, campaignId: '3' })).campaigns[0];
   ownerGoal.conversionActions = [form.resource_name];
   let review = await read();
@@ -249,6 +267,13 @@ test('a managed campaign recommends the next authorized stage without replacing 
   assert.equal(review.bidding?.requires_goal, true);
 
   ownerGoal.conversionActions = [schedule.resource_name];
+  target.googleMaximizesClicks = true;
+  assert.equal((await read()).bidding?.event, 'schedule');
+  target.googleMaximizesClicks = false;
+  attendance.count = 4;
+  assert.deepEqual((await read()).bidding_progress,
+    { event: 'appointment_attended', clinic_id: 12, status: 'measured', count: 4, minimum: 15, period: evidence.period });
+  attendance.count = 40;
   review = await read();
   assert.equal(review.bidding?.event, 'appointment_attended');
   enrolled.pop();
@@ -256,7 +281,9 @@ test('a managed campaign recommends the next authorized stage without replacing 
   enrolled.push(attended.id);
 
   ownerGoal.conversionActions = [attended.resource_name];
-  assert.equal((await read()).bidding, undefined);
+  review = await read();
+  assert.equal(review.bidding, undefined);
+  assert.deepEqual(review.bidding_progress, { event: 'treatment_completed', clinic_id: 12, status: 'needs_setup' });
 });
 
 function reviewFixture() {
