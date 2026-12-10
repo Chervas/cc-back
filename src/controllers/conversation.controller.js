@@ -1063,15 +1063,29 @@ function buildSingleFieldTokenContainsClause(modelAlias, fieldName, tokens) {
 async function resolveExternalMarketingConversationMatches(searchQuery, clinicIds) {
   const normalized = normalizeSearchQuery(searchQuery);
   const scopedClinicIds = Array.from(new Set(
-    (clinicIds || []).map(Number).filter((id) => Number.isInteger(id) && id > 0)
+    (clinicIds || []).map(Number).filter((id) => Number.isSafeInteger(id) && id > 0)
   ));
   if (!normalized || !scopedClinicIds.length) {
     return { conversationIds: [], phones: [] };
   }
 
   const prefix = `${escapeLikePattern(normalized)}%`;
+  // Some older imports have no clinic on the row. Use their list or explicitly
+  // linked conversation to establish scope before applying the 100-result limit.
+  const scopeSql = scopedClinicIds.join(',');
+  const legacyLists = db.Sequelize.literal(`(SELECT l.id FROM MarketingPatientLists l
+    WHERE l.clinica_id IN (${scopeSql}) OR (l.clinica_id IS NULL AND l.grupo_clinica_id IN
+      (SELECT c.grupoClinicaId FROM Clinicas c WHERE c.id_clinica IN (${scopeSql}))))`);
+  const linkedConversations = db.Sequelize.literal(`(SELECT c.id FROM Conversations c WHERE c.clinic_id IN (${scopeSql}))`);
   const rows = await MarketingPatientListItem.findAll({
     where: {
+      [Op.and]: [{ [Op.or]: [
+        { clinica_id: { [Op.in]: scopedClinicIds } },
+        { clinica_id: null, [Op.or]: [
+          { list_id: { [Op.in]: legacyLists } },
+          { conversation_id: { [Op.in]: linkedConversations } },
+        ] },
+      ] }],
       [Op.or]: [
         { name: { [Op.like]: prefix } },
         { email: { [Op.like]: prefix } },
