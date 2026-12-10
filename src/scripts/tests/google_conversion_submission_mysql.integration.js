@@ -89,6 +89,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     } return result;
   } };
   const providerDestinations = new Map(); const validations = [];
+  let validationResponse;
   const http = async request => {
     if (request.hostname === 'oauth2.googleapis.com') return { access_token: ACCESS, token_type: 'Bearer', expires_in: 3600,
       scope: 'https://www.googleapis.com/auth/adwords ' + C.SCOPES[0] };
@@ -104,7 +105,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     }
     assert.equal(request.hostname, 'datamanager.googleapis.com');
     if (request.path === '/v1/events:ingest') {
-      if (request.json.validateOnly) { validations.push(structuredClone(request.json)); return {}; }
+      if (request.json.validateOnly) {
+        validations.push(structuredClone(request.json));
+        return validationResponse?.(request.json) ?? {};
+      }
       providerWrites++; const id = 'fictitious-receipt-' + providerWrites;
       providerDestinations.set(id, request.json.destinations[0].productDestinationId); return { requestId: id };
     }
@@ -464,7 +468,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
         if (allowed) grant.operations.push(C.OPERATIONS.status);
         remote = makeRemote();
       },
-      setProviderMode: value => { providerMode = value; } });
+      setProviderMode: value => { providerMode = value; }, setValidationResponse: fn => { validationResponse = fn; } });
 
     await require('./fixtures/google_receipt_review_checks.fixture')({ models, sql, report, broker, mapping, context,
       input, repository, delivery, deliveryIdentity, activeSince, now: () => at });
