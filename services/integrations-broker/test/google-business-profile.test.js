@@ -185,7 +185,8 @@ test('Google HTTPS transport pins method, hosts, TLS and caps responses, timeout
   await assert.rejects(transport({ oversized: true })(read), { code: 'provider_failed' });
   await assert.rejects(transport({ status: 401, value: { error: ACCESS } })(read), { code: 'provider_unauthorized' });
   const missing = { status: 404, value: { error: { status: 'NOT_FOUND', message: ACCESS } } };
-  const details = { ...read, hostname: 'mybusinessbusinessinformation.googleapis.com', path: '/v1/locations/456?readMask=name,title' };
+  const mask = new URLSearchParams({ readMask: contract.READ_MASK });
+  const details = { ...read, hostname: 'mybusinessbusinessinformation.googleapis.com', path: '/v1/locations/456?' + mask };
   await assert.rejects(transport(missing)({ ...details, businessProfileDetails: true }),
     { code: 'business_profile_location_unavailable', message: 'business_profile_location_unavailable' });
   await assert.rejects(transport(missing)(details), { code: 'provider_failed' });
