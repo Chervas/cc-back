@@ -670,6 +670,40 @@ test('a newly identified Meta destination queues conversion preparation with no 
   })).checked, true);
 });
 
+test('scheduled Meta refresh resumes conversion setup from cached campaign data', async () => {
+  const h = harness('meta_ads');
+  const { state, deps } = h;
+  deps.env = { META_MARKETING_ADS_SYNC_ENABLED: 'true', META_MARKETING_LEADGEN_ENABLED: 'true',
+    CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED: 'true',
+    CAMPAIGN_WORKSPACE_META_RECEPTION_REFRESH_SCOPES: 'clinic:1:meta_ads:20' };
+  state.setting.preferences = { mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] } };
+  state.campaigns = [{ ...state.campaigns[0], destination: 'native', destinationComplete: true, destinationCheckedAt: NOW.toISOString() }];
+  assert.equal((await h.run()).status, 'completed');
+  const [work] = state.queued;
+  assert.equal(state.queued.length, 1);
+  assert.deepEqual(state.refreshed, []);
+  assert.equal(work.type, FIRST_CHECK_TYPES.meta_ads);
+  assert.equal(work.origin, SETUP_ORIGIN);
+  assert.equal(work.requestedBy, 7);
+  assert.deepEqual(work.payload.clinic_ids, [1]);
+  const continuation = { ...payload('meta_ads'), after_campaign_id: '30' };
+  assert.equal((await h.run(continuation)).status, 'completed');
+  assert.equal(state.queued.length, 1);
+  const request = { ...work, requested_by: work.requestedBy, attempts: 1, max_attempts: work.maxAttempts };
+  async function checkMeta({ input, background }) {
+    assert.deepEqual(input, { account_id: '20', expected_version: 1, automatic: true });
+    assert.equal(background, true);
+    return { success: true, capi_access: { targets: [{ verified: false, setup_pending: true }] },
+      credential_recheck_at: new Date(+NOW + 7200000).toISOString() };
+  }
+  const retry = await runFirstCheck(work.payload, request, { ...deps, checkMeta });
+  assert.deepEqual(retry, { status: 'waiting', nextAllowedAt: new Date(+NOW + 7200000), reason: 'workspace_meta_credential_pending' });
+  state.access = false;
+  assert.equal((await runFirstCheck(work.payload, request, { ...deps, checkMeta })).reason, 'marketing_scope_forbidden');
+  assert.equal((await h.run()).error_message, 'marketing_scope_forbidden');
+  assert.equal(state.queued.length, 1);
+});
+
 for (const provider of ['google_ads', 'meta_ads']) {
   test(`${provider}: setup queues one authorized account, reuses it on reload and scans only assigned active stale destinations`, async () => {
     const h = setupHarness(provider);
