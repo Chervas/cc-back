@@ -347,6 +347,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('reviewing the stage only previews the exact new roles and leaves the bidding strategy in place',
       !!selectedGoalReview && attemptedGoalWrites === 0 && await page.$eval('.goal-confirmation', section =>
         section.innerText.includes('La estrategia de puja seguirá igual.') && section.innerText.includes('Aplicar a esta campaña')));
+    check('the campaign page has one set of confirmation controls', await page.$eval(measurement, panel =>
+      panel.querySelectorAll('.inline-confirmation-actions').length === 1 && !panel.querySelector('mat-dialog-actions')));
     await capture('confirmar-cita-agendada');
     goalScenario = false;
     previewMeta = true;
