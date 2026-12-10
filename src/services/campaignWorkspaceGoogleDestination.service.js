@@ -90,8 +90,11 @@ function canInspectUnassignedGoogleCampaign({ scope, campaign, inventory }) {
   if (campaign.provider !== 'google_ads' || campaign.assigned || !scope.groupId || scope.isAll) return false;
   const account = inventory.accounts?.find(row => row.provider === 'google_ads' && row.id === campaign.account_id);
   const mappings = inventory.google?.filter(row => String(row.customerId).replace(/-/g, '') === campaign.account_id) || [];
-  return account?.shared === true && account.sharedOutsideScope === false && mappings.length === 1
-    && mappings[0].assignmentScope === 'group' && Number(mappings[0].grupoClinicaId) === scope.groupId;
+  const isGroupOwner = row => row.assignmentScope === 'group' && Number(row.grupoClinicaId) === scope.groupId;
+  return account?.shared === true && account.sharedOutsideScope === false && mappings.filter(isGroupOwner).length === 1
+    && mappings.every(row => isGroupOwner(row) || row.assignmentScope === 'clinic'
+      && inventory.selectedClinics?.some(clinic => Number(clinic.id_clinica) === Number(row.clinicaId)
+        && Number(clinic.grupoClinicaId) === scope.groupId));
 }
 
 function safeUrl(value) {

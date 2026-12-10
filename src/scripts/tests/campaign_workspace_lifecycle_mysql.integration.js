@@ -1292,6 +1292,65 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await revoked.reload()).used_at, null);
     assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB, 'payload.lead_id': whatsappLead.id } }), 0);
     report.checks.push('a selected campaign receives signed WhatsApp leads with the clinic-wide setting off and rejects wrong numbers, missing selections, and revoked receipts');
+
+    const groupHost = 'group-campaign.example.invalid';
+    const groupLanding = `https://${groupHost}/contacto/`;
+    const commonInstallation = await models.IntakeConfig.create({ assignment_scope: 'group', group_id: 6,
+      hmac_key: randomBytes(32).toString('hex'), domains: [groupHost], config: {
+        features: { consent_mode_enabled: true, consent_provider: 'clinicaclick' },
+        locations: [81, 82].map(id => ({ id, label: `Sede de prueba ${id}` })),
+      } });
+    await models.ExternalCampaignInventory.update({ destination_detection: { workspace_google: {
+      version: 1, source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: new Date().toISOString(),
+      kind: 'web', urls: [groupLanding], forms: [],
+    } } }, { where: { provider: 'google_ads', customer_id: groupAccount, campaign_id: sharedCampaignId } });
+    const clinicRows = [81, 82].map(id_clinica => ({ id_clinica, grupoClinicaId: 6 }));
+    const groupInstallations = await loadLandingInstallations({ models, selectedClinics: clinicRows, groups: [6] });
+    assert.equal(groupInstallations.get(81).record.id, commonInstallation.id);
+    assert.equal(groupInstallations.get(82).record.id, commonInstallation.id);
+    assert.equal(await refreshLandingChecks({ models, installation: groupInstallations.get(81),
+      campaign: { provider: 'google_ads', destination: 'web', destinationComplete: true, destinationCheckedAt: new Date().toISOString(), urls: [groupLanding] },
+      inspect: async () => ({ status: 'verified', form_probe: 'verified', server_form: true, google_web_tags: [],
+        contact_actions: { form: true, phone: false, whatsapp: false } }), authorize: async () => true,
+    }), 1);
+    const currentGroup = await ok(request('GET', '/configuration', undefined, groupScope));
+    await ok(request('PUT', '/configuration', { expected_version: currentGroup.configuration.version,
+      accounts: [{ ...google, include_future: false, campaign_ids: [sharedCampaignId] }] }, groupScope));
+    const commonPreparation = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.deepEqual(commonPreparation.campaigns[0].campaign.groupClinicIds, [81, 82]);
+    assert.equal(commonPreparation.campaigns[0].googleFormTestVerified, true);
+    assert.deepEqual(commonPreparation.campaigns[0].webPages.map(page => [page.url, page.groupWebsite]), [[groupLanding, true]]);
+    await ok(request('PUT', '/activation', { ...activation(commonPreparation), signals: { enabled: true, accounts: [google] } }, groupScope));
+    for (const clinicId of [81, 82]) {
+      const received = await submit({ group_id: 6, source: 'web', channel: 'paid', page_url: groupLanding,
+        event_id: `qa-shared-site-${clinicId}`, attribution: { google_ads_customer_id: groupAccount,
+          google_ads_campaign_id: sharedCampaignId, gclid: `qa-shared-site-click-${clinicId}` },
+        consentimiento_canal: { marketing: true, ad_user_data: 'granted' },
+        form_submission: { form_id: 'group-form', page_url: groupLanding, fields: {
+          sede: `Sede de prueba ${clinicId}`, email: `grupo-qa-${clinicId}@example.invalid`,
+        } },
+      }, commonInstallation.hmac_key);
+      assert.equal(received.status, 201, JSON.stringify(received.body));
+      const lead = await models.LeadIntake.findByPk(received.body.id, { raw: true });
+      assert.equal(Number(lead.clinica_id), clinicId);
+      assert.ok(await loadSharedGoogleReceipt({ models, lead, recordId: Number(commonInstallation.id) }));
+      const job = await models.JobRequest.findOne({ where: { type: WEB_SIGNAL_JOB, 'payload.lead_id': lead.id }, raw: true });
+      assert.ok(job);
+      const result = await runWebSignalJob(job.payload, job, { models,
+        resolveGoogle: options => resolveWorkspaceGoogleWebContext({ ...options, verifyRoute: verify, readConnection: async () => ({
+          accessToken: 'offline-fixture', expiresAt: new Date(Date.now() + 600000),
+        }) }),
+        sendGoogle: async input => {
+          assert.equal(input.clinicId, clinicId);
+          assert.equal(input.customData.campaign_id, sharedCampaignId);
+          await input.dependencies.validateSource();
+          return { accepted: true, audit_id: 1 };
+        },
+      });
+      assert.equal(result.status, 'completed', JSON.stringify(result));
+    }
+    assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
+    report.checks.push('one group landing presents a single page and signed leads from both recipients reach the isolated Google worker with the correct clinic');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

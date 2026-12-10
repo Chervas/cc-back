@@ -30,6 +30,12 @@ function readIntakeRecordConfig(record) {
   }
 }
 
+function groupWebsiteIncludesClinic(record, clinicId) {
+  const locations = readIntakeRecordConfig(record).locations;
+  return record?.assignment_scope === 'group' && !!clinicId && Array.isArray(locations)
+    && locations.some(location => parseInteger(location?.id || location?.clinic_id) === clinicId);
+}
+
 function assessConsentMeasurementReadiness(marketingState) {
   const scope = marketingState?.scope || {};
   const record = scope.assignment_scope === 'group'
@@ -201,11 +207,7 @@ function resolveWebMeasurementMarketingState(scope, marketingState) {
   }
 
   const clinicId = parseInteger(requestedScope.clinic_id);
-  const groupConfig = readIntakeRecordConfig(groupRecord);
-  const groupLocationIds = new Set((Array.isArray(groupConfig.locations) ? groupConfig.locations : [])
-    .map((location) => parseInteger(location?.id || location?.clinic_id))
-    .filter(Boolean));
-  const usesGroupWebMeasurement = Boolean(groupRecord && clinicId && groupLocationIds.has(clinicId));
+  const usesGroupWebMeasurement = groupWebsiteIncludesClinic(groupRecord, clinicId);
   const record = usesGroupWebMeasurement ? groupRecord : (clinicRecord || groupRecord);
   const assignmentScope = usesGroupWebMeasurement || (!clinicRecord && groupRecord) ? 'group' : 'clinic';
   const groupId = parseInteger(requestedScope.group_id || groupRecord?.group_id);
@@ -233,4 +235,4 @@ function resolveWebMeasurementMarketingState(scope, marketingState) {
   };
 }
 
-module.exports = { assessConsentMeasurementReadiness, resolveWebMeasurementMarketingState };
+module.exports = { assessConsentMeasurementReadiness, resolveWebMeasurementMarketingState, groupWebsiteIncludesClinic };

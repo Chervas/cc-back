@@ -99,6 +99,19 @@ test('a received WhatsApp for a shared Google campaign stays with the clinic of 
   f.origin.page_url = page;
   check.urls[0] = 'https://clinic.example/otra-oferta';
   assert.equal(await run(), null);
+
+  check.urls = [page];
+  records.splice(0, records.length, { id: 3, assignment_scope: 'group', group_id: 29, domains: ['clinic.example'],
+    config: { locations: [{ id: 72 }, { id: 66 }] } });
+  assert.equal(await run(), null);
+  f.origin.metadata.campaign_web_origin.receiving_phone_id = '855';
+  f.message.metadata.phone_number_id = '856';
+  assert.equal(await run(), null);
+  f.message.metadata.phone_number_id = '855';
+  const groupReceipt = await run();
+  assert.equal(groupReceipt?.phoneId, '855');
+  assert.equal(groupReceipt?.campaign.campaign_id, shared.campaign_id);
+  assert.equal(groupReceipt?.sharedWebsite, true);
 });
 
 test('a group website reference bound to a receiving line requires that exact provider line', async () => {

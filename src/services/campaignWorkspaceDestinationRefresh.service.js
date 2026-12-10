@@ -497,9 +497,14 @@ async function runDestinationRefresh(payload, job, deps = {}) {
           settings: [setting], now: instant(deps), requireCurrent: true });
         const parts = current.assigned ? [current] : groupWebsiteParts(current, routes.get(current.id));
         const checkLandings = deps.refreshLandings || refreshLandingChecks;
+        const checkedInstallations = new Set();
         for (const part of parts) {
-          checkedPages += await checkLandings({ models, campaign: part, installation: latestInstallations.get(part.clinicId),
+          const installation = latestInstallations.get(part.clinicId);
+          const recordId = installation?.record?.id;
+          if (recordId && checkedInstallations.has(recordId)) continue;
+          checkedPages += await checkLandings({ models, campaign: part, installation,
             authorize, now: () => instant(deps) });
+          if (recordId) checkedInstallations.add(recordId);
         }
       }
       if (current?.provider === 'meta_ads' && setting.preferences?.mode === 'measurement') {
