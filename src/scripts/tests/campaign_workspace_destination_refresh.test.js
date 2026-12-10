@@ -152,7 +152,8 @@ test('saving measurement enqueues a first Google conversion check once, separate
       assert.deepEqual(scope.clinicIds, [1]);
       assert.equal(await hasAccess({ userId: 7, clinicIds: [1], access: 'write' }), true);
       verified++;
-      state.setting.signal_preparation = { google_ads: { '20': { status: 'checked' } } };
+      state.setting.signal_preparation = { google_ads: { '20': { status: 'checked',
+        expires_at: new Date(+NOW + 86400000).toISOString() } } };
       return { success: true };
     },
   });
@@ -192,7 +193,8 @@ test('Google publication waits without resending and checks again once the sched
   const attempts = [];
   const run = () => runFirstCheck(work.payload, work, { ...deps, checkGoogle: async () => {
     attempts.push(state.now);
-    const proof = { status: 'checked', ...(+state.now < +at ? { retry_at: at.toISOString() } : {}) };
+    const proof = { status: 'checked', expires_at: new Date(+state.now + 86400000).toISOString(),
+      ...(+state.now < +at ? { retry_at: at.toISOString() } : {}) };
     state.setting.signal_preparation = { google_ads: { '20': proof } };
     return { success: true, preparation: proof };
   } });
@@ -702,6 +704,47 @@ test('scheduled Meta refresh resumes conversion setup from cached campaign data'
   assert.equal((await runFirstCheck(work.payload, request, { ...deps, checkMeta })).reason, 'marketing_scope_forbidden');
   assert.equal((await h.run()).error_message, 'marketing_scope_forbidden');
   assert.equal(state.queued.length, 1);
+});
+
+test('scheduled Google refresh rechecks expired conversion proof without a browser or new activation', async () => {
+  const h = harness();
+  const { state, deps } = h;
+  state.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED = 'true';
+  state.setting.preferences = { mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] } };
+  state.campaigns = [{ ...state.campaigns[0], destination: 'web', destinationComplete: true, destinationCheckedAt: NOW.toISOString() }];
+  state.proofs.set('30', { source: 'workspace_google_ads', status: 'checked', complete: true, checked_at: NOW.toISOString(),
+    access_fingerprint: 'authorized' });
+  const proof = { status: 'checked', expires_at: new Date(+NOW + 7200000).toISOString() };
+  state.setting.signal_preparation = { google_ads: { '20': proof } };
+
+  assert.equal((await h.run()).status, 'completed');
+  assert.equal(state.queued.length, 0);
+  proof.expires_at = new Date(+NOW + 30000).toISOString();
+  assert.equal((await h.run()).status, 'completed');
+  assert.equal(state.queued.length, 1);
+  const [renewal] = state.queued.splice(0, 1);
+  assert.equal(renewal.status, 'waiting');
+  assert.equal(+renewal.nextRunAt, +NOW + 30000);
+  proof.expires_at = NOW.toISOString();
+  proof.retry_at = new Date(+NOW + 60000).toISOString();
+  assert.equal((await h.run()).status, 'completed');
+  assert.deepEqual(state.refreshed, []);
+  const [work] = state.queued;
+  assert.equal(state.queued.length, 1);
+  assert.equal(work.type, FIRST_CHECK_TYPES.google_ads);
+  assert.equal(work.priority, 'low');
+  assert.equal(work.requestedBy, 7);
+  assert.equal(work.nextRunAt, undefined);
+  const run = () => runFirstCheck(work.payload, { ...work, requested_by: work.requestedBy }, {
+    ...deps, checkGoogle: async ({ input }) => {
+      assert.deepEqual(input, { account_id: '20', expected_version: 1 });
+      proof.expires_at = new Date(+NOW + 86400000).toISOString();
+      delete proof.retry_at;
+      return { success: true };
+    },
+  });
+  assert.deepEqual(await run(), { status: 'completed', checked: true });
+  assert.equal((await run()).reason, 'already_checked');
 });
 
 for (const provider of ['google_ads', 'meta_ads']) {

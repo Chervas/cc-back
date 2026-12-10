@@ -571,7 +571,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     await metaCampaign.update({ destination_detection: { source: 'workspace_meta_graph', kind: 'lead_form',
       read_method: 'ads', status: 'checked', complete: true, checked_at: new Date().toISOString(), urls: [] } });
     await Promise.all([1, 2].map(() => ok(request('POST', '/preparation/reception-check', {}, groupScope))));
-    const { JOB_TYPES: firstCheckJobs, runFirstCheck } = require('../../services/campaignWorkspaceFirstCheck.service');
+    const { JOB_TYPES: firstCheckJobs, firstCheckRequest, runFirstCheck } = require('../../services/campaignWorkspaceFirstCheck.service');
     const metaChecks = await models.JobRequest.findAll({ where: { type: firstCheckJobs.meta_ads, origin: SETUP_ORIGIN }, raw: true });
     assert.equal(metaChecks.length, 1);
     const [metaCheck] = metaChecks;
@@ -602,6 +602,38 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
     await metaCampaign.update({ destination_detection: null });
     report.checks.push('concurrent setup requests persist one first Meta pixel check; the worker reads the account in its current clinic scope without activating delivery');
+
+    const renewingGroup = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 } });
+    const originalSignalPreparation = renewingGroup.signal_preparation;
+    const due = new Date(checkTime + 30000);
+    await renewingGroup.update({ signal_preparation: { ...originalSignalPreparation,
+      google_ads: { [groupAccount]: { status: 'checked', expires_at: due.toISOString() } } } });
+    try {
+      const observed = renewingGroup.get({ plain: true });
+      const renewal = firstCheckRequest({ setting: observed, provider: 'google_ads', accountId: groupAccount,
+        campaigns: [{ provider: 'google_ads', account_id: groupAccount, campaign_id: '3000',
+          clinicId: 81, assigned: true, status: 'ENABLED' }],
+        clinicIds: [81, 82], actorId: actor, now: new Date(checkTime), env: process.env, origin: SETUP_ORIGIN, scheduled: true });
+      const { enqueueUniqueJobRequest } = require('../../services/jobRequests.service');
+      const repository = { JobRequestModel: models.JobRequest, sequelizeInstance: sql };
+      const stored = await enqueueUniqueJobRequest(renewal, repository);
+      assert.equal(stored.created, true);
+      assert.equal(stored.job.status, 'waiting');
+      assert.equal(stored.job.next_run_at.toISOString(), due.toISOString());
+      assert.equal((await enqueueUniqueJobRequest(renewal, repository)).created, false);
+      let verified = 0;
+      const execute = at => runFirstCheck(stored.job.payload, stored.job, { models, hasAccess, now: () => at, checkGoogle: async () => {
+        verified++;
+        return { success: true };
+      } });
+      assert.equal((await execute(new Date(+due - 1))).reason, 'already_checked');
+      assert.deepEqual(await execute(due), { status: 'completed', checked: true });
+      assert.equal(verified, 1);
+      report.checks.push('scheduled Google preparation persists one waiting renewal in MySQL and rechecks exactly when the saved proof expires');
+    } finally {
+      await renewingGroup.update({ signal_preparation: originalSignalPreparation });
+    }
+
     const routeChecks = [];
     const checkedAt = Date.now() - 1500;
     partialSignalEvidence = {

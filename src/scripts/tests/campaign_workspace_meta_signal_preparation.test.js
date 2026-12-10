@@ -430,7 +430,7 @@ test('a pending CAPI installation keeps reception and does not ask the clinic fo
   assert.equal((await run()).capi_access.targets[0].verified, true);
 });
 
-test('background CAPI preparation keeps a known permission issue until a manual check or expiry', async () => {
+test('background CAPI preparation revisits a pending permission after two hours and picks up approved access', async () => {
   const h = harness();
   const input = () => ({ account_id: '20', automatic: true, expected_version: h.state.setting.version });
   const options = { capiEnabled: () => true, recommendDestinations: async () => [{ clinicId: 1, datasetId: '30' }],
@@ -447,15 +447,19 @@ test('background CAPI preparation keeps a known permission issue until a manual 
   } };
   const first = await h.run(input(), { ...options, background: true });
   assert.equal(first.capi_access.targets[0].check_issue, 'access_required');
+  const retryAt = +h.state.date + 7200000;
+  assert.equal(first.credential_recheck_at, new Date(retryAt).toISOString());
+  // Persisted pending targets from before the change still use the original deadline.
+  delete h.state.setting.signal_preparation.meta_capi['20'].targets[0].retry_at;
+  h.state.date = new Date(retryAt - 1);
   assert.deepEqual(await h.run(input(), { ...options, background: true }), first);
   assert.equal(checks, 1);
-  h.state.date = new Date(+h.state.date + TTL_MS);
-  const expired = await h.run(input(), { ...options, background: true });
-  assert.equal(expired.capi_access.targets[0].check_issue, 'access_required');
-  assert.equal(checks, 2);
   authorized = true;
-  assert.equal((await h.run(input(), options)).capi_access.targets[0].verified, true);
-  assert.equal(checks, 3);
+  h.state.date = new Date(retryAt);
+  const resumed = await h.run(input(), { ...options, background: true });
+  assert.equal(resumed.capi_access.targets[0].verified, true);
+  assert.equal(resumed.credential_recheck_at, undefined);
+  assert.equal(checks, 2);
 });
 
 test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {
