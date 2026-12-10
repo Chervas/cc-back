@@ -5,7 +5,7 @@ const { inspectCanonicalConversion, VALID_EVENTS } = require('./googleAdsConvers
 const { safe } = require('./googleAdsBrokerReader.service');
 
 async function readGoogleCampaignAttribution({ models, scope, runtime, listed, now = new Date(),
-  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory, webForm = null }) {
+  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory, webForm = null, withCoverage = false }) {
   if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
   const accountId = runtime.customerId;
   const actionEvents = new Map((webForm ? ['lead'] : VALID_EVENTS).flatMap(event => {
@@ -57,7 +57,8 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
     if (count > 0) conversions.push({ campaign_id: campaignId, clinic_id: authorized.get(campaignId),
       action_id: actionId, event: actionEvents.get(actionId), count });
   }
-  return { status: 'checked', period: { start, end }, campaigns_checked: campaignIds.length, conversions };
+  return { status: 'checked', period: { start, end }, campaigns_checked: campaignIds.length, conversions,
+    ...(withCoverage ? { coverage: { campaigns: authorized, actions: actionEvents } } : {}) };
 }
 
 module.exports = { readGoogleCampaignAttribution };

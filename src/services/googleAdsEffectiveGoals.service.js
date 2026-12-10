@@ -17,6 +17,31 @@ const MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING = 15;
 const MIN_PAID_TREATMENTS = 15;
 const BIDDING_STAGES = ['schedule', 'appointment_attended', 'treatment_completed'];
 
+function addBiddingProgress({ goal, campaign, searchCampaign, listed, attribution }) {
+  const usingClicks = goal.bidding_strategy === 'maximize_clicks';
+  if (!campaign || !searchCampaign || goal.source === 'unavailable'
+    || !usingClicks && campaign.googleBidsForConversions !== true || goal.bidding?.event) return;
+  const activeStage = Math.max(-1, ...goal.actions.map(action => BIDDING_STAGES.indexOf(action.clinicaclick_event)));
+  const nextStage = usingClicks ? Math.max(0, activeStage) : Math.min(activeStage + 1, BIDDING_STAGES.length - 1);
+  const event = BIDDING_STAGES[nextStage];
+  const actionId = listed.clinicaclick_mapping?.[event];
+  const progress = { event, clinic_id: campaign.clinicId };
+  if (inspectCanonicalConversion({ listed, customerId: campaign.account_id, conversionActionId: actionId, event })) {
+    goal.bidding_progress = { ...progress, status: 'needs_setup' };
+    return;
+  }
+  const coverage = attribution?.coverage;
+  if (attribution?.status !== 'checked' || coverage?.campaigns.get(goal.campaign_id) !== campaign.clinicId
+    || coverage?.actions.get(actionId) !== event) {
+    goal.bidding_progress = { ...progress, status: 'attribution_unavailable' };
+    return;
+  }
+  const count = attribution.conversions.find(row => row.event === event && row.action_id === actionId
+    && row.campaign_id === goal.campaign_id && row.clinic_id === campaign.clinicId)?.count ?? 0;
+  goal.bidding_progress = { ...progress, status: 'measured', count,
+    minimum: MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING, period: attribution.period };
+}
+
 async function selectedCampaigns({ models, scope, customerId, loadInventory, campaignId, inheritGroupSelection = false }) {
   const [inventory, directSetting] = await Promise.all([
     loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: customerId } }),
@@ -214,7 +239,7 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
       if (!result) return [];
       const currentGoal = goal.actions.some(action => action.id === actionId);
       const nextStage = BIDDING_STAGES.indexOf(event) === activeStage + 1;
-      const nextStageCanBeSelected = editable && nextStage && editableActionIds.includes(actionId)
+      const nextStageCanBeSelected = editable && nextStage && !campaign.googleMaximizesClicks && editableActionIds.includes(actionId)
         && goal.secondary_actions?.some(action => action.id === actionId);
       const replaceCurrentGoal = reviewGoal && activeStage < 0 && !currentGoal && event === 'schedule';
       const supportsBidding = !proposalCampaignId && (goal.bidding || usesConversionBidding)
@@ -362,10 +387,17 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     }
     let revision;
     if (listed) {
+      const attributed = await attribution;
       revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
-        attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
+        attribution: attributed, actions, now, loadContext, loadEvidence, assess,
         proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId), editableCampaignId,
         editableActionIds: binding?.workspace_allowed_action_ids }).catch(() => {});
+      if (campaignId && !goalReview) {
+        const campaign = selection.targets.find(row => row.campaign_id === campaignId);
+        const goal = report.find(row => row.campaign_id === campaignId);
+        const searchCampaign = configs.some(row => row.campaign.id === campaignId && row.campaign.advertisingChannelType === 'SEARCH');
+        if (goal) addBiddingProgress({ goal, campaign, searchCampaign, listed, attribution: attributed });
+      }
     }
     let review, candidate, goal;
     if (goalReview) {

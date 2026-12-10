@@ -8556,6 +8556,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
   const attributionRead = goalReview || req.query.include_attribution === 'true'
     ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
       models: db, scope: workspaceScope, runtime, listed: result,
+      withCoverage: !!measurementCampaignId && !goalReview,
     }) : null;
   const [attribution, effectiveGoals] = await Promise.all([
     attributionRead,
@@ -8564,6 +8565,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
       ...(goalReview ? { goalReview: { campaignId, actionId, primaryIds: primaryIds ?? undefined, capturePlan: value => { candidate = value; } } } : {}),
     }) : null,
   ]);
+  if (attribution?.coverage) delete attribution.coverage;
   if (candidate) {
     const { workspaceGoalConfirmationEnabled, workspaceGoalBinding } = require('../services/googleAdsWorkspaceGoalConfirmation.service');
     const current = effectiveGoals.campaigns.find(row => row.campaign_id === campaignId);

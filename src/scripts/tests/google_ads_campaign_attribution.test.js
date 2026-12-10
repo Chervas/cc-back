@@ -57,9 +57,15 @@ test('distinguishes an empty provider report from a refused or inconsistent read
     { rows: [conversion('3', '7', 1), conversion('3', '7', 1)] }]) {
     const { state, input } = fixture();
     Object.assign(state, patch);
-    const result = await readGoogleCampaignAttribution(input);
+    const result = await readGoogleCampaignAttribution({ ...input, withCoverage: true });
     assert.equal(result.status, patch.rows?.length === 0 ? 'checked' : 'unavailable');
     assert.ok(!result.conversions?.length);
+    if (result.status === 'checked') {
+      assert.deepEqual([...result.coverage.campaigns], [['3', 12], ['4', 15]]);
+      assert.deepEqual([...result.coverage.actions], [['7', 'lead']]);
+    } else {
+      assert.equal(result.coverage, undefined);
+    }
     assert.doesNotMatch(JSON.stringify(result), /private error/);
   }
 });
