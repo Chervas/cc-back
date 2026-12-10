@@ -14,7 +14,8 @@ const { googleClickMeasurementGranted, selectClickId, normalizeGoogleConsent,
 const { resolveMetaWebLeadIdentity } = require('./leadAdvertisingIdentity.service');
 const { isPatientCareRequest } = require('../lib/lead-request-purpose');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
-const { CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent } = require('../lib/google-appointment-milestone');
+const { CARE_EVENT_FIELDS, googleAppointmentId, matchesGoogleCareEvent,
+  googleArrivalDeliverySchedule } = require('../lib/google-appointment-milestone');
 const { confirmedTreatmentValue, waitForTreatmentPayment, TREATMENT_MAX_ATTEMPTS,
   PAYMENT_PENDING, PAYMENT_CHANGED } = require('./googleTreatmentValue.service');
 
@@ -139,7 +140,7 @@ async function prepareWebSignals({ models, lead, recordId, metaIdentity, eventNa
   return plan;
 }
 
-async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt, crmEventSource }, dependencies = {}) {
+async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt, crmEventSource, deliverAfter }, dependencies = {}) {
   if (!isGoogleWebLead(lead) || !workspaceSignalWorkerEnabled('google_ads', dependencies.env)) return null;
   const models = dependencies.models || require('../../models');
   const { transaction = null } = dependencies;
@@ -165,7 +166,7 @@ async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt,
     if (!positive(recordId)) fail('workspace_google_crm_installation_required');
     const enqueue = dependencies.enqueueWebJob || require('./jobRequests.service').enqueueUniqueJobRequest;
     const { created, job } = await enqueue(webSignalRequest(lead, {
-      provider: 'google_ads', eventName, clinicId, recordId, authorizationKey, milestone,
+      provider: 'google_ads', eventName, clinicId, recordId, authorizationKey, milestone, deliverAfter,
     }), { ...transaction && { transaction }, activeStatuses: WEB_JOB_DEDUPE_STATUSES });
     return { queued: true, created, jobId: job.id };
   } catch (error) {
@@ -177,11 +178,14 @@ async function enqueueGoogleWebMilestone({ lead, eventName, eventId, occurredAt,
 
 const WEB_JOB_DEDUPE_STATUSES = ['pending', 'queued', 'waiting', 'running', 'completed', 'failed', 'cancelled'];
 
-function webSignalRequest(lead, { provider, eventName, clinicId, recordId, authorizationKey, milestone = null }) {
+function webSignalRequest(lead, { provider, eventName, clinicId, recordId, authorizationKey, milestone = null, deliverAfter }) {
   const leadId = Number(lead.id);
+  const attendance = eventName === 'appointment_attended' && milestone;
+  const key = [leadId, provider, eventName, ...(milestone ? [milestone.eventId] : []), ...(attendance ? [milestone.occurredAt] : [])];
   return { type: JOB_TYPE, origin: ORIGIN, priority: 'normal',
     maxAttempts: milestone && eventName === 'treatment_completed' ? TREATMENT_MAX_ATTEMPTS : 8,
-    dedupeScope: `web_signal:${hash([leadId, provider, eventName, ...(milestone ? [milestone.eventId] : [])])}`,
+    ...googleArrivalDeliverySchedule(eventName, deliverAfter),
+    dedupeScope: `web_signal:${hash(key)}`,
     payload: { schema_version: milestone ? 2 : 1, provider, event_name: eventName, lead_id: leadId, clinic_id: clinicId, record_id: recordId,
       source_key: sourceKey(lead, provider), authorization_key: authorizationKey,
       ...(milestone ? { event_id: milestone.eventId, occurred_at: milestone.occurredAt } : {}) } };

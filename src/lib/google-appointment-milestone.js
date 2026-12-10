@@ -33,5 +33,13 @@ function matchesGoogleCareEvent(appointment, milestone) {
   return !!eventTime && Math.floor(+new Date(eventTime) / 1000) === Math.floor(+new Date(milestone.occurredAt) / 1000);
 }
 
+function googleArrivalDeliverySchedule(eventName, deliverAfter) {
+  if (eventName !== 'appointment_attended' || deliverAfter == null) return {};
+  const deadline = +new Date(deliverAfter);
+  if (!Number.isFinite(deadline)) throw Error('google_arrival_undo_deadline_invalid');
+  // JobRequests stores whole seconds. Round up to keep the full undo window.
+  return { status: 'waiting', nextRunAt: new Date(Math.ceil(deadline / 1000) * 1000) };
+}
+
 module.exports = { APPOINTMENT_EVENTS, CARE_EVENT_FIELDS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS,
-  googleAppointmentId, currentGoogleCareEventTime, matchesGoogleCareEvent };
+  googleAppointmentId, currentGoogleCareEventTime, matchesGoogleCareEvent, googleArrivalDeliverySchedule };

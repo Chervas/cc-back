@@ -3,6 +3,7 @@ const db = require('../../models');
 const { careState, assertCareAction, careActionPatch } = require('../lib/appointment-care');
 const { assessAppointmentClinicalConsent } = require('./appointmentConsentEligibility.service');
 const { createTreatmentDocumentationService } = require('./treatmentDocumentation.service');
+const { queueGoogleCareSignals } = require('./appointmentLeadMilestone.service');
 
 async function record({ appointmentId, clinicId, actorId, auditActor = { type: 'user', id: actorId }, action }) {
   if (!['arrive', 'start'].includes(action)) throw Object.assign(new Error('Finaliza la atención mediante el cambio de estado canónico.'), {
@@ -58,6 +59,9 @@ async function record({ appointmentId, clinicId, actorId, auditActor = { type: '
     const confirmationUndo = action === 'arrive'
       ? await require('./appointmentConfirmationUndo.service').createAppointmentConfirmationUndoService({ db }).record({
         appointment: cita, beforeRows: [before], changedRows: [cita], actorId, transaction }) : null;
+    if (action === 'arrive') {
+      await queueGoogleCareSignals({ appointment: cita, previousStatus, deliverAfter: confirmationUndo?.expires_at }, { models: db, transaction });
+    }
     return { appointment: cita, care: careState(cita, now, { timeZone }), previousStatus, replayed: false,
       confirmation_undo: confirmationUndo };
   });
@@ -90,5 +94,6 @@ async function recordCompletion({ models = db, appointment, transaction, actorId
     actor_user_id: actorId, event_type: 'appointment_care_changed', source: 'agenda', occurred_at: care.completed_at,
     metadata: { appointment_id: appointment.id_cita, action: 'finish', schedule_start: appointment.inicio,
       care_event_id: event.id, care_lifecycle_version: 2 } }, { transaction });
+  await queueGoogleCareSignals({ appointment }, { models, transaction });
 }
 module.exports = { record, confirmedCorrection, recordCompletion };

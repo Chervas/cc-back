@@ -2949,7 +2949,8 @@ exports.recordAppointmentCare = asyncHandler(async (req, res) => {
                     reason: `appointment_status_${result.appointment.estado}`,
                 })],
                 ['sync_timers', () => appointmentAutomationV2Runtime.syncScheduledTriggersForCita(result.appointment)],
-                ['lead_milestones', () => processAppointmentLeadMilestones({ cita: result.appointment, previousStatus: result.previousStatus })],
+                ['lead_milestones', () => processAppointmentLeadMilestones({ cita: result.appointment, previousStatus: result.previousStatus,
+                    arrivalRecordedWithOutbox: action === 'arrive' })],
                 ['patient_direction', () => patientDirectionService.handleAppointmentChange({ appointment: result.appointment,
                     previousStatus: result.previousStatus, actorUserId: req.userData.userId })],
                 ['close_notifications', () => appointmentNotificationCleanup.markAutomationNotificationsReadForAppointment(id, {

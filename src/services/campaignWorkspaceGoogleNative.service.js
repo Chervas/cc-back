@@ -79,7 +79,7 @@ async function nativeLifecycleContext(input, dependencies = {}) {
   if (requireCare && !matchesGoogleCareEvent(appointments[0], input)) fail('workspace_google_native_milestone_not_current');
   const context = await resolveWorkspaceGoogleNativeRoute({ models, clinicId: Number(input.clinicId), identity, eventName: input.eventName, now, transaction });
   const isTreatment = input.eventName === 'treatment_completed';
-  const treatmentValue = isTreatment
+  const treatmentValue = isTreatment && dependencies.readTreatmentValue !== false
     ? await confirmedTreatmentValue(appointments[0], { models, valuationAt: now, transaction }) : null;
   const consent = lead.consentimiento_canal && typeof lead.consentimiento_canal === 'object' && !Array.isArray(lead.consentimiento_canal)
     ? structuredClone(lead.consentimiento_canal) : null;
