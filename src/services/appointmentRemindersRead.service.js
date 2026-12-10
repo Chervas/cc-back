@@ -129,18 +129,22 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
       from:localDateTimeToUtc(day,'00:00:00',timezone).toISOString().slice(0,19).replace('T',' '),
       to:localDateTimeToUtc(nextDate(day),'00:00:00',timezone).toISOString().slice(0,19).replace('T',' ')});
     replacements.clinic_days=JSON.stringify(days);
-    const where=[], statusWhere=[];
+    const grouped = query.group_by === 'appointment';
+    const where=[], searchWhere=[], statusWhere=[];
+    if (grouped && !filter.history) where.push("appointment_status <> 'cancelada'");
     if (!filter.history) where.push("status<>'cancelled' AND superseded=0 AND historical_schedule=0");
     if (filter.status==='pending') {statusWhere.push('status IN (:statuses)');replacements.statuses=PENDING;}
     else if (filter.status==='reception') statusWhere.push("attention_status IN ('review','unclaimed')");
     else if (filter.status==='confirmed') statusWhere.push("appointment_status IN ('recordatorio_confirmado','ha_acudido','en_atencion','completada')");
     else if (filter.status!=='all') {statusWhere.push('status = :status');replacements.status=filter.status;}
-    if (filter.q) {where.push("(patient_name LIKE :search ESCAPE '=' OR appointment_title LIKE :search ESCAPE '=' OR template_name LIKE :search ESCAPE '=')");replacements.search='%'+filter.q.replace(/[=%_]/g,character=>'='+character)+'%';}
+    if (filter.q) {searchWhere.push("(patient_name LIKE :search ESCAPE '=' OR appointment_title LIKE :search ESCAPE '=' OR template_name LIKE :search ESCAPE '=')");replacements.search='%'+filter.q.replace(/[=%_]/g,character=>'='+character)+'%';}
     if (filter.from) {where.push((filter.dateField==='appointment'?'appointment_start':'scheduled_at')+' >= :from');replacements.from=localDateTimeToUtc(filter.from,'00:00:00',timezone);}
     if (filter.to) {where.push((filter.dateField==='appointment'?'appointment_start':'scheduled_at')+' < :to');replacements.to=localDateTimeToUtc(nextDate(filter.to),'00:00:00',timezone);}
     const cte=buildProjection({native,attention:has('ConversationAutomationStates'),claims:has('AutomationInboundMessageClaims'),sequence:has('AppointmentReminderSequences'),appointmentMetadata:columns.length>0});
-    const predicate=where.length?' WHERE '+where.join(' AND '):'';
-    const pagePredicate=[...where,...statusWhere].length?' WHERE '+[...where,...statusWhere].join(' AND '):'';
+    const matchingWhere = [...where, ...searchWhere];
+    const predicate=matchingWhere.length?' WHERE '+matchingWhere.join(' AND '):'';
+    const pageWhere = [...matchingWhere, ...statusWhere];
+    const pagePredicate=pageWhere.length?' WHERE '+pageWhere.join(' AND '):'';
     const read = async transaction => {
       const opts={type:QueryTypes.SELECT,replacements,transaction,logging:false};
       // Empty clinic-day ranges need no history/queue/message projection.
@@ -152,14 +156,37 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
               WHERE pc.paciente_id=p.id_paciente AND pc.clinica_id=:clinic_id)) LIMIT 1`,opts);
         if (!present.length) return {count:{total:0},rows:[],summary:summarize([]),history:[],linked:[]};
       }
+      // Database collation and null ordering must match the regular notice list.
+      const ordering = `(${filter.sort} IS NULL) ASC,${filter.sort} ${filter.direction.toUpperCase()},id ASC`;
       const facts=await db.sequelize.query(cte+` SELECT /*+ MAX_EXECUTION_TIME(5000) */
         patient_id,appointment_id,appointment_status,status,source_kind,attention_status,
         CASE WHEN JSON_UNQUOTE(JSON_EXTRACT(import_metadata,'$.notification_suppression.reason'))='manual_selection'
           AND JSON_UNQUOTE(JSON_EXTRACT(import_metadata,'$.notification_suppression.day_before'))='true'
           AND JSON_UNQUOTE(JSON_EXTRACT(import_metadata,'$.notification_suppression.same_day'))='true' THEN 1 ELSE 0 END suppressed
-        FROM classified`+predicate,opts);
-      const count={total:facts.filter(row=>matchesStatus(row,filter.status)).length};
-      const rows=count.total?await db.sequelize.query(cte+' SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM classified'+pagePredicate+` ORDER BY (${filter.sort} IS NULL) ASC,${filter.sort} ${filter.direction.toUpperCase()},id ASC LIMIT :limit OFFSET :offset`,{...opts,replacements:{...replacements,limit:filter.pageSize,offset:filter.page*filter.pageSize}}):[];
+        FROM classified`+predicate+(grouped?' ORDER BY '+ordering:''),opts);
+      const matching = facts.filter(row => matchesStatus(row, filter.status));
+      const appointments = grouped ? [...new Set(matching.map(row => Number(row.appointment_id)))] : [];
+      const count = {total: grouped ? appointments.length : matching.length};
+      const pageStart = filter.page * filter.pageSize;
+      const pageIds = appointments.slice(pageStart, pageStart + filter.pageSize);
+      let rows = [];
+      const duplicates = new Set();
+      if (grouped && pageIds.length) {
+        const scope = where.length ? ' WHERE '+where.join(' AND ')+' AND ' : ' WHERE ';
+        const pageOpts = {...opts, replacements:{...replacements, page_ids:pageIds}};
+        rows = await db.sequelize.query(cte+' SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM classified'+scope+
+          'appointment_id IN (:page_ids) ORDER BY FIELD(appointment_id,:page_ids), scheduled_at IS NULL, scheduled_at, id', pageOpts);
+        const possible = await db.sequelize.query(`SELECT /*+ MAX_EXECUTION_TIME(5000) */ a.id_cita
+          FROM CitasPacientes a WHERE a.clinica_id=:clinic_id AND a.id_cita IN (:page_ids)
+          AND a.estado NOT IN ('cancelada','reprogramada') AND EXISTS (
+            SELECT 1 FROM CitasPacientes b WHERE b.clinica_id=a.clinica_id AND b.paciente_id=a.paciente_id
+              AND b.inicio=a.inicio AND b.fin=a.fin AND b.doctor_id <=> a.doctor_id AND b.instalacion_id <=> a.instalacion_id
+              AND b.id_cita<>a.id_cita AND b.estado NOT IN ('cancelada','reprogramada'))`, pageOpts);
+        for (const row of possible) duplicates.add(Number(row.id_cita));
+      } else if (!grouped && count.total) {
+        rows = await db.sequelize.query(cte+' SELECT /*+ MAX_EXECUTION_TIME(5000) */ * FROM classified'+pagePredicate+
+          ' ORDER BY '+ordering+' LIMIT :limit OFFSET :offset',{...opts,replacements:{...replacements,limit:filter.pageSize,offset:pageStart}});
+      }
       const ids=rows.map(row=>Number(row.execution_id)).filter(Boolean);
       const history=ids.length?await db.sequelize.query(cte+` SELECT /*+ MAX_EXECUTION_TIME(5000) */ id,execution_id,status,sent_at,node_id,
         CASE WHEN id IN (SELECT id FROM notice_attempts) THEN 'notice_attempt' ELSE 'follow_up' END kind
@@ -167,7 +194,7 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
       const linked=filter.coverage?await db.sequelize.query(cte+` SELECT /*+ MAX_EXECUTION_TIME(5000) */ id_cita,anchor_id,paciente_id,inicio,estado
         FROM appointment_coverage WHERE anchor_id IS NOT NULL AND anchor_id<>id_cita`,opts):[];
       const summary=summarize(facts,linked,filter.coverage && filter.dateField==='appointment');
-      return {count,rows,summary,history,linked};
+      return {count,rows,summary,history,linked,duplicates};
     };
     let result;
     try { result=await db.sequelize.transaction({readOnly:true,isolationLevel:'REPEATABLE READ'},read); }
@@ -181,7 +208,7 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
       }
       throw error;
     }
-    const {count,rows,summary,history,linked}=result;
+    const {count,rows,summary,history,linked,duplicates}=result;
     // A revocation during the query must not turn an earlier check into a stale
     // permission grant. No content is returned before this final projection gate.
     await authorize(actorId,clinicId);
@@ -203,6 +230,7 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
         && suppression.notification_suppression.day_before===true && suppression.notification_suppression.same_day===true)
         reason=['appointment_notification_suppressed','Los recordatorios de esta cita están desactivados manualmente.'];
       return {id:row.id,source_kind:row.source_kind,clinic_id:clinicId,patient_id:Number(row.patient_id),patient_public_id:row.patient_public_id||null,
+        ...(grouped ? {possible_duplicate:duplicates.has(Number(row.appointment_id))} : {}),
         patient_name:row.patient_name,appointment_id:Number(row.appointment_id),appointment_title:row.appointment_title||'Cita',appointment_start:iso(row.appointment_start),appointment_status:row.appointment_status,
         superseded:Number(row.superseded)===1 || Number(row.historical_schedule)===1,original_appointment_start:iso(row.original_start),
         scheduled_at:iso(row.scheduled_at),created_at:iso(row.created_at),stage:['day_before','same_day','week_before'].includes(row.stage)?row.stage:null,

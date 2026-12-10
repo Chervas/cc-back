@@ -9,7 +9,7 @@ withIsolatedCampaignMysql(async({sql,models:db,report})=>{
   define('Paciente','Pacientes',{id_paciente:id,public_id:D.STRING,clinica_id:D.INTEGER,nombre:D.STRING,apellidos:D.STRING});
   define('PacienteClinica','PacienteClinicas',{id,paciente_id:D.INTEGER,clinica_id:D.INTEGER});
   define('UsuarioClinica','UsuarioClinica',{id,id_usuario:D.INTEGER,id_clinica:D.INTEGER,rol_clinica:D.STRING,estado_invitacion:D.STRING});
-  define('CitaPaciente','CitasPacientes',{id_cita:id,clinica_id:D.INTEGER,paciente_id:D.INTEGER,estado:D.STRING,inicio:D.DATE,titulo:D.STRING,import_metadata:D.JSON});
+  define('CitaPaciente','CitasPacientes',{id_cita:id,clinica_id:D.INTEGER,paciente_id:D.INTEGER,estado:D.STRING,inicio:D.DATE,fin:D.DATE,doctor_id:D.INTEGER,instalacion_id:D.INTEGER,titulo:D.STRING,import_metadata:D.JSON});
   define('AutomationFlowTemplateV2','AutomationFlowTemplatesV2',{id,template_key:D.STRING,version:D.INTEGER,public_id:D.STRING,name:D.STRING,clinic_id:D.INTEGER,group_id:D.INTEGER,is_system:D.BOOLEAN,created_by:D.INTEGER,is_active:D.BOOLEAN,published_at:D.DATE});
   define('FlowExecutionV2','FlowExecutionsV2',{id,trigger_entity_id:D.INTEGER,trigger_entity_type:D.STRING,trigger_type:D.STRING,clinic_id:D.INTEGER,template_version_id:D.INTEGER,idempotency_key:D.STRING,status:D.STRING,wait_until:D.DATE,created_at:D.DATE,context:D.JSON});
   define('JobRequest','JobRequests',{id,type:D.STRING,status:D.STRING,payload:D.JSON,result_summary:D.JSON,next_run_at:D.DATE,created_at:D.DATE});
@@ -145,6 +145,32 @@ withIsolatedCampaignMysql(async({sql,models:db,report})=>{
   const dst=await dstReader.list({actorId:7,clinicId:1,query:{window:'today_tomorrow',date_field:'appointment',status:'all',include_unplanned:true,include_history:false}});
   assert.equal(dst.date_from,'2030-03-31');assert.equal(dst.date_to,'2030-04-01');
   report.checks.push('historical appointment snapshots separated, safe concrete failure reason, irregular import receipt isolation and clinic-local DST defaults');
+
+  const identicalSlot = {clinica_id:1,paciente_id:1,estado:'pendiente',inicio:'2030-02-01T10:00:00Z',
+    fin:'2030-02-01T10:30:00Z',doctor_id:9,instalacion_id:17};
+  await db.CitaPaciente.bulkCreate([400,401,402,403,404].map(id_cita=>({...identicalSlot,id_cita,
+    ...(id_cita===402?{estado:'cancelada'}:{}), ...(id_cita===403?{doctor_id:2}:{}), ...(id_cita===404?{fin:'2030-02-01T10:40:00Z'}:{})})));
+  await db.JobRequest.bulkCreate([job(4001,400,'waiting',{window_identifier:'group-a',scheduled_for:'2030-01-31T09:00:00Z'}),
+    {...job(4002,400,'completed',{window_identifier:'group-b',scheduled_for:'2030-02-01T08:00:00Z'}),result_summary:{result:{skipped:true,reason:'appointment_not_confirmed'}}}]);
+  const perAppointment={...current,group_by:'appointment',sort:'appointment_start',date_from:'2030-02-01',date_to:'2030-02-01',page_size:1};
+  const pageItems=[];
+  for(let page=0;page<4;page++) {
+    const grouped=await list({...perAppointment,page});
+    assert.equal(grouped.total,4);
+    assert.equal(new Set(grouped.items.map(row=>row.appointment_id)).size,1);
+    pageItems.push(...grouped.items);
+  }
+  assert.deepEqual([...new Set(pageItems.map(r=>r.appointment_id))].sort(),[400,401,403,404]);
+  assert.equal(pageItems.filter(r=>r.appointment_id===400).length,2);
+  assert(pageItems.every(r=>r.possible_duplicate===[400,401].includes(r.appointment_id)));
+  const filtered=await list({...perAppointment,status:'skipped'});
+  assert.equal(filtered.total,1);
+  assert.deepEqual(filtered.items.map(row=>row.status),['scheduled','skipped'],'retain both stages when one matches');
+  await db.CitaPaciente.update({estado:'cancelada'},{where:{id_cita:401}});
+  const afterCancellation=await list({...perAppointment,status:'skipped'});
+  assert(afterCancellation.items.every(r=>!r.possible_duplicate));
+  assert((await list({...perAppointment,include_history:true,page_size:100})).items.some(r=>r.appointment_id===402));
+  report.checks.push('pagination counts appointments; two stages stay together across filters, exact duplicates survive separate pages and cancel only removes the retired row from the active view');
 
   const nativeQuery=sql.query.bind(sql),projectionQueries=[];
   sql.query=async(text,...args)=>{if(typeof text==='string'&&/^WITH\b/.test(text))projectionQueries.push(text);return nativeQuery(text,...args);};
