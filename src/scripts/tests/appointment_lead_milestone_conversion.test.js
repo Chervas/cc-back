@@ -7,9 +7,12 @@ const {
   isTreatmentAppointment,
   maybeUploadCompletedTreatmentConversion,
   processAppointmentLeadMilestones,
-  reliableBasePrice,
   syncLeadStatusFromAppointments,
 } = require('../../services/appointmentLeadMilestone.service');
+const { maybeUploadGoogleConversion } = require('../../services/googleAdsConversionUpload.service');
+const { CRM_MILESTONE_SOURCE } = require('../../services/campaignWorkspaceSignalPolicy.service');
+
+const confirmedPayment = { value: 240, currency: 'EUR', value_provenance: 'payment', value_is_fallback: false };
 
 function leadFixture(overrides = {}) {
   const lead = {
@@ -32,7 +35,7 @@ function leadFixture(overrides = {}) {
 }
 
 function completedCare() {
-  return { inicio: new Date('2026-07-12T10:00:00Z'), care_schedule_start: new Date('2026-07-12T10:00:00Z'),
+  return { paciente_id: 1, inicio: new Date('2026-07-12T10:00:00Z'), care_schedule_start: new Date('2026-07-12T10:00:00Z'),
     arrived_at: new Date('2026-07-12T10:00:00Z'), care_started_at: new Date('2026-07-12T10:05:00Z'),
     care_completed_at: new Date('2026-07-12T12:00:00Z'), care_legacy_attendance: false };
 }
@@ -147,17 +150,16 @@ async function testPurchasePayloadAndValue() {
       tratamiento_id: 77,
       tipo_cita: 'continuacion',
       estado: 'completada',
-      updated_at: new Date('2026-07-12T12:00:00Z'),
+      updated_at: new Date('2026-07-12T12:30:00Z'),
+      tratamiento: { id_tratamiento: 77, precio_base: '1250.499' },
     },
     previousStatus: 'recordatorio_confirmado',
     dependencies: {
       LeadIntake: { findByPk: async () => lead },
-      Tratamiento: {
-        findByPk: async (id, query) => {
-          assert.equal(id, 77);
-          assert.deepEqual(query.attributes, ['id_tratamiento', 'precio_base']);
-          return { id_tratamiento: 77, precio_base: '1250.499' };
-        },
+      confirmedTreatmentValue: async (appointment, { occurredAt }) => {
+        assert.equal(appointment.id_cita, 301);
+        assert.equal(occurredAt.toISOString(), '2026-07-12T12:00:00.000Z');
+        return confirmedPayment;
       },
       maybeUploadLeadLifecycleConversion: async (input) => {
         uploadInput = input;
@@ -170,16 +172,16 @@ async function testPurchasePayloadAndValue() {
   assert.equal(uploadInput.eventName, 'purchase');
   assert.equal(uploadInput.eventId, 'appointment-301-treatment-completed');
   assert.equal(uploadInput.clinicId, 56);
-  assert.equal(uploadInput.value, 1250.5);
-  assert.equal(uploadInput.valueProvenance, 'treatment_base_price');
-  assert.equal(uploadInput.valueIsFallback, true);
+  assert.equal(uploadInput.value, 240);
+  assert.equal(uploadInput.valueProvenance, 'payment');
+  assert.equal(uploadInput.valueIsFallback, false);
   assert.equal(uploadInput.currency, 'EUR');
   assert.equal(uploadInput.occurredAt.toISOString(), '2026-07-12T12:00:00.000Z');
   assert.equal(Object.hasOwn(uploadInput, 'customData'), false);
   assert.equal(JSON.stringify(uploadInput).includes('tratamiento'), false);
 }
 
-async function testPurchaseGuardsAndZeroFallback() {
+async function testPurchaseRequiresVerifiedCareAndPayment() {
   const lead = leadFixture();
   let uploadCalls = 0;
   const upload = async (input) => {
@@ -239,32 +241,53 @@ async function testPurchaseGuardsAndZeroFallback() {
   assert.equal(outside.reason, 'outside_propdental_scope');
   assert.equal(uploadCalls, 0);
 
-  let zeroValueInput = null;
-  await maybeUploadCompletedTreatmentConversion({
-    cita: {
+  const withCataloguePrice = {
       ...completedCare(),
       id_cita: 305,
       clinica_id: 56,
       lead_intake_id: lead.id,
-      tratamiento_id: null,
-      tipo_cita: 'primera_con_trat',
+      tratamiento_id: 77,
+      tratamiento: { id_tratamiento: 77, precio_base: 200 },
       estado: 'completada',
-    },
+  };
+  const withoutPayment = await maybeUploadCompletedTreatmentConversion({
+    cita: withCataloguePrice,
     previousStatus: 'pendiente',
     dependencies: {
-      LeadIntake: { findByPk: async () => lead },
-      maybeUploadLeadLifecycleConversion: async (input) => {
-        zeroValueInput = input;
-        return { sent: true };
-      },
+      ...baseDependencies,
+      confirmedTreatmentValue: async () => null,
     },
   });
-  assert.equal(zeroValueInput.value, 0);
-  assert.equal(uploadCalls, 0);
+  assert.equal(withoutPayment.reason, 'confirmed_treatment_payment_required');
 
-  assert.equal(reliableBasePrice('not-a-price'), 0);
-  assert.equal(reliableBasePrice(-10), 0);
+  for (const [cita, expected] of [
+    [{ ...withCataloguePrice, clinica_id: 59 }, 'appointment_lead_clinic_mismatch'],
+    [{ ...withCataloguePrice, care_legacy_attendance: true }, 'completed_treatment_required'],
+  ]) {
+    const result = await maybeUploadCompletedTreatmentConversion({
+      cita, previousStatus: 'pendiente',
+      dependencies: { ...baseDependencies, confirmedTreatmentValue: async () => assert.fail('Unexpected payment read') },
+    });
+    assert.equal(result.reason, expected);
+  }
+  assert.equal(uploadCalls, 0);
   assert.equal(isTreatmentAppointment({ tratamiento_id: null, tipo_cita: 'primera_con_trat' }), true);
+}
+
+async function testLegacyUploadRejectsBrowserAndEstimatedValues() {
+  const googleAdsConfig = {
+    enabled: true, customer_id: '1851215478',
+    events: { purchase: { enabled: true, conversion_action_id: '12345' } },
+  };
+  for (const event of [
+    { eventName: 'Purchase', customData: confirmedPayment },
+    { eventName: 'purchase', crmEventSource: CRM_MILESTONE_SOURCE,
+      customData: { ...confirmedPayment, value_provenance: 'treatment_base_price', value_is_fallback: true } },
+    { eventName: 'purchase', crmEventSource: CRM_MILESTONE_SOURCE, customData: { ...confirmedPayment, value: 0 } },
+  ]) {
+    const result = await maybeUploadGoogleConversion({ googleAdsConfig, ...event });
+    assert.deepEqual(result, { sent: false, accepted: false, reason: 'confirmed_treatment_payment_required' });
+  }
 }
 
 async function testProcessIsNonBlockingForProviderFailures() {
@@ -289,7 +312,7 @@ async function testProcessIsNonBlockingForProviderFailures() {
         tratamiento_id: 77,
         tipo_cita: 'continuacion',
       }]),
-      Tratamiento: { findByPk: async () => ({ id_tratamiento: 77, precio_base: 200 }) },
+      confirmedTreatmentValue: async () => confirmedPayment,
       maybeUploadLeadLifecycleConversion: async () => {
         const error = new Error('provider unavailable');
         error.code = 'PROVIDER_UNAVAILABLE';
@@ -331,7 +354,8 @@ async function run() {
   await testLeadStatusMilestones();
   await testTerminalLeadStatusesArePreserved();
   await testPurchasePayloadAndValue();
-  await testPurchaseGuardsAndZeroFallback();
+  await testPurchaseRequiresVerifiedCareAndPayment();
+  await testLegacyUploadRejectsBrowserAndEstimatedValues();
   await testProcessIsNonBlockingForProviderFailures();
   testControllerUsesCommonHelperForEveryCompletionWritePath();
   console.log('appointment_lead_milestone_conversion.test.js OK');

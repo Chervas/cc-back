@@ -4,6 +4,7 @@ const db = require('../../models');
 const { hasAttendedAppointment } = require('../lib/status-catalog');
 const { hasCompletedAppointmentCare } = require('../lib/appointment-care');
 const { currentGoogleCareEventTime } = require('../lib/google-appointment-milestone');
+const { confirmedTreatmentValue } = require('./googleTreatmentValue.service');
 
 const PROPDENTAL_GROUP_ID = 5;
 const TERMINAL_LEAD_STATUSES = new Set(['convertido', 'descartado']);
@@ -34,31 +35,6 @@ function isTreatmentAppointment(cita) {
   const plain = plainRecord(cita) || {};
   return positiveInt(plain.tratamiento_id) !== null
     || normalizedStatus(plain.tipo_cita) === 'primera_con_trat';
-}
-
-function reliableBasePrice(value) {
-  if (value === null || value === undefined || value === '') return 0;
-  const parsed = Number(value);
-  if (!Number.isFinite(parsed) || parsed < 0) return 0;
-  return Math.round(parsed * 100) / 100;
-}
-
-async function resolveAppointmentTreatmentValue(cita, dependencies = {}) {
-  const plain = plainRecord(cita) || {};
-  const treatmentId = positiveInt(plain.tratamiento_id);
-  if (!treatmentId) return 0;
-
-  const includedTreatment = plain.tratamiento;
-  if (positiveInt(includedTreatment?.id_tratamiento) === treatmentId) {
-    return reliableBasePrice(includedTreatment.precio_base);
-  }
-
-  const Tratamiento = dependencies.Tratamiento || db.Tratamiento;
-  if (!Tratamiento) return 0;
-  const treatment = await Tratamiento.findByPk(treatmentId, {
-    attributes: ['id_tratamiento', 'precio_base'],
-  });
-  return reliableBasePrice(plainRecord(treatment)?.precio_base);
 }
 
 async function resolveAppointmentGroupId({ lead, cita, dependencies = {} }) {
@@ -140,15 +116,14 @@ async function maybeUploadCompletedTreatmentConversion({
   const plain = plainRecord(cita) || {};
   const appointmentId = positiveInt(plain.id_cita);
   const leadId = positiveInt(plain.lead_intake_id);
-  const nextStatus = normalizedStatus(plain.estado);
+  const clinicId = positiveInt(plain.clinica_id);
 
-  if (!appointmentId || !leadId) return { sent: false, reason: 'linked_appointment_required' };
-  if (nextStatus !== 'completada' || normalizedStatus(previousStatus) === 'completada' || !hasCompletedAppointmentCare(plain)) {
+  if (!appointmentId || !leadId || !clinicId) return { sent: false, reason: 'linked_appointment_required' };
+  if (normalizedStatus(plain.estado) !== 'completada' || normalizedStatus(previousStatus) === 'completada') {
     return { sent: false, reason: 'first_completed_transition_required' };
   }
-  if (!isTreatmentAppointment(plain)) {
-    return { sent: false, reason: 'completed_treatment_required' };
-  }
+  const occurredAt = currentGoogleCareEventTime(plain, 'treatment_completed');
+  if (!occurredAt) return { sent: false, reason: 'completed_treatment_required' };
 
   const LeadIntake = dependencies.LeadIntake || db.LeadIntake;
   if (!LeadIntake) return { sent: false, reason: 'lead_model_unavailable' };
@@ -159,8 +134,11 @@ async function maybeUploadCompletedTreatmentConversion({
   if (groupId !== PROPDENTAL_GROUP_ID) {
     return { sent: false, reason: 'outside_propdental_scope' };
   }
+  if (positiveInt(lead.clinica_id) !== clinicId) return { sent: false, reason: 'appointment_lead_clinic_mismatch' };
 
-  const value = await resolveAppointmentTreatmentValue(plain, dependencies);
+  const readPayment = dependencies.confirmedTreatmentValue || confirmedTreatmentValue;
+  const payment = await readPayment(plain, { models: dependencies.models || db, occurredAt });
+  if (!payment) return { sent: false, reason: 'confirmed_treatment_payment_required' };
   const upload = dependencies.maybeUploadLeadLifecycleConversion
     || require('./googleLeadLifecycleConversion.service').maybeUploadLeadLifecycleConversion;
 
@@ -168,14 +146,12 @@ async function maybeUploadCompletedTreatmentConversion({
     lead,
     eventName: 'purchase',
     eventId: `appointment-${appointmentId}-treatment-completed`,
-    clinicId: positiveInt(plain.clinica_id ?? lead.clinica_id),
-    value,
-    // Tratamientos.precio_base is a useful fallback weight, not proof of an
-    // amount accepted, invoiced or paid by the patient.
-    valueProvenance: 'treatment_base_price',
-    valueIsFallback: true,
-    currency: 'EUR',
-    occurredAt: plain.updated_at || plain.created_at || new Date(),
+    clinicId,
+    value: payment.value,
+    valueProvenance: payment.value_provenance,
+    valueIsFallback: payment.value_is_fallback,
+    currency: payment.currency,
+    occurredAt,
   });
 }
 
@@ -239,7 +215,5 @@ module.exports = {
   isTreatmentAppointment,
   maybeUploadCompletedTreatmentConversion,
   processAppointmentLeadMilestones,
-  reliableBasePrice,
-  resolveAppointmentTreatmentValue,
   syncLeadStatusFromAppointments,
 };
