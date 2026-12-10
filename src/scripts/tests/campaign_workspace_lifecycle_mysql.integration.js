@@ -599,6 +599,49 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       { status: 'completed', checked: true });
     assert.deepEqual((await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true })).activation,
       { ...activeGroup.activation, signal_revision: activeGroup.version });
+
+    const { checkBrokerPreparation, currentProof, projection, CHECK_LEASE_MS } = require('../../services/campaignWorkspaceCapiPreparation.service');
+    const recoverySetting = await models.CampaignWorkspaceSetting.create({ id: randomUUID(), updated_by_user_id: actor,
+      scope_type: 'group', scope_id: 90, version: 1, accounts: [], preferences: null, activation: null });
+    const destinations = [
+      { clinicId: 81, clinicName: 'Centro A', datasetId: '51', sourceKey: 'web-a', hasNative: true, webCampaigns: [] },
+      { clinicId: 82, clinicName: 'Centro B', datasetId: '52', sourceKey: 'web-b', hasNative: true, webCampaigns: [] },
+    ];
+    let recoverAt = checkTime, approved = false;
+    const inspected = [];
+    const loadCapiContext = async transaction => ({ accountId: metaId, catalogueOnly: true, capiFingerprint: 'qa-recovery-scope',
+      events: ['schedule'], setting: await models.CampaignWorkspaceSetting.findByPk(recoverySetting.id,
+        transaction ? { transaction, lock: transaction.LOCK.UPDATE } : {}) });
+    const runCapi = async () => checkBrokerPreparation({ models, scope: { clinicIds: [81, 82], groupId: 90 }, actorId: actor,
+      input: { automatic: true, expected_version: Number((await loadCapiContext()).setting.version) }, permitted: async () => {},
+      loadContext: loadCapiContext, loadTargets: async () => destinations, now: () => new Date(recoverAt), background: true,
+      broker: { async check(_, clinicId, datasetId) {
+        inspected.push(clinicId);
+        if (clinicId === 82 && !approved) throw Object.assign(new Error('approval pending in fixture'), { code: 'secret_unavailable' });
+        return { clinicId, datasetId, datasetReadVerified: true, credentialVerified: true, deliveryVerified: false,
+          destinationRevision: '1'.repeat(64), eligibleEvents: ['Schedule'], eligibleWebOrigins: [] };
+      } },
+    });
+    const initialMeta = await runCapi();
+    recoverAt = Date.parse(initialMeta.credentialRecheck);
+    approved = true;
+    const eventModel = models.CampaignWorkspaceEvent;
+    eventModel.addHook('beforeCreate', 'qa-capi-recovery', event => {
+      if (event.setting_id === recoverySetting.id && event.event_type === 'meta_capi_check_completed') throw Error('qa-capi-commit-interrupted');
+    });
+    try { await assert.rejects(runCapi(), /qa-capi-commit-interrupted/); }
+    finally { eventModel.removeHook('beforeCreate', 'qa-capi-recovery'); }
+    const interrupted = await loadCapiContext();
+    const during = projection(currentProof(interrupted, destinations, new Date(recoverAt)), destinations, new Date(recoverAt), interrupted.events);
+    assert.equal(during.status, 'checking');
+    assert.deepEqual(during.targets.map(row => row.verified), [false, false]);
+    assert.deepEqual(during.targets.map(row => row.previously_verified), [true, undefined]);
+    await assert.rejects(runCapi(), { code: 'workspace_meta_check_busy' });
+    recoverAt += CHECK_LEASE_MS;
+    assert((await runCapi()).proof.targets.every(row => row.verified));
+    assert.deepEqual(inspected, [81, 82, 82, 82]);
+    assert.equal((await loadCapiContext()).setting.activation, null);
+    report.checks.push('MySQL preserves verified Meta clinics across an interrupted commit and rechecks only the pending clinic after the lease expires');
     delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
     await metaCampaign.update({ destination_detection: null });
     report.checks.push('concurrent setup requests persist one first Meta pixel check; the worker reads the account in its current clinic scope without activating delivery');

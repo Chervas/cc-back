@@ -53,6 +53,14 @@ function currentProof(context, targets, now) {
   return record;
 }
 
+function previousProof(context, now) {
+  const stored = context.setting.signal_preparation?.meta_capi?.[context.accountId];
+  const record = stored?.status === 'checking' ? stored.previous : stored;
+  const checkedAt = timestamp(record?.checked_at);
+  return record?.schema_version === 1 && record.status === 'checked' && record.context_fingerprint === context.capiFingerprint
+    && checkedAt <= +now && checkedAt + TTL_MS > +now && Array.isArray(record.targets) ? record : null;
+}
+
 function checkIssue(error, target) {
   if (error.code === 'rate_limited') return 'rate_limited';
   if (['scope_denied', 'asset_not_found'].includes(error.code)) return target.datasetId ? 'access_required' : 'pixel_required';
@@ -77,20 +85,24 @@ function compatibleEvents(target, checked, events) {
 }
 
 function projection(record, targets, now, events) {
+  const checking = record?.status === 'checking';
+  const observed = checking ? record.previous : record;
   const clinics = targets.map(target => {
     const { clinicId, datasetId, clinicName, blockedReason, webPending } = target;
-    const row = record?.status === 'checked' && record.targets.find(item => item?.clinicId === clinicId);
-    const verified = !blockedReason && reusable(row, now);
-    const resume = !verified && !blockedReason && retryAt(row, now);
+    const row = observed?.status === 'checked' && observed.targets.find(item => sameTarget(item, target));
+    const observedAccess = !blockedReason && reusable(row, now);
+    const verified = !checking && observedAccess;
+    const resume = !checking && !verified && !blockedReason && retryAt(row, now);
     const issue = row?.checked && !credentialCurrent(row.checked, +now) ? 'setup_pending' : row?.check_issue;
     const pendingIssue = ['setup_pending', 'credential_pending'].includes(issue) ? { check_issue: 'check_unavailable', setup_pending: true }
       : CHECK_ISSUES.has(issue) ? { check_issue: issue } : {};
     const eligibility = events?.length && verified && verifiedDeliveryCheck(row, now) && Array.isArray(target.webCampaigns)
       ? { eligible_events: compatibleEvents(target, row.checked, events).allowedEvents } : {};
-    return { clinic_id: clinicId, dataset_id: verified ? row.checked.datasetId : datasetId, verified,
+    return { clinic_id: clinicId, dataset_id: observedAccess ? row.checked.datasetId : datasetId, verified,
+      ...(checking && observedAccess ? { previously_verified: true } : {}),
       ...eligibility,
       ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
-      ...(!verified && !blockedReason ? pendingIssue : {}),
+      ...(!checking && !verified && !blockedReason ? pendingIssue : {}),
       ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
       ...(clinicName ? { clinic_name: clinicName } : {}) };
   });
@@ -160,13 +172,11 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       const row = current.targets.find(item => sameTarget(item, target));
       return target.blockedReason || resolved(row, time, current.checked_at);
     })) return { context, targets, cached: current };
-    const previous = context.setting.signal_preparation?.meta_capi?.[context.accountId];
-    const prior = current || (previous?.status === 'checked' && previous.context_fingerprint === context.capiFingerprint
-      && (!background || timestamp(previous.checked_at) <= +time && timestamp(previous.checked_at) + TTL_MS > +time)
-      && Array.isArray(previous.targets) ? previous : null);
+    const prior = current || previousProof(context, time);
     const fingerprint = revision([context.capiFingerprint, fields(targets)]);
+    // Keep the last completed checks for unchanged targets if the new run is interrupted.
     await update(context, transaction, { schema_version: 1, status: 'checking', run_id: runId, fingerprint,
-      started_at: now().toISOString(), targets: fields(targets) });
+      started_at: now().toISOString(), targets: fields(targets), ...(prior ? { previous: prior } : {}) });
     return { context, targets, fingerprint, prior };
   });
   if (started.cached) return resultFor(started.context, started.cached, started.targets);
