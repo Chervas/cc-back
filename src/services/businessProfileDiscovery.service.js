@@ -13,7 +13,7 @@ const ERROR_CODES = new Set([...CONFLICT_CODES, 'broker_registry_unavailable', '
   'broker_discovery_timeout', 'broker_configuration_invalid', 'broker_unavailable', 'broker_response_invalid', 'broker_timeout',
   'invalid_request', 'invalid_signature', 'scope_denied', 'operation_denied', 'connection_blocked', 'asset_revoked', 'request_replayed',
   'idempotency_conflict', 'outcome_unknown', 'rate_limited', 'provider_disabled', 'provider_failed', 'provider_timeout',
-  'provider_unauthorized', 'credential_revoked', 'secret_unavailable', 'audit_unavailable', 'internal_error']);
+  'provider_unauthorized', 'business_profile_location_unavailable', 'credential_revoked', 'secret_unavailable', 'audit_unavailable', 'internal_error']);
 
 function createBusinessProfileDiscovery({ hasManagedBindings, listBindings, loadLocation, broker: reader,
   enabled = () => process.env.GOOGLE_BUSINESS_PROFILE_BROKER_ENABLED === 'true', now = Date.now }) {

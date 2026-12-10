@@ -1366,7 +1366,8 @@ function sendKnownOAuthMappingError(res, error) {
 function sendBusinessProfileDiscoveryError(res, error) {
     const code = error?.code;
     if (!businessProfileDiscovery.ERROR_CODES.has(code)) return false;
-    const status = businessProfileDiscovery.CONFLICT_CODES.has(code) ? 409 : 503;
+    const status = code === 'business_profile_location_unavailable' ? 404
+        : businessProfileDiscovery.CONFLICT_CODES.has(code) ? 409 : 503;
     res.status(status).json({ success: false, error: code });
     return true;
 }
