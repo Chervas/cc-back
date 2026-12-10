@@ -15,6 +15,7 @@ const { areDestinationsCurrent, landingPages, loadLandingInstallations } = requi
 
 const MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING = 15;
 const MIN_PAID_TREATMENTS = 15;
+const BIDDING_STAGES = ['schedule', 'appointment_attended', 'treatment_completed'];
 
 async function selectedCampaigns({ models, scope, customerId, loadInventory, campaignId, inheritGroupSelection = false }) {
   const [inventory, directSetting] = await Promise.all([
@@ -186,7 +187,7 @@ async function paidTreatmentCoverage(models, customerId, result) {
 }
 
 async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
-  loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead, editableCampaignId }) {
+  loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead, editableCampaignId, editableActionIds = [] }) {
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
   const catalogue = new Map(listed.actions.map(action => [action.id, action]));
   const confirmed = new Map(actions.map(row => {
@@ -202,9 +203,8 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
     const reviewGoal = editable || !!goal.no_conversions || allInactive;
     const usesConversionBidding = campaign.googleBidsForConversions === true && campaign.channelType === 'SEARCH';
     if (!reviewGoal && (!goal.bidding && !usesConversionBidding || proposalCampaignId)) return [];
-    const scheduledIsPrimary = goal.actions.some(action => action.clinicaclick_event === 'schedule');
-    const attendingIsPrimary = goal.actions.some(action => action.clinicaclick_event === 'appointment_attended');
-    const signals = ['treatment_completed', 'appointment_attended', 'schedule'].flatMap(event => {
+    const activeStage = Math.max(-1, ...goal.actions.map(action => BIDDING_STAGES.indexOf(action.clinicaclick_event)));
+    const signals = [...BIDDING_STAGES].reverse().flatMap(event => {
       const actionId = listed.clinicaclick_mapping?.[event];
       if (inspectCanonicalConversion({ listed, customerId, conversionActionId: actionId, event })) return [];
       const fingerprint = conversionFingerprint(catalogue.get(actionId));
@@ -213,12 +213,12 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
         && row.campaign_id === campaign.campaign_id && row.clinic_id === campaign.clinicId && Number.isFinite(row.count) && row.count > 0);
       if (!result) return [];
       const currentGoal = goal.actions.some(action => action.id === actionId);
-      const laterStageCanBeSelected = (event === 'treatment_completed' ? attendingIsPrimary : event === 'appointment_attended' && scheduledIsPrimary) && editable
+      const nextStage = BIDDING_STAGES.indexOf(event) === activeStage + 1;
+      const nextStageCanBeSelected = editable && nextStage && editableActionIds.includes(actionId)
         && goal.secondary_actions?.some(action => action.id === actionId);
-      const replaceCurrentGoal = reviewGoal && !currentGoal && event === 'schedule';
-      const laterStage = event !== 'schedule';
-      const supportsBidding = !proposalCampaignId && (goal.bidding || usesConversionBidding && laterStage)
-        && (goal.bidding && (currentGoal || replaceCurrentGoal) || laterStageCanBeSelected || event === 'treatment_completed' && currentGoal)
+      const replaceCurrentGoal = reviewGoal && activeStage < 0 && !currentGoal && event === 'schedule';
+      const supportsBidding = !proposalCampaignId && (goal.bidding || usesConversionBidding)
+        && (goal.bidding && (currentGoal || replaceCurrentGoal) || nextStageCanBeSelected || event === 'treatment_completed' && currentGoal)
         && result.count >= MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING;
       return replaceCurrentGoal || supportsBidding ? [{ result: { ...result, period: attribution.period },
         fingerprint, replaceCurrentGoal, supportsBidding, currentGoal }] : [];
@@ -227,8 +227,15 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
     if (allowInitialLead && reviewGoal && campaign.destination === 'web' && (editable || !goal.actions.some(action => action.clinicaclick_event || action.id === leadId))
       && !inspectCanonicalConversion({ listed, customerId, conversionActionId: leadId, event: 'lead' })) {
       const fingerprint = conversionFingerprint(catalogue.get(leadId));
-      if (confirmed.get(leadId) === fingerprint) signals.unshift({ result: { event: 'lead', clinic_id: campaign.clinicId,
-        action_id: leadId, count: null, period: goal.no_conversions || null }, fingerprint, replaceCurrentGoal: true, supportsBidding: false });
+      if (confirmed.get(leadId) === fingerprint) {
+        const leadSignal = { result: { event: 'lead', clinic_id: campaign.clinicId,
+          action_id: leadId, count: null, period: goal.no_conversions || null }, fingerprint, replaceCurrentGoal: true, supportsBidding: false };
+        // The signed workspace selection is keyed to the existing lead binding.
+        // The recommended bidding event is calculated independently of that key.
+        const hasBookingEvidence = signals.some(signal => signal.replaceCurrentGoal && signal.result.count >= MIN_ATTRIBUTED_CONVERSIONS_FOR_BIDDING);
+        if (editableActionIds.includes(leadId) || !hasBookingEvidence) signals.unshift(leadSignal);
+        else signals.push(leadSignal);
+      }
     }
     return signals.length ? [{ goal, campaign, signals }] : [];
   });
@@ -357,7 +364,8 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     if (listed) {
       revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
         attribution: await attribution, actions, now, loadContext, loadEvidence, assess,
-        proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId), editableCampaignId }).catch(() => {});
+        proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId), editableCampaignId,
+        editableActionIds: binding?.workspace_allowed_action_ids }).catch(() => {});
     }
     let review, candidate, goal;
     if (goalReview) {
