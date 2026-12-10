@@ -479,6 +479,37 @@ test('the nightly pilot dispatches only the authorized account and checks only i
   assert.deepEqual(state.refreshed, ['30']);
 });
 
+test('Google self-service refreshes selected measurement accounts outside the pilot without expanding Meta', async () => {
+  const h = setupHarness();
+  const { state, deps } = h;
+  deps.env = { CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED: 'true',
+    CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES: 'group:29:google_ads:90' };
+  state.setting.accounts.push(account('meta_ads', '31'));
+  state.campaigns[0].destinationCheckedAt = new Date(+NOW - 86400000).toISOString();
+  state.campaigns[1].destinationCheckedAt = NOW.toISOString();
+  state.campaigns[2].status = 'PAUSED';
+  deps.models.CampaignWorkspaceSetting.findAll = async ({ where }) => {
+    assert.deepEqual(where, {});
+    return [state.setting,
+      { ...state.setting, id: uid(2), scope_type: 'group', scope_id: 8, accounts: [account('google_ads', '21')] },
+      { ...state.setting, id: uid(3), scope_id: 3, preferences: null },
+      { ...state.setting, id: uid(4), scope_id: 4, accounts: [account('meta_ads', '32')] }];
+  };
+  assert.equal((await enqueueDestinationRefreshes({}, deps)).queued, 2);
+  assert.deepEqual(state.queued.map(({ payload: p }) => [p.setting_id, p.provider, p.account_id]),
+    [[uid(1), 'google_ads', '20'], [uid(2), 'google_ads', '21']]);
+  const [work] = state.queued;
+  assert.equal((await h.run(work.payload, work)).checked, 1);
+  assert.deepEqual(state.refreshed, ['30']);
+  state.access = false;
+  assert.equal((await h.run(work.payload, work)).error_message, 'marketing_scope_forbidden');
+  state.access = true;
+  deps.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
+  assert.equal((await h.run(work.payload, work)).disabled, true);
+  assert.equal((await enqueueDestinationRefreshes({}, deps)).disabled, true);
+  assert.deepEqual(state.refreshed, ['30']);
+});
+
 test('scoped preparation requires an exact Google account and honors disabling or removing the pilot', async () => {
   const h = setupHarness();
   delete h.state.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;

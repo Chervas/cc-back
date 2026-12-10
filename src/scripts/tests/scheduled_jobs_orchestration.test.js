@@ -369,6 +369,7 @@ async function testDestinationRefreshGateAndHandlers() {
   const service = require('../../services/campaignWorkspaceDestinationRefresh.service');
   const previousGate = process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
   const previousScope = process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+  const previousGoogle = process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED;
   const originals = { enqueue: jobRequestsService.enqueueUniqueJobRequest,
     dispatch: service.enqueueDestinationRefreshes, check: service.runDestinationRefresh };
   const calls = [];
@@ -379,6 +380,7 @@ async function testDestinationRefreshGateAndHandlers() {
   try {
     delete process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+    delete process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED;
     assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
     assert.equal((await jobs.executeCampaignWorkspaceDestinationRefresh()).disabled, true);
     assert.equal(calls.length, 0);
@@ -389,9 +391,15 @@ async function testDestinationRefreshGateAndHandlers() {
     assert.equal(calls[0].type, service.DISPATCH_TYPE);
     process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'false';
     assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
-    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
+    process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED = 'true';
+    assert.equal((await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh')).status, 'disabled');
+    delete process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED;
     await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh');
     assert.equal(calls[1].type, service.DISPATCH_TYPE);
+    process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = 'true';
+    await jobs.enqueueScheduledJob('campaignWorkspaceDestinationRefresh');
+    assert.equal(calls[2].type, service.DISPATCH_TYPE);
     service.enqueueDestinationRefreshes = async (payload, dependencies) => {
       assert.deepEqual(payload, { after_setting_id: 'cursor' }); assert.equal(dependencies.jobRequestId, 902);
       return { status: 'completed', queued: 3 };
@@ -412,6 +420,8 @@ async function testDestinationRefreshGateAndHandlers() {
     else process.env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED = previousGate;
     if (previousScope === undefined) delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     else process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = previousScope;
+    if (previousGoogle === undefined) delete process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED;
+    else process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED = previousGoogle;
   }
 }
 

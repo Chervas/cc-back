@@ -613,7 +613,15 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       } }),
     };
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'false';
-    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = `group:6:google_ads:${groupAccount}`;
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = 'group:29:google_ads:987';
+    const closedOutsidePilot = await ok(request('GET', '/preparation', undefined, groupScope));
+    assert.equal(closedOutsidePilot.activationAvailable, false);
+    const closedAttempt = await request('PUT', '/activation', {
+      ...activation(closedOutsidePilot), signals: { enabled: true, accounts: [google] },
+    }, groupScope);
+    assert.equal(closedAttempt.status, 409);
+    assert.equal(closedAttempt.body.error, 'workspace_activation_deployment_pending');
+    process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED = 'true';
     const mixed = await ok(request('GET', '/preparation', undefined, groupScope));
     assert.equal(mixed.activationAvailable, true);
     assert.equal(mixed.optimizationAvailable, false);
@@ -660,7 +668,10 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(await models.CampaignWorkspaceEvent.count({ where: { setting_id: persisted.id, event_type: 'measurement_activated' } }), 3);
     assert.deepEqual(await readJobs(), [...jobsBeforeActivation,
       { type: 'google_data_manager_diagnostics', origin: 'marketing:google_measurement_activated' }]);
-    report.checks.push('SQL preserves both receiving accounts and authorizes only Google; route checks, rejected Meta, replay and audit use the real transaction');
+    delete process.env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED;
+    assert.equal(decision(google, '3000').reason, 'workspace_signal_rollout_pending');
+    assert.equal((await ok(request('GET', '/preparation', undefined, groupScope))).activationAvailable, false);
+    report.checks.push('Google self-service works through HTTP outside the pilot; Meta stays closed, the route and audit are checked, and disabling self-service stops delivery');
     delete process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES;
     process.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'true';
 

@@ -13,23 +13,35 @@ function parseScopeEntries(raw) {
 }
 
 const rolloutEntries = env => parseScopeEntries(env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES);
+const googleSelfServiceEnabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_GOOGLE_SELF_SERVICE_ENABLED === 'true';
+const googleSelfServiceRefreshEnabled = (env = process.env) => googleSelfServiceEnabled(env)
+  && env.CAMPAIGN_WORKSPACE_DESTINATION_REFRESH_ENABLED !== 'false';
 
 function workspaceSignalWorkerEnabled(provider, env = process.env) {
+  if (provider === 'google_ads' && googleSelfServiceEnabled(env)) return true;
   const entries = rolloutEntries(env);
   return entries === null ? env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true'
     : entries.some(entry => entry.split(':')[2] === provider);
 }
 
 function workspaceActivationAvailable({ scope_type, scope_id }, env = process.env, provider = null) {
+  if (provider === 'google_ads' && googleSelfServiceEnabled(env)) return true;
   const entries = rolloutEntries(env);
   const prefix = `${scope_type}:${scope_id}:${provider ? provider + ':' : ''}`;
   return entries === null ? env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true'
     : entries.some(entry => entry.startsWith(prefix));
 }
 
+function workspaceSelectionActivationAvailable(owner, accounts, env = process.env) {
+  return workspaceActivationAvailable(owner, env) || googleSelfServiceEnabled(env)
+    && accounts?.some(account => account.provider === 'google_ads') === true;
+}
+
 function workspaceSignalAvailable({ scope_type, scope_id }, provider, accountId, env = process.env) {
+  if (provider === 'google_ads' && googleSelfServiceEnabled(env)) return true;
   const entries = rolloutEntries(env);
-  return entries === null || entries.includes(`${scope_type}:${scope_id}:${provider}:${accountId}`);
+  return entries === null ? !googleSelfServiceEnabled(env) || env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED === 'true'
+    : entries.includes(`${scope_type}:${scope_id}:${provider}:${accountId}`);
 }
 
 function scopedGoogleDestinationRefreshTargets(env = process.env) {
@@ -67,5 +79,6 @@ function workspaceOptimizationEnabled(env = process.env) {
     && env.CAMPAIGN_WORKSPACE_OPTIMIZATION_ENABLED === 'true';
 }
 
-module.exports = { workspaceSignalWorkerEnabled, workspaceActivationAvailable,
-  workspaceSignalAvailable, workspaceOptimizationEnabled, scopedDestinationRefreshTargets, scopedDestinationRefreshAllowed };
+module.exports = { googleSelfServiceEnabled, googleSelfServiceRefreshEnabled, workspaceSignalWorkerEnabled, workspaceActivationAvailable,
+  workspaceSelectionActivationAvailable, workspaceSignalAvailable, workspaceOptimizationEnabled,
+  scopedDestinationRefreshTargets, scopedDestinationRefreshAllowed };

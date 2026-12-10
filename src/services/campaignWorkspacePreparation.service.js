@@ -11,7 +11,7 @@ const { CAPI, signalTarget, loadSignalAuthorizationReview } = require('./campaig
 const { campaignSupportsCapiEvent } = require('./campaignWorkspaceCapiPreparation.service');
 const { accountIncludes } = require('./campaignWorkspaceSignalPolicy.service');
 const { loadOptimizationAuthorizationReview } = require('./campaignWorkspaceOptimizationAuthorization.service');
-const { workspaceActivationAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
+const { workspaceSelectionActivationAvailable, workspaceOptimizationEnabled } = require('../lib/campaignWorkspaceRollout');
 const { groupWebsiteRoutes, groupWebsiteParts } = require('./campaignWorkspaceGroupWeb.service');
 const { loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
 
@@ -240,7 +240,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
     configuration: publicSettings(setting, scope),
     existing: currentMode ? { mode: currentMode, label: MODE_LABELS[currentMode] } : null,
     selectionConfirmed: !!setting?.accounts?.length,
-    activationAvailable: workspaceActivationAvailable(where),
+    activationAvailable: workspaceSelectionActivationAvailable(where, setting?.accounts),
     optimizationAvailable: workspaceOptimizationEnabled(),
     optimization: optimizationReview.review,
     signals: signalReview.review,
