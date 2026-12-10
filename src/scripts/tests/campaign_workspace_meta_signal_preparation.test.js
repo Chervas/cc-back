@@ -367,11 +367,13 @@ test('pixel access reports only current conversions compatible with the clinic c
   const view = (input = target, at = now) => projection(record, [input], at, ['lead', 'schedule']).targets[0];
   assert.deepEqual(view().eligible_events, ['schedule']);
   assert.deepEqual(view({ ...target, hasNative: false }).eligible_events, []);
+  assert.equal(view({ ...target, hasNative: false }).delivery_setup_pending, undefined);
   assert.deepEqual(view({ ...target, webCampaigns: [{ id: '90', origins: ['https://clinic.example'] }] }).eligible_events, ['lead', 'schedule']);
   assert.equal(view(target, new Date(+now + TTL_MS)).eligible_events, undefined);
   checked.eligibleEvents = [];
   checked.eligibleWebOrigins = [];
   assert.deepEqual(view().eligible_events, []);
+  assert.equal(view().delivery_setup_pending, true);
   assert.equal(view().verified, true);
 });
 
@@ -460,6 +462,53 @@ test('background CAPI preparation revisits a pending permission after two hours 
   assert.equal(resumed.capi_access.targets[0].verified, true);
   assert.equal(resumed.credential_recheck_at, undefined);
   assert.equal(checks, 2);
+});
+
+test('a verified pixel awaiting delivery is rechecked manually or when its scheduled retry is due', async () => {
+  const h = harness();
+  h.scope.groupId = 8;
+  h.scope.clinicIds = [1, 2];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  const targets = [
+    { clinicId: 1, datasetId: '30', hasNative: true, webCampaigns: [] },
+    { clinicId: 2, datasetId: '31', hasNative: true, webCampaigns: [] },
+  ];
+  const calls = [];
+  let firstDeliveryReady = false;
+  const options = { capiEnabled: () => true, recommendDestinations: async () => targets,
+    adsReader: { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1, 2] }) },
+    capiBroker: { async check(_, clinicId, datasetId) {
+      calls.push(clinicId);
+      return { clinicId, datasetId, datasetReadVerified: true, credentialVerified: true, deliveryVerified: false,
+        destinationRevision: '1'.repeat(64), eligibleEvents: clinicId === 2 || firstDeliveryReady ? ['Schedule'] : [], eligibleWebOrigins: [] };
+    } },
+  };
+  const run = background => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version },
+    { ...options, background });
+  const initial = await run(true);
+  assert.deepEqual(initial.capi_access.targets, [
+    { clinic_id: 1, dataset_id: '30', verified: true, eligible_events: [], delivery_setup_pending: true },
+    { clinic_id: 2, dataset_id: '31', verified: true, eligible_events: ['schedule'] },
+  ]);
+  assert.equal(initial.credential_recheck_at, '2026-09-10T22:00:00.000Z');
+  h.state.date = new Date('2026-09-10T20:05:00Z');
+  const manual = await run(false);
+  assert.deepEqual(manual.capi_access, initial.capi_access);
+  assert.deepEqual(calls, [1, 2, 1]);
+  // Legacy proofs have a clinic-specific observation but no persisted retry time.
+  delete h.state.setting.signal_preparation.meta_capi['20'].targets[0].retry_at;
+  const version = h.state.setting.version;
+  assert.equal((await run(true)).credential_recheck_at, '2026-09-10T22:05:00.000Z');
+  assert.equal(h.state.setting.version, version);
+  h.state.date = new Date('2026-09-10T22:05:00Z');
+  firstDeliveryReady = true;
+  const resumed = await run(true);
+  assert.deepEqual(calls, [1, 2, 1, 1]);
+  assert.deepEqual(resumed.capi_access.targets.map(row => row.eligible_events), [['schedule'], ['schedule']]);
+  assert.equal(resumed.capi_access.targets[0].delivery_setup_pending, undefined);
+  assert.equal(resumed.credential_recheck_at, undefined);
+  assert.equal(h.state.setting.activation, null);
 });
 
 test('a CAPI cooldown keeps a verified clinic and skips repeated checks until the Owner deadline', async () => {

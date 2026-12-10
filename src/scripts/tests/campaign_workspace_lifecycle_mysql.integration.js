@@ -629,7 +629,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       { clinicId: 81, clinicName: 'Centro A', datasetId: '51', sourceKey: 'web-a', hasNative: true, webCampaigns: [] },
       { clinicId: 82, clinicName: 'Centro B', datasetId: '52', sourceKey: 'web-b', hasNative: true, webCampaigns: [] },
     ];
-    let recoverAt = checkTime, approved = false;
+    let recoverAt = checkTime, approved = false, deliveryAllowed = false;
     const inspected = [];
     const loadCapiContext = async transaction => ({ accountId: metaId, catalogueOnly: true, capiFingerprint: 'qa-recovery-scope',
       events: ['schedule'], setting: await models.CampaignWorkspaceSetting.findByPk(recoverySetting.id,
@@ -641,7 +641,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
         inspected.push(clinicId);
         if (clinicId === 82 && !approved) throw Object.assign(new Error('approval pending in fixture'), { code: 'secret_unavailable' });
         return { clinicId, datasetId, datasetReadVerified: true, credentialVerified: true, deliveryVerified: false,
-          destinationRevision: '1'.repeat(64), eligibleEvents: ['Schedule'], eligibleWebOrigins: [] };
+          destinationRevision: '1'.repeat(64), eligibleEvents: clinicId === 81 || deliveryAllowed ? ['Schedule'] : [], eligibleWebOrigins: [] };
       } },
     });
     const initialMeta = await runCapi();
@@ -660,10 +660,22 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(during.targets.map(row => row.previously_verified), [true, undefined]);
     await assert.rejects(runCapi(), { code: 'workspace_meta_check_busy' });
     recoverAt += CHECK_LEASE_MS;
-    assert((await runCapi()).proof.targets.every(row => row.verified));
+    const recovered = await runCapi();
+    assert(recovered.proof.targets.every(row => row.verified));
     assert.deepEqual(inspected, [81, 82, 82, 82]);
+    assert.equal(recovered.proof.targets[1].delivery_setup_pending, true);
+    assert.equal(recovered.proof.targets[0].delivery_setup_pending, undefined);
+    assert.deepEqual((await runCapi()).proof, recovered.proof);
+    assert.deepEqual(inspected, [81, 82, 82, 82]);
+    recoverAt = Date.parse(recovered.credentialRecheck);
+    deliveryAllowed = true;
+    const ready = await runCapi();
+    assert.deepEqual(inspected, [81, 82, 82, 82, 82]);
+    assert.deepEqual(ready.proof.targets.map(row => row.eligible_events), [['schedule'], ['schedule']]);
+    assert.equal(ready.credentialRecheck, undefined);
     assert.equal((await loadCapiContext()).setting.activation, null);
     report.checks.push('MySQL preserves verified Meta clinics across an interrupted commit and rechecks only the pending clinic after the lease expires');
+    report.checks.push('MySQL retries a verified pixel with no delivery policy and picks up eligible events without rechecking the ready clinic or activating delivery');
     delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
     await metaCampaign.update({ destination_detection: null });
     report.checks.push('concurrent setup requests persist one first Meta pixel check; the worker reads the account in its current clinic scope without activating delivery');

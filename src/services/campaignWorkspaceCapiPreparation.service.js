@@ -36,9 +36,9 @@ function retryAt(row, now) {
 }
 
 function credentialRecheckAt(row, now, checkedAt) {
-  if (!PENDING_CREDENTIAL_ISSUES.has(row?.check_issue)) return null;
+  if (!PENDING_CREDENTIAL_ISSUES.has(row?.check_issue) && !deliverySetupPending(row, now)) return null;
   // Rows written before the retry was recorded use their original check time.
-  const until = row.retry_at ? timestamp(row.retry_at) : timestamp(checkedAt) + CREDENTIAL_RECHECK_MS;
+  const until = row.retry_at ? timestamp(row.retry_at) : timestamp(row.checked_at || checkedAt) + CREDENTIAL_RECHECK_MS;
   return until > +now && until - +now <= CREDENTIAL_RECHECK_MS ? until : null;
 }
 
@@ -76,6 +76,10 @@ function verifiedDeliveryCheck(row, now) {
     && hasEligibility(row.checked) && /^[a-f0-9]{64}$/.test(row.checked.destinationRevision || '');
 }
 
+function deliverySetupPending(row, now) {
+  return verifiedDeliveryCheck(row, now) && row.checked.eligibleEvents.length === 0;
+}
+
 function compatibleEvents(target, checked, events) {
   const webCampaigns = target.webCampaigns.filter(campaign =>
     campaign.origins.length && campaign.origins.every(origin => checked.eligibleWebOrigins.includes(origin)));
@@ -101,6 +105,7 @@ function projection(record, targets, now, events) {
     return { clinic_id: clinicId, dataset_id: observedAccess ? row.checked.datasetId : datasetId, verified,
       ...(checking && observedAccess ? { previously_verified: true } : {}),
       ...eligibility,
+      ...(eligibility.eligible_events && deliverySetupPending(row, now) ? { delivery_setup_pending: true } : {}),
       ...(blockedReason ? { blocked_reason: blockedReason } : webPending ? { web_pending: true } : {}),
       ...(!checking && !verified && !blockedReason ? pendingIssue : {}),
       ...(resume ? { retry_at: new Date(resume).toISOString() } : {}),
@@ -133,7 +138,7 @@ function deliveryProof(context, targets, events, now) {
 async function checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext, loadTargets, assureEnabled = enabled,
   broker = require('./metaWorkspaceCapiBroker.service').forModels(models), now, background = false }) {
   if (input.automatic !== true || !assureEnabled()) fail('workspace_meta_capi_pending');
-  const resolved = (row, time, checkedAt) => reusable(row, time) || retryAt(row, time)
+  const resolved = (row, time, checkedAt) => reusable(row, time) && !deliverySetupPending(row, time) || retryAt(row, time)
     || background && (row?.check_issue === 'setup_pending' || credentialRecheckAt(row, time, checkedAt));
   const resultFor = (context, record, targets) => {
     const time = now();
@@ -210,11 +215,12 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         if (issue === 'rate_limited' && delay) pauseUntil = +now() + delay;
       }
     }
-    const resumeAt = PENDING_CREDENTIAL_ISSUES.has(issue) ? +now() + CREDENTIAL_RECHECK_MS
-      : issue === 'rate_limited' ? pauseUntil : null;
-    checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null,
-      ...(!result ? { check_issue: issue } : {}),
-      ...(resumeAt > +now() ? { retry_at: new Date(resumeAt).toISOString() } : {}) });
+    const finishedAt = now();
+    const row = { ...targetReference(target), checked: result, checked_at: result ? finishedAt.toISOString() : null,
+      ...(!result ? { check_issue: issue } : {}) };
+    const resumeAt = PENDING_CREDENTIAL_ISSUES.has(issue) || deliverySetupPending(row, finishedAt)
+      ? +finishedAt + CREDENTIAL_RECHECK_MS : issue === 'rate_limited' ? pauseUntil : null;
+    checked.push({ ...row, ...(resumeAt > +finishedAt ? { retry_at: new Date(resumeAt).toISOString() } : {}) });
   }
   return models.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
     await permitted();
