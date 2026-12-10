@@ -64,6 +64,28 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
   assert.equal(await confirmedTreatmentValue(appointment, { models, occurredAt }), null);
   assert.deepEqual(await confirmedTreatmentValue(appointment, { models, valuationAt: paidAt }),
     { value: 240, currency: 'EUR', value_provenance: 'payment', value_is_fallback: false });
+  const replacedAppointment = await models.CitaPaciente.create({ clinica_id: clinic, paciente_id: 710, tratamiento_id: 9,
+    estado: 'cancelada', inicio: new Date(+occurredAt - 86400000), fin: new Date(+occurredAt - 82800000) });
+  const replacementLink = await models.EconomicBudgetEvent.create({ ...link, event_type: 'appointment_linked', from_status: 'accepted', to_status: 'accepted',
+    metadata: { appointment_id: replacedAppointment.id_cita, line_key: 'paid-care', budget_version: 1 } });
+  const readValue = () => confirmedTreatmentValue(appointment, { models, valuationAt: paidAt });
+  assert.equal((await readValue()).value, 240);
+  await replacedAppointment.update({ estado: 'pendiente' });
+  assert.equal(await readValue(), null);
+  await replacedAppointment.update({ estado: 'reprogramada', care_started_at: occurredAt });
+  assert.equal(await readValue(), null);
+  await replacedAppointment.update({ care_started_at: null });
+  const earlierDelivery = await models.GoogleAdsConversionUploadAttempt.create({
+    dedupeKey: '9'.repeat(64), clinicaId: clinic, assignmentScope: 'clinic', status: 'accepted', eventName: 'treatment_completed',
+    eventId: `appointment-${replacedAppointment.id_cita}-treatment-completed`,
+  });
+  assert.equal(await readValue(), null);
+  await earlierDelivery.update({ status: 'skipped' });
+  assert.equal((await readValue()).value, 240);
+  await earlierDelivery.destroy();
+  await replacementLink.destroy();
+  await replacedAppointment.destroy();
+  report.checks.push('a paid replacement appointment can use its confirmed value when the released booking had no care or prior Google upload');
   await payment.update({ status: 'voided' });
   assert.equal(await confirmedTreatmentValue(appointment, { models, valuationAt: paidAt }), null);
   report.checks.push('late payments use the real MySQL budget allocation and voided payments are excluded');

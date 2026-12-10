@@ -1,7 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
-const { EVENT, allowedLine, linksFromEvents } = require('./budgetAppointmentLinks.service');
+const { EVENT, RELEASED_APPOINTMENT_STATUSES, allowedLine, linksFromEvents } = require('./budgetAppointmentLinks.service');
 const { acceptedLines } = require('../lib/economic-concept-ledger');
 const { GOOGLE_CRM_MILESTONE_MAX_AGE_MS } = require('../lib/google-appointment-milestone');
 
@@ -14,6 +14,23 @@ function waitForTreatmentPayment(occurredAt, now) {
   const lastCheck = +new Date(occurredAt) + GOOGLE_CRM_MILESTONE_MAX_AGE_MS - 60000;
   if (+now >= lastCheck) return { status: 'failed', retryable: false, error_message: PAYMENT_PENDING };
   return { status: 'waiting', nextAllowedAt: new Date(Math.min(+now + RECHECK_MS, lastCheck)), reason: PAYMENT_PENDING };
+}
+
+async function onlyUnusedAppointmentsRemain(lineLinks, appointmentId, scope, { models, reads }) {
+  const appointments = linksFromEvents(lineLinks).map(link => link.appointment_id);
+  if (appointments.length !== lineLinks.length || !appointments.includes(appointmentId)) return false;
+  const replacedIds = appointments.filter(id => id !== appointmentId);
+  if (!replacedIds.length) return true;
+  const { CitaPaciente, GoogleAdsConversionUploadAttempt } = models;
+  if (!CitaPaciente || !GoogleAdsConversionUploadAttempt) return false;
+  const replaced = await CitaPaciente.findAll({ ...reads, where: { clinica_id: scope.clinic_id, paciente_id: scope.patient_id,
+    id_cita: { [Op.in]: replacedIds } }, attributes: ['id_cita', 'estado', 'care_started_at', 'care_completed_at', 'care_legacy_attendance'] });
+  if (replaced.length !== replacedIds.length || replaced.some(row => !RELEASED_APPOINTMENT_STATUSES.has(row.estado)
+    || row.care_started_at || row.care_completed_at || row.care_legacy_attendance)) return false;
+  const previousUpload = await GoogleAdsConversionUploadAttempt.findOne({ ...reads, where: { clinicaId: scope.clinic_id,
+    eventName: 'treatment_completed', eventId: { [Op.in]: replacedIds.map(id => `appointment-${id}-treatment-completed`) },
+    status: { [Op.in]: ['pending', 'accepted', 'succeeded', 'partial_success'] } }, attributes: ['id'] });
+  return !previousUpload;
 }
 
 async function confirmedTreatmentValue(appointment, { models, occurredAt, valuationAt = occurredAt, transaction } = {}) {
@@ -42,15 +59,16 @@ async function confirmedTreatmentValue(appointment, { models, occurredAt, valuat
       event_type: { [Op.in]: ['accepted', 'partially_accepted'] } }, order: [['id', 'DESC']],
     attributes: ['version_number', 'event_type', 'metadata'] }),
     EconomicBudgetEvent.findAll({ ...reads, where: { budget_id: budgetId, event_type: EVENT,
-      metadata: { line_key: link.line_key, budget_version: link.version } }, attributes: ['id'], limit: 2 }),
+      metadata: { line_key: link.line_key, budget_version: link.version } }, attributes: ['event_type', 'metadata'] }),
     EconomicConceptAdjustment.findOne({ ...reads, where: lineScope, attributes: ['id'] }),
     EconomicFundingPart.findAll({ ...reads, where: { ...lineScope, source_kind: 'payment' },
       attributes: ['payment_id', 'amount'] }),
   ]);
-  // Count only a paid single-session line tied exclusively to this appointment.
+  // Use the amount assigned to a single performed session, once.
   const line = version ? acceptedLines(budget, version, acceptance ? [acceptance] : []).find(entry => entry.key === link.line_key) : null;
   if (!allowedLine(line, appointment) || Number(line.entitlement_units || line.quantity || 1) !== 1
-    || line.program_snapshot || lineLinks.length !== 1 || adjustments || !parts.length) return null;
+    || line.program_snapshot || adjustments || !parts.length
+    || !await onlyUnusedAppointmentsRemain(lineLinks, appointmentId, scope, { models, reads })) return null;
   const paymentIds = [...new Set(parts.map(part => String(part.payment_id)))];
   const payments = await EconomicPayment.findAll({ ...reads, where: { ...scope, budget_id: budgetId, budget_version: link.version,
     id: { [Op.in]: paymentIds }, status: 'confirmed', paid_at: { [Op.lte]: cutoff } }, attributes: ['id'] });
