@@ -50,7 +50,7 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now, re
 }
 
 function groupWebsiteParts(campaign, route) {
-  return route?.clinicIds.map(clinicId => ({ ...campaign, id: `${campaign.id}:${clinicId}`, clinicId, assigned: true,
+  return route?.clinicIds.map(clinicId => ({ ...campaign, id: `${campaign.id}:${clinicId}`, clinicId, assigned: true, sharedWebsite: true,
     urls: campaign.urls.filter(url => route.pages.get(destinationKey(url)) === clinicId),
   })) || [];
 }

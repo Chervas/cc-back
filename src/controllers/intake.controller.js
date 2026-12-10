@@ -26,7 +26,7 @@ const MetaConnection = db.MetaConnection;
 const ClinicGoogleAdsAccount = db.ClinicGoogleAdsAccount;
 const IntakeConfig = db.IntakeConfig;
 const { scopeWhatsAppFlows } = require('../lib/intakeWhatsAppDestination');
-const { resolvePublicWhatsapp, resolveGroupWhatsappOrigin } = require('../lib/intakePublicWhatsapp');
+const { resolvePublicWhatsapp, resolveGroupWhatsappOrigin, resolveClinicWhatsappOrigin } = require('../lib/intakePublicWhatsapp');
 const ExternalCampaignInventory = db.ExternalCampaignInventory;
 const ChatFlowTemplate = db.ChatFlowTemplate;
 const ClinicaHorario = db.ClinicaHorario;
@@ -5838,6 +5838,11 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
       clinicIdParsed = parseInteger(pageClinic?.id_clinica)
         || await resolveFallbackClinicForGroup(groupIdParsed);
     }
+  }
+  if (!receivingPhoneId && clinicIdParsed !== null
+    && ['intake_config_hmac', 'intake_runtime_transition_hmac'].includes(intakeAuthentication.source)) {
+    receivingPhoneId = await resolveClinicWhatsappOrigin({ models: db, config: cfg,
+      clinicId: clinicIdParsed, phone: body.metadata?.wa_phone });
   }
   if (clinicIdParsed === null && groupIdParsed === null) {
     return res.status(400).json({ success: false, message: 'clinic_id o group_id requerido' });

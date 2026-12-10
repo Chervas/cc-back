@@ -9,7 +9,7 @@ const { loadLandingInstallations, areDestinationsCurrent, landingPages, pendingL
 const { buildWorkspaceHealth } = require('./campaignWorkspaceHealth.service');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
 const { loadWebReceiptEvidence, combineReceptionEvidence } = require('./campaignWorkspaceReception.service');
-const { loadWhatsappLandingSetup } = require('./campaignWorkspaceWhatsappReception.service');
+const { loadWhatsappLandingSetup, selectedCampaignWebWhatsapp } = require('./campaignWorkspaceWhatsappReception.service');
 const { loadBudgetCampaignAttribution } = require('./campaignEconomicAttribution.service');
 const { attachLeadAdvertisingIdentities } = require('./leadAdvertisingIdentity.service');
 const { loadNativeFormEvidence } = require('./campaignWorkspaceNativeReception.service');
@@ -339,7 +339,13 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
       }
       const setup = whatsappByClinic.get(clinicId);
       whatsappCanCover = !!setup && remainingPages.every(page => page.whatsappDestinationKeys.some(key => setup.keys.has(key)));
-      whatsappActive = whatsappCanCover && setup.active;
+      const clinic = selectedClinics.find(row => Number(row.id_clinica) === clinicId);
+      const scopedCapture = whatsappCanCover && !setup.active && record.assignment_scope === 'clinic'
+        && Number(record.clinic_id) === clinicId && record.config?.features?.consent_mode_enabled === true
+        && campaign.destination === 'web' && !campaign.paused
+        && selectedCampaignWebWhatsapp(setup.settings, clinicId, Number(clinic.grupoClinicaId), campaign, campaign.sharedWebsite)
+        && remainingPages.every(page => page.whatsappDestinationKeys.some(key => setup.campaignKeys.has(key)));
+      whatsappActive = whatsappCanCover && (setup.active || scopedCapture);
     }
     const configured = ready && (!needsCapture.size || whatsappActive);
     const detectedForm = pages.some(page => page.contactActions?.form || page.contactActions?.booking === 'form_detected');

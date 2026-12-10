@@ -29,7 +29,18 @@ function verifiedCampaigns(checks) {
     && typeof campaign.campaign_id === 'string').map(({ campaign }) => campaign);
 }
 
-function verifiedMeasurementPlan({ accounts, checks, events = [], authorization = null, restrictToVerified = true }) {
+function canPreserveGoogleAuthorization(previous, account, destination) {
+  if (account.provider !== 'google_ads' || !destination || previous?.schema_version !== 2
+    || previous.mode !== 'measurement' || previous.status !== 'active' || !previous.signals?.enabled) return false;
+  const saved = previous.signals.authorization?.destinations?.find(row => accountKey(row) === accountKey(account));
+  if (!saved || !/^[a-f0-9]{64}$/.test(saved.grant_fingerprint || '')
+    || saved.grant_fingerprint !== destination.grant_fingerprint || saved.connection_id !== destination.connection_id
+    || (saved.login_customer_id || null) !== (destination.login_customer_id || null)) return false;
+  const actions = rows => (rows || []).map(row => [row.event, row.destination_id]).sort();
+  return JSON.stringify(actions(saved.events)) === JSON.stringify(actions(destination.events));
+}
+
+function verifiedMeasurementPlan({ accounts, checks, events = [], authorization = null, restrictToVerified = true, previous = null }) {
   const campaigns = [];
   const covered = [];
   const destinations = [];
@@ -44,8 +55,15 @@ function verifiedMeasurementPlan({ accounts, checks, events = [], authorization 
     const hasEvent = (campaign, event) => !!signalTarget(destination, campaign.clinicId, event, events, campaign.campaign_id)
       && (destination?.transport !== CAPI || campaignSupportsCapiEvent(campaign, event));
     const tested = testedGoogleCampaigns.filter(campaign => accountKey(campaign) === key && hasEvent(campaign, 'lead'));
-    const candidates = [...verified, ...tested].filter(campaign => accountKey(campaign) === key && accountIncludes(account, campaign.campaign_id)
-      && (campaign.assigned || sharedSites.has(campaign.id)));
+    const savedAccount = canPreserveGoogleAuthorization(previous, account, destination)
+      ? previous.account_authorizations?.find(row => accountKey(row) === key) : null;
+    // Rechecking a landing can temporarily hide its proof. Keep the existing,
+    // unchanged Google destination while reviewing an expansion of coverage.
+    const retained = savedAccount ? checks.map(row => row.campaign).filter(campaign => campaign.assigned
+      && campaign.status === 'ENABLED' && !campaign.paused && accountIncludes(savedAccount, campaign.campaign_id)) : [];
+    const included = [...verified, ...tested, ...retained].filter(campaign => accountKey(campaign) === key
+      && accountIncludes(account, campaign.campaign_id) && (campaign.assigned || sharedSites.has(campaign.id)));
+    const candidates = [...new Map(included.map(row => [row.campaign_id, row])).values()];
     const matched = candidates.filter(campaign => !events.length || events.some(event => hasEvent(campaign, event)));
     if (!matched.length) continue;
     const campaignIds = [...new Set(matched.map(row => row.campaign_id))].sort();
@@ -205,7 +223,7 @@ async function loadWorkspacePreparation({ models, scope, now = new Date(), trans
   if (events.length) {
     const authorization = signalReview.readyAuthorization || signalReview.authorization;
     const plan = verifiedMeasurementPlan({ accounts: setting.accounts, checks, events,
-      authorization, restrictToVerified: !receptionReady });
+      authorization, restrictToVerified: !receptionReady, previous: setting.activation });
     const matched = new Set(plan.campaigns.map(campaign => campaign.id));
     googleTested = checks.filter(row => row.googleFormTestVerified && matched.has(row.campaign.id)).length;
     if (!receptionReady || authorization?.destinations?.length && (plan.campaigns.length !== ready.length
