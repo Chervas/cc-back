@@ -29,6 +29,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.bringToFront();
     await page.setViewport({ width, height: width < 400 ? (width === 320 ? 667 : 844) : 1000 });
     await page.setBypassServiceWorker(true);
+    await page.setCacheEnabled(false);
     await page.mouse.move(width - 18, 74);
     page.on('pageerror', error => result.errors.push(error.message));
     await page.evaluateOnNewDocument(({ origin, token, user, role, groupName, clinics }) => {
@@ -308,7 +309,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
       await page.waitForFunction(selector => document.querySelector(selector)?.innerText.trim() === 'Ver píxeles', {}, metaRow + ' button');
       await page.locator(metaRow + ' button').setTimeout(10000).click();
-      await page.waitForSelector('[data-qa="meta-events-manager"]', { visible: true });
+      await page.waitForSelector('mat-dialog-container .meta-signal-selection', { visible: true });
       await page.waitForSelector('mat-dialog-container.mdc-dialog--open:not(.mdc-dialog--opening)');
     };
     catalogueScenario = { datasets: [{ id: '31', name: 'Píxel web A' }, { id: '32', name: 'Otro píxel' }], clinic_pixels: [
@@ -357,7 +358,8 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('only the unresolved clinic can choose a pixel, and saving requires a selection', await page.$eval(dialog, panel => {
       const chooser = panel.querySelector('mat-select[aria-label="Píxel de Sede ficticia B"]');
       return !!chooser && panel.querySelectorAll('mat-select').length === 1
-        && panel.querySelector('[data-qa="meta-save-clinic-pixel"]').disabled;
+        && panel.querySelector('[data-qa="meta-save-clinic-pixel"]').disabled
+        && !panel.querySelector('mat-dialog-actions .mat-primary');
     }));
     await capture('elegir-pixel-meta');
     await page.locator(dialog + ' mat-select').click();
@@ -369,6 +371,7 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     await page.waitForFunction(selector => document.querySelector(selector)?.innerText.includes('Píxel Sede B'), {}, dialog);
     check('saving keeps the clinic visible and links straight to its pending permission', await page.$eval(dialog, panel =>
       panel.innerText.includes('Permiso de envío pendiente')
+      && !panel.querySelector('mat-select')
       && panel.querySelector('.clinic-pixel-link')?.href === 'https://business.facebook.com/events_manager2/list/dataset/32/settings'));
     check('one explicit confirmation sends one clinic-specific request', attemptedPixelWrites === 1);
     await capture('pixel-meta-guardado');
