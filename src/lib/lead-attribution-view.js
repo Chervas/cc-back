@@ -1,6 +1,7 @@
 'use strict';
 
-const { col, fn, where } = require('sequelize');
+const { col, fn, literal, where } = require('sequelize');
+const { isOrganicWebSearch, organicWebSearchSql } = require('./web-search-origin');
 
 const clean = (value) => String(value || '').trim().toLowerCase();
 const present = (value) => value !== undefined && value !== null && String(value).trim() !== '';
@@ -21,7 +22,7 @@ const MARKETING_ORIGIN_LABELS = Object.freeze({
   tiktok_ads: 'TikTok Ads',
   whatsapp: 'WhatsApp',
   call_click: 'Llamada',
-  seo: 'SEO',
+  seo: 'Búsqueda orgánica',
   direct: 'Directo',
   social_organic: 'Redes sociales',
   social_inbox: 'Bandeja de redes',
@@ -100,6 +101,7 @@ const resolveLeadContactMethod = (lead = {}) => {
 };
 
 const normalizedColumn = (name) => fn('LOWER', fn('TRIM', fn('COALESCE', col(`LeadIntake.${name}`), '')));
+const organicLeadSearch = organicWebSearchSql(name => '`LeadIntake`.`' + name + '`');
 
 const buildMarketingOriginWhere = (source, Op) => {
   const normalized = clean(source);
@@ -145,17 +147,26 @@ const buildMarketingOriginWhere = (source, Op) => {
       ],
     };
   }
+  if (normalized === 'seo') {
+    return {
+      [Op.and]: [
+        ...PAID_ID_FIELDS.map(name => where(normalizedColumn(name), '')),
+        where(normalizedColumn('external_source'), { [Op.ne]: 'quickchat_social' }),
+        { [Op.or]: [
+          { source: 'seo' },
+          { source: 'web', [Op.and]: [literal(organicLeadSearch)] },
+        ] },
+      ],
+    };
+  }
   if (normalized === 'web') {
     return {
       source: 'web',
-      gclid: null,
-      gbraid: null,
-      wbraid: null,
-      google_ads_customer_id: null,
-      google_ads_campaign_id: null,
-      fbclid: null,
-      ttclid: null,
-      [Op.and]: [where(normalizedColumn('utm_medium'), { [Op.ne]: 'email' })],
+      [Op.and]: [
+        ...PAID_ID_FIELDS.map(name => where(normalizedColumn(name), '')),
+        where(normalizedColumn('utm_medium'), { [Op.ne]: 'email' }),
+        literal(`NOT (${organicLeadSearch})`),
+      ],
     };
   }
   if (EMAIL_CONTACT_SOURCES.includes(normalized)) {
@@ -168,9 +179,17 @@ const buildMarketingOriginWhere = (source, Op) => {
   return { source: normalized };
 };
 
+const resolveDisplayedOrigin = (lead) => {
+  const origin = resolveLeadMarketingOrigin(lead);
+  if (clean(lead.source) === 'web' && ['web', 'seo'].includes(origin)) {
+    return isOrganicWebSearch(lead) ? 'seo' : 'web';
+  }
+  return origin;
+};
+
 const buildLeadCreatedDescription = (lead = {}) => {
   const contactMethod = resolveLeadContactMethod(lead);
-  const marketingOrigin = resolveLeadMarketingOrigin(lead);
+  const marketingOrigin = resolveDisplayedOrigin(lead);
   const contactLabel = CONTACT_METHOD_LABELS[contactMethod] || contactMethod;
   const originLabel = MARKETING_ORIGIN_LABELS[marketingOrigin] || marketingOrigin;
   const lines = [];
@@ -187,7 +206,7 @@ const buildLeadCreatedDescription = (lead = {}) => {
 };
 
 const buildLeadAttributionView = (lead = {}, inventory = null) => {
-  const marketingOrigin = resolveLeadMarketingOrigin(lead);
+  const marketingOrigin = resolveDisplayedOrigin(lead);
   const contactMethod = resolveLeadContactMethod(lead);
   const nativeMeta = lead.external_source === 'meta_leadgen';
   const campaignId = text(inventory?.campaign_id) || (!nativeMeta ? text(lead.google_ads_campaign_id) : null);

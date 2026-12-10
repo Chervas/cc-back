@@ -44,6 +44,36 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     model.refreshAttributes(); await model.sync();
   }
   const clinic = 59, group = 5, actor = 91002, account = '1234567890';
+  const { buildMarketingOriginWhere, buildLeadAttributionView } = require('../../lib/lead-attribution-view');
+  const { deriveChannelKey, leadAcquisitionChannelSql } = require('../../controllers/marketingReports.controller').__testing;
+  const search = { source: 'web', channel: 'organic', referrer: 'https://www.google.es/' };
+  const leadOrigins = [
+    { ...search, source_detail: 'tel_modal' },
+    { ...search, source_detail: 'web_form', referrer: null, utm_source: ' Bing ', utm_medium: ' Organic ' },
+    { source: 'seo', channel: 'organic' },
+    { ...search, referrer: 'https://www.google.es/maps/place/clinic' },
+    { ...search, referrer: 'https://www.google.es.example.invalid/' },
+    { ...search, referrer: null, utm_source: 'google', gclid: ' ' },
+    { ...search, gclid: 'google-click' },
+    { ...search, fbclid: 'meta-click' },
+    { ...search, ttclid: 'tiktok-click' },
+    { ...search, utm_medium: 'email', utm_source: 'envios_masivos' },
+  ];
+  const { Op, literal } = models.Sequelize;
+  const originLeads = await models.LeadIntake.bulkCreate(leadOrigins, { hooks: false });
+  const idsForOrigin = async origin => (await models.LeadIntake.findAll({
+    attributes: ['id'], where: buildMarketingOriginWhere(origin, Op), order: [['id', 'ASC']], raw: true,
+  })).map(row => row.id);
+  assert.deepEqual(await idsForOrigin('seo'), originLeads.slice(0, 3).map(lead => lead.id));
+  assert.deepEqual(await idsForOrigin('web'), originLeads.slice(3, 6).map(lead => lead.id));
+  const reportOrigins = await models.LeadIntake.findAll({
+    attributes: [[literal(leadAcquisitionChannelSql), 'origin']], order: [['id', 'ASC']], raw: true,
+  });
+  assert.deepEqual(reportOrigins.map(row => row.origin), leadOrigins.map(deriveChannelKey));
+  assert.deepEqual(originLeads.map(lead => buildLeadAttributionView(lead.get({ plain: true })).marketing_origin),
+    ['seo', 'seo', 'seo', 'web', 'web', 'web', 'google_ads', 'meta_ads', 'tiktok_ads', 'bulk_email']);
+  await models.LeadIntake.destroy({ where: { id: originLeads.map(lead => lead.id) } });
+  report.checks.push('Interesados includes the same proven organic contacts as Resultados and keeps them out of the web filter on real MySQL');
   const { confirmedTreatmentValue } = require('../../services/googleTreatmentValue.service');
   const occurredAt = new Date('2026-12-01T10:00:00Z');
   const paidAt = new Date('2026-12-02T10:00:00Z');
