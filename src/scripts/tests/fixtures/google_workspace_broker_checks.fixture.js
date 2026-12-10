@@ -5,7 +5,8 @@ const { randomUUID, createHash } = require('node:crypto');
 
 // Invoked only inside the owned MySQL/socket fixture. These are real SQL models
 // for the fields read by the services; only Google/AWS transport is fictitious.
-module.exports = async ({ models, sql, report, broker, mapping, now, writes, calls, validations, setAfterRemote, setBeforeRemote, setReceiptRead, setProviderMode }) => {
+module.exports = async ({ models, sql, report, broker, mapping, now, writes, calls, validations, setAfterRemote,
+  setBeforeRemote, setReceiptRead, setProviderMode, setValidationResponse }) => {
   const B = require('../../../services/googleAdsBroker.service');
   const previous = B.forModels;
   B.forModels = requested => { assert.equal(requested, models); return broker; };
@@ -88,7 +89,45 @@ module.exports = async ({ models, sql, report, broker, mapping, now, writes, cal
     const partial = (await prepare()).preparation.events.find(row => row.event === 'schedule');
     assert.equal(partial.state, 'failed');
     assert.deepEqual(partial.verified_sources, ['OTHER']);
+    assert.equal(partial.authorized_sources, undefined);
     assert.equal(partial.error, 'workspace_google_delivery_permission_pending');
+
+    B.forModels = requested => {
+      assert.equal(requested, models);
+      return { ...broker, conversion: async (account, context, family, payload, options) => {
+        if (payload.eventName === 'schedule' && payload.eventSource === 'OTHER') return deny();
+        return broker.conversion(account, context, family, payload, options);
+      } };
+    };
+    const brokerSrc = '../../../../services/integrations-broker/src/';
+    const { fail } = require(brokerSrc + 'errors');
+    const { validationError } = require(brokerSrc + 'google-data-manager-validation-errors');
+    setValidationResponse(body => {
+      const actionId = body.destinations[0].productDestinationId;
+      if (actionId === '458') return { fieldWarnings: [{}] };
+      if (actionId === '456') fail(validationError(412, { error: { code: 412, status: 'FAILED_PRECONDITION', details: [{
+        '@type': 'type.googleapis.com/google.rpc.ErrorInfo', domain: 'datamanager.googleapis.com',
+        reason: 'DESTINATION_ACCOUNT_ENHANCED_CONVERSIONS_TERMS_NOT_SIGNED',
+      }] } }));
+      return {};
+    });
+    try {
+      const { preparation: checked } = await prepare();
+      const lead = checked.events.find(row => row.event === 'lead');
+      assert.equal(lead.state, 'failed');
+      assert.equal(lead.error, 'data_manager_terms_required');
+      assert.deepEqual(lead.authorized_sources, ['WEB']);
+      assert.equal(lead.verified_sources, undefined);
+      const schedule = checked.events.find(row => row.event === 'schedule');
+      assert.equal(schedule.state, 'failed');
+      assert.equal(schedule.error, 'workspace_google_delivery_permission_pending');
+      assert.deepEqual(schedule.authorized_sources, ['WEB']);
+      assert.equal(schedule.verified_sources, undefined);
+      const review = await authorization.loadSignalAuthorizationReview({ models, scope, setting: await getSetting(), now: now() });
+      assert.equal(review.authorization, null);
+      assert.equal(writes(), beforeValidation);
+      report.checks.push('existing destination permission survives Google terms or validation warnings but never enables sending or excludes a missing origin');
+    } finally { setValidationResponse(null); }
     B.forModels = requested => { assert.equal(requested, models); return broker; };
     await prepare();
     assert.equal(writes(), beforeValidation);

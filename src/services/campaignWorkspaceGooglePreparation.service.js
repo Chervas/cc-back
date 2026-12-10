@@ -196,22 +196,29 @@ async function checkConversions(context, { list = listConversionActions, ensureT
         const runtime = await assertGoogleAdsGrantTransport(context.brokerGrant);
         const sources = NATIVE_LIFECYCLE_EVENTS.includes(row.event) ? ['WEB', 'OTHER'] : ['WEB'];
         const verifiedSources = [];
+        const authorizedSources = new Set();
         for (const eventSource of sources) {
           try {
             const response = await runtime.broker.conversion(runtime.account, runtime.brokerContext, 'validate', {
               conversionActionId: action.id, eventName: row.event, eventSource, checkDelivery: true,
             }, { requestId: crypto.randomUUID(), beforeExecute: guard, timeoutMs: remaining(12000) });
+            if (typeof response?.validated === 'boolean') authorizedSources.add(eventSource);
             if (response?.validated !== true || response.warningCount !== 0) fail('data_manager_validation_unconfirmed');
             if (response.deliveryAuthorized !== true) fail('workspace_google_transport_permission_pending');
             verifiedSources.push(eventSource);
           } catch (error) {
+            // These codes come from Google after the broker has resolved the exact destination.
+            const providerRejected = Object.hasOwn(VALIDATION_CODES, error?.code);
+            if (providerRejected) authorizedSources.add(eventSource);
             const reason = operationError(error, 'delivery');
-            row.error ||= reason;
-            if (!['scope_denied', 'data_manager_destination_not_found', 'data_manager_validation_unconfirmed'].includes(error?.code)) break;
+            if (error?.code === 'scope_denied') row.error = reason;
+            else row.error ||= reason;
+            if (!providerRejected && !['scope_denied', 'data_manager_validation_unconfirmed'].includes(error?.code)) break;
           }
         }
         if (verifiedSources.length === sources.length) row.state = 'verified';
         else if (verifiedSources.length) row.verified_sources = verifiedSources;
+        if (authorizedSources.size > verifiedSources.length) row.authorized_sources = [...authorizedSources];
         continue;
       }
       const response = await upload({ customerId: context.accountId, loginCustomerId: context.loginCustomerId, accessToken,
