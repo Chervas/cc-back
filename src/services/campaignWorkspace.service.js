@@ -307,7 +307,9 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     forms: record?.config?.features?.form_intercept_enabled === true,
     phone: record?.config?.features?.tel_modal_enabled === true,
   }]));
-  const receipts = await loadWebReceiptEvidence({ models, campaigns, captureByClinic, now, transaction });
+  const pagesByCampaign = new Map(campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination))
+    .map(campaign => [campaign.id, landingPages(campaign, installations.get(campaign.clinicId), now)]));
+  const receipts = await loadWebReceiptEvidence({ models, campaigns, captureByClinic, pagesByCampaign, now, transaction });
   const evidence = await loadNativeFormEvidence({ models, campaigns, selectedClinics, scope, now, transaction });
   for (const [id, value] of await loadGoogleNativeEvidence({ models, campaigns, selectedClinics, scope, now, transaction })) evidence.set(id, value);
   const whatsappByClinic = new Map();
@@ -317,11 +319,12 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
     if (!installation) continue;
     const { record, revision } = installation;
     const receipt = receipts.get(campaign.id);
-    const pages = landingPages(campaign, installation, now);
+    const pages = pagesByCampaign.get(campaign.id);
     const destinationsVerified = areDestinationsCurrent(campaign, now);
     const ready = destinationsVerified && pages.length > 0 && pages.every(page => page.status === 'verified');
     const capture = captureByClinic.get(campaign.clinicId);
     const received = new Set(receipt?.receivedKeys || []);
+    const bookingFormsReceived = new Set(receipt?.bookingFormReceiptKeys || []);
     const formCaptureDisabled = ({ serverForm, contactActions }) => capture?.forms === false && !serverForm
       && (contactActions?.form === true || contactActions?.booking === 'form_detected');
     const standardCapture = ({ serverForm, contactActions }) => serverForm
@@ -384,6 +387,7 @@ async function loadWebEvidence({ models, campaigns, selectedClinics, groups, sco
         const reception = !needsCapture.has(id) || whatsappActive ? 'awaiting_contact'
           : whatsappCanCover ? 'whatsapp_capture_required' : 'web_capture_required';
         return { url, status, ...(contactActions ? { contactActions } : {}), received: received.has(id),
+          ...(bookingFormsReceived.has(id) ? { bookingFormReceived: true } : {}),
           ...(ready && !received.has(id) ? { reception } : {}), ...(consentCacheStale ? { consentCacheStale } : {}),
           ...(formCaptureDisabled(page) ? { formCaptureDisabled: true } : {}),
           ...(formProbe ? { formProbe } : {}), attributed: receipt?.attributedKeys?.includes(id) === true };

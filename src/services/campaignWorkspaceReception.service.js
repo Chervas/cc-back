@@ -49,7 +49,7 @@ async function recordRepeatedPhoneReceipt({ models, leadId, clinicId, eventId, r
   });
 }
 
-async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now = new Date(), transaction = null }) {
+async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, pagesByCampaign = new Map(), now = new Date(), transaction = null }) {
   const eligible = campaigns.filter(campaign => campaign.assigned && ['web', 'mixed'].includes(campaign.destination));
   if (!eligible.length) return new Map();
   const advertisedPages = new Set(eligible.flatMap(campaign => campaign.urls.map(url => `${campaign.clinicId}:${destinationKey(url)}`)));
@@ -86,6 +86,7 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
   ]);
   const receipts = new Map();
   const campaignReceipts = new Map();
+  const formReceipts = new Set();
   const attributedReceipts = new Set();
   const campaignCandidates = [];
   const originalLeads = new Map();
@@ -120,7 +121,11 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     if (!page) continue;
     const appointment = row['leadIntake.external_source'] === 'wordpress_appointment';
     if (captureByClinic.get(Number(row.clinic_id))?.forms || appointment) {
-      recordReceipt(row.clinic_id, destinationIdentifier(page), row.created_at);
+      const pageId = destinationIdentifier(page);
+      recordReceipt(row.clinic_id, pageId, row.created_at);
+      if (isRecent(+new Date(row.created_at)) && !['google_lead_form', 'meta_leadgen'].includes(row['leadIntake.external_source'])) {
+        formReceipts.add(`${Number(row.clinic_id)}:${pageId}`);
+      }
     }
     // A later form can reuse the same lead. Only the original form can prove its landing.
     const original = row.event_id && row.event_id === row['leadIntake.event_id'];
@@ -182,8 +187,12 @@ async function loadWebReceiptEvidence({ models, campaigns, captureByClinic, now 
     const dates = identifiers.map(identifier => identifier ? Math.max(receipts.get(`${campaign.clinicId}:${identifier}`) || 0,
       campaignReceipts.get(campaignKey(identifier)) || 0) : null);
     const complete = dates.length > 0 && dates.every(Boolean);
+    const bookingFormReceiptKeys = (pagesByCampaign.get(campaign.id) || [])
+      .filter(page => page.bookingFormDestination && formReceipts.has(`${campaign.clinicId}:${page.bookingFormDestination}`))
+      .map(page => page.id);
     return [campaign.id, { checked: complete, ready: complete,
       receivedKeys: identifiers.filter((_id, index) => !!dates[index]),
+      ...(bookingFormReceiptKeys.length ? { bookingFormReceiptKeys } : {}),
       attributedKeys: identifiers.filter(identifier => identifier && attributedReceipts.has(campaignKey(identifier))),
       checkedAt: complete ? new Date(Math.min(...dates)).toISOString() : null,
       detail: complete ? 'Han llegado contactos a Interesados desde todas las páginas de los anuncios en los últimos siete días.'

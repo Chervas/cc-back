@@ -43,6 +43,28 @@ test('all advertised destinations need their own receipt; no event is not a prov
   assert.equal(result.get(campaign.id).checked, false);
   assert.equal((await load([])).get(campaign.id).checked, false);
 });
+test('a recent receipt on the exact linked booking form only proves that form in its clinic', async () => {
+  const booking = 'https://clinic.example/pedir-hora/?service=1';
+  const id = destinationIdentifier(destinationKey(campaign.urls[0]));
+  const page = { id, bookingFormDestination: destinationIdentifier(destinationKey(booking)) };
+  const pagesByCampaign = new Map([[campaign.id, [page]]]);
+  const row = { ...event, page_url: booking + '&utm_source=google' };
+  const observe = async (fixture, forms = true) => (await loadWebReceiptEvidence({
+    models: { LeadIntake: {}, FormSubmissionEvent: { findAll: async () => [fixture] } },
+    campaigns: [campaign], captureByClinic: new Map([[1, { forms }], [2, { forms }]]), pagesByCampaign, now,
+  })).get(campaign.id);
+  const positive = await observe(row);
+  assert.deepEqual(positive.bookingFormReceiptKeys, [id]);
+  assert.deepEqual(positive.receivedKeys, []);
+  assert.deepEqual(positive.attributedKeys, []);
+  assert.equal(positive.ready, false);
+  for (const mismatch of [{ page_url: 'https://clinic.example/pedir-hora/?service=2' },
+    { clinic_id: 2, 'leadIntake.clinica_id': 2 }, { created_at: new Date('2026-09-01T10:00:00Z') },
+    { 'leadIntake.external_source': 'meta_leadgen' }]) {
+    assert.equal((await observe({ ...row, ...mismatch })).bookingFormReceiptKeys, undefined);
+  }
+  assert.equal((await observe(row, false)).bookingFormReceiptKeys, undefined);
+});
 test('a booking on another page proves only the selected Google campaign and same-site landing', async () => {
   const google = { ...campaign, provider: 'google_ads', account_id: '5369171649', campaign_id: '42' };
   const another = { ...google, id: 'g:1:3', campaign_id: '43' };

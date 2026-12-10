@@ -140,7 +140,8 @@ function assessCampaignPreparation(campaign, evidence = {}) {
     detail: evidence.reception?.detail || 'Falta comprobar que los contactos de cada página de los anuncios aparecen en Interesados.',
     ...(campaign.provider === 'google_ads' && campaign.destination === 'web' && campaign.status === 'ENABLED'
       && !campaign.paused && campaign.destinationComplete === true && evidence.webReception?.configured === true
-      && evidence.webPages?.length && evidence.webPages.every(page => page.status === 'verified' && (page.received || page.formProbe === 'verified'))
+      && evidence.webPages?.length && evidence.webPages.every(page => page.status === 'verified'
+        && (page.received || page.formProbe === 'verified' || page.bookingFormReceived === true))
       ? { googleFormTestVerified: true } : {}) };
   return { ...base, ready: true, action: null, reason: null, title: 'Recepción comprobada', detail: evidence.reception.detail };
 }
