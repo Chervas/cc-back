@@ -8,6 +8,7 @@ const STATUS = Object.freeze({
   optimization_conflict: 409, optimization_expired: 409, optimization_busy: 409, optimization_cooldown: 409,
   optimization_reviewed: 409, optimization_review_pending: 409,
   business_profile_mutation_busy: 409, business_profile_regular_hours_required: 409,
+  business_profile_location_unavailable: 404,
   idempotency_conflict: 409, outcome_unknown: 409, rate_limited: 429,
   meta_lead_receipt_review_required:409,
   whatsapp_capacity_concurrency: 429, whatsapp_capacity_minute: 429, whatsapp_capacity_fairness: 429, whatsapp_broker_draining: 503,

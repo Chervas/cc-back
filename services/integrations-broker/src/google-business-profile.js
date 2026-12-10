@@ -32,7 +32,8 @@ function createGoogleBusinessProfileOperations({ http, cursor, oauth }) {
         path = `/v4/${resource.parent}/${segment}`; params.set('pageSize', family === 'reviews' ? '50' : '100');
         if (payload.pageToken !== null) params.set('pageToken', cursor.open(payload.pageToken, scope));
       }
-      const raw = await http({ hostname, path: path + (params.size ? '?' + params : ''), token: secret, signal });
+      const raw = await http({ hostname, path: path + (params.size ? '?' + params : ''), token: secret, signal,
+        ...(family === 'details' ? { businessProfileDetails: true } : {}) });
       const projected = contract.project(operation, raw, resource, payload);
       if (Object.hasOwn(payload, 'pageToken')) {
         if (raw.nextPageToken !== undefined && raw.nextPageToken !== null && typeof raw.nextPageToken !== 'string') fail('provider_failed');

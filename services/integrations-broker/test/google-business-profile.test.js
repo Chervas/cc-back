@@ -62,6 +62,8 @@ test('six fixed reads preserve projected contracts without caching content or cr
     await assert.rejects(f.execute(command), { code: 'outcome_unknown' });
   }
   assert.equal(seen.length, 6); assert.match(seen[0].path, /^\/v1\/locations\/456\?readMask=/);
+  assert.equal(seen[0].businessProfileDetails, true);
+  assert(seen.slice(1).every(request => request.businessProfileDetails === undefined));
   assert.equal(seen[1].path, '/v1/locations/456/VoiceOfMerchantState');
   const metricParams = new URL('https://example.invalid' + seen[2].path).searchParams;
   assert.deepEqual(metricParams.getAll('dailyMetrics'), [...contract.METRICS]); assert.equal(metricParams.get('dailyRange.start_date.year'), '2026');
@@ -182,6 +184,13 @@ test('Google HTTPS transport pins method, hosts, TLS and caps responses, timeout
   await assert.rejects(transport({ status: 302, redirect: true })(read), { code: 'provider_failed' });
   await assert.rejects(transport({ oversized: true })(read), { code: 'provider_failed' });
   await assert.rejects(transport({ status: 401, value: { error: ACCESS } })(read), { code: 'provider_unauthorized' });
+  const missing = { status: 404, value: { error: { status: 'NOT_FOUND', message: ACCESS } } };
+  const details = { ...read, hostname: 'mybusinessbusinessinformation.googleapis.com', path: '/v1/locations/456?readMask=name,title' };
+  await assert.rejects(transport(missing)({ ...details, businessProfileDetails: true }),
+    { code: 'business_profile_location_unavailable', message: 'business_profile_location_unavailable' });
+  await assert.rejects(transport(missing)(details), { code: 'provider_failed' });
+  await assert.rejects(transport(missing)({ ...read, businessProfileDetails: true }), { code: 'invalid_request' });
+  await assert.rejects(transport({ ...missing, value: {} })({ ...details, businessProfileDetails: true }), { code: 'provider_failed' });
   await assert.rejects(transport({ status: 400, value: { error: 'invalid_grant', error_description: REFRESH } })({ hostname: 'oauth2.googleapis.com', path: '/token', form: 'fictitious=1' }), { code: 'credential_revoked' });
   const keepAlive = setInterval(() => {}, 100); try { await assert.rejects(transport({ slow: true })(read), { code: 'provider_timeout' }); } finally { clearInterval(keepAlive); }
 });

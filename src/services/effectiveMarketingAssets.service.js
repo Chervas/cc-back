@@ -3,6 +3,7 @@
 const { Op } = require('sequelize');
 const db = require('../../models');
 const { metaGet } = require('../lib/metaClient');
+const { profileUnavailable } = require('../lib/businessProfileSyncAvailability');
 const {
   normalizeScope,
   resolveMetaConnectionForScope,
@@ -943,6 +944,7 @@ function serializeGoogleProperty(section, row, scope) {
     location_id: cleanString(row.location_id),
     name: cleanString(row.location_name),
     sync_status: cleanString(row.sync_status),
+    ...(profileUnavailable(row) ? { profile_unavailable: true } : {}),
     verified: parseBoolean(row.is_verified, false),
     suspended: parseBoolean(row.is_suspended, false),
     last_synced_at: row.last_synced_at || null

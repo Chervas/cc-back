@@ -135,14 +135,20 @@ function testMatchingFreshJobStillReportsSyncing() {
 
 function testBusinessProfileReviewListsOnlyPendingProfilesAndOnlySelectableClinics() {
   const lastSync = '2026-08-23T12:00:00Z';
+  const { profileBinding } = require('../../lib/businessProfileSyncAvailability');
+  const missing = { clinica_id: 35, name: ' Nou Barris ', last_synced_at: lastSync, sync_status: 'error',
+    location_id: 'private', google_connection_id: 18, broker_read_connection_ref: 'conn', broker_read_asset_ref: 'asset' };
+  missing.raw_payload = { clinicaclick_unavailable_profile_binding: profileBinding(missing) };
   const result = __testing.businessProfileLocationsToReview([
-    { clinic_id: 35, name: ' Nou Barris ', last_synced_at: lastSync, sync_status: 'error', location_id: 'private' },
+    missing,
+    { ...missing, name: 'Conexión cambiada', google_connection_id: 19 },
     { clinic_id: 56, name: 'Sant Martí', last_synced_at: lastSync, sync_status: 'completed' },
     { clinic_id: 81, name: 'Ficha compartida', last_synced_at: lastSync, sync_status: 'partial' },
     { clinica_id: 72, location_name: 'BS Medical', sync_status: 'pending' },
   ], { clinicIds: [35, 56, 72] });
   assert.deepEqual(result, [
-    { name: 'Nou Barris', clinicId: 35, lastSync },
+    { name: 'Nou Barris', clinicId: 35, lastSync, requiresConnection: true },
+    { name: 'Conexión cambiada', clinicId: 35, lastSync },
     { name: 'Ficha compartida', clinicId: null, lastSync },
     { name: 'BS Medical', clinicId: 72, lastSync: null },
   ]);
