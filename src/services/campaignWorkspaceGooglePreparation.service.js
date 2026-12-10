@@ -195,14 +195,24 @@ async function checkConversions(context, { list = listConversionActions, ensureT
         await guard();
         const runtime = await assertGoogleAdsGrantTransport(context.brokerGrant);
         const sources = NATIVE_LIFECYCLE_EVENTS.includes(row.event) ? ['WEB', 'OTHER'] : ['WEB'];
+        const verifiedSources = [];
         for (const eventSource of sources) {
-          const response = await runtime.broker.conversion(runtime.account, runtime.brokerContext, 'validate', {
-            conversionActionId: action.id, eventName: row.event, eventSource, checkDelivery: true,
-          }, { requestId: crypto.randomUUID(), beforeExecute: guard, timeoutMs: remaining(12000) });
-          if (response?.validated !== true || response.warningCount !== 0) fail('data_manager_validation_unconfirmed');
-          if (response.deliveryAuthorized !== true) fail('workspace_google_transport_permission_pending');
+          try {
+            const response = await runtime.broker.conversion(runtime.account, runtime.brokerContext, 'validate', {
+              conversionActionId: action.id, eventName: row.event, eventSource, checkDelivery: true,
+            }, { requestId: crypto.randomUUID(), beforeExecute: guard, timeoutMs: remaining(12000) });
+            if (response?.validated !== true || response.warningCount !== 0) fail('data_manager_validation_unconfirmed');
+            if (response.deliveryAuthorized !== true) fail('workspace_google_transport_permission_pending');
+            verifiedSources.push(eventSource);
+          } catch (error) {
+            const reason = operationError(error, 'delivery');
+            row.error ||= reason;
+            if (!['scope_denied', 'data_manager_destination_not_found', 'data_manager_validation_unconfirmed'].includes(error?.code)) break;
+          }
         }
-        row.state = 'verified'; row.error = null; continue;
+        if (verifiedSources.length === sources.length) row.state = 'verified';
+        else if (verifiedSources.length) row.verified_sources = verifiedSources;
+        continue;
       }
       const response = await upload({ customerId: context.accountId, loginCustomerId: context.loginCustomerId, accessToken,
         conversionAction: action.resource_name, conversionDateTime: now(), externalId: `cc-check-${crypto.randomUUID()}`,

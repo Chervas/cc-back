@@ -18,7 +18,7 @@ function project(family, data, requestId, input) {
     || data.authorizationId !== (family === 'authorize' ? requestId : input.authorizationId) || !uuid(data.planId)
     || !['active', 'revoked'].includes(data.state) || family === 'authorize' && (data.state !== 'active' || data.planId !== input.planId)
     || family === 'revoke' && data.state !== 'revoked' || !Array.isArray(data.destinations)
-    || data.destinations.length < 1 || data.destinations.length > 5) fail('broker_response_invalid');
+    || data.destinations.length < 1 || data.destinations.length > EVENTS.length) fail('broker_response_invalid');
   const events = new Set(), ids = new Set();
   for (const row of data.destinations) {
     if (!exact(row, 'event,conversionActionId,sources') || !EVENTS.includes(row.event) || events.has(row.event)

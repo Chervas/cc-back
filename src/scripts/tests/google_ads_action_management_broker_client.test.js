@@ -73,6 +73,20 @@ test('four operations retain the caller command UUID, opaque account scope and b
   }
   assert.equal(require.cache[require.resolve('../../../models')], undefined);
 });
+test('a complete workspace plan survives preparation, apply and status readback', async () => {
+  const f = await fixture(), planId = randomUUID();
+  const events = ['lead', 'callback_requested', 'whatsapp_received', 'schedule', 'appointment_attended', 'treatment_completed'];
+  const changes = events.map(event => ({ event, actionId: null, change: 'create' }));
+  const results = changes.map((row, index) => ({ ...row, actionId: String(456 + index) }));
+  f.local.mutate = ({ data }) => {
+    data.changes = changes;
+    if (f.local.calls.length > 1) { data.state = 'applied'; data.results = results; }
+  };
+  const prepared = await f.invoke('prepare', { ...input(), targets: changes.map(({ event }) => ({ event, actionId: null })) }, { requestId: planId });
+  assert.deepEqual(prepared.changes, changes);
+  assert.deepEqual((await f.invoke('apply', { planId })).results, results);
+  assert.deepEqual((await f.invoke('status', { planId })).results, results);
+});
 test('action management defaults closed independently of ordinary reads and Data Manager', async () => {
   const keys = ['GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED', 'GOOGLE_ADS_ACTION_MANAGEMENT_BROKER_ENABLED'];
   const previous = keys.map(key => process.env[key]);

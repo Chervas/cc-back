@@ -37,6 +37,16 @@ test('three destination operations preserve caller UUID, opaque account scope an
   }
   assert.equal(require.cache[require.resolve('../../../models')], undefined);
 });
+test('the six workspace events retain their exact authorization and revocation targets', async () => {
+  const f = await fixture(), requestId = randomUUID();
+  const targets = ['lead', 'callback_requested', 'whatsapp_received', 'schedule', 'appointment_attended', 'treatment_completed']
+    .map((event, index) => ({ event, sources: index < 3 ? ['WEB'] : ['WEB', 'OTHER'] }));
+  const destinations = targets.map((row, index) => ({ ...row, conversionActionId: String(456 + index) }));
+  f.local.mutate = ({ data }) => { data.destinations = destinations; };
+  assert.deepEqual((await f.invoke('authorize', { planId: f.local.planId, targets }, { requestId })).destinations, destinations);
+  assert.deepEqual((await f.invoke('status', { authorizationId: requestId })).destinations, destinations);
+  assert.deepEqual((await f.invoke('revoke', { authorizationId: requestId })).destinations, destinations);
+});
 test('early withdrawal receipt is bound to the original plan and selection', async () => {
   const f = await fixture(), value = input(); f.local.planId = value.planId;
   const payload = { authorizationId: randomUUID(), input: value };

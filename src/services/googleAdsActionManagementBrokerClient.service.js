@@ -23,7 +23,7 @@ function project(family, data, requestId, input) {
     || prepare && data.state !== 'prepared' || family === 'apply' && data.state !== 'applied'
     || family === 'validate' && data.state === 'attempted' || validating && data.validated !== true
     || !Number.isSafeInteger(data.expiresAt) || data.expiresAt < 1
-    || !Array.isArray(data.changes) || !data.changes.length || data.changes.length > 5) fail('broker_response_invalid');
+    || !Array.isArray(data.changes) || !data.changes.length || data.changes.length > C.EVENTS.length) fail('broker_response_invalid');
   const events = new Set(), ids = new Set();
   for (const row of data.changes) {
     if (!exact(row, 'event,actionId,change') || !C.EVENTS.includes(row.event) || events.has(row.event)
