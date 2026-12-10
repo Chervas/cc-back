@@ -6,7 +6,12 @@ const { createGoogleAdsBroker } = require('../../services/googleAdsBroker.servic
 const { scopeFixture } = require('./fixtures/google_ads_broker_scope.fixture');
 const { actionsEnabled, destinationsEnabled, activeMeasurementEnrollment } = require('../../services/googleAdsActionManagementAvailability');
 const C = require('../../../services/integrations-broker/src/google-action-management-contract');
+const { EVENTS } = require('../../../services/integrations-broker/src/google-conversion-events');
+const { MAX_GOOGLE_CONVERSION_EVENTS } = require('../../../services/platform-audit/src/google-conversion-event-limit');
 const input = () => ({ mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] });
+test('the durable audit accepts the full Google conversion catalogue', () => {
+  assert.equal(MAX_GOOGLE_CONVERSION_EVENTS, EVENTS.length);
+});
 test('a configured CRM pilot exposes action creation and destinations only for its exact account', () => {
   const env = {
     GOOGLE_ADS_BROKER_ENABLED: 'true', GOOGLE_ADS_CONVERSIONS_BROKER_ENABLED: 'true',
