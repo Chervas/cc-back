@@ -12,6 +12,7 @@ function destinationRows() {
     asset_groups: [row({ assetGroup: { id: '80', campaign: `customers/${CUSTOMER}/campaigns/30`, finalUrls: ['https://clinic.example/pmax'] } })],
     asset_group_forms: [form('52', 'assetGroupAsset', { assetGroup: { id: '80', campaign: `customers/${CUSTOMER}/campaigns/30` } })],
     ads: [row({ adGroup: { id: '40' }, adGroupAd: { ad: { id: '60', type: 'RESPONSIVE_SEARCH_AD', finalUrls: ['https://clinic.example/visit'] } } })],
+    expanded_landing_pages: [row({ expandedLandingPageView: { expandedFinalUrl: 'https://clinic.example/observed' } })],
     account_sitelinks: [sitelink('70', 'customerAsset', 'account')],
     campaign_sitelinks: [sitelink('71', 'campaignAsset', 'campaign')],
     ad_group_sitelinks: [sitelink('72', 'adGroupAsset', 'ad-group', { adGroup: { id: '40' } })],
@@ -24,6 +25,6 @@ const sectionForQuery = query => {
     ad_group_asset: 'ad_group_sitelinks', asset_group_asset: 'asset_group_sitelinks' }[resource];
   return { campaign: 'campaign', ad_group: 'ad_groups', campaign_asset: 'campaign_forms',
     customer_asset: 'account_forms', ad_group_asset: 'ad_group_forms', asset_group: 'asset_groups',
-    asset_group_asset: 'asset_group_forms', ad_group_ad: 'ads' }[resource];
+    asset_group_asset: 'asset_group_forms', ad_group_ad: 'ads', expanded_landing_page_view: 'expanded_landing_pages' }[resource];
 };
 module.exports = { destinationRows, sectionForQuery };

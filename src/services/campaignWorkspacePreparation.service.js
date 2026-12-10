@@ -107,6 +107,18 @@ function assessCampaignPreparation(campaign, evidence = {}) {
   if (!campaign.assigned) return { ...base, action: 'assign', reason: 'clinic_required', title: 'Confirmar la clínica',
     detail: 'La cuenta es compartida. Confirma qué clínica debe recibir sus interesados.' };
   const nativeDestination = ['native', 'mixed'].includes(campaign.destination);
+  if (campaign.googleDynamicDestinations) {
+    const observed = campaign.googleDynamicDestinations === 'observed';
+    const details = {
+      pending: 'ClinicaClick comprobará qué páginas ha usado Google.',
+      no_clicks: 'Google aún no muestra páginas con clics en los últimos 7 días.',
+      unresolved: 'Las páginas del informe de Google requieren una revisión adicional.',
+      unavailable: 'Aún no hemos podido consultar las páginas utilizadas.',
+    };
+    return { ...base, title: observed ? 'Destinos de Google Ads' : 'Google puede elegir otras páginas',
+      detail: observed ? 'Mostramos las páginas configuradas y las que recibieron clics en los últimos 7 días. Google puede usar otras páginas.'
+        : details[campaign.googleDynamicDestinations] };
+  }
   if (campaign.destinationCheckedAt && (campaign.destinationComplete === false
     || !nativeDestination && evidence.reception?.state === 'unverified')) return { ...base,
     detail: 'La última comprobación no cubre todos los destinos de esta campaña. Revisa los destinos y formularios detectados.' };

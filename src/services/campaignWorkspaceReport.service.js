@@ -90,6 +90,18 @@ function metaDestinationCoverage(detection, now) {
   return { metaUnknownAdCount: detection.unknown_ad_count, metaUnknownAdIds: pendingAds };
 }
 
+function googleDynamicPages(detection, providerCheck, now) {
+  const checkedAt = observationTime(detection?.checked_at, now);
+  if (detection?.source !== 'workspace_google_ads' || detection.status !== 'checked'
+    || !detection.unknown_reasons?.includes('dynamic_web_destinations') || providerCheck?.status || checkedAt === null
+    || +now - checkedAt >= DAY) return null;
+  const report = detection.expanded_landing_pages;
+  return {
+    status: ['observed', 'no_clicks', 'unresolved', 'unavailable'].includes(report?.status) ? report.status : 'pending',
+    urls: report?.status === 'observed' && Array.isArray(report.urls) ? report.urls : [],
+  };
+}
+
 // Reviewed assignments win. A shared account never implicitly belongs to every clinic mapped to it.
 function visibleCampaigns({ scope, mappings, assignments, inventory, now = new Date() }) {
   const clinics = new Set(scope.clinicIds.map(Number));
@@ -126,8 +138,10 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
     const detection = (identity.provider === 'google_ads' && googleDestinationDetection(item.destination_detection)) || item.destination_detection;
     const verifiedSource = ['workspace_meta_graph', 'workspace_google_ads'].includes(detection?.source);
     const providerCheck = identity.provider === 'meta_ads' ? destinationCheck(detection) : googleDestinationCheck(detection, now);
-    const observedUrls = identity.provider === 'google_ads' && providerCheck.status === 'failed' && !detection?.urls?.length
+    const dynamicPages = identity.provider === 'google_ads' && assignedClinic ? googleDynamicPages(detection, providerCheck, now) : null;
+    const configuredUrls = identity.provider === 'google_ads' && providerCheck.status === 'failed' && !detection?.urls?.length
       ? item.destination_detection?.urls : detection?.urls;
+    const observedUrls = [...new Set([...(Array.isArray(configuredUrls) ? configuredUrls : []), ...(dynamicPages?.urls || [])])];
     result.set(key, {
       ...identity, id: key, name: item.campaign_name || identity.campaign_id,
       clinicId: assignedClinic, assigned: !!assignedClinic, accountName: item.account_name || identity.account_id,
@@ -140,11 +154,12 @@ function visibleCampaigns({ scope, mappings, assignments, inventory, now = new D
       destinationComplete: verifiedSource && detection.complete === true && !providerCheck?.status,
       ...(identity.provider === 'google_ads' && assignedClinic ? googleTrackingCheck(item.destination_detection, detection, now) : {}),
       ...(identity.provider === 'google_ads' && assignedClinic ? googleBiddingObservation(identity, detection, now) : {}),
+      ...(dynamicPages ? { googleDynamicDestinations: dynamicPages.status } : {}),
       ...(identity.provider === 'meta_ads' && ['ads', 'lead_forms'].includes(detection?.read_method)
         ? { destinationReadMethod: detection.read_method } : {}),
       ...(identity.provider === 'meta_ads' && assignedClinic ? metaDestinationCoverage(detection, now) : {}),
       ...(providerCheck?.status ? { destinationCheck: providerCheck } : {}),
-      urls: (Array.isArray(observedUrls) ? observedUrls : []).filter(url => {
+      urls: observedUrls.filter(url => {
         try { const parsed = new URL(url); return ['https:', 'http:'].includes(parsed.protocol) && !parsed.username && !parsed.password; } catch (_) { return false; }
       }),
       lastSeenAt: item.last_seen_at || null,

@@ -144,7 +144,7 @@ function needsSetupCheck(campaign, now, env = process.env, owner = null, inspect
   if (!freshObservation(campaign.lastSeenAt, now)) return false;
   const retryAt = campaign.provider === 'meta_ads' ? Date.parse(campaign.destinationCheck?.retryAt) : NaN;
   if (Number.isFinite(retryAt)) return retryAt <= +now;
-  if (needsAdsDestinationRead(campaign, env, owner)) return true;
+  if (needsAdsDestinationRead(campaign, env, owner) || campaign.googleDynamicDestinations === 'pending') return true;
   if (campaign.destinationCheck?.status) return false;
   const checkedAt = new Date(campaign.destinationCheckedAt || '').getTime();
   return !Number.isFinite(checkedAt) || checkedAt > +now || +now - checkedAt >= DAY_MS;

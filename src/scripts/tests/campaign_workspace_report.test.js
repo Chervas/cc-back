@@ -31,6 +31,25 @@ test('a known missing campaign suffix provides only an observation for an assign
   assert.equal(withObservation({}, { scope: { clinicIds: [1, 2], groupId: 55 }, mappings: [groupOwner] }).googleTrackingCheckedAt, undefined);
 });
 
+test('expanded Google landing pages supplement only an assigned campaign and never certify all its destinations', () => {
+  const { pendingLandingChecks } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const destination = { source: 'workspace_google_ads', version: 1, status: 'checked', complete: false,
+    checked_at: now.toISOString(), kind: 'web', urls: ['https://clinic.example/configured'], unknown_reasons: ['dynamic_web_destinations'],
+    expanded_landing_pages: { status: 'observed', urls: ['https://clinic.example/configured', 'https://clinic.example/actual'] } };
+  const args = { now, inventory: [{ ...inventory[0], destination_detection: { workspace_google: destination } }] };
+  const [campaign] = visible(args);
+  assert.equal(campaign.googleDynamicDestinations, 'observed');
+  assert.deepEqual(campaign.urls, ['https://clinic.example/configured', 'https://clinic.example/actual']);
+  assert.equal(campaign.destinationComplete, false);
+  const installation = { domains: ['clinic.example'], observations: {} };
+  assert.equal(pendingLandingChecks(campaign, installation, now), true);
+  assert.equal(pendingLandingChecks(campaign, installation, new Date(+now + 86400000)), false);
+  const [shared] = visible({ ...args, scope: { clinicIds: [1, 2], groupId: 55 },
+    mappings: [{ ...owner, clinicId: null, groupId: 55 }] });
+  assert.equal(shared.googleDynamicDestinations, undefined);
+  assert.deepEqual(shared.urls, ['https://clinic.example/configured']);
+});
+
 test('a fresh full tracking observation takes priority over a newer campaign-only check', () => {
   const date = now.toISOString();
   const nightly = '2026-09-10T11:00:00.000Z';

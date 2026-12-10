@@ -116,7 +116,8 @@ test('broker PMax discovery keeps asset-group overrides and distinguishes dynami
   const result = f.state.cached.destination_detection.workspace_google;
   assert.equal(result.status, 'checked'); assert.equal(result.complete, false);
   assert.ok(result.unknown_reasons.includes('dynamic_web_destinations'));
-  assert.deepEqual(result.forms.map(row => row.form_id), ['52']); assert.equal(f.state.commands.length, 12);
+  assert.deepEqual(result.forms.map(row => row.form_id), ['52']); assert.equal(f.state.commands.length, 13);
+  assert.deepEqual(result.expanded_landing_pages, { status: 'observed', urls: ['https://clinic.example/observed'], unresolved: false });
   assert.ok(result.urls.includes('https://clinic.example/asset-group'));
 });
 test('a changed ACL, account selection, clinic assignment or original broker binding interrupts reads and prevents a green result', async t => {

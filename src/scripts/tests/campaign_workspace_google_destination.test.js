@@ -14,7 +14,8 @@ function discovery() {
   const data = { campaign: [row({ campaign: { id: '30', advertisingChannelType: 'SEARCH' } })],
     ad_group: [row({ adGroup: { id: '40' } })], campaign_asset: [form('50')], customer_asset: [], ad_group_asset: [],
     asset_group: [], asset_group_asset: [], ad_group_ad: [row({ adGroup: { id: '40' }, adGroupAd: { ad: { id: '60', type: 'RESPONSIVE_SEARCH_AD', finalUrls: ['https://clinic.example/visit'] } } })],
-    campaign_asset_sitelinks: [], customer_asset_sitelinks: [], ad_group_asset_sitelinks: [], asset_group_asset_sitelinks: [] };
+    campaign_asset_sitelinks: [], customer_asset_sitelinks: [], ad_group_asset_sitelinks: [], asset_group_asset_sitelinks: [],
+    expanded_landing_page_view: [] };
   const calls = [];
   const read = async input => {
     calls.push(input);
@@ -97,10 +98,23 @@ test('PMax includes asset group desktop and mobile URLs and does not claim exhau
     finalUrls: ['https://clinic.example/visit'], finalMobileUrls: ['https://clinic.example/mobile'] } })];
   let result = await h.run(); assert.equal(result.complete, false); assert.ok(result.unknown_reasons.includes('dynamic_web_destinations'));
   assert.equal(result.urls.length, 2);
+  assert.equal(result.expanded_landing_pages.status, 'no_clicks');
+  h.data.expanded_landing_page_view = [
+    row({ expandedLandingPageView: { expandedFinalUrl: 'https://clinic.example/observed?gclid=FAKE_CLICK' } }),
+    row({ expandedLandingPageView: { expandedFinalUrl: 'https://clinic.example/booking?campaign=FAKE_VALUE' } }),
+  ];
+  result = await h.run();
+  assert.equal(result.complete, false);
+  assert.deepEqual(result.expanded_landing_pages, { status: 'observed', urls: ['https://clinic.example/observed'], unresolved: true });
+  h.data.expanded_landing_page_view[0].campaign.id = '31';
+  result = await h.run();
+  assert.equal(result.expanded_landing_pages.status, 'unavailable');
+  assert.equal(result.urls.length, 2);
   h.data.campaign[0].campaign.assetAutomationSettings = [{
     assetAutomationType: 'FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION', assetAutomationStatus: 'OPTED_OUT',
   }];
   result = await h.run(); assert.equal(result.complete, true);
+  assert.equal(result.expanded_landing_pages, undefined);
   for (const settings of [[], [{ assetAutomationType: 'TEXT_ASSET_AUTOMATION', assetAutomationStatus: 'OPTED_OUT' }],
     [{ assetAutomationType: 'FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION', assetAutomationStatus: 'OPTED_IN' }],
     [{ assetAutomationType: 'FINAL_URL_EXPANSION_TEXT_ASSET_AUTOMATION', assetAutomationStatus: 'UNKNOWN' }]]) {

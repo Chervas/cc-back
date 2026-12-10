@@ -1,12 +1,15 @@
 'use strict';
 const { fail } = require('./errors');
+const { isTrackingParameter, webUrl } = require('./meta-marketing-ad-destinations');
 
 const MAX_ROWS = 2000;
+const EXPANDED_PAGES = 'expanded_landing_pages';
+const MAX_EXPANDED_PAGES = 100;
 const SITELINK_SECTIONS = Object.freeze({ account_sitelinks: ['customer_asset', 'customerAsset'],
   campaign_sitelinks: ['campaign_asset', 'campaignAsset'], ad_group_sitelinks: ['ad_group_asset', 'adGroupAsset'],
   asset_group_sitelinks: ['asset_group_asset', 'assetGroupAsset'] });
 const SECTIONS = Object.freeze(['campaign', 'ad_groups', 'campaign_forms', 'account_forms',
-  'ad_group_forms', 'asset_groups', 'asset_group_forms', 'ads', ...Object.keys(SITELINK_SECTIONS)]);
+  'ad_group_forms', 'asset_groups', 'asset_group_forms', 'ads', EXPANDED_PAGES, ...Object.keys(SITELINK_SECTIONS)]);
 const id = value => typeof value === 'string' && /^[1-9][0-9]{0,19}$/.test(value);
 const plain = value => value && typeof value === 'object' && !Array.isArray(value);
 const SUFFIX_STATES = ['inherited', 'clinicaclick', 'other', 'conflicting'];
@@ -37,6 +40,11 @@ function query({ section, campaignId }, { customerId } = {}) {
   const formFields = 'asset.id, asset.name, asset.lead_form_asset.headline';
   const campaign = `campaign.id = ${campaignId}`;
   const assetGroup = `asset_group.campaign = 'customers/${customerId}/campaigns/${campaignId}'`;
+  if (section === EXPANDED_PAGES) {
+    return 'SELECT customer.id, campaign.id, expanded_landing_page_view.expanded_final_url, metrics.clicks'
+      + ` FROM expanded_landing_page_view WHERE ${campaign} AND segments.date DURING LAST_7_DAYS AND metrics.clicks > 0`
+      + ` ORDER BY metrics.clicks DESC LIMIT ${MAX_EXPANDED_PAGES}`;
+  }
   if (Object.hasOwn(SITELINK_SECTIONS, section)) {
     const [resource] = SITELINK_SECTIONS[section];
     const scopes = { account_sitelinks: ['', ''], campaign_sitelinks: ['campaign.id, ', `${campaign} AND `],
@@ -80,6 +88,14 @@ function urls(value) {
     return value;
   });
 }
+function observedPage(raw) {
+  const [value] = urls([raw]);
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || [...url.searchParams.keys()].some(key => !isTrackingParameter(key)
+    && !/^cc_gads_(customer|campaign)_id$/i.test(key))) return null;
+  return webUrl(value);
+}
+
 function project(row, { section, campaignId }, { customerId }, { projected = false } = {}) {
   if (!SECTIONS.includes(section) || !plain(row) || row.customer?.id !== customerId) fail('provider_failed');
   const result = { customer: { id: customerId } };
@@ -87,6 +103,13 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
   if (!['account_forms', 'account_sitelinks'].includes(section) && !assetGroupSection) {
     if (row.campaign?.id !== campaignId) fail('provider_failed');
     result.campaign = { id: campaignId };
+  }
+  if (section === EXPANDED_PAGES) {
+    const raw = row.expandedLandingPageView?.expandedFinalUrl;
+    if (projected && raw === null) return { ...result, expandedLandingPageView: { expandedFinalUrl: null } };
+    const url = observedPage(raw);
+    if (projected && raw !== url) fail('provider_failed');
+    return { ...result, expandedLandingPageView: { expandedFinalUrl: url } };
   }
   if (section === 'campaign') {
     Object.assign(result.customer, suffixProjection(row.customer, customerId, campaignId, projected));
@@ -132,4 +155,4 @@ function project(row, { section, campaignId }, { customerId }, { projected = fal
   return result;
 }
 
-module.exports = { MAX_ROWS, SECTIONS, query, project, attributionSuffix, biddingStrategyType };
+module.exports = { MAX_ROWS, EXPANDED_PAGES, MAX_EXPANDED_PAGES, SECTIONS, query, project, attributionSuffix, biddingStrategyType };

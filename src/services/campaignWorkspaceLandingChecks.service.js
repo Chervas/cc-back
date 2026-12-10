@@ -213,7 +213,9 @@ async function recordRenderedContactActions({ models, record, domain, eventSourc
 }
 
 function pendingLandingChecks(campaign, installation, now) {
-  return ['web', 'mixed'].includes(campaign.destination) && areDestinationsCurrent(campaign, now)
+  const observedDynamicPages = campaign.provider === 'google_ads' && campaign.assigned
+    && campaign.googleDynamicDestinations === 'observed' && hasCurrentDestinationObservation(campaign, now);
+  return ['web', 'mixed'].includes(campaign.destination) && (areDestinationsCurrent(campaign, now) || observedDynamicPages)
     && landingPages(campaign, installation, now).some(page => page.due);
 }
 

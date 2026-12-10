@@ -59,9 +59,33 @@ test('all destination sections use fixed read-only queries and project only meta
   }
   assert.equal(f.state.calls.length, destinations.SECTIONS.length);
   for (const call of f.state.calls) {
-    assert.match(call.json.query, /^SELECT .* LIMIT 2001$/);
+    assert.match(call.json.query, /^SELECT .* LIMIT (2001|100)$/);
     assert.doesNotMatch(call.json.query, /submission|delivery_method|webhook|email|phone/);
     assert.equal(call.path, `/v24/customers/${CUSTOMER}/googleAds:search`);
+  }
+});
+test('expanded Google landing URLs are scoped and discard tracking identifiers before leaving the broker', async t => {
+  const f = adsFixture(t);
+  const observed = url => ({ customer: { id: CUSTOMER }, campaign: { id: '30' }, expandedLandingPageView: { expandedFinalUrl: url } });
+  f.state.response = { results: [
+    observed('https://clinic.example/visit?gclid=FICTITIOUS_CLICK&cc_gads_campaign_id=30'),
+    observed('https://clinic.example/visit?utm_campaign=FICTITIOUS_TRACKING#contact'),
+    observed('https://clinic.example/another?route=FICTITIOUS_PARAMETER'),
+    observed('https://clinic.example/second'),
+  ] };
+  const input = payload('expanded_landing_pages');
+  const page = (await f.execute('campaign_destinations', input)).data;
+  const query = f.state.calls[0].json.query;
+  assert.match(query, /FROM expanded_landing_page_view WHERE campaign.id = 30 AND segments.date DURING LAST_7_DAYS AND metrics.clicks > 0/);
+  assert.deepEqual(page.results.map(row => row.expandedLandingPageView.expandedFinalUrl), [
+    'https://clinic.example/visit', null, 'https://clinic.example/second',
+  ]);
+  assert.doesNotMatch(JSON.stringify(page), /FICTITIOUS_|\/another/);
+  assert.deepEqual(contract.projectPage('campaign_destinations', page, input, { customerId: CUSTOMER }, { projected: true }).results, page.results);
+  for (const bad of [{ ...observed('https://clinic.example/second'), campaign: { id: '31' } },
+    observed('https://secret:password@clinic.example/'), observed('javascript:alert(1)')]) {
+    f.state.response = { results: [bad] };
+    await assert.rejects(f.execute('campaign_destinations', input), { code: 'provider_failed' });
   }
 });
 test('destination operation refuses arbitrary queries, owners, injected identifiers and sections before secret reads', async t => {

@@ -172,6 +172,8 @@ function projectAd(row, payload, result, inventory) {
     policySummary: { approvalStatus: enumText(policy?.approvalStatus), reviewStatus: enumText(policy?.reviewStatus) } });
 }
 function rowKey(result) {
+  if (result.expandedLandingPageView) return JSON.stringify([result.customer.id, 'expanded_landing_page',
+    result.campaign.id, result.expandedLandingPageView.expandedFinalUrl]);
   if (result.segments?.conversionAction) return JSON.stringify([result.customer.id, 'conversion_attribution', result.campaign.id, result.segments.conversionAction]);
   if (result.asset || result.assetGroup) return JSON.stringify([result.customer.id, result.campaign?.id,
     result.adGroup?.id, result.assetGroup?.id, result.asset?.id]);
@@ -190,9 +192,11 @@ function projectPage(name, raw, payload, account, options) {
   if (!FAMILIES.includes(name) || !plain(raw) || raw.error || raw.errors || raw.partialFailureError || raw.partial_failure_error
     || raw.results !== undefined && !Array.isArray(raw.results)) fail('provider_failed');
   const rows = raw.results || [];
+  const expandedPages = name === 'campaign_destinations' && payload.section === destinations.EXPANDED_PAGES;
+  if (expandedPages && (rows.length > destinations.MAX_EXPANDED_PAGES || raw.nextPageToken)) fail('provider_failed');
   if (name === 'goal_policy' && payload.section === 'tracking' && rows.length !== 1) fail('provider_failed');
   if (rows.length > PROVIDER_PAGE_SIZE || singleResult(name) && rows.length !== 1) fail('provider_failed');
-  const results = rows.map(row => {
+  const projectedRows = rows.map(row => {
     if (!plain(row) || !plain(row.customer) || row.customer.id !== account.customerId) fail('provider_failed');
     if (name === 'campaign_destinations') return destinations.project(row, payload, account, options);
     if (name === 'optimization') return optimization.project(row, payload, account);
@@ -304,6 +308,9 @@ function projectPage(name, raw, payload, account, options) {
     }
     return result;
   });
+  // Google can return multiple tracked variants of the same public page.
+  const results = expandedPages && !options?.projected
+    ? [...new Map(projectedRows.map(row => [rowKey(row), row])).values()] : projectedRows;
   const seen = new Set();
   for (const result of results) {
     const key = rowKey(result);

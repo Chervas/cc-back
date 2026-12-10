@@ -295,6 +295,22 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
     if (readUrls(asset.finalUrls) + readUrls(asset.finalMobileUrls) === 0) reasons.add('unsupported_sitelink_destination');
   }
   if (campaign.advertisingChannelType === 'PERFORMANCE_MAX' && !googleUrlExpansionOptedOut(campaign)) reasons.add('dynamic_web_destinations');
+  let observedPages;
+  if (reasons.has('dynamic_web_destinations')) {
+    try {
+      const section = destinationContract.EXPANDED_PAGES;
+      const rows = await search(section);
+      if (rows.length > destinationContract.MAX_EXPANDED_PAGES) fail('workspace_google_destination_incomplete');
+      const pages = rows.map(row => destinationContract.project(row, { section, campaignId }, { customerId: accountId },
+        { projected: !!readSection }).expandedLandingPageView.expandedFinalUrl);
+      const urls = [...new Set(pages.filter(Boolean))];
+      observedPages = { status: urls.length ? 'observed' : pages.length ? 'unresolved' : 'no_clicks', urls,
+        unresolved: pages.includes(null) };
+    } catch (error) {
+      if (/^(workspace_google_check_conflict|workspace_scope_changed|marketing_scope_forbidden|asset_revoked|scope_denied)$/.test(error?.code || '')) throw error;
+      observedPages = { status: 'unavailable', urls: [] };
+    }
+  }
   if (!ads.length && !assetGroups.length) reasons.add('no_ads');
   if (!forms.size && !urls.size) reasons.add('no_destinations');
   const tracking = !reasons.size && urls.size ? trackingCoverage({ customer: campaignRows[0].customer, campaign,
@@ -303,6 +319,7 @@ async function inspectGoogleDestinations({ reference, accessToken, loginCustomer
   return { version: 1, source: SOURCE, status: 'checked', checked_at: now.toISOString(), account_id: accountId,
     campaign_id: campaignId, kind: forms.size && urls.size ? 'mixed' : forms.size ? 'lead_form' : urls.size ? 'web' : 'unknown',
     complete: reasons.size === 0, unknown_reasons: [...reasons], forms: [...forms.values()], urls: [...urls], ad_count: ads.length,
+    ...(observedPages ? { expanded_landing_pages: observedPages } : {}),
     ...(strategy ? { bidding_strategy_type: strategy } : {}),
     ...(tracking ? { tracking_suffix: tracking } : {}) };
 }

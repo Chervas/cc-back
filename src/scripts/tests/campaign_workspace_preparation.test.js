@@ -182,6 +182,15 @@ test('a linked form can prepare Google measurement while direct campaign recepti
     assert.equal(assessCampaignPreparation({ ...tested, ...override }, observation).googleFormTestVerified, undefined);
   }
 });
+test('known dynamic Google pages remain separate from permission to send conversions for the whole campaign', () => {
+  const dynamic = { ...campaign, status: 'ENABLED', destinationComplete: false, googleDynamicDestinations: 'observed' };
+  const checked = assessCampaignPreparation(dynamic, readyEvidence);
+  assert.equal(checked.title, 'Destinos de Google Ads');
+  assert.match(checked.detail, /Google puede usar otras páginas/);
+  assert.equal(checked.ready, false);
+  assert.equal(checked.googleFormTestVerified, undefined);
+  assert.match(assessCampaignPreparation({ ...dynamic, googleDynamicDestinations: 'no_clicks' }, readyEvidence).detail, /7 días/);
+});
 test('a verified Meta campaign can only authorize the events for its type of reception', () => {
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const base = { ...account, assigned: true, clinicId: 1, paused: false };
