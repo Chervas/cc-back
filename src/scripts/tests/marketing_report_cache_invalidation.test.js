@@ -50,7 +50,7 @@ function matches(row, clause) {
 }
 function fixture(clinics = []) {
   const rows = new Map(), writes = [], jobs = [];
-  const state = { beforeUpdate: null, afterUpdate: null };
+  const state = { beforeUpdate: null, afterUpdate: null, requesterAllowed: async () => false };
   const model = {
     findOne: async ({ where }) => clone(rows.get(where.cache_key) || null),
     findOrCreate: async ({ where, defaults }) => {
@@ -75,6 +75,7 @@ function fixture(clinics = []) {
   const original = mod.require.bind(mod);
   mod.require = name => name === '../../models' ? { MarketingReportOverviewCache: model,
     Clinica: { rawAttributes: {}, findAll: async () => clone(clinics) } }
+    : name === '../lib/marketingScopeAccess' ? { hasMarketingClinicScopeAccess: args => state.requesterAllowed(args) }
     : name === './jobRequests.service' ? { enqueueUniqueJobRequest: async job => { jobs.push(job); } } : original(name);
   mod._compile(fs.readFileSync(filename, 'utf8'), filename);
   const api = mod.exports;
@@ -268,6 +269,78 @@ test('cold-cache contention never persists or even generates without a lease', a
   await assert.rejects(f.coordinator.persist(identity, { marker: 'unowned' }), { code: 'OVERVIEW_CACHE_REFRESH_LEASE_REQUIRED' });
   assert.equal(generated, 0); assert.equal(f.rows.get(identity.cache_key).payload, null);
   assert.equal(f.rows.get(identity.cache_key).refresh_lock_token, owner.token);
+});
+
+test('an opted-in cold report queues one scoped calculation and serves the same saved result on retry', async () => {
+  const f = fixture(), identity = f.identity();
+  let generated = 0;
+  const request = { identity, backgroundRefresh: true, requesterId: 31,
+    generate: async () => { generated++; return { marker: 'calculated-in-request' }; } };
+  const results = await Promise.allSettled([f.coordinator.readOrGenerate(request), f.coordinator.readOrGenerate(request)]);
+  assert.ok(results.every(item => item.status === 'rejected' && item.reason.code === 'OVERVIEW_CACHE_REFRESH_BUSY'));
+  assert.equal(generated, 0);
+  assert.equal(f.jobs.length, 1);
+  const [job] = f.jobs;
+  assert.equal(job.requesterId, 31);
+  assert.equal(job.interactive, true);
+  const claim = await f.coordinator.claimForRefresh(identity, job.token);
+  assert.equal(claim.reused, true);
+  await f.coordinator.generateAndPersist(identity, claim.token, async () => ({ marker: 'calculated-by-worker' }));
+  assert.equal((await f.coordinator.readOrGenerate(request)).marker, 'calculated-by-worker');
+  assert.equal(generated, 0);
+  assert.equal(f.jobs.length, 1);
+});
+
+test('manual background refresh checks wait for the replacement while normal reads serve the current snapshot', async () => {
+  const f = fixture(), identity = f.identity();
+  f.seed(identity.cache_key, identity);
+  const request = { identity, backgroundRefresh: true, requesterId: 31,
+    generate: async () => assert.fail('refresh must run on the worker') };
+  const busy = { code: 'OVERVIEW_CACHE_REFRESH_BUSY', status: 503 };
+  await assert.rejects(f.coordinator.readOrGenerate({ ...request, forceRefresh: true }), busy);
+  await assert.rejects(f.coordinator.readOrGenerate({ ...request, waitForRefresh: true }), busy);
+  const current = await f.coordinator.readOrGenerate(request);
+  assert.equal(current.marker, 'old');
+  assert.equal(current.cache.refresh_in_progress, true);
+  assert.equal(f.jobs.length, 1);
+  assert.equal(f.jobs[0].requesterId, 31);
+  await f.coordinator.generateAndPersist(identity, f.jobs[0].token, async () => ({ marker: 'refreshed' }));
+  assert.equal((await f.coordinator.readOrGenerate({ ...request, waitForRefresh: true })).marker, 'refreshed');
+});
+
+test('interactive cache workers check the original requester before calculating and before saving', async () => {
+  const f = fixture(), identity = f.identity();
+  const createJob = async () => {
+    const lease = await f.api.overviewCache.acquire(identity);
+    assert.equal(lease.acquired, true);
+    return { cacheKey: identity.cache_key, identity, refreshToken: lease.token, requesterId: 31,
+      prune: false, buildRange: () => ({}), buildOverviewPayload: () => assert.fail('unexpected generator'),
+      prepareOverviewSnapshot: async ({userId}) => {
+        assert.equal(userId, 31);
+        return { identity, generate: async () => ({ marker: 'worker' }), validate: async () => {} };
+      } };
+  };
+  const declined = await f.api.refreshOverviewSnapshots(await createJob());
+  assert.equal(declined.reason, 'cache_scope_changed');
+  let checks = 0;
+  f.state.requesterAllowed = async ({ userId, clinicIds }) => {
+    assert.equal(userId, 31);
+    assert.deepEqual(clinicIds, [1]);
+    return ++checks === 1;
+  };
+  await assert.rejects(f.api.refreshOverviewSnapshots(await createJob()), { code: 'scope_forbidden' });
+  assert.equal(f.rows.get(identity.cache_key).payload, null);
+  assert.equal(checks, 2);
+});
+
+test('a failed background enqueue releases its lease so the date range can be requested again', async () => {
+  const f = fixture(), identity = f.identity();
+  const cache = f.api.createOverviewCacheCoordinator({ model: f.model, now: () => NOW,
+    scheduleRefresh: async () => { throw Error('queue_unavailable'); } });
+  await assert.rejects(cache.readOrGenerate({ identity, backgroundRefresh: true,
+    generate: async () => assert.fail('must not fall back to live calculation') }), /queue_unavailable/);
+  assert.equal(f.rows.get(identity.cache_key).refresh_state, 'failed');
+  assert.equal(f.rows.get(identity.cache_key).refresh_locked_until, null);
 });
 
 test('invalidation racing stale refresh scheduling forces a new generation instead of returning stale counts', async () => {

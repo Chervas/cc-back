@@ -389,10 +389,15 @@ function createOverviewCacheCoordinator({
     }
   }
 
-  async function readOrGenerate({ identity, generate, forceRefresh = false, staleWhileRefresh = true }) {
+  const refreshPendingError = () => Object.assign(new Error('Otro proceso está refrescando el informe'), {
+    code: 'OVERVIEW_CACHE_REFRESH_BUSY', status: 503,
+  });
+
+  async function readOrGenerate({ identity, generate, forceRefresh = false, staleWhileRefresh = true, backgroundRefresh = false, waitForRefresh = false, requesterId = null }) {
     try {
       let row = await find(identity);
       let status = overviewCacheStatus(row, now());
+      if (waitForRefresh && refreshInProgress(row, now())) throw refreshPendingError();
 
       if (!forceRefresh && status === 'fresh') {
         return withOverviewCacheMetadata(payloadFromRow(row), row, { now: now(), status });
@@ -407,7 +412,7 @@ function createOverviewCacheCoordinator({
         }
         if (status === 'stale' && lease.acquired && typeof scheduleRefresh === 'function') {
           try {
-            await scheduleRefresh({ identity, token: lease.token });
+            await scheduleRefresh({ identity, token: lease.token, requesterId });
           } catch (error) {
             await release(identity, lease.token, error).catch(() => {});
             logger?.warn?.('No se pudo encolar refresco de informe persistente:', error?.message || error);
@@ -424,6 +429,7 @@ function createOverviewCacheCoordinator({
       if (!lease.acquired) {
         const current = lease.row || await find(identity);
         const currentStatus = overviewCacheStatus(current, now());
+        if ((waitForRefresh || forceRefresh && backgroundRefresh) && refreshInProgress(current, now())) throw refreshPendingError();
         if (currentStatus === 'fresh' || currentStatus === 'stale') {
           return withOverviewCacheMetadata(payloadFromRow(current), current, {
             now: now(),
@@ -435,12 +441,19 @@ function createOverviewCacheCoordinator({
         // Retry only against that new observation, before any generation starts.
         if (!refreshInProgress(current, now())) lease = await acquire(identity, current);
       }
-      if (!lease.acquired || !lease.token) throw Object.assign(new Error('Otro proceso está refrescando el informe'), {
-        code: 'OVERVIEW_CACHE_REFRESH_BUSY', status: 503,
-      });
+      if (!lease.acquired || !lease.token) throw refreshPendingError();
+      if (backgroundRefresh) {
+        try {
+          await scheduleRefresh({ identity, token: lease.token, requesterId, interactive: true });
+        } catch (error) {
+          await release(identity, lease.token, error);
+          throw error;
+        }
+        throw refreshPendingError();
+      }
       return await generateAndPersist(identity, lease.token, generate);
     } catch (error) {
-      if (isMissingCacheTableError(error)) {
+      if (!backgroundRefresh && isMissingCacheTableError(error)) {
         logger?.warn?.('MarketingReportOverviewCaches no disponible; calculando informe sin caché persistente.');
         return {
           ...(await generate()),
@@ -497,15 +510,16 @@ const overviewCache = MarketingReportOverviewCache
         throw Object.assign(Error('sc_analytics_configuration_changed'), { code: 'sc_analytics_configuration_changed' });
       }
     },
-    scheduleRefresh: async ({ identity, token }) => jobRequestsService.enqueueUniqueJobRequest({
+    scheduleRefresh: async ({ identity, token, requesterId, interactive }) => jobRequestsService.enqueueUniqueJobRequest({
       type: OVERVIEW_REFRESH_JOB_TYPE,
-      priority: 'low',
+      priority: interactive ? 'normal' : 'low',
       origin: 'marketing_reports_cache',
-      dedupeScope: `marketing-report:${identity.cache_key}`,
+      dedupeScope: `marketing-report:${identity.cache_key}:${token}`,
       payload: {
         cacheKey: identity.cache_key,
         refreshToken: token,
         identity,
+        ...(requesterId ? { requesterId } : {}),
       },
       maxAttempts: 3,
     }),
@@ -554,6 +568,7 @@ async function refreshOverviewSnapshots({
   cacheKey = null,
   identity = null,
   refreshToken = null,
+  requesterId = null,
   clinicIds = null,
   limit = null,
   section = 'overview',
@@ -588,7 +603,20 @@ async function refreshOverviewSnapshots({
       }
       const range = buildRange(requestedIdentity.period_start, requestedIdentity.period_end, 30);
       const scope = scopeFromCacheIdentity(requestedIdentity);
-      const prepared = await prepareCurrentSnapshot(prepareOverviewSnapshot, { scope, range, section: requestedIdentity.section });
+      const requesterAuthorized = async () => {
+        if (requesterId === null) return true;
+        if (!Number.isSafeInteger(requesterId) || requesterId < 1 || scope.isAll) return false;
+        if (scope.scope === 'group') {
+          const liveScope = await require('../lib/clinicScope').resolveClinicScope(scope.original.clinicId);
+          if (!liveScope.isValid || JSON.stringify(normalizeScope(liveScope)) !== JSON.stringify(normalizeScope(scope))) return false;
+        }
+        return require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess({ userId: requesterId, clinicIds: scope.clinicIds });
+      };
+      if (!await requesterAuthorized()) {
+        if (refreshToken) await overviewCache.release(requestedIdentity, refreshToken);
+        return { status: 'completed', processed: 0, deleted, skipped: true, reason: 'cache_scope_changed' };
+      }
+      const prepared = await prepareCurrentSnapshot(prepareOverviewSnapshot, { scope, range, section: requestedIdentity.section, userId: requesterId });
       if (prepared.identity.cache_key !== cacheKey) {
         if (refreshToken) await overviewCache.release(requestedIdentity, refreshToken);
         return { status: 'completed', processed: 0, deleted, skipped: true, reason: 'cache_context_changed' };
@@ -602,7 +630,11 @@ async function refreshOverviewSnapshots({
           error: new Error('Otro worker está refrescando este informe'),
         };
       }
-      await overviewCache.generateAndPersist(requestedIdentity, claim.token, prepared.generate);
+      await overviewCache.generateAndPersist(requestedIdentity, claim.token, async () => {
+        const report = await prepared.generate();
+        if (!await requesterAuthorized()) throw Object.assign(Error('scope_forbidden'), { code: 'scope_forbidden', status: 403 });
+        return report;
+      });
       await prepared.validate();
       return {
         status: 'completed',
