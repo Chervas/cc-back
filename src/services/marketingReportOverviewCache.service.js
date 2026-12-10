@@ -519,6 +519,7 @@ const overviewCache = MarketingReportOverviewCache
         cacheKey: identity.cache_key,
         refreshToken: token,
         identity,
+        prune: false,
         ...(requesterId ? { requesterId } : {}),
       },
       maxAttempts: 3,
