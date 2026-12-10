@@ -222,7 +222,15 @@ test('qualified Google web leads and appointments use the durable worker with th
   assert.equal(changed.error_message, 'workspace_google_crm_milestone_not_current');
   Object.assign(appointment, { estado: 'ha_acudido', paciente_id: 71, tratamiento_id: 22,
     inicio: now, care_schedule_start: now, arrived_at: now });
-  assert.equal((await enqueue({ eventName: 'appointment_attended', eventId: 'appointment-19-attended' })).created, true);
+  const deliverAfter = new Date(+now + 30500);
+  const attendance = { eventName: 'appointment_attended', eventId: 'appointment-19-attended', deliverAfter };
+  assert.equal((await enqueue(attendance)).created, true);
+  assert.equal(h.jobs[2].status, 'waiting');
+  assert.equal(+h.jobs[2].nextRunAt, +now + 31000);
+  appointment.estado = 'info_confirmada';
+  appointment.arrived_at = null;
+  assert.equal((await run(h.jobs[2], () => assert.fail('Undone arrival must not be sent'))).error_message, 'workspace_google_crm_milestone_not_current');
+  Object.assign(appointment, { estado: 'ha_acudido', arrived_at: now });
   assert.equal((await run(h.jobs[2])).status, 'completed');
   assert.equal((await enqueue({ eventName: 'treatment_completed', eventId: 'appointment-19-treatment-completed' })).created, true);
   assert.equal((await run(h.jobs[3])).error_message, 'workspace_google_crm_milestone_not_current');

@@ -158,14 +158,15 @@ async function maybeUploadCompletedTreatmentConversion({
 async function processAppointmentLeadMilestones({
   cita,
   previousStatus,
+  arrivalRecordedWithOutbox = false,
   dependencies = {},
 } = {}) {
   const plain = plainRecord(cita) || {};
   const lead = await syncLeadStatusFromAppointments(plain.lead_intake_id, dependencies);
   let googleCare;
-  if (lead && normalizedStatus(previousStatus) !== normalizedStatus(plain.estado)) {
+  if (lead && !arrivalRecordedWithOutbox && normalizedStatus(previousStatus) !== normalizedStatus(plain.estado)) {
     try {
-      googleCare = await queueGoogleCareSignals(plain, lead, previousStatus, dependencies);
+      googleCare = await queueGoogleCareSignals({ appointment: plain, lead, previousStatus }, dependencies);
     } catch (error) {
       (dependencies.logger || console).warn?.('No se pudo programar la conversión de la cita en Google Ads',
         error?.code || 'google_crm_outbox_persistence_failed');
@@ -186,14 +187,12 @@ async function processAppointmentLeadMilestones({
   return { lead, conversion };
 }
 
-async function queueGoogleCareSignals(appointment, lead, previousStatus, dependencies) {
+async function queueGoogleCareSignals({ appointment, lead, previousStatus, deliverAfter }, dependencies = {}) {
+  appointment = plainRecord(appointment) || {};
   const appointmentId = positiveInt(appointment.id_cita);
   const clinicId = positiveInt(appointment.clinica_id);
-  if (!appointmentId || !clinicId || clinicId !== Number(lead.clinica_id)) return;
-  const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
-  const { isGoogleWebLead, enqueueGoogleWebMilestone } = require('./campaignWorkspaceWebSignalJob.service');
-  const nativeGoogle = lead.source === 'google_ads' && lead.external_source === 'google_lead_form';
-  if (!nativeGoogle && !isGoogleWebLead(lead)) return;
+  const leadId = positiveInt(appointment.lead_intake_id);
+  if (!appointmentId || !clinicId || !leadId) return;
   const event = previousStatus !== 'completada' && appointment.estado === 'completada'
     ? { eventName: 'treatment_completed', eventId: `appointment-${appointmentId}-treatment-completed` }
     : !hasAttendedAppointment({ estado: previousStatus }) && appointment.estado === 'ha_acudido'
@@ -202,7 +201,16 @@ async function queueGoogleCareSignals(appointment, lead, previousStatus, depende
   if (!event) return;
   const occurredAt = currentGoogleCareEventTime(appointment, event.eventName);
   if (!occurredAt) return;
-  const milestone = { ...event, occurredAt, clinicId, leadId: Number(lead.id), crmEventSource: CRM_MILESTONE_SOURCE };
+  if (!lead) {
+    const LeadIntake = (dependencies.models || db).LeadIntake;
+    lead = await LeadIntake.findByPk(leadId, { raw: true, transaction: dependencies.transaction });
+  }
+  if (!lead || Number(lead.id) !== leadId || Number(lead.clinica_id) !== clinicId) return;
+  const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.service');
+  const { isGoogleWebLead, enqueueGoogleWebMilestone } = require('./campaignWorkspaceWebSignalJob.service');
+  const nativeGoogle = lead.source === 'google_ads' && lead.external_source === 'google_lead_form';
+  if (!nativeGoogle && !isGoogleWebLead(lead)) return;
+  const milestone = { ...event, occurredAt, clinicId, leadId, crmEventSource: CRM_MILESTONE_SOURCE, deliverAfter };
   if (nativeGoogle) {
     const enqueue = dependencies.enqueueGoogle || require('./googleLeadLifecycleJob.service').enqueueGoogleLeadLifecycleSignal;
     return enqueue(milestone, dependencies);
@@ -215,5 +223,6 @@ module.exports = {
   isTreatmentAppointment,
   maybeUploadCompletedTreatmentConversion,
   processAppointmentLeadMilestones,
+  queueGoogleCareSignals,
   syncLeadStatusFromAppointments,
 };

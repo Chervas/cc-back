@@ -21,11 +21,11 @@ const { installTreatmentPaymentModels } = require('./fixtures/google_treatment_p
 
 mock.method(require('../../../models').sequelize, 'query', async () => assert.fail('Native Google CRM tests must not access the real database'));
 
-function harness({ group = false, treatment = false } = {}) {
+function harness({ group = false, treatment = false, attendance = false } = {}) {
   const accountId = '5992356722';
   const scope = { clinicIds: [5], groupId: group ? 28 : null };
   const owner = { scope_type: group ? 'group' : 'clinic', scope_id: group ? 28 : 5 };
-  const events = ['qualified_lead', 'schedule', ...(treatment ? ['treatment_completed'] : [])];
+  const events = ['qualified_lead', 'schedule', ...(treatment ? ['treatment_completed'] : []), ...(attendance ? ['appointment_attended'] : [])];
   const state = { now: new Date('2026-09-11T01:00:00Z'), clinic: { id_clinica: 5, grupoClinicaId: 28, estado_clinica: 1 },
     setting: { id: 'native-setting', ...owner, version: 1, accounts: [{ provider: 'google_ads', account_id: accountId, include_future: true, campaign_ids: [] }],
       preferences: { mode: 'measurement', signals: { enabled: true, events } } },
@@ -156,7 +156,8 @@ function nativeQueue(h) {
     const jobModel = {
       findOne: async query => {
         if (options.transaction) assert.equal(query.transaction, options.transaction);
-        return jobs.find(job => job.type === input.type && job.payload.__dedupe_scope === input.dedupeScope && job.status === 'pending');
+        return jobs.find(job => job.type === input.type && job.payload.__dedupe_scope === input.dedupeScope
+          && query.where.status[Op.in].includes(job.status));
       },
       create: async (row, query) => {
         if (options.transaction) assert.equal(query.transaction, options.transaction);
@@ -173,6 +174,36 @@ function nativeQueue(h) {
     crmEventSource: CRM_MILESTONE_SOURCE, ...extra }, { ...dependencies, ...options }),
   run: (job = jobs[0], options = {}) => runGoogleLeadLifecycleSignalJob(structuredClone(job.payload), job, { ...dependencies, ...options }) };
 }
+
+test('native arrival waits for undo and a new confirmed arrival keeps the same Google event ID', async () => {
+  const h = harness({ attendance: true });
+  await h.initialize();
+  const firstArrival = h.state.now;
+  const appointment = { id_cita: 9, lead_intake_id: 1, clinica_id: 5, paciente_id: 720,
+    estado: 'ha_acudido', inicio: firstArrival, care_schedule_start: firstArrival, arrived_at: firstArrival };
+  h.state.appointments = [appointment];
+  const queue = nativeQueue(h);
+  const input = { eventName: 'appointment_attended', eventId: 'appointment-9-attended',
+    deliverAfter: new Date(+firstArrival + 30321) };
+  assert.equal((await queue.enqueue(input)).created, true);
+  const [originalJob] = queue.jobs;
+  assert.equal(originalJob.status, 'waiting');
+  assert.equal(+originalJob.next_run_at, +firstArrival + 31000);
+  assert.equal((await queue.enqueue(input)).created, false);
+
+  h.state.now = new Date(+firstArrival + 40000);
+  appointment.estado = 'info_confirmada';
+  appointment.arrived_at = null;
+  assert.equal((await queue.run(originalJob)).error_message, 'workspace_google_native_milestone_not_current');
+  assert.equal(h.state.uploads.length, 0);
+
+  appointment.estado = 'ha_acudido';
+  appointment.arrived_at = h.state.now;
+  originalJob.status = 'failed';
+  assert.equal((await queue.enqueue({ ...input, deliverAfter: new Date(+h.state.now + 30000) })).created, true);
+  assert.equal(queue.jobs[1].payload.eventId, originalJob.payload.eventId);
+  assert.notEqual(queue.jobs[1].payload.occurredAt, originalJob.payload.occurredAt);
+});
 
 test('a late native treatment payment keeps the original event, amount and idempotency', async () => {
   const h = harness({ treatment: true });

@@ -5,7 +5,8 @@ const { CRM_MILESTONE_SOURCE } = require('./campaignWorkspaceSignalPolicy.servic
 const { nativeLifecycleContext, maybeUploadNativeGoogleLifecycleConversion } = require('./campaignWorkspaceGoogleNative.service');
 const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
-const { APPOINTMENT_EVENTS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS: MAX_AGE_MS, googleAppointmentId } = require('../lib/google-appointment-milestone');
+const { APPOINTMENT_EVENTS, GOOGLE_CRM_MILESTONE_MAX_AGE_MS: MAX_AGE_MS, googleAppointmentId,
+  googleArrivalDeliverySchedule } = require('../lib/google-appointment-milestone');
 const { waitForTreatmentPayment, TREATMENT_MAX_ATTEMPTS, PAYMENT_PENDING, PAYMENT_CHANGED } = require('./googleTreatmentValue.service');
 
 const JOB_TYPE = 'campaign_google_crm_signal';
@@ -38,15 +39,20 @@ async function enqueueGoogleLeadLifecycleSignal(input, dependencies = {}) {
   if (input.crmEventSource !== CRM_MILESTONE_SOURCE) return { queued: false, reason: 'workspace_crm_milestone_required' };
   try {
     const event = milestone(input, (dependencies.now || (() => new Date()))());
-    const context = await (dependencies.resolve || nativeLifecycleContext)(event, dependencies);
+    const context = await (dependencies.resolve || nativeLifecycleContext)(event, { ...dependencies, readTreatmentValue: false });
     if (normalizeGoogleConsent(context.consent) !== 'GRANTED') return { queued: false, reason: 'google_crm_consent_required' };
     const enqueue = dependencies.enqueue || require('./jobRequests.service').enqueueUniqueJobRequest;
     const treatment = event.eventName === 'treatment_completed';
+    const attendance = event.eventName === 'appointment_attended';
+    const key = [event.clinicId, event.leadId, event.eventId, ...(attendance ? [event.occurredAt] : [])];
     const result = await enqueue({ type: JOB_TYPE, origin: ORIGIN, priority: 'normal',
       maxAttempts: treatment ? TREATMENT_MAX_ATTEMPTS : 8,
+      ...googleArrivalDeliverySchedule(event.eventName, input.deliverAfter),
       payload: { schema_version: treatment ? 2 : 1, ...event, source_fingerprint: context.sourceFingerprint },
-      dedupeScope: `google_crm:${hash([event.clinicId, event.leadId, event.eventId])}` },
-    dependencies.transaction ? { transaction: dependencies.transaction } : {});
+      dedupeScope: `google_crm:${hash(key)}` }, {
+      ...(dependencies.transaction ? { transaction: dependencies.transaction } : {}),
+      ...(attendance || treatment ? { activeStatuses: ['pending', 'queued', 'waiting', 'running', 'completed', 'failed', 'cancelled'] } : {}),
+    });
     return { queued: true, created: result.created, jobId: result.job.id };
   } catch (error) {
     if (dependencies.transaction && safeReason(error) === 'google_crm_unavailable') fail('google_crm_outbox_persistence_failed');

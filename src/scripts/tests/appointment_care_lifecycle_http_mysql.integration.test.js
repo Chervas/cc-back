@@ -17,6 +17,8 @@ withIsolatedCampaignMysql(async owned => {
   };
   try {
     const reception = await login(ids.reception), clinical = await login(ids.assistant), outsider = await login(ids.outsider);
+    const startToday = new Date().toISOString();
+    const bodyForToday = (patch = {}) => f.body({ inicio: startToday, ...patch });
     // Both reservation paths must reject clinical states supplied by a generic
     // creation payload. No API client can manufacture the native care evidence.
     for (const enabled of ['true', 'false']) {
@@ -25,7 +27,7 @@ withIsolatedCampaignMysql(async owned => {
       try {
         for (const estado of ['ha_acudido', 'en_atencion', 'completada']) {
           const before = await fingerprint();
-          const body = f.body({ estado });
+          const body = bodyForToday({ estado });
           if (enabled === 'false') {
             Object.assign(body, { tratamiento_id: null, tipo_cita: 'primera_sin_trat',
               fin: new Date(Date.parse(body.inicio) + 40 * 60000).toISOString() });
@@ -39,7 +41,7 @@ withIsolatedCampaignMysql(async owned => {
         }
       } finally { process.env.BOOKING_PROFILES_ENABLED = oldGate; }
     }
-    const created = await request('POST', '/api/citas', f.body(), clinical);
+    const created = await request('POST', '/api/citas', bodyForToday(), clinical);
     assert.equal(created.status, 201, JSON.stringify(created.body));
     const id = created.body.id_cita, care = action => `/api/citas/${id}/care/${action}`;
     const denied = async (method, route, body, token, status, code) => {
@@ -55,11 +57,47 @@ withIsolatedCampaignMysql(async owned => {
     await denied('POST', care('start'), {}, clinical, 409, 'care_arrival_required');
     await denied('POST', care('finish'), {}, reception, 403);
     await denied('POST', care('finish'), {}, clinical, 409, 'care_start_required');
+    const accountId = '9876543210', campaignId = '7890';
+    const selection = { provider: 'google_ads', account_id: accountId, campaign_ids: [campaignId], include_future: false };
+    const destinations = [{ ...selection, grant_fingerprint: 'a'.repeat(64), connection_id: 7,
+      events: [{ event: 'appointment_attended', destination_id: '891' }, { event: 'treatment_completed', destination_id: '892' }] }];
+    const { randomUUID } = require('node:crypto');
+    db.CampaignWorkspaceSetting = require('../../../models/campaignworkspacesetting')(f.sql, db.Sequelize.DataTypes);
+    db.IntakeConfig = require('../../../models/intakeconfig')(f.sql, db.Sequelize.DataTypes);
+    await db.Clinica.update({ estado_clinica: true }, { where: { id_clinica: ids.clinic } });
+    await db.CampaignWorkspaceSetting.sync();
+    await db.IntakeConfig.sync();
+    await db.CampaignWorkspaceSetting.create({ id: randomUUID(), scope_type: 'clinic', scope_id: ids.clinic,
+      accounts: [selection], updated_by_user_id: ids.reception, activation: { schema_version: 2, mode: 'measurement', status: 'active',
+        account_authorizations: [selection], signals: { enabled: true, events: ['appointment_attended', 'treatment_completed'],
+          authorization: { schema_version: 1, clinic_ids: [ids.clinic], destinations } } } });
+    await db.IntakeConfig.create({ assignment_scope: 'clinic', clinic_id: ids.clinic, config: {} }, { skipWebRuntimeReconciliation: true });
+    process.env.AUTOMATIONS_V2_FALLBACK_RUNTIME_NAMESPACE = 'owned_care_measurement';
+    process.env.CAMPAIGN_WORKSPACE_ACTIVATION_SCOPES = `clinic:${ids.clinic}:google_ads:${accountId}`;
+    const lead = await db.LeadIntake.create({ clinica_id: ids.clinic, grupo_clinica_id: ids.group, channel: 'paid', source: 'web',
+      google_ads_customer_id: accountId, google_ads_campaign_id: campaignId, status_lead: 'citado',
+      consentimiento_canal: { ad_user_data: 'granted' }, event_id: 'owned-web-lead' });
+    await db.CitaPaciente.update({ lead_intake_id: lead.id }, { where: { id_cita: id } });
+    db.JobRequest.addHook('beforeCreate', 'fail_google_arrival', job => {
+      if (job.payload?.event_name === 'appointment_attended') throw Error('owned outbox write failure');
+    });
+    try {
+      const before = await fingerprint();
+      const failure = await request('POST', care('arrive'), {}, reception).catch(error => ({ status: Number(/status (\d+)/.exec(error.message)?.[1]) }));
+      assert.equal(failure.status, 500);
+      assert.deepEqual(await fingerprint(), before, 'Arrival, its undo receipt and its conversion roll back together');
+    } finally { db.JobRequest.removeHook('beforeCreate', 'fail_google_arrival'); }
     const arrival = await request('POST', care('arrive'), { actorId: ids.owner }, reception);
     assert.equal(arrival.status, 200, JSON.stringify(arrival.body));
     assert.equal(arrival.body.estado, 'ha_acudido');
     assert.equal(arrival.body.care.can_start, true);
     assert.equal((await db.CitaPaciente.findByPk(id)).arrived_by, ids.reception);
+    const [arrivalJob] = await db.JobRequest.findAll({ raw: true });
+    assert.equal(arrivalJob.status, 'waiting');
+    const undoDeadline = +new Date(arrival.body.confirmation_undo.expires_at);
+    assert(+arrivalJob.next_run_at >= undoDeadline && +arrivalJob.next_run_at < undoDeadline + 1000);
+    assert.equal(arrivalJob.payload.__runtime_namespace, 'owned_care_measurement');
+    assert.equal(arrivalJob.payload.event_id, `appointment-${id}-attended`);
     const beforeReplay = await fingerprint();
     assert.equal((await request('POST', care('arrive'), {}, reception)).body.replayed, true);
     assert.deepEqual(await fingerprint(), beforeReplay);
@@ -125,10 +163,14 @@ withIsolatedCampaignMysql(async owned => {
     } finally { process.env.BOOKING_MULTI_RESOURCE_ENABLED = oldMultiGate; }
     assert.equal(await db.PatientConsentDocument.count(), 0);
     assert.equal(await db.Message.count(), 0);
-    assert.equal(await db.JobRequest.count(), 0);
     assert.equal(await db.FlowExecutionV2.count(), 0);
     assert.equal(f.externalFetchAttempts, 0);
     owned.report.checks.push('Native router JSON contract, without the fixture error fallback: every rejected lifecycle action returns application/json with its domain code; future no-show with profile gate on/off and care/resource/state rewinds preserve all domain rows. Accept:application/json does not manufacture this contract. Unknown errors remain delegated to Express final handling.');
-    owned.report.checks.push('Actual authenticated HTTP/SQL: generic creation cannot forge arrival/start/finish with booking gate on or off; ACL cross-clinic/clinical rights; no finish before start; arrival/replay; actor spoof rejected by authenticated attribution; care start; no changing doctor/room/support after care started even at unchanged times; no confirmation rewind; two concurrent finishes produce one evidence event and one replay; completion replay has no mutation; no cancellation rewind; future no-show denied transactionally with booking gate on/off; existing open reservation cancelled despite hidden treatment, incomplete historic profile and closed multi-resource gate, original snapshots/occupancy preserved, reopening still validates; zero consents/messages/jobs/executions/provider calls');
+    owned.report.checks.push('Actual authenticated HTTP/SQL: generic creation cannot forge arrival/start/finish with booking gate on or off; ACL cross-clinic/clinical rights; no finish before start; arrival/replay; actor spoof rejected by authenticated attribution; care start; no changing doctor/room/support after care started even at unchanged times; no confirmation rewind; two concurrent finishes produce one evidence event and one replay; completion replay has no mutation; no cancellation rewind; future no-show denied transactionally with booking gate on/off; existing open reservation cancelled despite hidden treatment, incomplete historic profile and closed multi-resource gate, original snapshots/occupancy preserved, reopening still validates; zero consents/messages/executions/provider calls');
+
+    const traced = await db.JobRequest.findAll({ order: [['id', 'ASC']], raw: true });
+    assert.equal(traced.length, 2);
+    assert.deepEqual(traced.map(job => job.payload.event_id), [`appointment-${id}-attended`, `appointment-${id}-treatment-completed`]);
+    owned.report.checks.push('Canonical arrival and treatment use the real CRM outbox transaction. Failed queue persistence rolls back the clinical write, and a retried arrival waits until the undo window ends without duplicating either milestone.');
   } finally { await f.close(); }
 }).then(() => {}, error => { console.error(error.code || error.message); process.exitCode = 1; });
