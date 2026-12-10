@@ -8,7 +8,9 @@ const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSign
 const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
 const { loadPublicWhatsappAssets, publicWhatsappRoutes } = require('../lib/intakePublicWhatsapp');
 const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
-const { Op } = require('sequelize');
+const { createHmac } = require('node:crypto');
+const { Op, json, where } = require('sequelize');
+const { normalizePhoneDigits } = require('../lib/phone');
 const captureConfig = require('./inboundLeadCaptureConfig.service');
 const { hasAttributionValue, isOrganicWebSearch } = require('../lib/web-search-origin');
 
@@ -18,14 +20,24 @@ const id = value => typeof value === 'string' && /^[1-9][0-9]{0,31}$/.test(value
 const ref = value => typeof value === 'string' && /^[a-f0-9]{8,64}$/i.test(value);
 const signedConfig = new Set(['intake_config_hmac', 'intake_runtime_transition_hmac']);
 const date = value => value ? new Date(value).getTime() : NaN;
+const PHONE_MATCH_WINDOW_MS = 10 * 60 * 1000;
 
-function webReference(message) {
-  if (message.metadata?.provider_type !== 'text') return null;
+function webReferences(message) {
+  if (message.metadata?.provider_type !== 'text') return [];
   const references = (message.content || '').matchAll(/\[cc_ref:([a-f0-9]{8,64})\]/gi);
   const values = new Set([...references].map(match => match[1].toLowerCase()));
   const saved = message.metadata?.web_origin_ref;
   if (ref(saved)) values.add(saved.toLowerCase());
-  return values.size === 1 ? [...values][0] : null;
+  return [...values];
+}
+
+function senderMatch(value, receivingPhoneId) {
+  const secret = process.env.INTAKE_WEB_SECRET;
+  if (!secret || !id(receivingPhoneId) || typeof value !== 'string'
+    || !/^(?:\+|00)?[\d ()-]{9,30}$/.test(value.trim())) return null;
+  const phone = normalizePhoneDigits(value);
+  if (!phone) return null;
+  return createHmac('sha256', secret).update(`whatsapp-web-sender:${receivingPhoneId}:${phone}`).digest('hex');
 }
 
 const hasPaidOrigin = origin => ['gclid', 'gbraid', 'gBraid', 'wbraid', 'wBraid', 'fbclid', 'ttclid', 'msclkid',
@@ -55,6 +67,10 @@ function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl
     if (receivingPhoneId) metadata[PROOF].receiving_phone_id = receivingPhoneId;
     const analyticsGranted = body.consent?.analytics === true && body.consent.analytics_storage !== 'denied';
     const marketingGranted = body.consent?.marketing === true && body.consent.ad_storage !== 'denied';
+    if (marketingGranted) {
+      const match = senderMatch(body.sender_phone, receivingPhoneId);
+      if (match) metadata[PROOF].sender_match = match;
+    }
     if (analyticsGranted || marketingGranted) {
       const page = destinationKey(pageUrl);
       const landing = sameSiteLanding(page, body.landing_url || body.landingUrl);
@@ -80,17 +96,36 @@ function workspaceWhatsappOriginMetadata({ body, config, authentication, pageUrl
   return Object.keys(metadata).length ? metadata : null;
 }
 
-async function resolveWebWhatsappReception({ models, message, clinicId, occurredAt, transaction,
+async function findWebOrigin({ model, message, clinicId, occurredAt, senderPhone, receivedOn, transaction }) {
+  const options = { ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}), transaction, raw: true };
+  const references = webReferences(message);
+  if (references.length > 1) return null;
+  if (references.length === 1) return model.findOne({ where: { ref: references[0], clinic_id: clinicId }, ...options });
+  const key = senderMatch(senderPhone, receivedOn);
+  if (!key || !Number.isFinite(occurredAt)) return null;
+  // The provider timestamp has second precision. Include opens in the same second.
+  const candidates = await model.findAll({
+    where: { clinic_id: clinicId, phone_number_id: receivedOn,
+      createdAt: { [Op.gte]: new Date(occurredAt - PHONE_MATCH_WINDOW_MS), [Op.lt]: new Date(occurredAt + 1000) },
+      expires_at: { [Op.gt]: new Date(occurredAt) },
+      [Op.and]: [where(json(`metadata.${PROOF}.sender_match`), key)] },
+    limit: 2, ...options,
+  });
+  return candidates.length === 1 && candidates[0].metadata?.[PROOF]?.receiving_phone_id === receivedOn
+    ? candidates[0] : null;
+}
+
+async function resolveWebWhatsappReception({ models, message, clinicId, occurredAt, senderPhone, transaction,
   loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory,
   resolveWeb = resolveWorkspaceWebSignalContext,
   resolveMeta = require('./campaignWorkspaceMetaWeb.service').resolveMetaWebAdvertisingIdentity }) {
-  const reference = webReference(message);
-  if (!reference || message.direction !== 'inbound' || !Number.isSafeInteger(clinicId) || !models.WhatsAppWebOrigin) return null;
-  const origin = await models.WhatsAppWebOrigin.findOne({ where: { ref: reference, clinic_id: clinicId },
-    ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}), transaction, raw: true });
+  if (message.direction !== 'inbound' || message.metadata?.provider_type !== 'text'
+    || !Number.isSafeInteger(clinicId) || !models.WhatsAppWebOrigin) return null;
+  const receivedOn = require('./whatsappServiceWindow.service').extractWhatsappPhoneNumberId(message.metadata);
+  const origin = await findWebOrigin({ model: models.WhatsAppWebOrigin, message, clinicId, occurredAt, senderPhone,
+    receivedOn, transaction });
   const proof = origin?.metadata?.[PROOF];
   const phoneId = proof?.receiving_phone_id;
-  const receivedOn = require('./whatsappServiceWindow.service').extractWhatsappPhoneNumberId(message.metadata);
   if (!origin || proof?.version !== 1 || !Number.isSafeInteger(proof.record_id) || proof.record_id < 1
     || (phoneId && phoneId !== receivedOn)
     || !(Math.floor(date(origin.createdAt) / 1000) * 1000 <= occurredAt && occurredAt < date(origin.expires_at))
@@ -195,5 +230,5 @@ async function loadWhatsappLandingSetup({ models, clinic, now, transaction }) {
   return { keys, campaignKeys, settings, active: !!flow?.trigger_config && captureConfig.effective(flow, +now) };
 }
 
-module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution,
+module.exports = { RECEIPT, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution,
   loadWhatsappLandingSetup, selectedCampaignWebWhatsapp, campaignWebWhatsappSelection };

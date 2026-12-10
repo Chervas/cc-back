@@ -5879,6 +5879,7 @@ exports.registerWhatsappOrigin = asyncHandler(async (req, res) => {
     fbclid: truncateString(body.fbclid, 128),
     ttclid: truncateString(body.ttclid, 128),
     event_id: truncateString(req.headers[EVENT_ID_HEADER] || body.event_id || body.eventId, 128),
+    phone_number_id: receivingPhoneId,
     expires_at: expiresAt,
     metadata: workspaceWhatsappOriginMetadata({ body, config: cfg, authentication: intakeAuthentication.source, pageUrl, receivingPhoneId }),
   };

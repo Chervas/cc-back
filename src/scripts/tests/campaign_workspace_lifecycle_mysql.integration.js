@@ -1389,8 +1389,9 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       classify: async () => ({ kind: 'interest', privateRequested: false }),
     });
     const whatsappContactPage = `https://${campaignWebsite.domains[0]}/pedir-cita/`;
-    const createReference = async (ref, campaignId = sharedCampaignId) => {
+    const createReference = async (ref, campaignId = sharedCampaignId, senderPhone) => {
       const state = await sendOrigin({ ref, clinic_id: whatsappClinic, domain: campaignWebsite.domains[0],
+        ...(senderPhone ? { sender_phone: senderPhone } : {}),
         page_url: whatsappContactPage, landing_url: `${sharedUrls[0]}?gad_campaignid=${campaignId}`, gclid: 'click-whatsapp-qa',
         cc_gads_customer_id: groupAccount, cc_gads_campaign_id: campaignId,
         consent: { ...clickConsent, google_ads_click_measurement: 'denied' }, metadata: { wa_phone: campaignPhone },
@@ -1440,6 +1441,47 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal((await inbound.message.reload()).metadata.inboundLeadCapture.leadId, scopedReceipt.leadId);
     assert.equal((await capture.enqueue(inbound)).lead_id, scopedReceipt.leadId);
     assert.equal((await captureConfig.current(models, whatsappClinic, 'whatsapp')).is_active, false);
+
+    const previousIntakeSecret = process.env.INTAKE_WEB_SECRET;
+    process.env.INTAKE_WEB_SECRET = randomUUID();
+    try {
+      const noCodeOrigin = await createReference('a5974084', sharedCampaignId, '600 009 106');
+      assert.equal(noCodeOrigin.phone_number_id, providerPhone);
+      assert.match(noCodeOrigin.metadata.campaign_web_origin.sender_match, /^[a-f0-9]{64}$/);
+      assert.doesNotMatch(JSON.stringify(noCodeOrigin.metadata), /600.?009.?106/);
+      const firstMessage = await whatsappMessage(6);
+      assert.deepEqual(await capture.enqueue({ ...firstMessage, message: { ...firstMessage.message.get({ plain: true }),
+        metadata: { ...firstMessage.message.metadata, phone_number_id: '7882' } } }), { pending: false });
+      const noCodeJob = await capture.enqueue(firstMessage);
+      assert.equal(noCodeJob.pending, true, JSON.stringify(noCodeJob));
+      const noCodeExecution = await models.FlowExecutionV2.findByPk(noCodeJob.execution_id);
+      const matched = await capture.run(noCodeExecution);
+      const recovered = await models.LeadIntake.findByPk(matched.leadId);
+      assert.equal(recovered.google_ads_campaign_id, sharedCampaignId);
+      assert.equal(recovered.consentimiento_canal, null);
+      assert.equal((await noCodeOrigin.reload()).used_message_id, firstMessage.message.id);
+      await firstMessage.message.reload();
+      assert.equal((await capture.enqueue(firstMessage)).lead_id, recovered.id);
+      assert.equal((await capture.run(noCodeExecution)).leadId, recovered.id);
+      assert.equal(await models.LeadAttributionAudit.count({ where: { lead_intake_id: recovered.id,
+        'attribution_steps.web_contact_receipt': 'whatsapp_web' } }), 1);
+      assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB, 'payload.lead_id': recovered.id } }), 0);
+
+      await createReference('a5974085', sharedCampaignId, '+34600009107');
+      await createReference('a5974086', sharedCampaignId, '+34600009107');
+      assert.deepEqual(await capture.enqueue(await whatsappMessage(7)), { pending: false });
+      const declinedReference = 'a5974087';
+      assert.equal((await sendOrigin({ ref: declinedReference, clinic_id: whatsappClinic, domain: campaignWebsite.domains[0],
+        page_url: whatsappContactPage, sender_phone: '+34600009108', consent: { marketing: false, analytics: true },
+        metadata: { wa_phone: campaignPhone } }, campaignWebsite.hmac_key)).status, 200);
+      const declined = await models.WhatsAppWebOrigin.findOne({ where: { ref: declinedReference } });
+      assert.equal(declined.metadata.campaign_web_origin.sender_match, undefined);
+      assert.deepEqual(await capture.enqueue(await whatsappMessage(8)), { pending: false });
+    } finally {
+      if (previousIntakeSecret === undefined) delete process.env.INTAKE_WEB_SECRET;
+      else process.env.INTAKE_WEB_SECRET = previousIntakeSecret;
+    }
+    report.checks.push('a first WhatsApp without its code matches one signed, consented opening by exact sender and line, once, without granting ad delivery; another line, ambiguous matches and absent permission do not attribute');
 
     const revoked = await createReference('a5974083');
     const queuedBeforeRemoval = await capture.enqueue(await whatsappMessage(5, revoked.ref));

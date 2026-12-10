@@ -140,9 +140,9 @@ function create({
     return route?.clinicId === thread.clinic_id && routes.sameRoute(receipt?.route, route) ? { entry } : null;
   }
   async function checkCampaignWeb({ entry, thread, message, transaction }) {
-    if (entry.channel !== 'whatsapp' || entry.ad || entry.quickReply || !webWhatsapp.webReference(message)) return null;
+    if (entry.channel !== 'whatsapp' || entry.ad || entry.quickReply) return null;
     const receipt = await resolveWebReceipt({
-      models: db, message, clinicId: Number(thread.clinic_id), occurredAt: entry.at, transaction,
+      models: db, message, clinicId: Number(thread.clinic_id), occurredAt: entry.at, senderPhone: phone(thread.contact_id), transaction,
     });
     const selection = await selectWebCampaign({ models: db, thread, receipt, transaction });
     return selection ? { receipt, selection } : null;
@@ -152,7 +152,7 @@ function create({
     const clinicId = conversation.clinic_id,
       channel = family(conversation.channel);
     let flow = await config.current(db, clinicId, channel);
-    if (!flow?.is_active && (channel !== 'whatsapp' || !webWhatsapp.webReference(message))) return { pending: false };
+    if (!flow?.is_active && channel !== 'whatsapp') return { pending: false };
     const verifiedInput = await verified(claim, message, conversation);
     if (!verifiedInput) return { pending: false };
     const key = claimKey(clinicId, message.id);
@@ -368,10 +368,10 @@ function create({
       if (prior?.key === key) return prior;
       const whatsapp = entry.channel === 'whatsapp';
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
+      const directPhone = whatsapp ? phone(thread.contact_id) : null;
       const webReceipt = whatsapp && !entry.ad && !entry.quickReply && decision.kind === 'interest'
-        && webWhatsapp.webReference(message)
         ? checked.webReceipt || await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
-          occurredAt: entry.at, transaction }) : null;
+          occurredAt: entry.at, senderPhone: directPhone, transaction }) : null;
       const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt?.campaign && !checked.webReceipt
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
         : null);
@@ -386,7 +386,6 @@ function create({
         campaignId: campaign?.campaignId || null,
         leadId: null,
       };
-      const directPhone = whatsapp ? phone(thread.contact_id) : null;
       let reason = decision.reason || (decision.kind === 'review' ? 'intent_ambiguous' : decision.kind);
       if (reason === 'intent_ambiguous' && whatsapp && !campaign && formResponses.asksAboutFormTreatment(entry.text) &&
           await formResponses.recent(db, thread, { ...entry, messageId: message.id }, transaction))
