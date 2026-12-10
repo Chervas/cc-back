@@ -82,13 +82,14 @@ function preparedAccount(context, account, events, now) {
 function preparedCapiAccount(context, account, events, now, targets) {
   const { proof, destinations } = capi.deliveryProof(context, targets, events, now);
   const ready = destinations.length > 0;
-  const { retry_at } = capi.projection(proof, targets, now);
+  const access = capi.projection(proof, targets, now, events);
   const review = { provider: account.provider, account_id: account.account_id, ready,
     status: ready ? 'ready' : proof?.status === 'checking' ? 'checking' : 'pending',
     checked_at: proof?.checked_at || null,
     expires_at: proof?.checked_at ? new Date(Date.parse(proof.checked_at) + TTL_MS).toISOString() : null,
     error: ready ? null : 'workspace_meta_capi_pending',
-    ...(retry_at ? { retry_at } : {}),
+    ...(access.retry_at ? { retry_at: access.retry_at } : {}),
+    ...capiClinicReview(access),
     events: events.map(event => {
       const matching = destinations.filter(row => row.events.includes(event));
       const partialClinics = capi.capiEventOrigin(event) === 'web'
@@ -104,14 +105,24 @@ function preparedCapiAccount(context, account, events, now, targets) {
   } : null };
 }
 
-function capiInspectionReview(context, targets, now) {
+function capiClinicReview(access) {
+  if (!access.targets.length) return {};
+  return { meta_clinics: access.targets.map(row => ({ clinic_id: row.clinic_id,
+    state: row.blocked_reason || (row.delivery_setup_pending ? 'events_pending'
+      : row.verified || row.previously_verified ? row.web_pending ? 'website_required' : 'pixel_verified'
+        : row.setup_pending ? 'setup_pending' : row.check_issue || 'check_pending'),
+  })) };
+}
+
+function capiInspectionReview(context, targets, now, events) {
   if (!targets.some(target => !target.blockedReason)) return {};
   const proof = capi.currentProof(context, targets, now);
-  const access = capi.projection(proof, targets, now);
+  const access = capi.projection(proof, targets, now, events);
   const retryAt = access.targets.filter(row => row.retry_at).map(row => row.retry_at).sort()[0];
   return {
     meta_check_available: true,
     meta_check_pending: !proof || access.targets.some(row => row.check_issue === 'rate_limited'),
+    ...capiClinicReview(access),
     ...(proof?.status === 'checking' ? { status: 'checking' } : {}),
     ...(retryAt ? { retry_at: retryAt } : {}),
   };
@@ -140,7 +151,7 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
           if (context.catalogueOnly && context.setting.id === setting.id && context.setting.version === setting.version) {
             const targets = withMetaDatasetChoices(await loadMetaTargets({ models, scope, setting, accountId: account.account_id,
               connectionId: context.connectionId, now, transaction, includeSources: true }), context);
-            Object.assign(review, capiInspectionReview(context, targets, now));
+            Object.assign(review, capiInspectionReview(context, targets, now, events));
           }
         } catch { /* The pixel detail keeps the actual connection error available. */ }
       }

@@ -302,10 +302,16 @@ test('a Meta pixel can be inspected with sending closed, including a deferred ch
   const verified = await inspect();
   assert.equal(verified.meta_check_available, true);
   assert.equal(verified.meta_check_pending, false);
+  assert.deepEqual(verified.meta_clinics, [{ clinic_id: 1, state: 'pixel_verified' }]);
   assert.doesNotMatch(JSON.stringify(verified), /fixture-site|one\.example|dataset_id|destination_revision/);
+  proof.targets[0].checked.eligibleEvents = [];
+  proof.targets[0].checked.eligibleWebOrigins = [];
+  assert.deepEqual((await inspect()).meta_clinics, [{ clinic_id: 1, state: 'events_pending' }]);
+  proof.targets[0] = { clinicId, datasetId, sourceKey, checked_at: checkedAt, check_issue: 'pixel_required' };
+  assert.deepEqual((await inspect()).meta_clinics, [{ clinic_id: 1, state: 'pixel_required' }]);
   allowed = false;
   assert.equal((await inspect()).meta_check_available, undefined);
-  assert.equal(reads, 5);
+  assert.equal(reads, 7);
 });
 test('configuration responses keep the destination mandate private without altering the saved authorization', async () => {
   const h = harness(); await h.prepare(); await h.authorize();
