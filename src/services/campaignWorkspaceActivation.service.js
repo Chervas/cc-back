@@ -167,7 +167,8 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     }
     await permitted();
     const activatedAt = now().toISOString();
-    const activation = { schema_version: 2, mode: input.mode, status: 'active', activated_at: activatedAt,
+    const version = Number(setting.version) + 1;
+    const activation = { schema_version: 2, signal_revision: version, mode: input.mode, status: 'active', activated_at: activatedAt,
       activated_by_user_id: actorId, account_authorizations: signals?.accounts || plan?.accounts || accounts,
       ...(partialReception ? { partial_reception: true } : {}),
       signals: { enabled: input.signals.enabled, events: input.signals.enabled ? [...setting.preferences.signals.events] : [],
@@ -182,7 +183,6 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
     };
     if (record) await record.update({ config: nextConfig }, { transaction });
     // Native-only workspaces do not need an empty website installation to remember their mode.
-    const version = Number(setting.version) + 1;
     await setting.update({ activation, version, updated_by_user_id: actorId }, { transaction });
     if (input.signals.enabled) {
       const scopes = new Map(); const verifiedDestinations = new Map();

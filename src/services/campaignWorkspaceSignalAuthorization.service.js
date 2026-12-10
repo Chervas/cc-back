@@ -8,6 +8,7 @@ const { loadRecommendedMetaDestinations, withMetaDatasetChoices } = require('./c
 const capi = require('./campaignWorkspaceCapiPreparation.service');
 const { deliveryEnabled } = require('./metaWorkspaceCapiBroker.service');
 const { workspaceSelectionActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
+const { signalPolicyVersion } = require('./campaignWorkspaceSignalRevision.service');
 
 const TTL_MS = 86400000;
 const id = value => typeof value === 'string' && /^[0-9]{1,64}$/.test(value);
@@ -215,7 +216,8 @@ async function verifySignalDestination({ models, setting, provider, accountId, c
   if (Number(clinic?.id_clinica) !== clinicId || ![true, 1, '1'].includes(clinic.estado_clinica)
     || scope.groupId && Number(clinic.grupoClinicaId) !== scope.groupId) fail('workspace_signal_clinic_inactive');
   const current = await resolveGrant({ models, scope, account: { provider, account_id: accountId }, events, now, transaction });
-  if (current.setting.id !== setting.id || current.setting.version !== setting.version
+  const policyVersion = signalPolicyVersion(setting);
+  if (!policyVersion || current.setting.id !== setting.id || signalPolicyVersion(current.setting) !== policyVersion
     || current.grantFingerprint !== destination.grant_fingerprint || Number(current.connection.id) !== destination.connection_id
     || Boolean(current.catalogueOnly) !== Boolean(selected.capiRevision)
     || (current.loginCustomerId || null) !== (destination.login_customer_id || null)

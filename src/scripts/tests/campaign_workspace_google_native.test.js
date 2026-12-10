@@ -226,6 +226,8 @@ test('a late native treatment payment keeps the original event, amount and idemp
   oldJob.payload.source_fingerprint = previous.legacyTreatmentFingerprints[0];
   assert.equal((await queue.run(job)).status, 'waiting');
   assert.equal(h.state.uploads.length, 0);
+  h.state.setting.version++;
+  h.state.setting.signal_preparation = null;
   h.state.now = new Date(+occurredAt + 6 * 3600000);
   ledger.payments.push({ id: 17, status: 'confirmed', paidAt: new Date(+occurredAt + 3600000), amount: 240 });
   assert.equal((await queue.run(oldJob)).status, 'completed');
@@ -319,7 +321,7 @@ test('revoked permissions, consent, changed sources or scope stop a persisted Go
     h => h.state.leads[0].gclid = 'different-click',
     h => h.state.leads[0].status_lead = 'descartado',
     h => h.state.decisions = [{ status: 'active', clinica_id: 6 }],
-    h => h.state.setting.version++,
+    h => { h.state.setting.activation.signal_revision = ++h.state.setting.version; },
     h => h.state.setting.accounts[0].include_future = false,
     h => h.state.env.CAMPAIGN_WORKSPACE_ACTIVATION_ENABLED = 'false',
     h => h.state.now = new Date(+h.state.now + 8 * 86400000)]) {

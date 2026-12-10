@@ -1,6 +1,7 @@
 'use strict';
 
 const { workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
+const { signalPolicyVersion } = require('./campaignWorkspaceSignalRevision.service');
 
 const { EVENTS, NATIVE_LIFECYCLE_EVENTS } = require('../../services/integrations-broker/src/google-conversion-events');
 const CRM_EVENTS = new Set(EVENTS.map(event => event.replaceAll('_', '')));
@@ -43,7 +44,9 @@ function workspaceSignalDecision({ setting, provider, accountId, campaignId = nu
   if (!accountIncludes(selected[0], campaignId) || !accountIncludes(authorized[0], campaignId)) {
     return denied('workspace_campaign_not_authorized', setting.version);
   }
-  return { applicable: true, allowed: true, reason: 'workspace_signal_authorized', version: setting.version };
+  const version = signalPolicyVersion(setting);
+  if (!version) return denied('workspace_policy_version_invalid');
+  return { applicable: true, allowed: true, reason: 'workspace_signal_authorized', version };
 }
 
 async function resolveWorkspaceSignalPolicy({ records = [], provider, accountId, campaignId, eventName, crmEventSource = null,
@@ -85,8 +88,7 @@ async function resolveWorkspaceSignalPolicy({ records = [], provider, accountId,
       }
       authorizationSchema = 2;
     }
-    if (!Number.isSafeInteger(setting.version) || setting.version < 1) return denied('workspace_policy_version_invalid');
-    policyRefs.push({ setting_id: reference.setting_id, scope_type: scopeType, scope_id: scopeId, version: setting.version });
+    policyRefs.push({ setting_id: reference.setting_id, scope_type: scopeType, scope_id: scopeId, version: result.version });
   }
   return { ...result, authorizationSchema, policyRefs: policyRefs.sort((a, b) => a.setting_id.localeCompare(b.setting_id)) };
 }

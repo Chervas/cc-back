@@ -87,7 +87,7 @@ function capturedAuthorization(scope, provider, clinicId, eventName, { accountId
     for (const setting of mandates) {
       const { activation } = setting;
       const policy = workspaceSignalDecision({ setting, provider, accountId: id, campaignId, clinicId, eventName, crmEventSource });
-      if (!policy.allowed || activation.schema_version !== 2 || typeof setting.id !== 'string' || !positive(setting.version)) break;
+      if (!policy.allowed || activation.schema_version !== 2 || typeof setting.id !== 'string' || !positive(policy.version)) break;
       const authorization = activation.signals.authorization;
       if (!Array.isArray(authorization?.destinations) || !Array.isArray(authorization.clinic_ids)
         || !authorization.clinic_ids.includes(clinicId)) break;
@@ -95,7 +95,7 @@ function capturedAuthorization(scope, provider, clinicId, eventName, { accountId
       if (destinations.length !== 1) break;
       const target = signalTarget(destinations[0], clinicId, eventName, activation.signals.events, campaignId);
       if (!target || !positive(destinations[0].connection_id) || !checkedHash(destinations[0].grant_fingerprint)) break;
-      bindings.push([setting.id, setting.version, setting.scope_type, setting.scope_id, target.destinationId,
+      bindings.push([setting.id, policy.version, setting.scope_type, setting.scope_id, target.destinationId,
         target.capiRevision || null, destinations[0].connection_id, destinations[0].grant_fingerprint,
         destinations[0].login_customer_id || null]);
     }
