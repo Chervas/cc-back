@@ -1,24 +1,12 @@
 'use strict';
 
-const { isIP } = require('node:net');
 const { fail } = require('./errors');
 const { graphId } = require('./meta-marketing-contract');
+const { isTrackingParameter, webUrl } = require('./ad-web-destination-url');
 
 const FIELDS = 'id,account_id,campaign_id,effective_status,creative{id,actor_id,call_to_action,call_to_action_type,link_url,object_url,object_story_spec,asset_feed_spec}';
 const NON_WEB_ACTION = /^(WHATSAPP_MESSAGE|MESSAGE_PAGE|CALL|CALL_NOW|CALL_ME|AUDIO_CALL|VIDEO_CALL|INSTALL_APP|USE_APP|INSTALL_MOBILE_APP|USE_MOBILE_APP|MOBILE_DOWNLOAD|GET_DIRECTIONS|OPEN_INSTANT_APP|BUY_VIA_MESSAGE|CHAT_WITH_US|START_A_CHAT|CHAT_NOW)$/;
-const META_DESTINATION = /(^|\.)(facebook\.com|messenger\.com|instagram\.com|fb\.com|fb\.me|m\.me|wa\.me|whatsapp\.com)\.?$/;
-const isTrackingParameter = key => /^(utm_.+|gclid|dclid|gbraid|wbraid|gad_source|gad_campaignid|fbclid|msclkid|cc_gads_ad_id|cc_gads_adgroup_id|cc_meta_(account|campaign|ad|adset)_id)$/i.test(key);
 const formIdValue = value => Number.isSafeInteger(value) && value > 0 ? String(value) : value;
-
-function webUrl(value) {
-  if (typeof value !== 'string' || value.length > 2048 || /[\x00-\x20\x7f]/.test(value)) return null;
-  try {
-    const url = new URL(value);
-    if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || META_DESTINATION.test(url.hostname)
-      || !url.hostname.includes('.') || isIP(url.hostname)) return null;
-    return url.origin + url.pathname;
-  } catch { return null; }
-}
 
 function inspectCreative(creative) {
   const unknown = { page_id: null, form_ids: [], urls: [], known: false };

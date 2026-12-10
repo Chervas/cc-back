@@ -1,6 +1,6 @@
 'use strict';
 const { fail } = require('./errors');
-const { isTrackingParameter, webUrl } = require('./meta-marketing-ad-destinations');
+const { isTrackingParameter, webUrl } = require('./ad-web-destination-url');
 
 const MAX_ROWS = 2000;
 const EXPANDED_PAGES = 'expanded_landing_pages';
