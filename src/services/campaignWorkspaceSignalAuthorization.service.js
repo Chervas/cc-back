@@ -1,6 +1,6 @@
 'use strict';
 
-const { googlePreparationContext } = require('./campaignWorkspaceGooglePreparation.service');
+const { googlePreparationContext, matchesPreparationFingerprint } = require('./campaignWorkspaceGooglePreparation.service');
 const { metaSignalPreparationContext } = require('./campaignWorkspaceMetaSignalPreparation.service');
 const { EVENTS, eventsForProvider } = require('./campaignWorkspacePreferences.service');
 const { settingScope } = require('./campaignWorkspaceSettings.service');
@@ -33,7 +33,7 @@ async function currentGrant({ models, scope, account, events, now, transaction, 
 function checkedProof(record, context, now) {
   const checkedAt = typeof record?.checked_at === 'string' ? Date.parse(record.checked_at) : NaN;
   const expiresAt = typeof record?.expires_at === 'string' ? Date.parse(record.expires_at) : NaN;
-  return record?.schema_version === 1 && record.status === 'checked' && record.fingerprint === context.fingerprint
+  return record?.schema_version === 1 && record.status === 'checked' && matchesPreparationFingerprint(record, context)
     && typeof record.run_id === 'string' && /^[a-f0-9-]{36}$/.test(record.run_id)
     && Number.isFinite(checkedAt) && checkedAt <= +now && expiresAt > +now && expiresAt - checkedAt === TTL_MS;
 }
@@ -44,7 +44,7 @@ function preparedAccount(context, account, events, now) {
     checked_at: null, expires_at: null, error: null, events: events.map(event => ({ event, destination_id: null, destination_name: null, ready: false })) };
   if (!proof) return { review: result, destination: null };
   if (!checkedProof(proof, context, now)) {
-    const checking = proof.status === 'checking' && proof.fingerprint === context.fingerprint
+    const checking = proof.status === 'checking' && matchesPreparationFingerprint(proof, context)
       && typeof proof.started_at === 'string' && +new Date(proof.started_at) <= +now && +new Date(proof.started_at) + 120000 > +now;
     return { review: { ...result, status: checking ? 'checking' : 'stale' }, destination: null };
   }

@@ -49,6 +49,30 @@ function canonicalAccounts(accounts) {
     .sort((a, b) => `${a.provider}:${a.account_id}`.localeCompare(`${b.provider}:${b.account_id}`));
 }
 
+function sameAccountSelection(previous, current) {
+  return !!previous && previous.provider === current.provider && previous.account_id === current.account_id
+    && previous.include_future === current.include_future && Array.isArray(previous.campaign_ids)
+    && isDeepStrictEqual([...previous.campaign_ids].sort(), [...current.campaign_ids].sort());
+}
+
+function keepGooglePreparation(preparation, previous, accounts, at) {
+  const saved = {};
+  for (const account of accounts.filter(row => row.provider === 'google_ads')) {
+    const proof = preparation?.google_ads?.[account.account_id];
+    const prior = previous.find(row => row.provider === account.provider && row.account_id === account.account_id);
+    if (proof?.schema_version !== 1 || !sameAccountSelection(prior, account)) continue;
+    if (proof.fingerprint_scope === 'account' && proof.status === 'checking') {
+      saved[account.account_id] = proof;
+    } else if (proof.status === 'checked' && Date.parse(proof.expires_at) > +at) {
+      // Older checks signed the whole selection. Keep the original input so a reader can still verify that signature.
+      saved[account.account_id] = proof.fingerprint_scope === 'account' ? proof : {
+        ...proof, legacy_account_selection: proof.legacy_account_selection || previous,
+      };
+    }
+  }
+  return saved;
+}
+
 function validateAccountSelection(input, inventory, current = null) {
   if (!validate(input)) throw workspaceError('invalid_workspace_settings', 400);
   const keys = new Set();
@@ -90,7 +114,10 @@ async function saveWorkspaceAccounts({ models, scope, actorId, input, loadInvent
     const version = Number(current?.version || 0) + 1;
     const choices = Object.fromEntries(Object.entries(current?.signal_preparation?.meta_capi_choices || {})
       .filter(([accountId]) => accounts.some(row => row.provider === 'meta_ads' && row.account_id === accountId)));
-    const signal_preparation = Object.keys(choices).length ? { meta_capi_choices: choices } : null;
+    const google = keepGooglePreparation(current?.signal_preparation, previous, accounts, now());
+    const nextPreparation = { ...(Object.keys(choices).length ? { meta_capi_choices: choices } : {}),
+      ...(Object.keys(google).length ? { google_ads: google } : {}) };
+    const signal_preparation = Object.keys(nextPreparation).length ? nextPreparation : null;
     const row = current ? await current.update({ accounts, version, signal_preparation, updated_by_user_id: actorId }, { transaction })
       : await models.CampaignWorkspaceSetting.create({ id: crypto.randomUUID(), ...where, version, accounts,
         activation: null, updated_by_user_id: actorId }, { transaction });
@@ -106,4 +133,4 @@ function campaignIncluded(campaign, settings) {
   return !!account && (account.include_future === true || account.campaign_ids.includes(campaign.campaign_id));
 }
 
-module.exports = { settingScope, publicSettings, validateAccountSelection, saveWorkspaceAccounts, campaignIncluded };
+module.exports = { settingScope, publicSettings, validateAccountSelection, saveWorkspaceAccounts, campaignIncluded, sameAccountSelection };

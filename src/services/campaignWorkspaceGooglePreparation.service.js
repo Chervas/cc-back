@@ -3,7 +3,7 @@ const { resolveGoogleAdsGrantTransport, assertGoogleAdsGrantTransport } = requir
 
 const crypto = require('node:crypto');
 const { Op } = require('sequelize');
-const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
+const { settingScope, publicSettings, sameAccountSelection } = require('./campaignWorkspaceSettings.service');
 const { EVENTS } = require('./campaignWorkspacePreferences.service');
 const { EVENT_CATALOG, listConversionActions, mapConversionActionRow, buildClinicaclickManagedMapping, inspectCanonicalConversion, conversionFingerprint,
   successfulValidationResponse, existingGoogleMeasurement } = require('./googleAdsConversionPreparation.service');
@@ -68,18 +68,29 @@ async function googlePreparationContext({ models, scope, accountId, transaction 
     sorted(eligible.map(row => [row.id, key(row), row.googleConnectionId, row.loginCustomerId || row.managerCustomerId || null])),
     sorted(relevantAssignments.map(row => [row.id, row.scopeKey, row.googleConnectionId, row.status, row.connectedAt])),
     connection.id, connection.googleUserId, String(connection.scopes || '').split(/[\s,]+/).filter(Boolean).sort()]);
-  const fingerprint = hash([grantFingerprint, setting.preferences,
-    sorted(setting.accounts.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() }))),
-    ...(brokerGrant ? ['broker_delivery_permission'] : [])]);
-  return { setting, connection, brokerGrant, fingerprint, grantFingerprint, events, accountId, loginCustomerId: [...loginIds][0] || null,
+  const transport = brokerGrant ? ['broker_delivery_permission'] : [];
+  const fingerprint = hash(['google_ads_account_preparation', grantFingerprint, setting.preferences,
+    [selected.account_id, selected.include_future, [...selected.campaign_ids].sort()], ...transport]);
+  const record = setting.signal_preparation?.google_ads?.[accountId];
+  const legacySelection = record?.legacy_account_selection || setting.accounts;
+  const legacyAccount = Array.isArray(legacySelection) && legacySelection.find(row => row.provider === 'google_ads' && row.account_id === accountId);
+  const legacyFingerprint = record && !record.fingerprint_scope && sameAccountSelection(legacyAccount, selected)
+    ? hash([grantFingerprint, setting.preferences,
+      sorted(legacySelection.map(row => ({ ...row, campaign_ids: [...row.campaign_ids].sort() }))), ...transport]) : null;
+  return { setting, connection, brokerGrant, fingerprint, legacyFingerprint, grantFingerprint, events, accountId, loginCustomerId: [...loginIds][0] || null,
     scopeKey: `${owner.scope_type}:${owner.scope_id}`, mappingIds: eligible.map(row => Number(row.id)) };
+}
+
+function matchesPreparationFingerprint(record, context) {
+  return typeof record?.fingerprint === 'string' && (record.fingerprint === context.fingerprint
+    || (!record.fingerprint_scope && record.fingerprint === context.legacyFingerprint));
 }
 
 function publicProof(context, now = new Date()) {
   const record = context.setting.signal_preparation?.google_ads?.[context.accountId];
   const base = { account_id: context.accountId, status: 'unchecked', checked_at: null, expires_at: null, events: [] };
   if (!record) return base;
-  if (record.schema_version !== 1 || record.fingerprint !== context.fingerprint) return { ...base, status: 'stale' };
+  if (record.schema_version !== 1 || !matchesPreparationFingerprint(record, context)) return { ...base, status: 'stale' };
   if (record.status === 'checking') return { ...base, status: +new Date(record.started_at) + CHECK_LEASE_MS > +now ? 'checking' : 'stale' };
   if (record.status !== 'checked' || !Number.isFinite(+new Date(record.expires_at)) || +new Date(record.expires_at) <= +now) return { ...base, status: 'stale' };
   return { ...base, status: 'checked', checked_at: record.checked_at, expires_at: record.expires_at,
@@ -251,7 +262,7 @@ async function checkConversions(context, { list = listConversionActions, ensureT
 async function saveProof({ models, context, record, actorId, scope, transaction, eventType, now }) {
   const setting = context.setting;
   const signal_preparation = { ...setting.signal_preparation, google_ads: {
-    ...setting.signal_preparation?.google_ads, [context.accountId]: { ...record, schema_version: 1 },
+    ...setting.signal_preparation?.google_ads, [context.accountId]: { ...record, schema_version: 1, fingerprint_scope: 'account' },
   } };
   const version = Number(setting.version) + 1;
   await setting.update({ signal_preparation, version, updated_by_user_id: actorId }, { transaction });
@@ -308,4 +319,4 @@ async function checkGooglePreparation({ models, scope, actorId, input, hasAccess
 }
 
 module.exports = { TTL_MS, CHECK_LEASE_MS, checkInput, googlePreparationContext, publicProof,
-  loadGooglePreparation, checkConversions, checkGooglePreparation, checkError, actionPublicationRetry };
+  loadGooglePreparation, checkConversions, checkGooglePreparation, checkError, actionPublicationRetry, matchesPreparationFingerprint };

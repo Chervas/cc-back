@@ -3,9 +3,12 @@ const { installGoogleAdsLegacyModels } = require('./fixtures/google_ads_legacy_m
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
+const { createHash } = require('node:crypto');
 const Sequelize = require('sequelize');
 const { checkGooglePreparation, loadGooglePreparation, checkInput, CHECK_LEASE_MS, TTL_MS,
-  actionPublicationRetry } = require('../../services/campaignWorkspaceGooglePreparation.service');
+  actionPublicationRetry, googlePreparationContext } = require('../../services/campaignWorkspaceGooglePreparation.service');
+const { saveWorkspaceAccounts } = require('../../services/campaignWorkspaceSettings.service');
+const { loadSignalAuthorizationReview } = require('../../services/campaignWorkspaceSignalAuthorization.service');
 const { buildClinicaclickManagedMapping, successfulValidationResponse } = require('../../services/googleAdsConversionPreparation.service');
 const { uploadConversionEvent } = require('../../services/googleDataManagerConversion.service');
 const migration = require('../../../migrations/20260910200000-add-campaign-workspace-signal-preparation');
@@ -109,6 +112,60 @@ test('the scoped check survives reopen, audits both transitions and never grants
   for (const key of ['email', 'phone', 'userData', 'consent', 'patientId']) assert.equal(upload[key], undefined);
   assert.deepEqual(h.state.audits.map(row => row.event_type), ['google_check_started', 'google_check_completed']);
   assert.doesNotMatch(JSON.stringify([result, h.state.audits]), /fake-token|fake-refresh|principal/);
+});
+
+test('saving Meta retains a current Google check and keeps provenance for proofs made before account scoping', async () => {
+  for (const legacy of [false, true]) {
+    const h = harness();
+    const meta = { provider: 'meta_ads', account_id: '40', include_future: false, campaign_ids: ['41'] };
+    const [google] = h.state.setting.accounts;
+    const save = accounts => saveWorkspaceAccounts({ models: h.models, scope: h.scope, actorId: 7, now: () => h.state.date,
+      input: { accounts, expected_version: h.state.setting.version },
+      loadInventory: async () => ({ google: [{ customerId: '20' }], meta: [{ metaAssetId: '40' }],
+        campaigns: ['41', '42'].map(campaign_id => ({ ...meta, campaign_id })) }),
+    });
+    await save([google, meta]);
+    const checked = (await h.run()).preparation;
+    const original = h.state.setting.accounts;
+    const proof = h.state.setting.signal_preparation.google_ads['20'];
+    if (legacy) {
+      const { grantFingerprint } = await googlePreparationContext({ models: h.models, scope: h.scope, accountId: '20' });
+      proof.fingerprint = createHash('sha256').update(JSON.stringify([grantFingerprint, h.state.setting.preferences,
+        [...original].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))])).digest('hex');
+      delete proof.fingerprint_scope;
+      assert.deepEqual((await h.read()).preparation, checked);
+    }
+
+    await save([google, { ...meta, campaign_ids: ['42'] }]);
+    await save([google, meta]);
+    await save([google]);
+    assert.deepEqual((await h.read()).preparation, checked);
+    assert.deepEqual(h.state.setting.signal_preparation.google_ads['20'].legacy_account_selection, legacy ? original : undefined);
+    const review = () => loadSignalAuthorizationReview({ models: h.models, scope: h.scope, setting: h.state.setting, now: h.state.date });
+    assert.equal((await review()).review.accounts[0].status, 'ready');
+    assert.equal(h.state.setting.activation, null);
+    assert.equal(h.state.calls.length, 2);
+
+    h.state.assignments[0].connectedAt = '2026-09-10T21:00:00Z';
+    assert.equal((await review()).review.accounts[0].status, 'stale');
+    await save([{ ...google, include_future: false }]);
+    assert.equal(h.state.setting.signal_preparation, null);
+    assert.equal((await h.read()).preparation.status, 'unchecked');
+  }
+});
+
+test('a Google check in flight can finish after an unrelated Meta account edit', async () => {
+  const h = harness();
+  const meta = { provider: 'meta_ads', account_id: '40', include_future: true, campaign_ids: [] };
+  const [google] = h.state.setting.accounts;
+  h.state.onUpload = () => saveWorkspaceAccounts({ models: h.models, scope: h.scope, actorId: 7, now: () => h.state.date,
+    input: { accounts: [google, meta], expected_version: h.state.setting.version },
+    loadInventory: async () => ({ google: [{ customerId: '20' }], meta: [{ metaAssetId: '40' }], campaigns: [] }),
+  });
+  const result = await h.run();
+  assert.equal(result.preparation.events[0].state, 'verified');
+  assert.equal(result.configuration.accounts.length, 2);
+  assert.deepEqual((await h.read()).preparation, result.preparation);
 });
 test('preparation records old web tags separately from a working conversion for another service', async () => {
   const h = harness();
