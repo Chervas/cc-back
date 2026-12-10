@@ -4376,7 +4376,8 @@ exports.getOverview = async (req, res) => {
           const backgroundRefresh = !scope.isAll && req.query.backgroundRefresh === '1';
           return prepared.read({ forceRefresh: forceRefreshRequested(req), staleWhileRefresh: true,
             backgroundRefresh, waitForRefresh: backgroundRefresh && req.query.waitForRefresh === '1',
-            requesterId: backgroundRefresh ? userId : null });
+            requesterId: backgroundRefresh ? userId : null,
+            requesterScope: backgroundRefresh ? (scope.scope === 'group' ? `group:${scope.groupId}` : scope.clinicIds.join(',')) : null });
         },
       });
       return res.json(overviewNavigationResponse(req, response, scope.isAll ? null : snapshotIdentity));

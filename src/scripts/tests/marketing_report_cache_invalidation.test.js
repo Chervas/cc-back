@@ -75,6 +75,8 @@ function fixture(clinics = []) {
   const original = mod.require.bind(mod);
   mod.require = name => name === '../../models' ? { MarketingReportOverviewCache: model,
     Clinica: { rawAttributes: {}, findAll: async () => clone(clinics) } }
+    : name === '../lib/clinicScope' ? { resolveClinicScope: async raw => ({ scope: raw.includes(',') ? 'multi' : 'clinic',
+      clinicIds: raw.split(',').map(Number), isValid: true }) }
     : name === '../lib/marketingScopeAccess' ? { hasMarketingClinicScopeAccess: args => state.requesterAllowed(args) }
     : name === './jobRequests.service' ? { enqueueUniqueJobRequest: async job => { jobs.push(job); } } : original(name);
   mod._compile(fs.readFileSync(filename, 'utf8'), filename);
@@ -309,14 +311,15 @@ test('manual background refresh checks wait for the replacement while normal rea
 });
 
 test('interactive cache workers check the original requester before calculating and before saving', async () => {
-  const f = fixture(), identity = f.identity();
+  const f = fixture(), identity = f.identity({ scope: 'multi', clinicIds: [1, 2] });
   const createJob = async () => {
     const lease = await f.api.overviewCache.acquire(identity);
     assert.equal(lease.acquired, true);
-    return { cacheKey: identity.cache_key, identity, refreshToken: lease.token, requesterId: 31,
+    return { cacheKey: identity.cache_key, identity, refreshToken: lease.token, requesterId: 31, requesterScope: '2,1',
       prune: false, buildRange: () => ({}), buildOverviewPayload: () => assert.fail('unexpected generator'),
-      prepareOverviewSnapshot: async ({userId}) => {
+      prepareOverviewSnapshot: async ({scope,userId}) => {
         assert.equal(userId, 31);
+        assert.deepEqual(scope.clinicIds, [2, 1]);
         return { identity, generate: async () => ({ marker: 'worker' }), validate: async () => {} };
       } };
   };
@@ -325,7 +328,7 @@ test('interactive cache workers check the original requester before calculating 
   let checks = 0;
   f.state.requesterAllowed = async ({ userId, clinicIds }) => {
     assert.equal(userId, 31);
-    assert.deepEqual(clinicIds, [1]);
+    assert.deepEqual(clinicIds, [2, 1]);
     return ++checks === 1;
   };
   await assert.rejects(f.api.refreshOverviewSnapshots(await createJob()), { code: 'scope_forbidden' });

@@ -393,7 +393,7 @@ function createOverviewCacheCoordinator({
     code: 'OVERVIEW_CACHE_REFRESH_BUSY', status: 503,
   });
 
-  async function readOrGenerate({ identity, generate, forceRefresh = false, staleWhileRefresh = true, backgroundRefresh = false, waitForRefresh = false, requesterId = null }) {
+  async function readOrGenerate({ identity, generate, forceRefresh = false, staleWhileRefresh = true, backgroundRefresh = false, waitForRefresh = false, requesterId = null, requesterScope = null }) {
     try {
       let row = await find(identity);
       let status = overviewCacheStatus(row, now());
@@ -412,7 +412,7 @@ function createOverviewCacheCoordinator({
         }
         if (status === 'stale' && lease.acquired && typeof scheduleRefresh === 'function') {
           try {
-            await scheduleRefresh({ identity, token: lease.token, requesterId });
+            await scheduleRefresh({ identity, token: lease.token, requesterId, requesterScope });
           } catch (error) {
             await release(identity, lease.token, error).catch(() => {});
             logger?.warn?.('No se pudo encolar refresco de informe persistente:', error?.message || error);
@@ -444,7 +444,7 @@ function createOverviewCacheCoordinator({
       if (!lease.acquired || !lease.token) throw refreshPendingError();
       if (backgroundRefresh) {
         try {
-          await scheduleRefresh({ identity, token: lease.token, requesterId, interactive: true });
+          await scheduleRefresh({ identity, token: lease.token, requesterId, requesterScope, interactive: true });
         } catch (error) {
           await release(identity, lease.token, error);
           throw error;
@@ -510,7 +510,7 @@ const overviewCache = MarketingReportOverviewCache
         throw Object.assign(Error('sc_analytics_configuration_changed'), { code: 'sc_analytics_configuration_changed' });
       }
     },
-    scheduleRefresh: async ({ identity, token, requesterId, interactive }) => jobRequestsService.enqueueUniqueJobRequest({
+    scheduleRefresh: async ({ identity, token, requesterId, requesterScope, interactive }) => jobRequestsService.enqueueUniqueJobRequest({
       type: OVERVIEW_REFRESH_JOB_TYPE,
       priority: interactive ? 'normal' : 'low',
       origin: 'marketing_reports_cache',
@@ -520,7 +520,7 @@ const overviewCache = MarketingReportOverviewCache
         refreshToken: token,
         identity,
         prune: false,
-        ...(requesterId ? { requesterId } : {}),
+        ...(requesterId ? { requesterId, requesterScope } : {}),
       },
       maxAttempts: 3,
     }),
@@ -570,6 +570,7 @@ async function refreshOverviewSnapshots({
   identity = null,
   refreshToken = null,
   requesterId = null,
+  requesterScope = null,
   clinicIds = null,
   limit = null,
   section = 'overview',
@@ -603,17 +604,19 @@ async function refreshOverviewSnapshots({
         return { status: 'completed', processed: 0, skipped: true, reason: 'cache_source_version_changed' };
       }
       const range = buildRange(requestedIdentity.period_start, requestedIdentity.period_end, 30);
-      const scope = scopeFromCacheIdentity(requestedIdentity);
-      const requesterAuthorized = async () => {
-        if (requesterId === null) return true;
-        if (!Number.isSafeInteger(requesterId) || requesterId < 1 || scope.isAll) return false;
-        if (scope.scope === 'group') {
-          const liveScope = await require('../lib/clinicScope').resolveClinicScope(scope.original.clinicId);
-          if (!liveScope.isValid || JSON.stringify(normalizeScope(liveScope)) !== JSON.stringify(normalizeScope(scope))) return false;
-        }
-        return require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess({ userId: requesterId, clinicIds: scope.clinicIds });
+      const cachedScope = scopeFromCacheIdentity(requestedIdentity);
+      const resolveRequesterScope = async () => {
+        if (requesterId === null) return cachedScope;
+        if (!Number.isSafeInteger(requesterId) || requesterId < 1 || typeof requesterScope !== 'string' || cachedScope.isAll) return null;
+        const liveScope = await require('../lib/clinicScope').resolveClinicScope(requesterScope);
+        if (!liveScope.isValid || JSON.stringify(normalizeScope(liveScope)) !== JSON.stringify(normalizeScope(cachedScope))) return null;
+        const allowed = await require('../lib/marketingScopeAccess').hasMarketingClinicScopeAccess({ userId: requesterId, clinicIds: liveScope.clinicIds });
+        return allowed ? liveScope : null;
       };
-      if (!await requesterAuthorized()) {
+      // In a multi-clinic selection the first mapping wins during deduplication.
+      // Rebuild using the same ordered scope as the authorised HTTP request.
+      const scope = await resolveRequesterScope();
+      if (!scope) {
         if (refreshToken) await overviewCache.release(requestedIdentity, refreshToken);
         return { status: 'completed', processed: 0, deleted, skipped: true, reason: 'cache_scope_changed' };
       }
@@ -633,7 +636,7 @@ async function refreshOverviewSnapshots({
       }
       await overviewCache.generateAndPersist(requestedIdentity, claim.token, async () => {
         const report = await prepared.generate();
-        if (!await requesterAuthorized()) throw Object.assign(Error('scope_forbidden'), { code: 'scope_forbidden', status: 403 });
+        if (!await resolveRequesterScope()) throw Object.assign(Error('scope_forbidden'), { code: 'scope_forbidden', status: 403 });
         return report;
       });
       await prepared.validate();
