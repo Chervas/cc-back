@@ -7,6 +7,7 @@ const TTL_MS = 86400000;
 const CHECK_LEASE_MS = 120000;
 const CREDENTIAL_RECHECK_MS = 2 * 60 * 60 * 1000;
 const CHECK_ISSUES = new Set(['pixel_required', 'access_required', 'rate_limited', 'check_unavailable']);
+const PENDING_CREDENTIAL_ISSUES = new Set(['credential_pending', 'pixel_required', 'access_required']);
 const fail = code => { throw Object.assign(Error(code), { code, status: 409 }); };
 const timestamp = value => typeof value === 'string' ? Date.parse(value) : NaN;
 const enabled = (env = process.env) => env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED === 'true';
@@ -34,9 +35,11 @@ function retryAt(row, now) {
   return until > +now && until - +now <= TTL_MS ? until : null;
 }
 
-function credentialRecheckAt(row, now) {
-  const until = timestamp(row?.retry_at);
-  return row?.check_issue === 'credential_pending' && until > +now && until - +now <= CREDENTIAL_RECHECK_MS ? until : null;
+function credentialRecheckAt(row, now, checkedAt) {
+  if (!PENDING_CREDENTIAL_ISSUES.has(row?.check_issue)) return null;
+  // Rows written before the retry was recorded use their original check time.
+  const until = row.retry_at ? timestamp(row.retry_at) : timestamp(checkedAt) + CREDENTIAL_RECHECK_MS;
+  return until > +now && until - +now <= CREDENTIAL_RECHECK_MS ? until : null;
 }
 
 function currentProof(context, targets, now) {
@@ -118,12 +121,12 @@ function deliveryProof(context, targets, events, now) {
 async function checkBrokerPreparation({ models, scope, actorId, input, permitted, loadContext, loadTargets, assureEnabled = enabled,
   broker = require('./metaWorkspaceCapiBroker.service').forModels(models), now, background = false }) {
   if (input.automatic !== true || !assureEnabled()) fail('workspace_meta_capi_pending');
-  const resolved = (row, time) => reusable(row, time) || retryAt(row, time)
-    || background && (credentialRecheckAt(row, time) || ['access_required', 'pixel_required', 'setup_pending'].includes(row?.check_issue));
+  const resolved = (row, time, checkedAt) => reusable(row, time) || retryAt(row, time)
+    || background && (row?.check_issue === 'setup_pending' || credentialRecheckAt(row, time, checkedAt));
   const resultFor = (context, record, targets) => {
     const time = now();
     const resuming = background ? targets.filter(target => !target.blockedReason)
-      .map(target => credentialRecheckAt(record.targets.find(row => sameTarget(row, target)), time)).filter(Boolean) : [];
+      .map(target => credentialRecheckAt(record.targets.find(row => sameTarget(row, target)), time, record.checked_at)).filter(Boolean) : [];
     return { context, proof: projection(record, targets, time, context.events),
       ...(resuming.length ? { credentialRecheck: new Date(Math.min(...resuming)).toISOString() } : {}) };
   };
@@ -155,7 +158,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
     if (current?.status === 'checking') fail('workspace_meta_check_busy');
     if (current?.status === 'checked' && targets.every(target => {
       const row = current.targets.find(item => sameTarget(item, target));
-      return target.blockedReason || resolved(row, time);
+      return target.blockedReason || resolved(row, time, current.checked_at);
     })) return { context, targets, cached: current };
     const previous = context.setting.signal_preparation?.meta_capi?.[context.accountId];
     const prior = current || (previous?.status === 'checked' && previous.context_fingerprint === context.capiFingerprint
@@ -177,8 +180,10 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
       continue;
     }
     const previous = started.prior?.targets.find(row => sameTarget(row, target));
-    if (resolved(previous, now())) {
-      checked.push(previous);
+    const time = now();
+    if (resolved(previous, time, started.prior?.checked_at)) {
+      const resume = credentialRecheckAt(previous, time, started.prior?.checked_at);
+      checked.push(resume && !previous.retry_at ? { ...previous, retry_at: new Date(resume).toISOString() } : previous);
       continue;
     }
     const timeoutMs = Math.min(30000, deadline - +now());
@@ -195,7 +200,7 @@ async function checkBrokerPreparation({ models, scope, actorId, input, permitted
         if (issue === 'rate_limited' && delay) pauseUntil = +now() + delay;
       }
     }
-    const resumeAt = issue === 'credential_pending' ? +now() + CREDENTIAL_RECHECK_MS
+    const resumeAt = PENDING_CREDENTIAL_ISSUES.has(issue) ? +now() + CREDENTIAL_RECHECK_MS
       : issue === 'rate_limited' ? pauseUntil : null;
     checked.push({ ...targetReference(target), checked: result, checked_at: result ? now().toISOString() : null,
       ...(!result ? { check_issue: issue } : {}),

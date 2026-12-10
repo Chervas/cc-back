@@ -370,14 +370,13 @@ async function runDestinationRefresh(payload, job, deps = {}) {
     const queueConversionCheck = async current => {
       const request = firstCheckRequest({ setting, provider: payload.provider, accountId: payload.account_id,
         campaigns: current.campaigns.filter(row => campaignIncluded(row, setting)), clinicIds: scope.clinicIds,
-        actorId, now: instant(deps), env, origin: SETUP_ORIGIN,
+        actorId, now: instant(deps), env, origin: SETUP_ORIGIN, scheduled: !setup,
         canInspectShared: campaign => google.canInspectUnassignedGoogleCampaign({ scope, campaign, inventory: current }) });
       if (request) await enqueueFor(deps)(request, { activeStatuses: SETUP_DEDUPE_STATUSES });
     };
-    // A scheduled Meta refresh starts one account check, including when
-    // campaign discovery is cached. The conversion worker reuses valid proof
-    // and follows each clinic's credential and rate-limit retry time.
-    if (setup || payload.provider === 'meta_ads' && !payload.after_campaign_id) await queueConversionCheck(inventory);
+    // Recheck account-level conversion preparation on the first scheduled
+    // page, including when campaign discovery is cached.
+    if (setup || !payload.after_campaign_id) await queueConversionCheck(inventory);
     const setupMode = initialGoogle ? { initial_google: true } : initialMeta ? { initial_meta: true } : landingOnly ? { landing_only: true } : {};
     if (setup && assigned) {
       const remaining = await pendingSetupAssignments({ models, scope, inventory, setting, now: instant(deps) });
