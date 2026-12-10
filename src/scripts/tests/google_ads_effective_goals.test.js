@@ -198,6 +198,8 @@ test('only recommends value-based bidding with enough attributed treatments and 
   data.campaign_goals.push({ campaign: { id: '3' }, campaignConversionGoal: { ...lead, biddable: false } });
   goal.conversionActions = [attended.resource_name, treatment.resource_name];
   const result = await input.attribution;
+  input.runtime.account = { timeZone: 'Europe/Madrid' };
+  result.period = { start: '2026-10-25', end: '2026-11-23' };
   result.conversions = [{ ...attribution, event: 'treatment_completed', action_id: treatment.id, count: 15 }];
   const attempts = Array.from({ length: 15 }, (_, index) => ({ eventId: `appointment-${index + 1}-treatment-completed`,
     requestMetadata: { conversion_occurred_at: '2026-11-20T13:00:00Z', currency: 'EUR', value_provenance: 'payment',
@@ -205,17 +207,32 @@ test('only recommends value-based bidding with enough attributed treatments and 
   input.models.GoogleAdsConversionUploadAttempt = { findAll: async ({ where }) => {
     assert.deepEqual(where.requestMetadata, { campaign_id: '3' });
     assert.equal(where.conversionAction, treatment.resource_name);
+    assert.equal(where.attemptedAt[Op.gte].toISOString(), '2026-10-24T00:00:00.000Z');
     return attempts;
   } };
   const review = async () => (await readGoogleEffectiveGoals(input)).campaigns[0].bidding;
   assert.deepEqual(await review(), { state: 'consider_value', clinic_id: 12, event: 'treatment_completed',
     count: 15, paid: 15, period: result.period, requires_goal: true });
+  const distinct = attempts[14].requestMetadata;
+  // The account changes from summer time to standard time on the first day.
+  for (const time of ['2026-10-24T22:00:00Z', '2026-11-23T22:59:59Z']) {
+    distinct.conversion_occurred_at = time;
+    assert.equal((await review()).paid, 15);
+  }
+  for (const time of ['2026-10-24T21:59:59Z', '2026-11-23T23:00:00Z']) {
+    distinct.conversion_occurred_at = time;
+    assert.equal(await review(), undefined);
+  }
+  distinct.conversion_occurred_at = '2026-11-20T13:00:00Z';
   attempts[14].requestMetadata.value_amount = 250;
   assert.equal(await review(), undefined);
   attempts[14].requestMetadata.value_amount = 400;
   attempts[14].requestMetadata.value_is_fallback = true;
   assert.equal(await review(), undefined);
   attempts[14].requestMetadata.value_is_fallback = false;
+  input.runtime.account.timeZone = null;
+  assert.equal(await review(), undefined);
+  input.runtime.account.timeZone = 'Europe/Madrid';
   state.ready = false;
   assert.equal(await review(), undefined);
 });

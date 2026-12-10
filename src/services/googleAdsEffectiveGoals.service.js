@@ -1,7 +1,7 @@
 'use strict';
 
 const { Op } = require('sequelize');
-const { formatDateLocal } = require('../lib/availability-calendar');
+const { formatDateLocal, isValidTimeZone } = require('../lib/availability-calendar');
 const { freshObservation } = require('./campaignWorkspaceReport.service');
 const { campaignIncluded, settingScope } = require('./campaignWorkspaceSettings.service');
 const { googlePreparationContext, publicProof } = require('./campaignWorkspaceGooglePreparation.service');
@@ -190,20 +190,24 @@ async function addWebTagChecks(report, { campaigns, selectedClinics, groups }, {
   }
 }
 
-async function paidTreatmentCoverage(models, customerId, result) {
-  if (!models.GoogleAdsConversionUploadAttempt) return null;
+async function paidTreatmentCoverage(models, customerId, result, timeZone) {
+  if (!models.GoogleAdsConversionUploadAttempt || !isValidTimeZone(timeZone)) return null;
   const { start, end } = result.period;
-  const from = Date.parse(`${start}T00:00:00Z`);
-  const until = Date.parse(`${end}T00:00:00Z`) + 86400000;
+  // An extra day in the upload query covers all offsets. The account's local
+  // conversion date below supplies the exact boundary, including DST changes.
+  const earliestUpload = new Date(Date.parse(`${start}T00:00:00Z`) - 86400000);
+  if (!Number.isFinite(+earliestUpload)) return null;
   const rows = await models.GoogleAdsConversionUploadAttempt.findAll({ where: {
     customerId, clinicaId: result.clinic_id, eventName: 'treatment_completed', status: 'succeeded',
     conversionAction: `customers/${customerId}/conversionActions/${result.action_id}`,
-    attemptedAt: { [Op.gte]: new Date(from) }, requestMetadata: { campaign_id: result.campaign_id },
+    attemptedAt: { [Op.gte]: earliestUpload }, requestMetadata: { campaign_id: result.campaign_id },
   }, attributes: ['eventId', 'requestMetadata'], raw: true, limit: 5001 });
   if (rows.length >= 5001) return null;
   const events = new Map(rows.filter(({ requestMetadata }) => {
     const time = Date.parse(requestMetadata?.conversion_occurred_at);
-    return time >= from && time < until;
+    if (!Number.isFinite(time)) return false;
+    const day = formatDateLocal(new Date(time), timeZone);
+    return day >= start && day <= end;
   }).map(({ eventId, requestMetadata }) => [eventId, requestMetadata]));
   const amounts = [...events.values()].flatMap(meta => meta.value_provenance === 'payment' && meta.value_is_fallback === false
     && meta.currency === 'EUR' && Number(meta.value_amount) > 0 ? [Number(meta.value_amount)] : []);
@@ -211,7 +215,7 @@ async function paidTreatmentCoverage(models, customerId, result) {
     && new Set(amounts).size >= 2 ? amounts.length : null;
 }
 
-async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed, attribution, actions, now,
+async function addVerifiedCampaignSignals(report, selection, { models, scope, customerId, timeZone, listed, attribution, actions, now,
   loadContext, loadEvidence, assess, proposalCampaignId, allowInitialLead, editableCampaignId, editableActionIds = [] }) {
   const byCampaign = new Map(selection.targets.map(campaign => [campaign.campaign_id, campaign]));
   const catalogue = new Map(listed.actions.map(action => [action.id, action]));
@@ -298,7 +302,7 @@ async function addVerifiedCampaignSignals(report, selection, { models, scope, cu
       if (!signal.supportsBidding || !(signal.currentGoal || signal.result === result || goal.campaign_id === editableCampaignId)) continue;
       const { event, count, period } = signal.result;
       if (event === 'treatment_completed') {
-        const paid = await paidTreatmentCoverage(models, customerId, signal.result).catch(() => null);
+        const paid = await paidTreatmentCoverage(models, customerId, signal.result, timeZone).catch(() => null);
         if (!paid) continue;
         goal.bidding = { state: 'consider_value', clinic_id: campaign.clinicId, event, count, paid, period,
           requires_goal: !signal.currentGoal || goal.actions.length > 1 };
@@ -388,7 +392,7 @@ async function readGoogleEffectiveGoals({ models, scope, runtime, now = new Date
     let revision;
     if (listed) {
       const attributed = await attribution;
-      revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, listed,
+      revision = await addVerifiedCampaignSignals(report, selection, { models, scope, customerId, timeZone: runtime.account?.timeZone, listed,
         attribution: attributed, actions, now, loadContext, loadEvidence, assess,
         proposalCampaignId: goalReview?.campaignId, allowInitialLead: !!(goalReview || campaignId), editableCampaignId,
         editableActionIds: binding?.workspace_allowed_action_ids }).catch(() => {});
