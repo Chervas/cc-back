@@ -5,7 +5,7 @@ const { Op } = require('sequelize');
 const { settingScope, publicSettings } = require('./campaignWorkspaceSettings.service');
 const { EVENTS, eventsForProvider } = require('./campaignWorkspacePreferences.service');
 const { graphId, graphList, revision } = require('./campaignWorkspaceMetaDestination.service');
-const { loadRecommendedMetaDataset, loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
+const { loadRecommendedMetaDataset, loadRecommendedMetaDestinations, withMetaDatasetChoices } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
 
 const TTL_MS = 24 * 3600000;
@@ -19,10 +19,11 @@ const options = transaction => ({ transaction, ...(transaction ? { lock: transac
 const sorted = rows => [...rows].sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
 
 function checkInput(input, write = false) {
-  const keys = write ? ['account_id', 'dataset_id', 'expected_version', 'automatic'] : ['account_id'];
+  const keys = write ? ['account_id', 'dataset_id', 'expected_version', 'automatic', 'clinic_id'] : ['account_id'];
   if (!input || typeof input !== 'object' || Array.isArray(input) || Object.keys(input).some(key => !keys.includes(key))
     || !graphId(input.account_id) || write && (!Number.isSafeInteger(input.expected_version) || input.expected_version < 1
-      || (Object.hasOwn(input, 'automatic') ? input.automatic !== true || Object.hasOwn(input, 'dataset_id') : !graphId(input.dataset_id)))) {
+      || (Object.hasOwn(input, 'automatic') ? input.automatic !== true || Object.hasOwn(input, 'dataset_id') : !graphId(input.dataset_id))
+      || Object.hasOwn(input, 'clinic_id') && (!Number.isSafeInteger(input.clinic_id) || input.clinic_id < 1 || input.automatic))) {
     fail('invalid_meta_signal_preparation', 400);
   }
   return input;
@@ -77,7 +78,8 @@ async function metaSignalPreparationContext({ models, scope, accountId, now = ne
     if (authority.id !== accountId || !authority.clinicIds.length) fail('workspace_meta_permissions_required');
     if (authority.clinicIds.some(id => !clinicIds.includes(id))) fail('workspace_meta_pixel_group_required');
     const connectionId = Number(eligible[0].metaConnectionId);
-    return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, mappingId, catalogueOnly: true,
+    return { setting, accountId, connectionId, connection: { id: connectionId }, reader, brokerContext, mappingId,
+      authorizedClinicIds: authority.clinicIds, catalogueOnly: true,
       grantFingerprint: revision([owner, mappingId, authority]),
       capiFingerprint: revision([authority, setting.preferences, setting.accounts]),
       fingerprint: revision([authority, setting.version]), events };
@@ -198,6 +200,64 @@ function catalogueClinics(targets, datasets) {
   });
 }
 
+function activeMetaDestinations(context) {
+  return context.setting.activation?.signals?.authorization?.destinations?.find(row => row.provider === 'meta_ads'
+    && row.account_id === context.accountId)?.clinic_destinations || [];
+}
+
+function selectionAvailable(context, target, proof) {
+  return !target.blockedReason && (!target.datasetId || target.selectedDataset)
+    && context.authorizedClinicIds.includes(target.clinicId)
+    && !proof.targets.some(row => row.clinic_id === target.clinicId && row.verified)
+    && !activeMetaDestinations(context).some(row => row.clinic_id === target.clinicId);
+}
+
+function assignedToAnotherClinic(context, proof, clinicId, datasetId) {
+  return [...proof.targets, ...activeMetaDestinations(context)].some(row => row.clinic_id !== clinicId && row.dataset_id === datasetId);
+}
+
+async function selectBrokerDataset({ models, actorId, input, context, loadContext, loadTargets, permitted, capiEnabled, now }) {
+  // An Ads catalogue entry is only a selection. The destination still needs
+  // separate CAPI proof from the Owner for this specific clinic and dataset.
+  let datasets;
+  try { datasets = await listBrokerDatasets(context, permitted, 8000); }
+  catch (error) {
+    if (error.code === 'marketing_scope_forbidden') throw error;
+    fail(checkError(error));
+  }
+  if (!datasets.some(row => row.id === input.dataset_id)) fail('workspace_meta_dataset_not_available');
+  return models.sequelize.transaction({ isolationLevel: 'REPEATABLE READ' }, async transaction => {
+    await permitted();
+    const current = await loadContext(transaction, context);
+    if (!capiEnabled() || current.fingerprint !== context.fingerprint) fail('workspace_meta_check_conflict');
+    const setting = current.setting;
+    if (Number(setting.version) !== input.expected_version) fail('workspace_version_conflict');
+    const targets = await loadTargets(current, transaction);
+    const record = capi.currentProof(current, targets, now());
+    if (record?.status === 'checking') fail('workspace_meta_check_busy');
+    const proof = capi.projection(record, targets, now());
+    const target = targets.find(row => row.clinicId === input.clinic_id);
+    if (!target || !selectionAvailable(current, target, proof)
+      || assignedToAnotherClinic(current, proof, input.clinic_id, input.dataset_id)) {
+      fail('workspace_meta_dataset_selection_unavailable');
+    }
+    if (target.datasetId === input.dataset_id) return Number(setting.version);
+    const config = setting.signal_preparation;
+    const choices = config?.meta_capi_choices?.[current.accountId];
+    const clinics = choices?.grant_fingerprint === current.grantFingerprint ? choices.clinics : {};
+    const version = Number(setting.version) + 1;
+    await setting.update({ version, updated_by_user_id: actorId, signal_preparation: { ...config,
+      meta_capi_choices: { ...config?.meta_capi_choices, [current.accountId]: {
+        grant_fingerprint: current.grantFingerprint, clinics: { ...clinics, [input.clinic_id]: input.dataset_id },
+      } },
+    } }, { transaction });
+    await models.CampaignWorkspaceEvent.create({ id: crypto.randomUUID(), setting_id: setting.id, version, actor_user_id: actorId,
+      event_type: 'meta_capi_dataset_selected', created_at: now(), changes: { account_id: current.accountId,
+        clinic_id: input.clinic_id, dataset_id: input.dataset_id, provider_mutation: false } }, { transaction });
+    return version;
+  });
+}
+
 async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAccess, now = () => new Date(), read, adsReader,
   recommend = loadRecommendedMetaDataset, recommendDestinations = loadRecommendedMetaDestinations, capiEnabled = capi.enabled }) {
   const accountId = checkInput(input).account_id;
@@ -209,8 +269,8 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
   let context, current, datasets, targets, targetRevision, accountPixels;
   try {
     context = await loadContext();
-    targets = context.catalogueOnly && capiEnabled() ? await recommendDestinations({ models, scope, accountId,
-      connectionId: context.connectionId, setting: context.setting, now: now(), includeLabels: true }) : [];
+    targets = context.catalogueOnly && capiEnabled() ? withMetaDatasetChoices(await recommendDestinations({ models, scope, accountId,
+      connectionId: context.connectionId, setting: context.setting, now: now(), includeLabels: true }), context) : [];
     // The clinic's dedicated CAPI proof does not need the Ads catalogue grant.
     datasets = targets.length ? [] : context.catalogueOnly ? await listBrokerDatasets(context, authorize) : await listAccountDatasets(context, read);
     if (targets.length) {
@@ -241,17 +301,23 @@ async function loadMetaSignalPreparation({ models, scope, input, actorId, hasAcc
     await recommendDestinations({ ...candidateInput, includeLabels: true }), datasets) : [];
   const suggested = !clinicPixels.length && datasets.length ? await recommend(candidateInput) : null;
   if (accountPixels) {
-    const currentTargets = await recommendDestinations({ ...candidateInput, includeLabels: true });
+    const currentTargets = withMetaDatasetChoices(await recommendDestinations({ ...candidateInput, includeLabels: true }), current);
     if (!capiEnabled() || targetRevision !== revision(currentTargets)) fail('workspace_meta_check_conflict');
   }
   const observedAt = now();
   const capiAccess = targets.length ? capi.projection(capi.currentProof(current, targets, observedAt), targets, observedAt, current.events) : null;
+  const selectableClinics = accountPixels?.length && capiAccess?.status === 'checked'
+    ? targets.filter(row => selectionAvailable(current, row, capiAccess)
+      && accountPixels.some(pixel => !assignedToAnotherClinic(current, capiAccess, row.clinicId, pixel.id))
+      && capiAccess.targets.some(target => target.clinic_id === row.clinicId && ['pixel_required', 'access_required'].includes(target.check_issue)))
+      .map(row => row.clinicId) : [];
   await authorize();
   return { success: true, configuration: publicSettings(current.setting, scope), preparation, datasets,
     ...(suggested && datasets.some(row => row.id === suggested) ? { recommended_dataset_id: suggested } : {}),
     ...(clinicPixels.length ? { clinic_pixels: clinicPixels } : {}),
     ...(capiAccess ? { capi_access: capiAccess } : {}),
     ...(accountPixels ? { account_pixels: accountPixels } : {}),
+    ...(selectableClinics.length ? { selectable_clinic_ids: selectableClinics } : {}),
     ...(current.catalogueOnly ? { catalogue_only: true } : {}) };
 }
 
@@ -277,6 +343,8 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
     if (!hasAccess || !await hasAccess({ userId: actorId, clinicIds: scope.clinicIds, access: 'write' })) fail('marketing_scope_forbidden', 403);
   };
   const automatic = input.automatic === true;
+  const selection = input.clinic_id !== undefined;
+  if (selection && (background || !capiEnabled())) fail('workspace_meta_capi_pending');
   const recommendFor = (context, transaction) => recommend({ models, scope, accountId: input.account_id,
     connectionId: context.connectionId, setting: context.setting, now: now(), transaction });
   if (capiEnabled()) {
@@ -285,17 +353,20 @@ async function checkMetaSignalPreparation({ models, scope, actorId, input, hasAc
     await permitted();
     const context = await loadContext(null);
     if (context.catalogueOnly) {
-      const { context: result, proof, credentialRecheck } = await capi.checkBrokerPreparation({ models, scope, actorId, input, permitted,
+      const loadTargets = async (current, transaction) => withMetaDatasetChoices(await recommendDestinations({ models, scope, accountId: current.accountId,
+        connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }), current);
+      const check = selection ? { account_id: input.account_id, automatic: true,
+        expected_version: await selectBrokerDataset({ models, actorId, input, context, loadContext, loadTargets, permitted, capiEnabled, now }) } : input;
+      const { context: result, proof, credentialRecheck } = await capi.checkBrokerPreparation({ models, scope, actorId, input: check, permitted,
         loadContext: transaction => loadContext(transaction, context),
-        loadTargets: (current, transaction) => recommendDestinations({ models, scope, accountId: current.accountId,
-          connectionId: current.connectionId, setting: current.setting, now: now(), transaction, includeLabels: true }),
+        loadTargets,
         assureEnabled: capiEnabled, broker: capiBroker, now, background });
       return { success: true, configuration: publicSettings(result.setting, scope),
         preparation: publicProof(result, now()), catalogue_only: true, capi_access: proof,
         ...(credentialRecheck ? { credential_recheck_at: credentialRecheck } : {}) };
     }
   }
-  if (background) fail('workspace_meta_capi_pending');
+  if (background || selection) fail('workspace_meta_capi_pending');
   const runId = crypto.randomUUID();
   const started = await models.sequelize.transaction(async transaction => {
     await permitted();

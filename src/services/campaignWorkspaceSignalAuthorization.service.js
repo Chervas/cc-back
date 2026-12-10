@@ -4,7 +4,7 @@ const { googlePreparationContext } = require('./campaignWorkspaceGooglePreparati
 const { metaSignalPreparationContext } = require('./campaignWorkspaceMetaSignalPreparation.service');
 const { EVENTS, eventsForProvider } = require('./campaignWorkspacePreferences.service');
 const { settingScope } = require('./campaignWorkspaceSettings.service');
-const { loadRecommendedMetaDestinations } = require('./campaignWorkspaceMetaDataset.service');
+const { loadRecommendedMetaDestinations, withMetaDatasetChoices } = require('./campaignWorkspaceMetaDataset.service');
 const capi = require('./campaignWorkspaceCapiPreparation.service');
 const { deliveryEnabled } = require('./metaWorkspaceCapiBroker.service');
 const { workspaceSelectionActivationAvailable, workspaceSignalAvailable } = require('../lib/campaignWorkspaceRollout');
@@ -137,8 +137,8 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
         try {
           const context = await resolveGrant({ models, scope, account, events, now, transaction, inspectMeta: true });
           if (context.catalogueOnly && context.setting.id === setting.id && context.setting.version === setting.version) {
-            const targets = await loadMetaTargets({ models, scope, setting, accountId: account.account_id, connectionId: context.connectionId,
-              now, transaction, includeSources: true });
+            const targets = withMetaDatasetChoices(await loadMetaTargets({ models, scope, setting, accountId: account.account_id,
+              connectionId: context.connectionId, now, transaction, includeSources: true }), context);
             Object.assign(review, capiInspectionReview(context, targets, now));
           }
         } catch { /* The pixel detail keeps the actual connection error available. */ }
@@ -152,8 +152,8 @@ async function loadSignalAuthorizationReview({ models, scope, setting, now = new
       if (context.setting.id !== setting.id || context.setting.version !== setting.version) fail('workspace_scope_changed');
       const result = context.catalogueOnly
         ? preparedCapiAccount(context, account, events, now, setting.signal_preparation?.meta_capi?.[account.account_id]
-          ? await loadMetaTargets({ models, scope, setting, accountId: account.account_id, connectionId: context.connectionId,
-            now, transaction, includeSources: true }) : [])
+          ? withMetaDatasetChoices(await loadMetaTargets({ models, scope, setting, accountId: account.account_id,
+            connectionId: context.connectionId, now, transaction, includeSources: true }), context) : [])
         : preparedAccount(context, account, events, now);
       accounts.push(result.review); if (result.destination) destinations.push(result.destination);
     } catch (error) {
