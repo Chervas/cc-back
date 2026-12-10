@@ -3,12 +3,13 @@ const test = require('node:test'), assert = require('node:assert/strict');
 const { randomUUID, generateKeyPairSync } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { fromActionPlan } = require('../src/google-action-plan-event');
+const { MAX_GOOGLE_CONVERSION_EVENTS } = require('../src/google-conversion-event-limit');
 const { pack, unpack, keyFor } = require('../src/event');
 const { refFor, signRequest } = require('../src/reader-protocol');
-function fixture(family = 'prepare', reason = 'command_admitted') {
+function fixture(family = 'prepare', reason = 'command_admitted', events = ['lead']) {
   const actor = { userId: 9, sessionRef: randomUUID() };
   const p = { plan_id: randomUUID(), scope_key: 'group:5', mapping_id: 11,
-    input: { mode: 'create', currency: 'EUR', targets: [{ event: 'lead', actionId: null }] }, receipt: null, closed_at: null };
+    input: { mode: 'create', currency: 'EUR', targets: events.map(event => ({ event, actionId: null })) }, receipt: null, closed_at: null };
   const q = { command_id: randomUUID(), family, session_ref: actor.sessionRef };
   const captured = { connectionRef: 'google:fixture', assetRef: 'ads:1234567890', clinicIds: [59, 71] };
   if (reason !== 'command_admitted') p.receipt = { state: family === 'apply' ? 'applied' : 'prepared' };
@@ -31,11 +32,17 @@ test('v17 captures metadata-only attempts, confirmations, fresh-session recovery
     refFor({ key: keyFor(row), digest: row.digest, versionId: 'fictitious-v17' }, 'confirmed');
   }
 });
+test('v17 captures all six onboarding conversions without including the event names', () => {
+  const events = ['lead', 'callback_requested', 'whatsapp_received', 'schedule', 'appointment_attended', 'treatment_completed'];
+  const row = pack(fixture('prepare', 'command_admitted', events));
+  assert.equal(unpack(row).event.eventCount, 6);
+  assert.doesNotMatch(row.body, /callback_requested|appointment_attended|treatment_completed/);
+});
 test('v17 refuses guessed success, mismatched actors/sessions, clinical text and open envelopes', () => {
   const event = fixture();
   for (const patch of [{ token: 'FICTITIOUS' }, { outcome: 'success' }, { reason: 'constructor' }, { stage: 'completed' },
     { sessionRef: randomUUID() }, { correlationId: randomUUID() }, { relatedCommandRef: randomUUID() },
-    { actor: { type: 'job', id: '9' } }, { eventCount: 6 }, { clinicCount: 0 }, { closed: 'true' },
+    { actor: { type: 'job', id: '9' } }, { eventCount: MAX_GOOGLE_CONVERSION_EVENTS + 1 }, { clinicCount: 0 }, { closed: 'true' },
     { selectionDigest: 'fictitious text' }, { assetRef: 'ads:0000000000' }, { scope: { type: 'platform', id: null } }]) {
     assert.throws(() => pack({ ...event, ...patch }));
   }

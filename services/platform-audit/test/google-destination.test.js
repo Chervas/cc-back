@@ -4,12 +4,13 @@ const { randomUUID, generateKeyPairSync } = require('node:crypto');
 const { Readable } = require('node:stream');
 const { fromDestination } = require('../src/google-destination-event');
 const { fromDestinationList } = require('../src/google-destination-event');
+const { MAX_GOOGLE_CONVERSION_EVENTS } = require('../src/google-conversion-event-limit');
 const { pack, unpack, keyFor } = require('../src/event');
 const { refFor, signRequest } = require('../src/reader-protocol');
-function fixture(family = 'authorize', reason = 'command_admitted') {
+function fixture(family = 'authorize', reason = 'command_admitted', events = ['lead']) {
   const actor = { userId: 9, sessionRef: randomUUID() };
   const p = { authorization_id: randomUUID(), plan_id: randomUUID(), scope_key: 'group:5', mapping_id: 11,
-    input: { targets: [{ event: 'lead', sources: ['WEB'] }] }, receipt: null };
+    input: { targets: events.map(event => ({ event, sources: ['WEB'] })) }, receipt: null };
   const q = { command_id: randomUUID(), family, session_ref: actor.sessionRef };
   const captured = { connectionRef: 'google:fixture', assetRef: 'ads:1234567890', clinicIds: [59,71] };
   if (reason !== 'command_admitted') p.receipt = { state: family === 'revoke' || reason === 'authorization_withdrawn' ? 'revoked' : 'active' };
@@ -27,11 +28,17 @@ test('v18 preserves human attempts, confirmation, renewed-session recovery and h
     refFor({key:keyFor(row),digest:row.digest,versionId:'fictitious-v18'},'confirmed');
   }
 });
+test('v18 captures all six onboarding conversion permissions without including names or origins', () => {
+  const events = ['lead', 'callback_requested', 'whatsapp_received', 'schedule', 'appointment_attended', 'treatment_completed'];
+  const row = pack(fixture('authorize', 'command_admitted', events));
+  assert.equal(unpack(row).event.eventCount, 6);
+  assert.doesNotMatch(row.body, /callback_requested|appointment_attended|treatment_completed|WEB/);
+});
 test('v18 rejects invented success, foreign sessions, open envelopes and invalid phase/receipt combinations', () => {
   const value=fixture();
   for(const patch of [{token:'FICTITIOUS'},{outcome:'success'},{stage:'completed'},{reason:'constructor'},
     {sessionRef:randomUUID()},{correlationId:randomUUID()},{relatedCommandRef:randomUUID()},
-    {eventCount:0},{eventCount:6},{clinicCount:1001},{authorizationRef:'invalid'},{receiptState:'applied'},
+    {eventCount:0},{eventCount:MAX_GOOGLE_CONVERSION_EVENTS+1},{clinicCount:1001},{authorizationRef:'invalid'},{receiptState:'applied'},
     {scope:{type:'platform',id:null}},{assetRef:'ads:0000000000'},{actor:{type:'job',id:'9'}}])assert.throws(()=>pack({...value,...patch}));
   for(const [family,reason,patch] of [['authorize','broker_acknowledged',{receiptState:'revoked'}],
     ['revoke','result_recovered',{receiptState:'active'}],['authorize','authorization_withdrawn',{outcome:'success'}],

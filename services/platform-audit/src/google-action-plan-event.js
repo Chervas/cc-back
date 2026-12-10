@@ -1,6 +1,7 @@
 'use strict';
 const { randomUUID, createHash } = require('node:crypto');
 const { UUID, fail } = require('./event');
+const { MAX_GOOGLE_CONVERSION_EVENTS } = require('./google-conversion-event-limit');
 function exact(v, keys) {
   if (!v || Object.getPrototypeOf(v) !== Object.prototype || Object.keys(v).sort().join(',') !== [...keys].sort().join(',')) fail();
 }
@@ -21,7 +22,8 @@ function actionPlanEvent(v) {
     || typeof v.assetRef !== 'string' || !/^ads:\d{10}$/.test(v.assetRef) || v.assetRef === 'ads:0000000000'
     || !['prepare','validate','apply','status','cancel'].includes(v.family) || !['create','normalize'].includes(v.mode)
     || !['none','prepared','attempted','applied'].includes(v.receiptState) || typeof v.closed !== 'boolean'
-    || !Number.isInteger(v.eventCount) || v.eventCount < 1 || v.eventCount > 5 || !/^[a-f0-9]{64}$/.test(v.selectionDigest || '')
+    || !Number.isInteger(v.eventCount) || v.eventCount < 1 || v.eventCount > MAX_GOOGLE_CONVERSION_EVENTS
+    || !/^[a-f0-9]{64}$/.test(v.selectionDigest || '')
     || !Number.isInteger(v.clinicCount) || v.clinicCount < 1 || v.clinicCount > 1000 || !/^[a-f0-9]{64}$/.test(v.clinicSetDigest || '')
     || v.capturePolicy !== 'google-ads-actions-durable-v1'
     || v.closed && (v.family === 'apply' || ['attempted','applied'].includes(v.receiptState))) fail();

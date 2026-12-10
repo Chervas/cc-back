@@ -1,6 +1,7 @@
 'use strict';
 const { randomUUID, createHash } = require('node:crypto');
 const { UUID, fail } = require('./event');
+const { MAX_GOOGLE_CONVERSION_EVENTS } = require('./google-conversion-event-limit');
 const { stamp } = require('./view-contract');
 const exact = (v, keys) => v && Object.getPrototypeOf(v) === Object.prototype
   && Object.keys(v).sort().join(',') === keys.split(',').sort().join(',');
@@ -18,7 +19,8 @@ function destinationEvent(v) {
     || typeof v.connectionRef !== 'string' || !/^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(v.connectionRef)
     || typeof v.assetRef !== 'string' || !/^ads:\d{10}$/.test(v.assetRef) || v.assetRef === 'ads:0000000000'
     || !['authorize','status','revoke'].includes(v.family) || !['none','active','revoked'].includes(v.receiptState)
-    || !Number.isInteger(v.eventCount) || v.eventCount < 1 || v.eventCount > 5 || !/^[a-f0-9]{64}$/.test(v.selectionDigest || '')
+    || !Number.isInteger(v.eventCount) || v.eventCount < 1 || v.eventCount > MAX_GOOGLE_CONVERSION_EVENTS
+    || !/^[a-f0-9]{64}$/.test(v.selectionDigest || '')
     || !Number.isInteger(v.clinicCount) || v.clinicCount < 1 || v.clinicCount > 1000 || !/^[a-f0-9]{64}$/.test(v.clinicSetDigest || '')
     || v.capturePolicy !== 'google-destinations-durable-v1') fail();
   if (v.reason === 'command_admitted') {
