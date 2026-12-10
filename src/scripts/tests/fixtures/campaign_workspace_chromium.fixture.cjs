@@ -181,28 +181,38 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('returning to the report restores Health and its original date range', returned.get('vista') === 'salud'
       && returned.get('periodo') === '7' && !returned.has('configurar') && !returned.has('paso'));
     await page.goto(origin + route + '?configurar=1&paso=preparar', { waitUntil: 'domcontentloaded' });
-    await page.waitForSelector('.preparation-campaign .landing-contact-actions');
+    await page.waitForSelector('.preparation-campaign .landing-technical dd');
     check('contact actions and received contacts display separate, consistent evidence',
-      await page.$$eval('.landing-contact-actions', (rows, fullReception) => {
-        const hasStatus = (label, status) => rows.some(row => row.textContent.trim() === label
-          && row.closest('li').textContent.includes(status));
+      await page.$$eval('.preparation-campaign .landing-technical dd', (rows, fullReception) => {
+        const hasStatus = (label, status) => rows.some(row => {
+          if (row.textContent.trim() !== label) return false;
+          let term = row.previousElementSibling;
+          while (term && term.tagName !== 'DT') term = term.previousElementSibling;
+          return term && [...row.closest('.preparation-campaign').querySelectorAll('.landing-checks li > a')].some(link =>
+            link.href.replace(/^https?:\/\//i, '').replace(/\/$/, '') === term.textContent.trim()
+            && link.closest('li').textContent.includes(status));
+        });
         const otherPage = 'Teléfono · WhatsApp · Enlace de cita pendiente de comprobar';
         return hasStatus('Teléfono · WhatsApp · Formulario de cita enlazado', 'Contacto de esta campaña')
           && (fullReception ? hasStatus(otherPage, 'Contacto recibido desde esta página') && hasStatus(otherPage, 'Campaña de origen por confirmar')
             : hasStatus(otherPage, 'Esperando un contacto'));
       }, fullReception));
     await page.waitForFunction(() => {
-      const rows = [...document.querySelectorAll('.preparation-campaign .landing-contact-actions')];
-      if (!rows.length) return false;
-      const campaignList = rows[0].closest('.reception-campaigns');
+      const technicalDetails = [...document.querySelectorAll('.preparation-campaign .landing-technical')];
+      if (!technicalDetails.length) return false;
+      const campaignList = technicalDetails[0].closest('.reception-campaigns');
       if (campaignList) campaignList.open = true;
-      for (const row of rows) row.closest('.preparation-campaign').open = true;
-      const destinations = rows.map(row => row.closest('li'));
-      const target = destinations.find(row => row.textContent.includes('Campaña de origen por confirmar')) || destinations[0];
+      for (const details of technicalDetails) {
+        details.closest('.preparation-campaign').open = true;
+        const pages = details.closest('.campaign-destination-pages');
+        if (pages) pages.open = true;
+        details.open = true;
+      }
+      const target = technicalDetails[0];
       target.scrollIntoView({ block: 'center', behavior: 'instant' });
       return true;
     });
-    check('the action inventory renders inside its page row at the tested width', await page.$$eval('.landing-contact-actions', rows =>
+    check('the action inventory fits the technical details at the tested width', await page.$$eval('.landing-technical dd', rows =>
       rows.every(row => row.scrollWidth <= row.clientWidth + 1)));
     await capture('acciones');
     await page.goto(reviewUrl, { waitUntil: 'domcontentloaded' });
