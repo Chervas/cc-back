@@ -2,9 +2,10 @@
 const { Op } = require('sequelize');
 const { hasCompletedAppointmentCare } = require('../lib/appointment-care');
 const EVENT = 'appointment_linked';
+const RELEASED_APPOINTMENT_STATUSES = new Set(['cancelada', 'reprogramada', 'no_asistio']);
 const object = value => { if (typeof value !== 'string') return value || {}; try { return JSON.parse(value); } catch (_) { return {}; } };
 const fail = (code, message, statusCode = 409) => { throw Object.assign(new Error(message), { code, statusCode }); };
-const usable = appointment => !['cancelada', 'reprogramada', 'no_asistio'].includes(appointment.estado) && !appointment.es_provisional;
+const usable = appointment => !RELEASED_APPOINTMENT_STATUSES.has(appointment.estado) && !appointment.es_provisional;
 function treatmentIds(line) {
   const ids = [line.treatment_id];
   const snapshot = object(line.program_snapshot);
@@ -95,4 +96,4 @@ function createService({ db = require('../../models') } = {}) {
   }
   return { plan, link };
 }
-module.exports = { ...createService(), createService, treatmentIds, allowedLine, linksFromEvents, EVENT };
+module.exports = { ...createService(), createService, treatmentIds, allowedLine, linksFromEvents, EVENT, RELEASED_APPOINTMENT_STATUSES };
