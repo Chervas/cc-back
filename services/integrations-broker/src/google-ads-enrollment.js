@@ -75,12 +75,14 @@ function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, n
     const s = contract.scopeFor(binding, row.scope, row.tenant);
     const control = request.operation === ads.REVOKE_OPERATION && principal.id === s.controlPrincipalId;
     const conversionScope = action.enrollmentScope(binding, request.assetRef);
+    const measurement = row.state === 'active' ? contract.measurementPolicies(binding, s, row.asset) : null;
     const explicitConversion = conversionScope === s && row.state === 'active'
       && contract.allowsConversionOperation(binding, row.asset, request.operation) && policy.grants.some(grant =>
         grant.principalId === principal.id && grant.tenantRef === row.tenant && grant.connectionRef === row.connection
         && grant.assetRef === row.asset && grant.operations.includes(request.operation));
     if (!control) {
       if (principal.id !== s.readPrincipalId || !s.readOperations.includes(request.operation) && !explicitConversion
+        && !(measurement && contract.allowsMeasurementOperation(request.operation))
         || row.state === 'prepared' && request.operation !== 'google.ads.discovery.read.v1'
         || !contract.allowsCustomer(s, row.customer)
         || row.config_digest !== contract.digestFor(binding, s)
@@ -88,11 +90,17 @@ function createGoogleAdsEnrollment({ store, http, cursor, withDeveloperSecret, n
       store.assertAssetActive({ tenantRef: row.tenant, connectionRef: row.connection, assetRef: row.scope });
       if (revoked(row.asset)) fail('asset_revoked');
     }
-    // Read/control operations are projected from the enrollment. Conversions
-    // require a separate exact grant and never inherit the read allowlist.
+    // Measurement comes from the Owner's explicit scope policy and an active
+    // enrollment. Exact account policies take precedence when already present.
     return { ...policy, connections: policy.connections.map(c => c !== binding ? c : { ...c,
       googleAdsAccounts: [...(c.googleAdsAccounts || []).filter(a => a.assetRef !== row.asset),
-        { assetRef: row.asset, customerId: row.customer, loginCustomerId: row.manager }] }),
+        { assetRef: row.asset, customerId: row.customer, loginCustomerId: row.manager }],
+      ...(measurement && {
+        measurementEnrolled: true,
+        googleAdsActionManagement: { accounts: [...(c.googleAdsActionManagement?.accounts || []), measurement.action] },
+        googleDataManagerEnrollment: { ...c.googleDataManagerEnrollment,
+          accounts: [...(c.googleDataManagerEnrollment?.accounts || []), measurement.delivery] },
+      }) }),
     grants: explicitConversion ? policy.grants : [...policy.grants, { principalId: principal.id, tenantRef: row.tenant,
       connectionRef: row.connection, assetRef: row.asset, operations: [request.operation] }] };
   }

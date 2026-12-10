@@ -8,7 +8,7 @@ const { assertGoogleConversionMutationAccess } = require('../lib/googleConversio
 const { positive } = require('./googleAdsBrokerScope.service');
 const { fromDestination } = require('../../services/platform-audit/src/google-destination-event');
 const { createRepository } = require('./platformAudit.repository');
-const { destinationsEnabled } = require('./googleAdsActionManagementAvailability');
+const { destinationsEnabled, activeMeasurementEnrollment } = require('./googleAdsActionManagementAvailability');
 const { Op } = require('sequelize');
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
 const uuid = v => typeof v === 'string' && UUID.test(v);
@@ -42,11 +42,15 @@ function createGoogleDestinationJournal({ models, sessions, audit, now = Date.no
       if (runtime?.deliveryMode !== 'broker' || !runtime.brokerContext || typeof authorize !== 'function') fail('google_destination_broker_required');
       if (typeof scopeKey !== 'string' || !/^(clinic|group):[1-9][0-9]{0,9}$/.test(scopeKey)) fail('invalid_request');
       const m = getModels(), events = audit || createRepository(m.PlatformAuditEvent), sessionService = sessions || require('./accessSession.service');
-      const gate = () => { if (enabled(runtime.customerId) !== true) fail('broker_cohort_disabled'); }; gate();
+      if (!enabled(runtime.customerId, undefined, true)) fail('broker_cohort_disabled');
       const captured = await runtime.broker.assert(runtime.account, runtime.brokerContext);
       const owner = A.hash({ actor, scopeKey, captured }), scopeDigest = A.hash(captured);
+      const gate = async transaction => {
+        if (enabled(runtime.customerId)) return;
+        if (!enabled(runtime.customerId, undefined, true) || !await activeMeasurementEnrollment(m, captured, transaction)) fail('broker_cohort_disabled');
+      };
       const guard = async transaction => {
-        gate();
+        await gate(transaction);
         try { await sessionService.verifyReference({ userId: actor.userId, sessionRef: actor.sessionRef, expiresAt: new Date(actor.expiresAt) }, { transaction }); }
         catch (error) { if (error?.status === 401 || error?.code === 'auth_invalid') fail('google_destination_session_required'); throw error; }
         if (await authorize({ transaction }) !== true) fail('scope_denied');
@@ -59,7 +63,7 @@ function createGoogleDestinationJournal({ models, sessions, audit, now = Date.no
         try { await assertMutationAccess({ userId: actor.userId, customerId: captured.customerId, runtimeAccountId: runtime.account.id, models: m, transaction }); }
         catch (error) { fail(safe(error)); }
         if (canonical(await runtime.broker.assert(runtime.account, runtime.brokerContext, { transaction })) !== canonical(captured)) fail('scope_denied');
-        gate(); return true;
+        await gate(transaction); return true;
       };
       return { actor, runtime, scopeKey, m, captured, owner, scopeDigest, guard, events };
   };
