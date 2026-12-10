@@ -15,7 +15,8 @@ const { probePublishedForm } = require('./campaignWorkspaceFormProbe.service');
 
 const DAY_MS = 86400000;
 const RETRY_MS = 15 * 60000;
-const CHECK_VERSION = 7;
+const CHECK_VERSION = 8;
+const WHATSAPP_DESTINATION_VERSION = 7;
 const BOOKING_TAG_VERSION = 6;
 const SERVER_FORM_VERSION = 5;
 const LEGACY_CONTACT_VERSION = 4;
@@ -63,7 +64,7 @@ function areDestinationsCurrent(campaign, now) {
 }
 
 function readableContactObservation(observation) {
-  return [LEGACY_CONTACT_VERSION, SERVER_FORM_VERSION, BOOKING_TAG_VERSION, CHECK_VERSION].includes(observation?.version);
+  return [LEGACY_CONTACT_VERSION, SERVER_FORM_VERSION, BOOKING_TAG_VERSION, WHATSAPP_DESTINATION_VERSION, CHECK_VERSION].includes(observation?.version);
 }
 
 function currentRenderedActions(observation, now) {
@@ -151,11 +152,12 @@ function landingPages(campaign, installation, now) {
     const contactActions = covered && valid && readableContactObservation(prior) ? publishedContactActions(prior, now) : null;
     const tagObservation = covered && valid && campaign.provider === 'google_ads'
       && (prior.google_web_tags === null || isTagTargets(prior.google_web_tags));
-    const bookingTags = covered && valid && campaign.provider === 'google_ads' && [BOOKING_TAG_VERSION, CHECK_VERSION].includes(prior.version)
+    const bookingTags = covered && valid && campaign.provider === 'google_ads' && [BOOKING_TAG_VERSION, WHATSAPP_DESTINATION_VERSION, CHECK_VERSION].includes(prior.version)
       && verifiedBookingTags(prior.google_booking_tags) ? prior.google_booking_tags.map(row => ({
         id: row.page_id, tags: row.google_web_tags, tagManager: row.google_tag_manager_declared === true, checkedAt: +new Date(prior.checked_at),
       })) : null;
-    const currentVersion = prior?.version === CHECK_VERSION || campaign.provider !== 'google_ads' && prior?.version === SERVER_FORM_VERSION;
+    const currentVersion = prior?.version === CHECK_VERSION || campaign.provider !== 'google_ads'
+      && [SERVER_FORM_VERSION, WHATSAPP_DESTINATION_VERSION].includes(prior?.version);
     pages.set(key || raw, { id, key, url: parsed?.href || raw, domain, status,
       ...(contactActions ? { contactActions } : {}),
       ...(status === 'verified' && validWhatsappDestinationKeys(prior.whatsapp_destination_keys)
@@ -164,8 +166,10 @@ function landingPages(campaign, installation, now) {
       ...(tagObservation && prior.google_web_tags !== null ? { googleWebTags: prior.google_web_tags } : {}),
       ...(tagObservation && prior.google_tag_manager_declared === true ? { googleTagManagerDeclared: true } : {}),
       ...(bookingTags ? { googleBookingTags: bookingTags } : {}),
+      ...(status === 'verified' && campaign.provider === 'google_ads' && currentVersion
+        && /^[a-f0-9]{64}$/.test(prior.booking_form_destination || '') ? { bookingFormDestination: prior.booking_form_destination } : {}),
       ...(RESULTS_WITH_RUNTIME.has(status) && FORM_PROBE_RESULTS.includes(prior?.form_probe) ? { formProbe: prior.form_probe } : {}),
-      ...(covered && valid && [SERVER_FORM_VERSION, BOOKING_TAG_VERSION, CHECK_VERSION].includes(prior.version) && prior.server_form === true
+      ...(covered && valid && [SERVER_FORM_VERSION, BOOKING_TAG_VERSION, WHATSAPP_DESTINATION_VERSION, CHECK_VERSION].includes(prior.version) && prior.server_form === true
         && RESULTS_WITH_RUNTIME.has(prior.status) ? { serverForm: true } : {}),
       due: covered && (!valid || (status !== 'verified' || !currentVersion
         || campaign.provider === 'google_ads' && !tagObservation) && age >= RETRY_MS) });
@@ -217,7 +221,7 @@ function hostingRateLimit() {
   return Object.assign(new Error(HOSTING_RATE_LIMIT), { code: HOSTING_RATE_LIMIT });
 }
 
-async function inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal, trackBookingTags, checkForm) {
+async function inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal, trackBookingTags, checkForm, captureBookingForms) {
   const { form, serverForm, phone, whatsapp, booking, inlineBooking, uncheckedBooking, bookingTargets, whatsappNumbers } =
     scanContactActions(fetched.html, fetched.finalUrl);
   const actions = { form, phone, whatsapp };
@@ -230,7 +234,7 @@ async function inspectContactActions(fetched, inspect, bookingChecks, evidence, 
   for (const target of bookingTargets.slice(0, BOOKING_TARGETS_PER_PAGE)) {
     const key = destinationKey(target);
     if (!bookingChecks.targets.has(key) && !bookingChecks.throttled && bookingChecks.targets.size < BOOKING_TARGETS_PER_CAMPAIGN) {
-      bookingChecks.targets.set(key, await inspectBookingTarget(target, inspect, bookingChecks, checkLegal, trackBookingTags, checkForm).catch(() => null));
+      bookingChecks.targets.set(key, await inspectBookingTarget(target, inspect, bookingChecks, checkLegal, trackBookingTags, checkForm, captureBookingForms).catch(() => null));
     }
     const checked = bookingChecks.targets.get(key);
     if (!checked) verified = false;
@@ -241,15 +245,20 @@ async function inspectContactActions(fetched, inspect, bookingChecks, evidence, 
   if (booking) actions.booking = verified && !uncheckedBooking && bookingTargets.length <= BOOKING_TARGETS_PER_PAGE
     ? 'form_detected' : 'unverified';
   const formProbe = FORM_PROBE_RESULTS.find(result => formProbes.includes(result));
+  const bookingKey = verified && !uncheckedBooking && !inlineBooking && bookingTargets.length === 1
+    ? destinationKey(bookingTargets[0]) : null;
+  const bookingFormDestination = bookingKey && bookingChecks.targets.get(bookingKey)?.formCaptured
+    ? destinationIdentifier(bookingKey) : null;
   const whatsappDestinations = evidence.security_transport === 'same_origin_server_bridge'
     ? whatsappNumbers.slice(0, 20).map(destinationIdentifier) : [];
   return { contact_actions: actions, ...(hasServerForm ? { server_form: true } : {}),
     ...(whatsappDestinations.length ? { whatsapp_destination_keys: whatsappDestinations } : {}),
     ...(formProbe ? { form_probe: formProbe } : {}),
+    ...(bookingFormDestination ? { booking_form_destination: bookingFormDestination } : {}),
     ...(google_booking_tags.length ? { google_booking_tags } : {}) };
 }
 
-async function inspectBookingTarget(target, inspect, bookingChecks, checkLegal, trackBookingTags, checkForm) {
+async function inspectBookingTarget(target, inspect, bookingChecks, checkLegal, trackBookingTags, checkForm, captureBookingForms) {
   const sameOrigin = new URL(target).origin;
   const page = await inspect.fetchFirstHtml([target], false, true, { sameOrigin });
   if (page.lastError?.response?.status === 429) bookingChecks.throttled = true;
@@ -259,11 +268,13 @@ async function inspectBookingTarget(target, inspect, bookingChecks, checkLegal, 
   const evidence = await inspect.evaluateSnippetHtml(page.html, page.finalUrl);
   if (evidence.installed !== true || evidence.runtime_compatible !== true) return null;
   const tags = trackBookingTags ? googleTagDeclarations(page.html) : undefined;
-  if (!serverForm || evidence.security_transport !== 'same_origin_server_bridge') return { serverForm: false, tags };
-  const formProbe = await checkForm?.(page);
+  const serverCapture = serverForm && evidence.security_transport === 'same_origin_server_bridge';
+  if (!serverCapture && !captureBookingForms) return { serverForm: false, tags };
   const ready = evidence.consent_mode_detected && evidence.google_consent_mode_detected
     && (await checkLegal(page.finalUrl)).legal_urls_detected === true;
-  return { serverForm: ready === true, tags, formProbe };
+  const formProbe = serverCapture ? await checkForm?.(page) : undefined;
+  return { serverForm: serverCapture && ready === true, tags, formProbe,
+    formCaptured: trackBookingTags && ready === true && (serverCapture || captureBookingForms) };
 }
 
 async function checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks }) {
@@ -296,7 +307,8 @@ async function inspectLanding(page, record, { createInspection = createIntakeSit
   const checkLegal = checkedUrl => checkLandingLegal({ inspect, checkedUrl, legalUrls, legalChecks });
   const observation = async status => ({ status, ...googleTagDeclarations(fetched.html),
     ...await inspectContactActions(fetched, inspect, bookingChecks, evidence, checkLegal, trackBookingTags,
-      RESULTS_WITH_RUNTIME.has(status) ? checkForm : undefined).catch(() => null) });
+      RESULTS_WITH_RUNTIME.has(status) ? checkForm : undefined,
+      trackBookingTags && recordConfig.features?.form_intercept_enabled === true).catch(() => null) });
   if (!evidence.installed || !evidence.runtime_compatible) return observation('capture_missing');
   if (!evidence.consent_mode_detected || !evidence.google_consent_mode_detected) {
     const result = await observation('consent_unverified');
@@ -338,7 +350,7 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
     try {
       for (const page of pages.slice(batchStart, batchStart + BATCH_SIZE)) {
         const { status, contact_actions, consent_cache_stale, server_form, google_web_tags, google_tag_manager_declared,
-          google_booking_tags, form_probe, whatsapp_destination_keys } =
+          google_booking_tags, form_probe, whatsapp_destination_keys, booking_form_destination } =
           await inspect(page, record, { beforeHtmlFetch, legalChecks, bookingChecks, checkForm, trackBookingTags: campaign.provider === 'google_ads' });
         if (!RESULTS.has(status)) throw new Error('Invalid public landing observation');
         observed[page.id] = { status, ...(contact_actions ? { contact_actions } : {}),
@@ -348,6 +360,7 @@ async function refreshLandingChecks({ models, campaign, installation, authorize,
           ...(verifiedBookingTags(google_booking_tags) ? { google_booking_tags } : {}),
           ...(RESULTS_WITH_RUNTIME.has(status) && FORM_PROBE_RESULTS.includes(form_probe) ? { form_probe } : {}),
           ...(status === 'verified' && validWhatsappDestinationKeys(whatsapp_destination_keys) ? { whatsapp_destination_keys } : {}),
+          ...(status === 'verified' && /^[a-f0-9]{64}$/.test(booking_form_destination || '') ? { booking_form_destination } : {}),
           ...(server_form === true && RESULTS_WITH_RUNTIME.has(status) ? { server_form } : {}), checked_at: now().toISOString(), version: CHECK_VERSION };
       }
     } catch (error) {

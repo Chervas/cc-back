@@ -167,6 +167,21 @@ test('a verified Google web form can start measuring before its first real conta
   assert.equal(assessCampaignPreparation({ ...tested, provider: 'meta_ads' }, observation).googleFormTestVerified, undefined);
   assert.equal(assessCampaignPreparation(tested, { ...observation, webPages: [page, { ...page, status: 'pending' }] }).googleFormTestVerified, undefined);
 });
+test('a linked form can prepare Google measurement while direct campaign reception stays pending', () => {
+  const tested = { ...campaign, status: 'ENABLED', destinationComplete: true, destinationCheckedAt: '2026-09-10T10:00:00Z' };
+  const webReception = { configured: true, checked: true, ready: false, state: 'pending_confirmation' };
+  const page = { url: campaign.urls[0], status: 'verified', received: false, bookingFormReceived: true };
+  const observation = { privacy: readyEvidence.privacy, reception: webReception, webReception, webPages: [page] };
+  const result = assessCampaignPreparation(tested, observation);
+  assert.equal(result.googleFormTestVerified, true);
+  assert.equal(result.ready, false);
+  assert.equal(result.reason, 'web_reception_unverified');
+  assert.equal(assessCampaignPreparation(tested, { ...observation, webPages: [page, { ...page, bookingFormReceived: false }] })
+    .googleFormTestVerified, undefined);
+  for (const override of [{ destinationComplete: false }, { provider: 'meta_ads' }, { paused: true }]) {
+    assert.equal(assessCampaignPreparation({ ...tested, ...override }, observation).googleFormTestVerified, undefined);
+  }
+});
 test('a verified Meta campaign can only authorize the events for its type of reception', () => {
   const account = { provider: 'meta_ads', account_id: '20', include_future: true, campaign_ids: [] };
   const base = { ...account, assigned: true, clinicId: 1, paused: false };

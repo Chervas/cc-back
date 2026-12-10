@@ -1136,6 +1136,7 @@ test('the inventory lists public contact actions and follows the same-site booki
     assert.deepEqual(page.whatsappDestinationKeys, [destinationIdentifier('34600000000')]);
     assert(!JSON.stringify(cache[page.id]).includes('34600000000'));
     assert.equal(page.serverForm, true);
+    assert.equal(page.bookingFormDestination, destinationIdentifier(destinationKey(booking)));
     assert.equal(page.googleTagManagerDeclared, true);
     assert.equal(cache[page.id].version, CHECK_VERSION);
     assert.deepEqual(page.googleWebTags, [require('node:crypto').createHash('sha256').update('AW-123456789/Formulario').digest('hex')]);
@@ -1148,6 +1149,30 @@ test('the inventory lists public contact actions and follows the same-site booki
   assert.ok(!JSON.stringify(cache).includes('AW-123456789'));
   assert.ok(!JSON.stringify(cache).includes('GTM-TEST01'));
   assert.ok(!JSON.stringify(cache).includes('GTM-BOOK01'));
+});
+
+test('a same-site booking form needs compatible capture, consent and one known route', async () => {
+  const { inspectLanding } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { destinationIdentifier, destinationKey } = require('../../services/campaignWorkspaceReception.service');
+  const page = { url: 'https://example.test/ads/', key: 'https://example.test/ads', domain: 'example.test' };
+  const booking = 'https://example.test/pedir-hora/';
+  const appointmentLink = '<a href="/pedir-hora/">Pedir hora</a>';
+  const inspect = ({ enabled = true, consent = true, trackBookingTags = true, links = appointmentLink } = {}) => inspectLanding(
+    page, { config: { features: { form_intercept_enabled: enabled } } }, { trackBookingTags, createInspection: () => ({
+      fetchFirstHtml: async ([url]) => ({ finalUrl: url, html: url === page.url ? links : '<form><input type="tel"></form>' }),
+      evaluateSnippetHtml: async (_html, url) => ({
+        installed: true, runtime_compatible: true, consent_mode_detected: url === page.url || consent,
+        google_consent_mode_detected: url === page.url || consent,
+      }),
+      verifyConfiguredLegalPages: async () => ({ legal_urls_detected: true }),
+    }) });
+  assert.equal((await inspect({ links: appointmentLink.repeat(2) })).booking_form_destination,
+    destinationIdentifier(destinationKey(booking)));
+  for (const options of [{ enabled: false }, { consent: false }, { trackBookingTags: false },
+    { links: appointmentLink + '<a href="https://other.example/pedir-hora/">Pedir hora</a>' },
+    { links: appointmentLink + '<a href="/pedir-cita/">Pedir cita</a>' }]) {
+    assert.equal((await inspect(options)).booking_form_destination, undefined);
+  }
 });
 
 test('only nonempty Tag Manager declarations on observed landings count', async () => {
@@ -1343,7 +1368,7 @@ test('existing server form evidence stays visible during the Google booking tag 
 });
 
 test('a later HTML check retains fresh JavaScript controls without renewing or transferring their evidence', async () => {
-  const { CHECK_VERSION, landingPages, refreshLandingChecks, recordRenderedContactActions } = require('../../services/campaignWorkspaceLandingChecks.service');
+  const { landingPages, refreshLandingChecks, recordRenderedContactActions } = require('../../services/campaignWorkspaceLandingChecks.service');
   const { preparationRevision } = require('../../lib/intake-campaign-preparation');
   const url = 'https://example.test/ads/offer/?oferta=first';
   const domain = 'example.test';
@@ -1353,7 +1378,6 @@ test('a later HTML check retains fresh JavaScript controls without renewing or t
   const revision = preparationRevision(record);
   const pageId = landingPages({ urls: [url] }, { domains: [domain], observations: {} }, NOW)[0].id;
   const cache = () => record.config.campaign_landing_checks;
-  assert.equal(CHECK_VERSION, 7);
   record.config.campaign_landing_checks = { revision, observations: {
     [pageId]: { status: 'consent_unverified', version: 4, server_form: true,
       contact_actions: htmlActions, checked_at: NOW.toISOString(), rendered_actions: { whatsapp: true } },
