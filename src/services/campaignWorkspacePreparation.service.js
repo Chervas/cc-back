@@ -148,8 +148,18 @@ function assessCampaignPreparation(campaign, evidence = {}) {
 function assessSharedGoogleCampaign(campaign, parts, installations, evidence) {
   const sites = parts.map(part => ({ part, observation: evidence.get(part.id), check: assessCampaignPreparation(part, evidence.get(part.id)),
     record: installations.get(part.clinicId)?.record }));
-  const webPages = sites.flatMap(({ part, observation }) => (observation?.webPages || [])
-    .map(page => ({ ...page, clinicId: part.clinicId })));
+  const pages = new Map();
+  for (const { part, observation, record } of sites) {
+    const groupWebsite = record?.assignment_scope === 'group';
+    for (const page of observation?.webPages || []) {
+      const key = `${groupWebsite ? `group:${record.id}` : `clinic:${part.clinicId}`}:${page.url}`;
+      const previous = pages.get(key);
+      if (!previous || !previous.attributed && (page.attributed || !previous.received && page.received)) {
+        pages.set(key, { ...page, clinicId: part.clinicId, ...(groupWebsite ? { groupWebsite: true } : {}) });
+      }
+    }
+  }
+  const webPages = [...pages.values()];
   const configured = sites.length > 1 && sites.every(({ record, observation }) =>
     record?.config?.features?.consent_mode_enabled === true && observation?.webReception?.configured === true
     && observation?.webPages?.length > 0 && observation.webPages.every(page => page.status === 'verified'));
@@ -161,7 +171,7 @@ function assessSharedGoogleCampaign(campaign, parts, installations, evidence) {
   })) : [];
   return { campaign, ready, action: ready ? null : 'check_web', reason: ready ? null : 'shared_web_reception_pending',
     title: ready ? 'Recepción comprobada' : googleFormTestVerified ? 'Formularios comprobados' : 'Comprobar las webs de las clínicas',
-    detail: 'Cada web envía los interesados a su clínica.',
+    detail: webPages.some(page => page.groupWebsite) ? 'Cada contacto llega a la clínica que lo atiende.' : 'Cada web envía los interesados a su clínica.',
     configurationScope: null, webPages, sharedSites,
     webCheckPending: sites.some(({ observation }) => observation?.webCheckPending === true),
     ...(googleFormTestVerified ? { googleFormTestVerified: true } : {}) };

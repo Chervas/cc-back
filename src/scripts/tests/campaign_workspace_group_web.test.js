@@ -2,7 +2,7 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
-const { groupWebsiteRoutes, confirmsGroupWebsiteClinic, attachGroupWebsiteLeadRoutes } = require('../../services/campaignWorkspaceGroupWeb.service');
+const { groupWebsiteRoutes, groupWebsiteParts, confirmsGroupWebsiteClinic, attachGroupWebsiteLeadRoutes } = require('../../services/campaignWorkspaceGroupWeb.service');
 const { aggregateReport, reportPeriod } = require('../../services/campaignWorkspaceReport.service');
 const { budgetCampaignAttribution } = require('../../services/campaignEconomicAttribution.service');
 const { externalCampaignIdentityKey } = require('../../services/externalCampaignAssignmentTargets.service');
@@ -53,6 +53,60 @@ test('only a whole group with one owning account and uniquely connected destinat
   f.installations.get(2).domains.pop();
   f.snapshot.urls.push('https://unconnected.example/oferta/');
   assert.equal(f.routes().size, 0);
+});
+
+test('one group installation covers its configured recipients even with a clinic alias for the Google account', () => {
+  const f = fixture();
+  const record = { id: 21, assignment_scope: 'group', group_id: 5, config: { locations: [{ id: 1 }, { id: 2 }] } };
+  f.inventory.google.push({ customerId: account, assignmentScope: 'clinic', clinicaId: 2 });
+  const site = { record, domains: ['first.example'] };
+  f.installations.set(1, site);
+  f.installations.set(2, site);
+  f.snapshot.urls = [first];
+  const route = f.routes().get(key);
+  const parts = groupWebsiteParts({ ...f.campaign, urls: [first] }, route);
+  assert.deepEqual(parts.map(({ clinicId, urls }) => [clinicId, urls]), [[1, [first]], [2, [first]]]);
+
+  f.inventory.google[1].clinicaId = 99;
+  assert.equal(f.routes().size, 0);
+  f.inventory.google[1].clinicaId = 2;
+  f.inventory.selectedClinics[1].estado_clinica = false;
+  assert.equal(f.routes().size, 0);
+  f.inventory.selectedClinics[1].estado_clinica = true;
+  f.installations.set(2, { ...site, record: { ...record, id: 22 } });
+  assert.equal(f.routes().size, 0);
+  f.installations.set(2, { ...site, record: { assignment_scope: 'clinic', clinic_id: 2 } });
+  assert.equal(f.routes().size, 0);
+});
+
+test('a shared installation receipt is bound to the active recipient and the signed website', async () => {
+  const f = fixture();
+  Object.assign(f.campaign, { destinationComplete: true, destinationCheckedAt: now.toISOString() });
+  const record = { id: 21, assignment_scope: 'group', group_id: 5, config: { locations: [{ id: 1 }, { clinic_id: 2 }] } };
+  const site = { record, domains: ['first.example'] };
+  f.installations.set(1, site);
+  f.installations.set(2, site);
+  f.snapshot.urls = [first];
+  const lead = { id: 15, page_url: first, landing_url: first, clinica_id: 2, grupo_clinica_id: 5, event_id: 'signed:15',
+    channel: 'paid', google_ads_customer_id: account, google_ads_campaign_id: '30', consentimiento_canal: { marketing: true } };
+  const signedInput = { lead, config: record, authentication: 'intake_config_hmac', domain: 'first.example', form: { page_url: first } };
+  const stored = signedIntakeGoogleReceipt(signedInput);
+  assert.ok(stored.group_google_web_receipt);
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...signedInput, authentication: 'legacy' }), {});
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...signedInput, domain: 'second.example' }), {});
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...signedInput, lead: { ...lead, clinica_id: 3 } }), {});
+  assert.deepEqual(signedIntakeGoogleReceipt({ ...signedInput, lead: { ...lead, grupo_clinica_id: 6 } }), {});
+
+  const models = { Clinica: { findAll: async () => f.inventory.selectedClinics }, CampaignWorkspaceSetting: { findOne: async () => ({
+    scope_type: 'group', scope_id: 5, accounts: [{ provider: 'google_ads', account_id: account }],
+  }) }, LeadAttributionAudit: { findOne: async ({ where }) => where.lead_intake_id === lead.id
+    && where['attribution_steps.group_google_web_receipt'] === stored.group_google_web_receipt ? { id: 30 } : null } };
+  const verifyClinic = input => confirmsGroupWebsiteClinic({ ...input, loadInventory: async () => f.inventory, loadInstallations: async () => f.installations });
+  const args = { models, clinic: f.inventory.selectedClinics[1], accountId: account, campaignId: '30', recordId: record.id, lead, now, verifyClinic };
+  assert.equal(await assertSharedGoogleCampaignClinic(args), stored.group_google_web_receipt);
+  await assert.rejects(assertSharedGoogleCampaignClinic({ ...args, lead: { ...lead, event_id: 'other' } }), { code: 'workspace_google_group_receipt_required' });
+  record.config.locations.pop();
+  await assert.rejects(assertSharedGoogleCampaignClinic(args), { code: 'workspace_google_group_destination_changed' });
 });
 
 test('a provider refresh preserves verified reporting while a newly verified native form changes eligibility', () => {

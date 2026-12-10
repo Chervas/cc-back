@@ -2,6 +2,7 @@
 
 const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceReception.service');
 const { extractGoogleLeadIdentity } = require('../lib/google-lead-routing');
+const { groupWebsiteIncludesClinic } = require('./campaignMeasurementReadiness.service');
 
 const RECEIPT = 'group_google_web_receipt';
 const signedConfig = new Set(['intake_config_hmac', 'intake_runtime_transition_hmac']);
@@ -31,8 +32,11 @@ function sharedGoogleWebReceipt(lead, recordId) {
 }
 
 function signedIntakeGoogleReceipt({ lead, config, authentication, domain, form, phone }) {
-  if (!signedConfig.has(authentication) || config?.assignment_scope !== 'clinic'
-    || Number(config.clinic_id) !== Number(lead.clinica_id) || !lead.event_id || !(form || phone)) return {};
+  if (!signedConfig.has(authentication) || !lead.event_id || !(form || phone)) return {};
+  const clinicId = Number(lead.clinica_id);
+  const matchesInstall = config?.assignment_scope === 'clinic' && Number(config.clinic_id) === clinicId
+    || Number(config?.group_id) === Number(lead.grupo_clinica_id) && groupWebsiteIncludesClinic(config, clinicId);
+  if (!matchesInstall) return {};
   const submittedPage = destinationKey(form?.page_url || lead.page_url);
   const leadPage = destinationKey(lead.page_url);
   if (!submittedPage || !leadPage || new URL(submittedPage).origin !== new URL(leadPage).origin

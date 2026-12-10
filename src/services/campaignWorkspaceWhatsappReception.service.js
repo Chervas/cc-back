@@ -103,7 +103,9 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
     && row.campaign_id === exact.campaign_id && row.clinicId === clinicId && row.assigned && !row.paused);
   const clinicDestination = campaign?.destinationComplete && campaign.urls.some(url => destinationKey(url) === page);
   if (!clinicDestination) {
-    if (!google || web.record.assignment_scope !== 'clinic' || (origin.group_id == null && !phoneId)
+    const sharedReceiver = web.record.assignment_scope === 'group' ? !!phoneId && origin.group_id != null
+      : web.record.assignment_scope === 'clinic' && (origin.group_id != null || !!phoneId);
+    if (!google || !sharedReceiver
       || !await confirmsGroupWebsiteClinic({ models, identity: exact, clinic, page, recordId: proof.record_id,
         now: new Date(occurredAt), transaction, loadInventory })) return null;
   }

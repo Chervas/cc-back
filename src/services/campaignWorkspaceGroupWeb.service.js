@@ -6,9 +6,10 @@ const { destinationKey, destinationIdentifier } = require('./campaignWorkspaceRe
 const { canonicalizeIntakeDomain } = require('../lib/intake-verification-attestation');
 const { externalCampaignIdentityKey } = require('./externalCampaignAssignmentTargets.service');
 const { areDestinationsCurrent } = require('./campaignWorkspaceLandingChecks.service');
+const { groupWebsiteIncludesClinic } = require('./campaignMeasurementReadiness.service');
 
-// Only the full group can see and measure this shared investment. Each
-// destination must belong to exactly one active clinic with its own installation.
+// Every destination must have a unique installation. A group installation can
+// cover several active clinics, each explicitly configured as a recipient.
 function groupWebsiteRoutes({ scope, inventory, installations, settings, now, requireCurrent = false }) {
   const routes = new Map();
   if (!scope.groupId || scope.isAll || !inventory.authorizedGroups?.includes(scope.groupId)) return routes;
@@ -26,8 +27,16 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now, re
     const id = Number(clinic.id_clinica);
     if (Number(clinic.grupoClinicaId) !== scope.groupId || ![true, 1, '1'].includes(clinic.estado_clinica)) continue;
     const installation = installations.get(id);
-    if (installation?.record?.assignment_scope !== 'clinic' || Number(installation.record.clinic_id) !== id) continue;
-    for (const domain of installation.domains) owners.set(domain, owners.has(domain) ? null : id);
+    const record = installation?.record;
+    const groupRecordId = Number(record?.group_id) === scope.groupId && groupWebsiteIncludesClinic(record, id)
+      && Number.isSafeInteger(Number(record.id)) && Number(record.id) > 0 ? Number(record.id) : null;
+    if (!groupRecordId && (record?.assignment_scope !== 'clinic' || Number(record.clinic_id) !== id)) continue;
+    for (const domain of installation.domains) {
+      const owner = owners.get(domain);
+      if (!owners.has(domain)) owners.set(domain, { groupRecordId, clinicIds: [id] });
+      else if (groupRecordId && owner?.groupRecordId === groupRecordId) owner.clinicIds.push(id);
+      else owners.set(domain, null);
+    }
   }
   for (const campaign of inventory.campaigns) {
     const snapshot = snapshots.get(campaign.id);
@@ -38,10 +47,10 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now, re
     const pages = new Map();
     for (const value of snapshot.urls) {
       const key = destinationKey(value);
-      const clinicId = key?.startsWith('https://') && owners.get(canonicalizeIntakeDomain(new URL(key).hostname));
-      if (clinicId) pages.set(key, clinicId);
+      const owner = key?.startsWith('https://') && owners.get(canonicalizeIntakeDomain(new URL(key).hostname));
+      if (owner) pages.set(key, owner.clinicIds);
     }
-    const clinicIds = [...new Set(pages.values())].sort((a, b) => a - b);
+    const clinicIds = [...new Set([...pages.values()].flat())].sort((a, b) => a - b);
     if (clinicIds.length > 1 && snapshot.urls.every(url => pages.has(destinationKey(url)))) {
       routes.set(campaign.id, { groupId: scope.groupId, clinicIds, pages });
     }
@@ -51,7 +60,7 @@ function groupWebsiteRoutes({ scope, inventory, installations, settings, now, re
 
 function groupWebsiteParts(campaign, route) {
   return route?.clinicIds.map(clinicId => ({ ...campaign, id: `${campaign.id}:${clinicId}`, clinicId, assigned: true, sharedWebsite: true,
-    urls: campaign.urls.filter(url => route.pages.get(destinationKey(url)) === clinicId),
+    urls: campaign.urls.filter(url => route.pages.get(destinationKey(url))?.includes(clinicId)),
   })) || [];
 }
 
@@ -74,7 +83,7 @@ async function confirmsGroupWebsiteClinic({ models, identity, clinic, page, reco
   if (Number(installations.get(clinicId)?.record?.id) !== recordId) return false;
   const routes = groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now });
   const route = routes.get(key);
-  return page == null ? route?.clinicIds.includes(clinicId) === true : route?.pages.get(page) === clinicId;
+  return page == null ? route?.clinicIds.includes(clinicId) === true : route?.pages.get(page)?.includes(clinicId) === true;
 }
 
 const signedForms = new Set(['wordpress_appointment', 'wordpress_elementor']);
@@ -94,7 +103,7 @@ async function attachGroupWebsiteLeadRoutes({ models, leads, routes }) {
     const route = routes.get(campaignId);
     const landing = destinationKey(lead.landing_url || lead.page_url);
     const clinicId = Number(lead.clinica_id);
-    if (route?.pages.get(landing) !== clinicId || Number(lead.grupo_clinica_id) !== route.groupId) continue;
+    if (!route?.pages.get(landing)?.includes(clinicId) || Number(lead.grupo_clinica_id) !== route.groupId) continue;
     candidates.set(id(lead.id), { lead, landing, clinicId, campaignId, groupId: route.groupId });
   }
   const ids = [...candidates.keys()];
