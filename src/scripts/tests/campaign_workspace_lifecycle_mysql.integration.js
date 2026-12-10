@@ -1326,6 +1326,20 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(activationClinics, [81, 82]);
     assert.deepEqual(afterShared.configuration.activation.signals.accounts,
       [{ ...google, shared_web_campaign_ids: [sharedCampaignId] }]);
+    const { readGoogleCampaignAttribution } = require('../../services/googleAdsCampaignAttribution.service');
+    const sharedAttribution = await readGoogleCampaignAttribution({ models, scope: { groupId: 6, clinicIds: [81, 82] },
+      includeShared: true, listed: { clinicaclick_mapping: { lead: '900' }, actions: [{ id: '900',
+        resource_name: `customers/${groupAccount}/conversionActions/900`, name: 'Lead - ClinicaClick',
+        type: 'UPLOAD_CLICKS', category: 'SUBMIT_LEAD_FORM', counting_type: 'MANY_PER_CLICK', status: 'ENABLED', primary_for_goal: false }] },
+      runtime: { deliveryMode: 'broker', customerId: groupAccount, broker: { read: async (_account, _context, family, payload) => {
+        assert.equal(family, 'campaign_attribution');
+        assert.ok(payload.campaignIds.includes(sharedCampaignId));
+        return [{ customer: { id: groupAccount }, campaign: { id: sharedCampaignId },
+          segments: { conversionAction: `customers/${groupAccount}/conversionActions/900` }, metrics: { allConversionsByConversionDate: 1 } }];
+      } } },
+    });
+    assert.deepEqual(sharedAttribution.conversions, [{ campaign_id: sharedCampaignId, action_id: '900', event: 'lead', count: 1 }]);
+    report.checks.push('provider attribution includes the verified shared campaign once and leaves the clinic unset');
     const { runWebSignalJob } = require('../../services/campaignWorkspaceWebSignalJob.service');
     const { resolveWorkspaceGoogleWebContext } = require('../../services/campaignWorkspaceGoogleConversion.service');
     const { loadSharedGoogleReceipt } = require('../../services/campaignWorkspaceSharedGoogleReceipt.service');

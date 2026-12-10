@@ -8557,6 +8557,7 @@ exports.listGoogleAdsConversionActions = asyncHandler(async (req, res) => {
     ? require('../services/googleAdsCampaignAttribution.service').readGoogleCampaignAttribution({
       models: db, scope: workspaceScope, runtime, listed: result,
       withCoverage: !!measurementCampaignId && !goalReview,
+      includeShared: !goalReview,
     }) : null;
   const [attribution, effectiveGoals] = await Promise.all([
     attributionRead,

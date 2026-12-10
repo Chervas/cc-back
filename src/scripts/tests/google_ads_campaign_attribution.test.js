@@ -60,6 +60,25 @@ test('closes the 30-day attribution period in the advertising account timezone',
   assert.deepEqual(state.calls, [{ campaignIds: ['3', '4'], actionIds: ['7'], startDate: '2026-11-06', endDate: '2026-12-05' }]);
 });
 
+test('a group report includes a selected shared campaign once without assigning Google results to a clinic', async () => {
+  const { state, input } = fixture();
+  const shared = state.campaigns.find(row => row.campaign_id === '6');
+  input.includeShared = true;
+  input.loadShared = async () => [shared];
+  state.rows = [conversion('6', '7', 2)];
+  const result = await readGoogleCampaignAttribution(input);
+  assert.deepEqual(state.calls[0].campaignIds, ['3', '4', '6']);
+  assert.deepEqual(result.conversions, [{ campaign_id: '6', action_id: '7', event: 'lead', count: 2 }]);
+  state.rows = [];
+  const withCoverage = await readGoogleCampaignAttribution({ ...input, withCoverage: true });
+  assert.equal(withCoverage.campaigns_checked, 3);
+  assert.equal(withCoverage.coverage.campaigns.has('6'), false);
+  assert.equal((await readGoogleCampaignAttribution({ ...input, scope: { groupId: null, clinicIds: [12] } })).campaigns_checked, 1);
+  let reads = 0;
+  input.loadShared = async () => ++reads === 1 ? [shared] : [];
+  assert.deepEqual(await readGoogleCampaignAttribution(input), { status: 'unavailable' });
+});
+
 test('distinguishes an empty provider report from a refused or inconsistent read', async () => {
   for (const patch of [{ rows: [] }, { providerError: 'scope_denied' }, { reassign: true },
     { rows: [conversion('5', '7', 1)] }, { rows: [conversion('3', '8', 1)] },

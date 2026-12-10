@@ -4,9 +4,23 @@ const { reportPeriod } = require('./campaignWorkspaceReport.service');
 const { isValidTimeZone } = require('../lib/availability-calendar');
 const { inspectCanonicalConversion, VALID_EVENTS } = require('./googleAdsConversionPreparation.service');
 const { safe } = require('./googleAdsBrokerReader.service');
+const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
+
+async function loadSharedCampaigns({ models, scope, inventory, now }) {
+  const { groupWebsiteRoutes } = require('./campaignWorkspaceGroupWeb.service');
+  const { loadLandingInstallations } = require('./campaignWorkspaceLandingChecks.service');
+  const setting = await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: scope.groupId }, raw: true });
+  if (!setting) return [];
+  const selected = inventory.campaigns.filter(row => row.provider === 'google_ads' && !row.assigned && campaignIncluded(row, setting));
+  if (!selected.length) return [];
+  const installations = await loadLandingInstallations({ models, selectedClinics: inventory.selectedClinics, groups: inventory.groups });
+  const routes = groupWebsiteRoutes({ scope, inventory, installations, settings: [setting], now });
+  return selected.filter(row => routes.has(row.id));
+}
 
 async function readGoogleCampaignAttribution({ models, scope, runtime, listed, now = new Date(),
-  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory, webForm = null, withCoverage = false }) {
+  loadInventory = require('./campaignWorkspace.service').loadWorkspaceInventory, loadShared = loadSharedCampaigns,
+  webForm = null, withCoverage = false, includeShared = false }) {
   if (runtime.deliveryMode !== 'broker') return { status: 'unavailable' };
   const accountId = runtime.customerId;
   const actionEvents = new Map((webForm ? ['lead'] : VALID_EVENTS).flatMap(event => {
@@ -17,9 +31,14 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
   const clinicIds = new Set(scope.clinicIds);
   const campaignScope = async () => {
     const inventory = await loadInventory({ models, scope, accountReference: { provider: 'google_ads', account_id: accountId } });
-    return new Map(inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === accountId
+    const assigned = inventory.campaigns.filter(row => row.provider === 'google_ads' && row.account_id === accountId
       && row.assigned && clinicIds.has(row.clinicId) && (!webForm || row.campaign_id === webForm.campaignId && row.clinicId === webForm.clinicId))
-      .map(row => [row.campaign_id, row.clinicId]).sort(([a], [b]) => a.localeCompare(b)));
+      .map(row => [row.campaign_id, row.clinicId]);
+    const shared = scope.groupId && includeShared && !webForm
+      ? await loadShared({ models, scope, inventory, now }) : [];
+    const entries = [...assigned, ...shared.filter(row => row.provider === 'google_ads' && row.account_id === accountId && !row.assigned)
+      .map(row => [row.campaign_id, null])];
+    return new Map(entries.sort(([a], [b]) => a.localeCompare(b)));
   };
   const authorized = await campaignScope();
   if (!authorized.size) return { status: 'no_campaigns' };
@@ -56,11 +75,12 @@ async function readGoogleCampaignAttribution({ models, scope, runtime, listed, n
       || row.segments?.conversionAction !== `customers/${accountId}/conversionActions/${actionId}`
       || seen.has(key) || !Number.isFinite(count) || webForm && count < 0) return { status: 'unavailable' };
     seen.add(key);
-    if (count > 0) conversions.push({ campaign_id: campaignId, clinic_id: authorized.get(campaignId),
+    const clinicId = authorized.get(campaignId);
+    if (count > 0) conversions.push({ campaign_id: campaignId, ...(clinicId === null ? {} : { clinic_id: clinicId }),
       action_id: actionId, event: actionEvents.get(actionId), count });
   }
   return { status: 'checked', period: { start, end }, campaigns_checked: campaignIds.length, conversions,
-    ...(withCoverage ? { coverage: { campaigns: authorized, actions: actionEvents } } : {}) };
+    ...(withCoverage ? { coverage: { campaigns: new Map([...authorized].filter(([, clinicId]) => clinicId !== null)), actions: actionEvents } } : {}) };
 }
 
 module.exports = { readGoogleCampaignAttribution };
