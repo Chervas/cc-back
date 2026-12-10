@@ -7,6 +7,8 @@ const { confirmsGroupWebsiteClinic } = require('./campaignWorkspaceGroupWeb.serv
 const { resolveWorkspaceWebSignalContext } = require('./campaignWorkspaceWebSignalContext.service');
 const { googleClickMeasurementGranted, selectClickId } = require('./googleAdsConversionUpload.service');
 const { loadPublicWhatsappAssets, publicWhatsappRoutes } = require('../lib/intakePublicWhatsapp');
+const { campaignIncluded } = require('./campaignWorkspaceSettings.service');
+const { Op } = require('sequelize');
 const captureConfig = require('./inboundLeadCaptureConfig.service');
 const { hasAttributionValue, isOrganicWebSearch } = require('../lib/web-search-origin');
 
@@ -63,10 +65,12 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
   const reference = webReference(message);
   if (!reference || message.direction !== 'inbound' || !Number.isSafeInteger(clinicId) || !models.WhatsAppWebOrigin) return null;
   const origin = await models.WhatsAppWebOrigin.findOne({ where: { ref: reference, clinic_id: clinicId },
-    lock: transaction.LOCK.UPDATE, transaction, raw: true });
+    ...(transaction ? { lock: transaction.LOCK.UPDATE } : {}), transaction, raw: true });
   const proof = origin?.metadata?.[PROOF];
+  const phoneId = proof?.receiving_phone_id;
+  const receivedOn = require('./whatsappServiceWindow.service').extractWhatsappPhoneNumberId(message.metadata);
   if (!origin || proof?.version !== 1 || !Number.isSafeInteger(proof.record_id) || proof.record_id < 1
-    || (proof.receiving_phone_id && proof.receiving_phone_id !== (message.metadata?.phone_number_id || message.metadata?.phoneId))
+    || (phoneId && phoneId !== receivedOn)
     || !(Math.floor(date(origin.createdAt) / 1000) * 1000 <= occurredAt && occurredAt < date(origin.expires_at))
     || (origin.used_at && !origin.used_message_id)
     || (origin.used_message_id && Number(origin.used_message_id) !== Number(message.id))) return null;
@@ -99,18 +103,48 @@ async function resolveWebWhatsappReception({ models, message, clinicId, occurred
     && row.campaign_id === exact.campaign_id && row.clinicId === clinicId && row.assigned && !row.paused);
   const clinicDestination = campaign?.destinationComplete && campaign.urls.some(url => destinationKey(url) === page);
   if (!clinicDestination) {
-    if (!google || web.record.assignment_scope !== 'clinic' || origin.group_id == null
+    if (!google || web.record.assignment_scope !== 'clinic' || (origin.group_id == null && !phoneId)
       || !await confirmsGroupWebsiteClinic({ models, identity: exact, clinic, page, recordId: proof.record_id,
         now: new Date(occurredAt), transaction, loadInventory })) return null;
   }
   const consent = google && selectClickId(origin) && googleClickMeasurementGranted(proof.google_click_consent)
     ? proof.google_click_consent : null;
-  return { originId: origin.id, recordId: proof.record_id, identity, page,
+  return { originId: origin.id, recordId: proof.record_id, identity, page, phoneId, sharedWebsite: !clinicDestination,
     campaign: { provider: exact.provider, account_id: exact.account_id, campaign_id: exact.campaign_id },
     fields: { source: exact.provider, channel: 'paid', page_url: page,
       ...(google ? { google_ads_customer_id: google.account_id, google_ads_campaign_id: google.campaign_id,
         gclid: origin.gclid, gbraid: origin.gbraid, wbraid: origin.wbraid,
         ...(consent ? { consentimiento_canal: consent } : {}) } : { fbclid: origin.fbclid }) } };
+}
+
+function selectedCampaignWebWhatsapp(settings, clinicId, groupId, campaign, sharedWebsite) {
+  const local = settings.find(row => row.scope_type === 'clinic' && Number(row.scope_id) === clinicId);
+  const group = settings.find(row => row.scope_type === 'group' && Number(row.scope_id) === groupId);
+  if (local && !campaignIncluded(campaign, local)) return null;
+  const setting = sharedWebsite ? group : local || group;
+  const actorId = Number(setting?.updated_by_user_id);
+  return setting?.preferences?.mode === 'measurement' && campaignIncluded(campaign, setting)
+    && Number.isSafeInteger(actorId) && actorId > 0 ? setting : null;
+}
+
+function readWhatsappCampaignSettings(models, clinicId, groupId, transaction) {
+  return models.CampaignWorkspaceSetting.findAll({ where: { [Op.or]: [
+    { scope_type: 'clinic', scope_id: clinicId }, ...(groupId > 0 ? [{ scope_type: 'group', scope_id: groupId }] : []),
+  ] }, attributes: ['scope_type', 'scope_id', 'accounts', 'preferences', 'updated_by_user_id'], raw: true, transaction });
+}
+
+async function campaignWebWhatsappSelection({ models, thread, receipt, transaction }) {
+  if (!receipt?.campaign || !/^[1-9][0-9]{0,29}$/.test(receipt.phoneId || '')) return null;
+  const clinicId = Number(thread.clinic_id);
+  const clinic = await models.Clinica.findByPk(clinicId, { attributes: ['id_clinica', 'grupoClinicaId', 'estado_clinica'],
+    raw: true, transaction });
+  if (!clinic || ![true, 1, '1'].includes(clinic.estado_clinica)) return null;
+  const groupId = Number(clinic.grupoClinicaId) || null;
+  const routes = publicWhatsappRoutes({ clinic, ...await loadPublicWhatsappAssets({ models, clinicIds: [clinicId], groupId, transaction }) });
+  if (![...routes.values()].some(asset => asset.phoneNumberId === receipt.phoneId)) return null;
+  const settings = await readWhatsappCampaignSettings(models, clinicId, groupId, transaction);
+  const selected = selectedCampaignWebWhatsapp(settings, clinicId, groupId, receipt.campaign, receipt.sharedWebsite);
+  return selected ? { actorId: Number(selected.updated_by_user_id), groupId } : null;
 }
 
 function receiptAttribution(receipt) {
@@ -129,8 +163,11 @@ async function loadWhatsappLandingSetup({ models, clinic, now, transaction }) {
   const keys = new Set([...routes.keys()].map(destinationIdentifier));
   if (!keys.size) return null;
   const flow = await captureConfig.current(models, clinicId, 'whatsapp', transaction);
-  return { keys, active: !!flow?.trigger_config && captureConfig.effective(flow, +now) };
+  const campaignKeys = new Set([...routes].filter(([, asset]) => /^[1-9][0-9]{0,29}$/.test(asset.phoneNumberId || ''))
+    .map(([number]) => destinationIdentifier(number)));
+  const settings = campaignKeys.size ? await readWhatsappCampaignSettings(models, clinicId, groupId, transaction) : [];
+  return { keys, campaignKeys, settings, active: !!flow?.trigger_config && captureConfig.effective(flow, +now) };
 }
 
 module.exports = { RECEIPT, webReference, workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution,
-  loadWhatsappLandingSetup };
+  loadWhatsappLandingSetup, selectedCampaignWebWhatsapp, campaignWebWhatsappSelection };

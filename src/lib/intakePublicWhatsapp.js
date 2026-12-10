@@ -112,4 +112,16 @@ async function resolveGroupWhatsappOrigin({ models, config, phone }) {
   return clinic ? { clinicId: Number(clinic.id_clinica), phoneId: matchingAssets[0].phoneNumberId } : null;
 }
 
-module.exports = { resolvePublicWhatsapp, loadPublicWhatsappAssets, publicWhatsappRoutes, resolveGroupWhatsappOrigin };
+async function resolveClinicWhatsappOrigin({ models, config, clinicId, phone }) {
+  if (config?.assignment_scope !== 'clinic' || Number(config.clinic_id) !== clinicId
+    || !/^[0-9]{9,15}$/.test(phone || '')) return null;
+  const clinic = await models.Clinica.findOne({ where: { id_clinica: clinicId, estado_clinica: true },
+    attributes: ['id_clinica', 'grupoClinicaId', 'telefono_whatsapp'], raw: true });
+  if (!clinic) return null;
+  const { assets, bindings } = await loadPublicWhatsappAssets({ models, clinicIds: [clinicId], groupId: Number(clinic.grupoClinicaId) });
+  const asset = publicWhatsappRoutes({ clinic, assets, bindings }).get(normalizePhoneDigits(phone));
+  return /^[1-9][0-9]{0,29}$/.test(asset?.phoneNumberId || '') ? asset.phoneNumberId : null;
+}
+
+module.exports = { resolvePublicWhatsapp, loadPublicWhatsappAssets, publicWhatsappRoutes, resolveGroupWhatsappOrigin,
+  resolveClinicWhatsappOrigin };

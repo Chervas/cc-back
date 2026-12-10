@@ -140,7 +140,7 @@ async function activateWorkspace({ models, scope, actorId, input, now = () => ne
       && (preparation.partialSignalCoverage || preparation.campaigns.some(row => row.sharedSites?.length));
     const plan = partialReception || scopedConversions ? verifiedMeasurementPlan({ accounts, checks: preparation.campaigns,
       events: input.signals.enabled ? setting.preferences.signals.events : [],
-      authorization: signalReview?.readyAuthorization || signalReview?.authorization, restrictToVerified: partialReception }) : null;
+      authorization: signalReview?.readyAuthorization || signalReview?.authorization, restrictToVerified: partialReception, previous }) : null;
     if (plan && input.signals.enabled && !input.signals.accounts && (partialReception || preparation.partialSignalCoverage)) {
       fail('workspace_signal_preparation_required');
     }

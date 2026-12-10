@@ -22,10 +22,12 @@ const DATABASE_ERRORS = new Set([
 // Extending the graph with another action must never make that action replayable.
 function captureNode(execution, template = execution?.templateVersion) {
   const data = execution?.context?.trigger?.data;
+  const campaignWeb = data?.campaign_web === true;
   if (
     !data ||
     execution.context.__simulation ||
     !config.CHANNELS.includes(data.channel) ||
+    (campaignWeb && data.channel !== 'whatsapp') ||
     !Number.isSafeInteger(data.message_id) ||
     data.message_id < 1 ||
     !Number.isSafeInteger(data.conversation_id) ||
@@ -43,7 +45,8 @@ function captureNode(execution, template = execution?.templateVersion) {
     (template.group_id || null) !== (execution.group_id || null) ||
     template.trigger_config?.managed_feature !== 'inbound_lead_capture' ||
     template.trigger_config.channel !== data.channel ||
-    template.template_key !== config.key(execution.clinic_id, data.channel)
+    (template.trigger_config.campaign_web === true) !== campaignWeb ||
+    template.template_key !== config.key(execution.clinic_id, data.channel, campaignWeb)
   )
     return null;
   const nodes = template.nodes;

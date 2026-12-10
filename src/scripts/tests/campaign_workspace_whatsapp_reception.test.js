@@ -3,7 +3,8 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 require('./fixtures/campaign_offline_runtime.cjs');
-const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution } = require('../../services/campaignWorkspaceWhatsappReception.service');
+const { workspaceWhatsappOriginMetadata, resolveWebWhatsappReception, receiptAttribution, selectedCampaignWebWhatsapp } =
+  require('../../services/campaignWorkspaceWhatsappReception.service');
 const { destinationIdentifier } = require('../../services/campaignWorkspaceReception.service');
 const { externalCampaignIdentityKey } = require('../../services/externalCampaignAssignmentTargets.service');
 
@@ -56,6 +57,18 @@ test('a fresh provider text from the announced page can certify a Google or Meta
   assert.equal(meta.fields.source, 'meta_ads');
   assert.equal(meta.identity.account_id, '22');
   assert.equal(meta.campaign.campaign_id, '100');
+});
+
+test('automatic WhatsApp capture uses the selection that owns the campaign and honours individual clinic exclusions', () => {
+  const { campaign } = fixture();
+  const group = { scope_type: 'group', scope_id: 29, accounts: [
+    { provider: 'google_ads', account_id: campaign.account_id, campaign_ids: [campaign.campaign_id] },
+  ], updated_by_user_id: 7, preferences: { mode: 'measurement' } };
+  const local = { ...group, scope_type: 'clinic', scope_id: 72 };
+  assert.equal(selectedCampaignWebWhatsapp([group], 72, 29, campaign, true), group);
+  assert.equal(selectedCampaignWebWhatsapp([local], 72, 29, campaign, true), null);
+  assert.equal(selectedCampaignWebWhatsapp([local], 72, 29, campaign, false), local);
+  assert.equal(selectedCampaignWebWhatsapp([{ ...local, accounts: [] }, group], 72, 29, campaign, true), null);
 });
 
 test('a received WhatsApp for a shared Google campaign stays with the clinic of its verified entry page', async () => {

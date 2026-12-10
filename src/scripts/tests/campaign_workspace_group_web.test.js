@@ -101,6 +101,24 @@ test('one campaign authorizes both checked sites without spreading the authoriza
   assert.deepEqual(plan.authorization.destinations[0].shared_web_campaigns, [{ campaign_id: '30', clinics: clinicSites }]);
 });
 
+test('adding a tested campaign preserves the unchanged Google grant only for campaigns already authorized', () => {
+  const accountRow = { provider: identity.provider, account_id: account, include_future: false, campaign_ids: ['30', '31', '32'] };
+  const destination = { provider: identity.provider, account_id: account, connection_id: 1, grant_fingerprint: 'a'.repeat(64),
+    events: [{ event: 'lead', destination_id: '201' }] };
+  const previous = { schema_version: 2, mode: 'measurement', status: 'active',
+    account_authorizations: [{ ...accountRow, campaign_ids: ['30'] }],
+    signals: { enabled: true, events: ['lead'], authorization: { destinations: [destination] } } };
+  const checks = ['30', '31', '32'].map(campaign_id => ({
+    campaign: { ...identity, campaign_id, id: campaign_id, assigned: true, clinicId: 1, status: 'ENABLED' },
+    ready: campaign_id === '31',
+  }));
+  const plan = overrides => verifiedMeasurementPlan({ accounts: [accountRow], checks, events: ['lead'],
+    authorization: { destinations: [destination] }, previous, ...overrides }).accounts[0].campaign_ids;
+  assert.deepEqual(plan(), ['30', '31']);
+  const changedAction = { ...destination, events: [{ event: 'lead', destination_id: '202' }] };
+  assert.deepEqual(plan({ authorization: { destinations: [changedAction] } }), ['31']);
+});
+
 test('a shared conversion requires the original consented receipt, installation and live landing for the clinic', async () => {
   const lead = { id: 17, clinica_id: 2, grupo_clinica_id: 5, channel: 'paid', source: 'web',
     external_source: 'wordpress_appointment', source_detail: 'web_form', event_id: 'event-17',

@@ -89,6 +89,7 @@ function create({
   resolveDirectOwner,
   resolveRoute = routes.resolveRoute,
   resolveWebReceipt = webWhatsapp.resolveWebWhatsappReception,
+  selectWebCampaign = webWhatsapp.campaignWebWhatsappSelection,
 }) {
   async function verified(claim, message, thread, transaction) {
     if (
@@ -138,13 +139,22 @@ function create({
     const route = await resolveRoute(db, entry, transaction);
     return route?.clinicId === thread.clinic_id && routes.sameRoute(receipt?.route, route) ? { entry } : null;
   }
+  async function checkCampaignWeb({ entry, thread, message, transaction }) {
+    if (entry.channel !== 'whatsapp' || entry.ad || entry.quickReply || !webWhatsapp.webReference(message)) return null;
+    const receipt = await resolveWebReceipt({
+      models: db, message, clinicId: Number(thread.clinic_id), occurredAt: entry.at, transaction,
+    });
+    const selection = await selectWebCampaign({ models: db, thread, receipt, transaction });
+    return selection ? { receipt, selection } : null;
+  }
+
   async function enqueue({ claim, message, conversation }) {
     const clinicId = conversation.clinic_id,
       channel = family(conversation.channel);
-    const flow = await config.current(db, clinicId, channel);
-    if (!flow?.is_active) return { pending: false };
+    let flow = await config.current(db, clinicId, channel);
+    if (!flow?.is_active && (channel !== 'whatsapp' || !webWhatsapp.webReference(message))) return { pending: false };
     const verifiedInput = await verified(claim, message, conversation);
-    if (!verifiedInput || !config.effective(flow, new Date(verifiedInput.entry.at).getTime())) return { pending: false };
+    if (!verifiedInput) return { pending: false };
     const key = claimKey(clinicId, message.id);
     const marker = message.metadata?.inboundLeadCapture;
     if (marker?.key === key)
@@ -155,6 +165,15 @@ function create({
         origin: marker.origin,
         campaign_id: marker.campaignId,
       };
+    const campaignWeb = !config.effective(flow, verifiedInput.entry.at);
+    if (campaignWeb) {
+      const source = await checkCampaignWeb({ entry: verifiedInput.entry, thread: conversation, message });
+      if (!source) return { pending: false };
+      flow = await config.ensureCampaignWeb(db, clinicId, source.selection.actorId);
+      if (!flow?.is_active || flow.trigger_config?.campaign_web !== true || (flow.group_id || null) !== source.selection.groupId) {
+        return { pending: false };
+      }
+    }
     const started = await enqueueInboundExecution({
       db,
       createExecution,
@@ -168,7 +187,8 @@ function create({
       context: {
         trigger: {
           type: 'mensaje_recibido',
-          data: { claim_id: claim.id, conversation_id: conversation.id, message_id: message.id, channel },
+          data: { claim_id: claim.id, conversation_id: conversation.id, message_id: message.id, channel,
+            ...(campaignWeb ? { campaign_web: true } : {}) },
         },
         outputs: {},
       },
@@ -191,9 +211,11 @@ function create({
   async function identify(execution, transaction) {
     const data = execution?.context?.trigger?.data,
       clinicId = execution?.clinic_id;
+    const campaignWeb = data?.campaign_web === true;
     if (
       !data ||
       !config.CHANNELS.includes(data.channel) ||
+      (campaignWeb && data.channel !== 'whatsapp') ||
       execution.idempotency_key !== claimKey(clinicId, data.message_id) ||
       execution.trigger_type !== 'mensaje_recibido' ||
       execution.trigger_entity_id !== data.message_id
@@ -202,12 +224,13 @@ function create({
     const options = transaction ? { transaction, lock: transaction.LOCK.UPDATE } : {};
     // The same lock used when publishing the clinical policy serializes a disable with the final write.
     if (transaction) await db.Clinica.findByPk(clinicId, { attributes: ['id_clinica'], ...options });
-    const flow = await config.current(db, clinicId, data.channel, transaction);
+    const flow = await config.current(db, clinicId, data.channel, transaction, campaignWeb);
     if (
       !flow?.is_active ||
       flow.id !== execution.template_version_id ||
       (flow.group_id || null) !== (execution.group_id || null) ||
-      flow.trigger_config.channel !== data.channel
+      flow.trigger_config.channel !== data.channel ||
+      (flow.trigger_config.campaign_web === true) !== campaignWeb
     )
       return null;
     const thread = await db.Conversation.findByPk(data.conversation_id, options);
@@ -215,7 +238,13 @@ function create({
     const claim = await db.AutomationInboundMessageClaim.findByPk(data.claim_id, { transaction });
     if (!thread || thread.clinic_id !== clinicId || family(thread.channel) !== data.channel) return null;
     const verifiedInput = await verified(claim, message, thread, transaction);
-    if (!verifiedInput || !config.effective(flow, new Date(verifiedInput.entry.at).getTime())) return null;
+    if (!verifiedInput) return null;
+    if (campaignWeb) {
+      const source = await checkCampaignWeb({ entry: verifiedInput.entry, thread, message, transaction });
+      return source && source.selection.groupId === (flow.group_id || null)
+        ? { ...verifiedInput, thread, message, flow, webReceipt: source.receipt } : null;
+    }
+    if (!config.effective(flow, verifiedInput.entry.at)) return null;
     return { ...verifiedInput, thread, message, flow };
   }
   async function optedOut({ entry, thread }, transaction) {
@@ -341,9 +370,9 @@ function create({
       const binding = { clinicId, phoneId: entry.accountId, wabaId: entry.wabaId };
       const webReceipt = whatsapp && !entry.ad && !entry.quickReply && decision.kind === 'interest'
         && webWhatsapp.webReference(message)
-        ? await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
+        ? checked.webReceipt || await resolveWebReceipt({ models: db, message, clinicId: Number(clinicId),
           occurredAt: entry.at, transaction }) : null;
-      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt?.campaign
+      const campaign = checked.campaign || (whatsapp && !decision.reactivationLeadId && !webReceipt?.campaign && !checked.webReceipt
         ? await campaigns.resolveCampaignReply({ db, message, conversation: thread, binding, transaction })
         : null);
       if (campaign?.commercial && !campaign.excluded && decisions.eligibleChoice(decision, entry.text, campaign.offerText)

@@ -32,7 +32,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     'IntakeConfig', 'CampaignRequest', 'CampaignOptimizationPolicy', 'CampaignWorkspaceOptimizationRun',
     'LeadIntake', 'LeadAttributionAudit', 'FormSubmissionEvent', 'WebEvent', 'WebPageDaily', 'WebClickDaily', 'WebSessionDaily', 'EconomicBudget', 'CitaPaciente',
     'GoogleAdsConversionUploadAttempt', 'JobRequest', 'WebPublication', 'WebArtifact', 'WebIntakeRuntimeReconciliation', 'WhatsAppWebOrigin',
-    'AutomationFlowTemplateV2', 'FlowExecutionV2'];
+    'AutomationFlowTemplateV2', 'FlowExecutionV2', 'Conversation', 'Message', 'AutomationInboundMessageClaim'];
   await sql.query('ALTER DATABASE campaign_optimization_qa CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci');
   for (const name of tables) {
     const model = models[name]; assert.ok(model, name);
@@ -1187,6 +1187,76 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     }
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     report.checks.push('the same shared campaign can authorize two clinic websites and the real intake and worker check each original receipt before sending');
+
+    const [campaignWebsite] = sites;
+    const whatsappClinic = campaignWebsite.clinic_id;
+    const campaignPhone = '34600000083';
+    const providerPhone = '7881';
+    await createReceptionLine(whatsappClinic, campaignPhone, providerPhone);
+    const captureConfig = require('../../services/inboundLeadCaptureConfig.service');
+    await captureConfig.save(models, whatsappClinic, 'whatsapp', actor, false);
+    const capture = require('../../services/inboundLeadCapture.service').create({
+      db: models, createExecution: values => models.FlowExecutionV2.create(values),
+      enqueueJob: require('../../services/jobRequests.service').enqueueUniqueJobRequest,
+      classify: async () => ({ kind: 'interest', privateRequested: false }),
+    });
+    const createReference = async (ref, campaignId = sharedCampaignId) => {
+      const state = await sendOrigin({ ref, clinic_id: whatsappClinic, domain: campaignWebsite.domains[0],
+        page_url: `${sharedUrls[0]}?gad_campaignid=${campaignId}`, gclid: 'click-whatsapp-qa',
+        cc_gads_customer_id: groupAccount, cc_gads_campaign_id: campaignId,
+        consent: { ...clickConsent, google_ads_click_measurement: 'denied' }, metadata: { wa_phone: campaignPhone },
+      }, campaignWebsite.hmac_key);
+      assert.equal(state.status, 200, JSON.stringify(state.body));
+      return models.WhatsAppWebOrigin.findOne({ where: { ref } });
+    };
+    async function whatsappMessage(sequence, ref, phone = providerPhone) {
+      const conversation = await models.Conversation.create({ clinic_id: whatsappClinic, channel: 'whatsapp', contact_id: `3460000910${sequence}` });
+      const sentAt = new Date();
+      const messageId = `wamid.campaign-scope-${sequence}`;
+      const message = await models.Message.create({ conversation_id: conversation.id, direction: 'inbound',
+        message_type: 'text', content: `Hola, me gustaría recibir información.${ref ? ` [cc_ref:${ref}]` : ''}`,
+        sent_at: sentAt, metadata: { wamid: messageId, phone_number_id: phone, provider_sent_at: sentAt.toISOString(), provider_type: 'text' } });
+      const claim = await models.AutomationInboundMessageClaim.create({ claim_key: messageId, provider_message_id: messageId,
+        message_id: message.id, conversation_id: conversation.id, clinic_id: whatsappClinic, channel: 'whatsapp' });
+      return { conversation, message, claim };
+    }
+    assert.deepEqual(await capture.enqueue(await whatsappMessage(1)), { pending: false });
+    const unrelated = await createReference('a5974081', '9999');
+    assert.deepEqual(await capture.enqueue(await whatsappMessage(2, unrelated.ref)), { pending: false });
+    const allowed = await createReference('a5974082');
+    assert.equal(allowed.metadata.campaign_web_origin.receiving_phone_id, providerPhone);
+    assert.equal(allowed.google_ads_customer_id, groupAccount);
+    assert.equal(allowed.google_ads_campaign_id, sharedCampaignId);
+    assert.deepEqual(await capture.enqueue(await whatsappMessage(3, allowed.ref, '7882')), { pending: false });
+    const inbound = await whatsappMessage(4, allowed.ref);
+    const observed = await resolveWebWhatsappReception({ models, message: inbound.message, clinicId: whatsappClinic,
+      occurredAt: Number(inbound.message.sent_at) });
+    assert.equal(observed?.campaign?.campaign_id, sharedCampaignId);
+    const { campaignWebWhatsappSelection } = require('../../services/campaignWorkspaceWhatsappReception.service');
+    assert.ok(await campaignWebWhatsappSelection({ models, thread: inbound.conversation, receipt: observed }));
+    const queued = await capture.enqueue(inbound);
+    assert.equal(queued.pending, true, JSON.stringify(queued));
+    const scopedExecution = await models.FlowExecutionV2.findByPk(queued.execution_id);
+    const scopedReceipt = await capture.run(scopedExecution);
+    assert.ok(scopedReceipt.leadId, JSON.stringify(scopedReceipt));
+    const whatsappLead = await models.LeadIntake.findByPk(scopedReceipt.leadId);
+    assert.equal(whatsappLead.google_ads_campaign_id, sharedCampaignId);
+    assert.equal(whatsappLead.consentimiento_canal, null);
+    assert.equal(scopedExecution.context.trigger.data.campaign_web, true);
+    assert.equal((await allowed.reload()).used_message_id, inbound.message.id);
+    assert.equal((await inbound.message.reload()).metadata.inboundLeadCapture.leadId, scopedReceipt.leadId);
+    assert.equal((await capture.enqueue(inbound)).lead_id, scopedReceipt.leadId);
+    assert.equal((await captureConfig.current(models, whatsappClinic, 'whatsapp')).is_active, false);
+
+    const revoked = await createReference('a5974083');
+    const queuedBeforeRemoval = await capture.enqueue(await whatsappMessage(5, revoked.ref));
+    assert.equal(queuedBeforeRemoval.pending, true);
+    await models.CampaignWorkspaceSetting.update({ accounts: [] }, { where: { scope_type: 'group', scope_id: 6 } });
+    const revokedResult = await capture.run(await models.FlowExecutionV2.findByPk(queuedBeforeRemoval.execution_id));
+    assert.equal(revokedResult.reason, 'capture_not_eligible');
+    assert.equal((await revoked.reload()).used_at, null);
+    assert.equal(await models.JobRequest.count({ where: { type: WEB_SIGNAL_JOB, 'payload.lead_id': whatsappLead.id } }), 0);
+    report.checks.push('a selected campaign receives signed WhatsApp leads with the clinic-wide setting off and rejects wrong numbers, missing selections, and revoked receipts');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }
