@@ -49,3 +49,25 @@ test('status filtering for server totals preserves delivery vs clinical vs recep
 test('an empty summary exposes zeros with no fabricated delivery or reception facts',()=>{
  assert(Object.values(summarize([])).every(value=>value===0));assert.equal(summarize([]).records,0);
 });
+
+test('a timeout on a one- or two-day range offers a retry', async () => {
+  const db = {
+    Clinica: { findByPk: async () => ({ id_clinica: 1 }) },
+    sequelize: {
+      query: async () => [],
+      transaction: async () => { throw Object.assign(new Error('timeout'), { original: { code: 'ER_QUERY_TIMEOUT' } }); },
+    },
+  };
+  const service = createAppointmentRemindersReadService({
+    db, canAccess: async () => true, runtimePolicy: { namespaces: [], claimUnscoped: false },
+  });
+  for (const [end, message] of [
+    ['2030-01-31', /Vuelve a intentarlo/],
+    ['2030-02-01', /Vuelve a intentarlo/],
+    ['2030-02-02', /intervalo de fechas/],
+  ]) {
+    await assert.rejects(service.list({
+      actorId: 7, clinicId: 1, query: { date_from: '2030-01-31', date_to: end },
+    }), { code: 'appointment_reminders_query_busy', message });
+  }
+});

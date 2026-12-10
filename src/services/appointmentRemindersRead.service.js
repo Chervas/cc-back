@@ -172,7 +172,13 @@ function createAppointmentRemindersReadService({ db, canAccess, now=()=>new Date
     let result;
     try { result=await db.sequelize.transaction({readOnly:true,isolationLevel:'REPEATABLE READ'},read); }
     catch(error) {
-      if (['ER_QUERY_TIMEOUT','ER_QUERY_INTERRUPTED'].includes(error.original?.code||error.parent?.code)) throw domainError(503,'appointment_reminders_query_busy','La consulta está tardando demasiado. Prueba con un intervalo de fechas más corto.');
+      if (['ER_QUERY_TIMEOUT','ER_QUERY_INTERRUPTED'].includes(error.original?.code||error.parent?.code)) {
+        const shortRange = filter.from && filter.to && filter.to <= nextDate(filter.from);
+        const message = shortRange
+          ? 'No se han podido cargar los recordatorios a tiempo. Vuelve a intentarlo en unos segundos.'
+          : 'La consulta está tardando demasiado. Prueba con un intervalo de fechas más corto.';
+        throw domainError(503, 'appointment_reminders_query_busy', message);
+      }
       throw error;
     }
     const {count,rows,summary,history,linked}=result;

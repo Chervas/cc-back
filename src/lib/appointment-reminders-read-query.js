@@ -27,6 +27,8 @@ function buildProjection({ native = false, attention = false, claims = false, se
       NULL execution_id,NULL message_id,CAST(NULL AS DATETIME) scheduled_at,CAST(NULL AS DATETIME) created_at,NULL cancellation_reason,
       NULL current_revision,NULL communication_revision,NULL template_key,NULL template_name,NULL template_version,NULL template_public_id,
       NULL template_clinic_id,NULL template_group_id,NULL template_is_system,NULL template_created_by WHERE FALSE`;
+  // Reuse the scoped appointments across the branches of the projection. The
+  // unlimited LIMIT prevents MySQL from merging this CTE into every reference.
   return `WITH
   scoped_appointments AS (
     SELECT a.id_cita,a.paciente_id,a.estado,a.inicio,a.titulo,${appointmentMetadata ? 'a.import_metadata' : 'NULL'} import_metadata,p.public_id patient_public_id,
@@ -34,9 +36,10 @@ function buildProjection({ native = false, attention = false, claims = false, se
     FROM CitasPacientes a JOIN Pacientes p ON p.id_paciente=a.paciente_id
     WHERE a.clinica_id= :clinic_id AND (:limit_appointments = 0 OR (a.inicio >= :appointment_from AND a.inicio < :appointment_to)) AND (p.clinica_id= :clinic_id OR EXISTS (
       SELECT 1 FROM PacienteClinicas pc WHERE pc.paciente_id=p.id_paciente AND pc.clinica_id= :clinic_id))
+    LIMIT 18446744073709551615
   ), native_intents AS (${nativeCte}),
   executions AS (
-    SELECT e.id,e.trigger_entity_id appointment_id,e.status,e.wait_until,e.created_at,e.template_version_id,
+    SELECT e.id,e.trigger_entity_id appointment_id,a.paciente_id patient_id,e.status,e.wait_until,e.created_at,e.template_version_id,
       ${parseInstant(J('e.context','$.appointment.inicio'))} original_start,
       JSON_UNQUOTE(JSON_EXTRACT(JSON_EXTRACT(e.context,'$.outputs.*.error_message'),'$[0]')) failure_code,
       ${windowOf('e')} window_identifier,${J('e.context','$.trigger.schedule_moment')} stage,
@@ -51,8 +54,8 @@ function buildProjection({ native = false, attention = false, claims = false, se
       ${J('j.payload','$.template_key')} template_key,${J('j.payload','$.window_identifier')} window_identifier,
       ${parseInstant(J('j.payload','$.scheduled_for'))} scheduled_at,
       ${J('j.payload','$.__runtime_namespace')} runtime_namespace,
-      ${J('j.result_summary','$.skipped')} skipped,
-      ${J('j.result_summary','$.reason')} skip_reason,
+      COALESCE(${J('j.result_summary','$.result.skipped')},${J('j.result_summary','$.skipped')}) skipped,
+      COALESCE(${J('j.result_summary','$.result.reason')},${J('j.result_summary','$.reason')}) skip_reason,
       ROW_NUMBER() OVER(PARTITION BY CAST(${J('j.payload','$.appointment_id')} AS UNSIGNED),
         ${J('j.payload','$.template_key')},${J('j.payload','$.window_identifier')}
         ORDER BY j.id DESC) ranking
@@ -63,16 +66,20 @@ function buildProjection({ native = false, attention = false, claims = false, se
     SELECT t.*,ROW_NUMBER() OVER(PARTITION BY t.template_key ORDER BY (t.is_active=1 AND t.published_at IS NOT NULL) DESC,t.version DESC,t.id DESC) ranking
     FROM AutomationFlowTemplatesV2 t JOIN Clinicas c ON c.id_clinica= :clinic_id
     WHERE ${templateScope('t')}
+  ), notice_patients AS (
+    SELECT patient_id FROM executions UNION SELECT patient_id FROM native_intents
   ), valid_messages AS (
     SELECT DISTINCT m.id,m.status,m.sent_at,m.createdAt,m.conversation_id,
       CAST(${J('m.metadata','$.execution_id')} AS UNSIGNED) execution_id,c.patient_id,
       ${J('m.metadata','$.delivery_outcome')} delivery_outcome,
       ${J('m.metadata','$.node_id')} node_id
-    FROM Conversations c JOIN Messages m ON m.conversation_id=c.id
-    WHERE c.clinic_id= :clinic_id AND c.patient_id IS NOT NULL AND c.channel='whatsapp'
+    FROM notice_patients np
+    JOIN Conversations c ON c.patient_id=np.patient_id AND c.clinic_id= :clinic_id AND c.channel='whatsapp'
+    JOIN Messages m ON m.conversation_id=c.id
+    WHERE c.patient_id IS NOT NULL
       AND m.direction='outbound' AND m.message_type<>'event'
-      AND (EXISTS(SELECT 1 FROM executions e JOIN scoped_appointments a ON a.id_cita=e.appointment_id
-        WHERE e.id=CAST(${J('m.metadata','$.execution_id')} AS UNSIGNED) AND a.paciente_id=c.patient_id)
+      AND (EXISTS(SELECT 1 FROM executions e
+        WHERE e.id=CAST(${J('m.metadata','$.execution_id')} AS UNSIGNED) AND e.patient_id=c.patient_id)
         OR EXISTS(SELECT 1 FROM native_intents n WHERE n.message_id=m.id AND n.patient_id=c.patient_id))
   ), message_nodes AS (
     SELECT m.*,FIRST_VALUE(id) OVER(PARTITION BY execution_id ORDER BY id) first_id,

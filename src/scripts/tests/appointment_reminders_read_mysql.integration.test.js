@@ -70,9 +70,12 @@ withIsolatedCampaignMysql(async({sql,models:db,report})=>{
   report.checks.push('actual sent/delivered receipts are distinct; completed execution with pending transport stays queued; cancelled native pending message remains cancelled');
   await db.JobRequest.create(job(40,100,'waiting',{window_identifier:'different-window',scheduled_for:'2030-01-18T08:00:00.000Z',__runtime_namespace:'foreign-runtime'}));
   await db.JobRequest.create({...job(41,100,'completed',{window_identifier:'skipped-window',scheduled_for:'2030-01-17T08:00:00.000Z'}),result_summary:{skipped:true,reason:'appointment_already_confirmed',raw_error:'PRIVATE DO NOT PROJECT'}});
+  await db.JobRequest.create({...job(42,100,'completed',{window_identifier:'wrapped-skip',scheduled_for:'2030-01-17T09:00:00Z'}),result_summary:{status:'completed',result:{skipped:true,reason:'appointment_not_confirmed'}}});
   const before={jobs:await db.JobRequest.count(),messages:await db.Message.count(),appointments:await db.CitaPaciente.count(),intents:await db.AppointmentVisitCommunication.count()};
   result=await list({status:'all'});assert.equal(result.items.find(x=>x.id==='scheduled:40').status,'blocked');
   const skipped=result.items.find(x=>x.id==='scheduled:41');assert.equal(skipped.status,'skipped');assert.equal(skipped.reason_code,'appointment_already_confirmed');assert(!JSON.stringify(skipped).includes('PRIVATE'));
+  const wrapped=result.items.find(x=>x.id==='scheduled:42');
+  assert.equal(wrapped.status,'skipped');assert.equal(wrapped.reason_code,'appointment_not_confirmed');
   assert.deepEqual({jobs:await db.JobRequest.count(),messages:await db.Message.count(),appointments:await db.CitaPaciente.count(),intents:await db.AppointmentVisitCommunication.count()},before);
   assert(result.items.every(x=>x.read_only===true&&!('metadata' in x)&&!('content' in x)&&!('last_error' in x)));
   report.checks.push('wrong runtime schedules are blocked, DTO has no raw message/graph/error payloads and projection creates or changes no source rows');
