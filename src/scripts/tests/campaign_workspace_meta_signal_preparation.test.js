@@ -514,6 +514,61 @@ test('a CAPI cooldown keeps a verified clinic and skips repeated checks until th
   assert.equal(h.state.setting.activation, null);
 });
 
+test('a resumed CAPI check reuses verified clinics after an interrupted final commit', async () => {
+  const h = harness();
+  h.scope.groupId = 8;
+  h.scope.clinicIds = [1, 2];
+  h.state.clinics.push({ id_clinica: 2, grupoClinicaId: 8 });
+  h.models.MetaConnection.findByPk = async () => ({ id: 4, credentials_external: true, broker_app_id: '42' });
+  const targets = [
+    { clinicId: 1, datasetId: '30', clinicName: 'Centro A', sourceKey: 'original', hasNative: true, webCampaigns: [] },
+    { clinicId: 2, datasetId: '31', clinicName: 'Centro B', hasNative: true, webCampaigns: [] },
+  ];
+  const calls = [];
+  let inspect = false;
+  const options = { capiEnabled: () => true, recommendDestinations: async () => targets,
+    adsReader: { prepare: async () => ({}), assert: async () => ({ id: '20', clinicIds: [1, 2] }),
+      read: async () => assert.fail('an in-progress CAPI check should not open the Ads catalogue') },
+    capiBroker: { async check(_, clinicId, datasetId) {
+      calls.push(clinicId);
+      if (clinicId === 2 && !inspect) throw Object.assign(Error('refresh pending'), { code: 'secret_unavailable' });
+      if (clinicId === 2) {
+        const { capi_access: access } = await h.load(options);
+        assert.equal(access.status, 'checking');
+        assert.equal(access.targets[0].verified, false);
+        assert.equal(access.targets[0].previously_verified, true);
+        assert.equal(access.targets[0].eligible_events, undefined);
+        assert.equal(access.targets[1].verified, false);
+        assert.equal(access.targets[1].check_issue, undefined);
+        assert(!Object.hasOwn(access, 'previous'));
+        const lease = h.state.setting.signal_preparation.meta_capi['20'];
+        const changed = [{ ...targets[0], sourceKey: 'different' }, targets[1]];
+        assert.equal(projection(lease, changed, h.state.date).targets[0].previously_verified, undefined);
+      }
+      return { clinicId, datasetId, datasetReadVerified: true, credentialVerified: true, deliveryVerified: false,
+        destinationRevision: '1'.repeat(64), eligibleEvents: ['Schedule'], eligibleWebOrigins: [] };
+    } },
+  };
+  const run = () => h.run({ account_id: '20', automatic: true, expected_version: h.state.setting.version },
+    { ...options, background: true });
+  const initial = await run();
+  assert.deepEqual(initial.capi_access.targets.map(row => row.verified), [true, false]);
+  h.state.date = new Date(initial.credential_recheck_at);
+  h.state.auditFailure = 'meta_capi_check_completed';
+  inspect = true;
+  await assert.rejects(run(), /audit_failed/);
+  assert.deepEqual(calls, [1, 2, 2]);
+  await assert.rejects(run(), { code: 'workspace_meta_check_busy' });
+
+  h.state.date = new Date(+h.state.date + CHECK_LEASE_MS);
+  h.state.auditFailure = undefined;
+  const resumed = await run();
+  assert.deepEqual(calls, [1, 2, 2, 2]);
+  assert(resumed.capi_access.targets.every(row => row.verified));
+  assert.equal(h.state.setting.signal_preparation.meta_capi['20'].previous, undefined);
+  assert.equal(h.state.setting.activation, null);
+});
+
 test('an authorized existing pixel can be prepared without a configured ID or the Ads pixel catalogue', async () => {
   const h = harness();
   h.models.MetaConnection.findByPk = async id => ({ id, credentials_external: true, broker_app_id: '42' });
