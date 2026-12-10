@@ -258,6 +258,12 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
       return permissions(google).includes('Autorizado') && !!meta && !permissions(meta).includes('Autorizado')
         && !document.querySelector('.setup-section, mat-dialog-container');
     }));
+    check('the measurement list labels Google totals as recorded results', await page.$eval(measurement, panel => {
+      const google = [...panel.querySelectorAll('.measurement-platform')]
+        .find(block => block.querySelector('h3')?.textContent.trim() === 'Google Ads');
+      return [...(google?.querySelectorAll('.measurement-status dt') || [])]
+        .some(label => label.textContent.trim() === 'Conversiones principales registradas');
+    }));
     check('the measurement URL keeps the active Health report', new URL(page.url()).searchParams.get('vista') === 'salud');
     await capture('medicion');
     previewMeta = true;
@@ -310,7 +316,9 @@ async function run({ actor, token, apiPort, group, clinics, expected, fullRecept
     check('the permissions receipt distinguishes an already checked clinic from a pending sender', await page.$eval(dialog, panel =>
       panel.innerText.includes('Píxel comprobado') && panel.innerText.includes('Permiso de envío pendiente')
       && panel.querySelector('[data-qa="meta-eligible-events"]')?.innerText.includes('Sin conversiones disponibles')
-      && panel.innerText.includes('pueden seguir llegando a Interesados') && !panel.querySelector('button.mat-primary')));
+      && panel.innerText.includes('quien administra el píxel')
+      && panel.innerText.includes('Puedes seguir recibiendo contactos de los anuncios en Interesados')
+      && !panel.querySelector('button.mat-primary')));
     check('viewing both cases performs no pixel mutations', attemptedPixelWrites === 0);
     await capture('permiso-envio-meta');
     await page.keyboard.press('Escape');
