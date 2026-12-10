@@ -1,5 +1,6 @@
 const { metaSyncJobs } = require('../jobs/sync.jobs');
 const db = require('../../models');
+const { retryProfileMappings } = require('../lib/businessProfileSyncAvailability');
 const flowEngineV2Service = require('./flowEngineV2.service');
 const {
   formatInboundAnalysisItem,
@@ -510,13 +511,9 @@ function buildScheduledJobHandlers() {
       if (definition.attachJobRequestId && jobRequest?.id) {
         executorPayload.jobRequestId = jobRequest.id;
       }
-      if (['business_profile_recent', 'business_profile_backfill'].includes(definition.type)
-        && Number(jobRequest?.attempts) > 1) {
-        const failures = jobRequest.result_summary?.report?.errors;
-        if (Array.isArray(failures) && failures.length && failures.every(row =>
-          Number.isSafeInteger(row.clinicaId) && row.clinicaId > 0 && typeof row.locationId === 'string' && row.locationId)) {
-          executorPayload.retryMappings = failures.map(({ clinicaId, locationId }) => ({ clinicId: clinicaId, locationId }));
-        }
+      if (['business_profile_recent', 'business_profile_backfill', 'business_profile_reviews_recent'].includes(definition.type)) {
+        const retryMappings = retryProfileMappings(jobRequest);
+        if (retryMappings) executorPayload.retryMappings = retryMappings;
       }
       const result = ['meta_ads_recent', 'meta_ads_midday', 'meta_ads_backfill'].includes(definition.type)
         ? await executor.call(metaSyncJobs, executorPayload,
@@ -556,7 +553,8 @@ const JOB_HANDLERS = {
   },
   web_backfill_for_sites: async (payload = {}) => metaSyncJobs.executeWebBackfillForSites(payload.siteMappings || payload.mappings || []),
   analytics_backfill_properties: async (payload = {}) => metaSyncJobs.executeAnalyticsBackfillForProperties(payload.mappings || []),
-  business_profile_backfill_locations: async (payload = {}) => metaSyncJobs.executeBusinessProfileBackfillForLocations(payload.mappings || []),
+  business_profile_backfill_locations: async (payload = {}, jobRequest = null) =>
+    metaSyncJobs.executeBusinessProfileBackfillForLocations(payload.mappings || [], retryProfileMappings(jobRequest)),
   marketing_competition_heatmap_refresh: async (payload = {}) => metaSyncJobs.executeCompetitionHeatmapRefresh(payload),
   marketing_ai_visibility_run: async (payload = {}) => marketingAiVisibilityService.executeRun(payload),
   web_content_generation: async (payload = {}, jobRequest = null) => (

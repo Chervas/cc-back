@@ -12,4 +12,18 @@ function profileUnavailable(location) {
     && JSON.stringify(observed) === JSON.stringify(profileBinding(location));
 }
 
-module.exports = { profileBinding, profileUnavailable };
+function detailsUnavailable(error, managed) {
+  return managed ? error.code === 'business_profile_location_unavailable'
+    : error.response?.status === 404 && error.response?.data?.error?.status === 'NOT_FOUND';
+}
+
+function retryProfileMappings(job) {
+  const errors = job?.result_summary?.report?.errors;
+  if (!(Number(job?.attempts) > 1) || !Array.isArray(errors) || !errors.length) return null;
+  const retryable = errors.filter(row => row?.requiresConnection !== true);
+  if (retryable.some(row => !Number.isSafeInteger(row?.clinicaId) || row.clinicaId < 1
+    || typeof row.locationId !== 'string' || !row.locationId)) return null;
+  return retryable.map(({ clinicaId, locationId }) => ({ clinicId: clinicaId, locationId }));
+}
+
+module.exports = { profileBinding, profileUnavailable, detailsUnavailable, retryProfileMappings };

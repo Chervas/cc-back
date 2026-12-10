@@ -57,7 +57,11 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
     if (path.pathname.endsWith('/localPosts')) return { localPosts: [{ name: parent + '/localPosts/post-one', summary: 'FICTITIOUS_POST', media: [{ googleUrl: 'https://example.invalid/photo.jpg' }] }] };
     if (path.pathname.endsWith('/media')) return { mediaItems: [{ name: parent + '/media/photo-one', googleUrl: 'https://example.invalid/photo.jpg' }] };
     if (path.pathname.endsWith('/VoiceOfMerchantState')) return { hasVoiceOfMerchant: true };
-    assert.equal(path.pathname, '/v1/locations/456'); return { name: 'locations/456', title: 'FICTITIOUS_LOCATION', categories: { primaryCategory: { displayName: 'FICTITIOUS_CATEGORY' } }, metadata: { hasVoiceOfMerchant: true }, arbitrarySecret: 'FICTITIOUS_ACCESS_SENTINEL' };
+    assert.equal(path.pathname, '/v1/locations/456');
+    if (mode === 'location-unavailable') {
+      throw Object.assign(new Error('missing test profile'), { code: 'business_profile_location_unavailable' });
+    }
+    return { name: 'locations/456', title: 'FICTITIOUS_LOCATION', categories: { primaryCategory: { displayName: 'FICTITIOUS_CATEGORY' } }, metadata: { hasVoiceOfMerchant: true }, arbitrarySecret: 'FICTITIOUS_ACCESS_SENTINEL' };
   } });
   const api = require('../../services/businessProfileBroker.service');
   const service = api.createBusinessProfileBroker({ enabled: () => enabled, loadLocation: id => models.ClinicBusinessLocation.findByPk(id),
@@ -140,6 +144,31 @@ withIsolatedCampaignMysql(async ({ sql, models, report }) => {
   const incremental = await jobs.executeBusinessProfileReviewsSync({ clinicId: 71, maxPages: 5 });
   assert.equal(incremental.status, 'completed'); assert.equal(await models.BusinessProfileReview.count({ where: { review_name: 'stale-review' } }), 1);
   report.checks.push('Failed/truncated pagination and incremental job never delete stale review rows');
+
+  const { profileUnavailable } = require('../../lib/businessProfileSyncAvailability');
+  await location.reload();
+  const lastGoodSync = +location.last_synced_at;
+  const beforeUnavailable = providerCalls;
+  mode = 'location-unavailable';
+  const unavailable = await jobs.executeBusinessProfileSync({ clinicId: 71, startDate: '2026-09-01', endDate: '2026-09-02' });
+  assert.equal(unavailable.status, 'failed');
+  assert.equal(unavailable.retryable, false);
+  assert.deepEqual(Array.from(unavailable.report.errors, error => [error.section, error.requiresConnection]), [['details', true]]);
+  assert.equal(providerCalls, beforeUnavailable + 1);
+  await location.reload();
+  assert.equal(profileUnavailable(location), true);
+  assert.equal(+location.last_synced_at, lastGoodSync);
+  const deferredReviews = await jobs.executeBusinessProfileReviewsSync({ clinicId: 71 });
+  assert.equal(deferredReviews.retryable, false);
+  assert.equal(providerCalls, beforeUnavailable + 1);
+  mode = 'complete';
+  const recovered = await jobs.executeBusinessProfileSync({ clinicId: 71, startDate: '2026-09-01', endDate: '2026-09-02' });
+  assert.equal(recovered.status, 'completed');
+  await location.reload();
+  assert.equal(profileUnavailable(location), false);
+  assert.equal(location.raw_payload.clinicaclick_unavailable_profile_binding, null);
+  report.checks.push('the business profile worker makes one provider call for a disconnected listing, keeps the last sync and resumes after access returns');
+
   enabled = false; const beforeDisabled = providerCalls;
   const disabled = await jobs.executeBusinessProfileReviewsSync({ clinicId: 71 }); assert.equal(disabled.status, 'failed');
   assert.equal(providerCalls, beforeDisabled); assert.equal(tokenReads, 0); assert.equal(legacyCalls, 0);

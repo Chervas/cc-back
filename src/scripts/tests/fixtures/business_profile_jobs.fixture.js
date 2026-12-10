@@ -7,6 +7,7 @@ function loadBusinessProfileJobs({ models, broker, legacyHttp, matching, credent
   const fail = () => { throw Error('UNEXPECTED_DEPENDENCY_IN_GBP_QA'); };
   const dependencies = {
     '../../models': models, sequelize: require('sequelize'), crypto: require('node:crypto'),
+    '../lib/businessProfileSyncAvailability': require('../../../lib/businessProfileSyncAvailability'),
     '../lib/searchConsoleIngest': require('../../../lib/searchConsoleIngest'),
     '../lib/searchConsoleLegacyDetailCut': require('../../../lib/searchConsoleLegacyDetailCut'),
     '../lib/searchConsoleIngestionAdmission': require('../../../lib/searchConsoleIngestionAdmission'),

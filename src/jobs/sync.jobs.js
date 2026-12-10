@@ -71,7 +71,7 @@ const webPublicationHealthMonitorService = require('../services/webPublicationHe
 const googleReviewMatchService = require('../services/googleReviewMatch.service');
 const businessProfileBroker = require('../services/businessProfileBroker.service');
 const businessProfileCache = require('../services/businessProfileCache.service');
-const { profileBinding } = require('../lib/businessProfileSyncAvailability');
+const { profileBinding, profileUnavailable, detailsUnavailable } = require('../lib/businessProfileSyncAvailability');
 const googleLegacyCredentials = require('../services/googleLegacyCredentials.service');
 const searchConsoleBroker = require('../services/searchConsoleBroker.service');
 const scIngest = require('../lib/searchConsoleIngest');
@@ -315,7 +315,7 @@ function buildBusinessProfileRetryResult({ label, report, syncLogId, fallbackMes
   );
   return {
     status: 'failed',
-    retryable: true,
+    retryable: report.errors.some(error => error.requiresConnection !== true),
     error_message: errorMessage,
     processed: Number(report.processed || 0),
     report,
@@ -2196,6 +2196,11 @@ class MetaSyncJobs {
           try {
             details = await this._syncBusinessProfileLocationDetails(location, accessToken);
           } catch (sectionError) {
+            if (detailsUnavailable(sectionError, businessProfileBroker.managed(location, accessToken))) {
+              report.errors.push({ locationId: location.location_id, clinicaId: location.clinica_id,
+                section: 'details', requiresConnection: true, message: 'Google no devuelve la ficha vinculada.' });
+              continue;
+            }
             sectionErrors.push({ section: 'details', message: sectionError.response?.data?.error?.message || sectionError.message });
           }
           try {
@@ -2306,6 +2311,7 @@ class MetaSyncJobs {
     const {
       clinicId = null,
       locationIds = null,
+      retryMappings = null,
       maxPages = this.config.local.reviewSyncMaxPages
     } = options;
     const syncLog = await SyncLog.create({ job_type: 'business_profile_reviews_sync', status: 'running', start_time: new Date(), records_processed: 0 });
@@ -2319,6 +2325,9 @@ class MetaSyncJobs {
       if (Array.isArray(locationIds) && locationIds.length) {
         where.location_id = { [Op.in]: locationIds.map((id) => String(id)).filter(Boolean) };
       }
+      if (Array.isArray(retryMappings)) {
+        where[Op.or] = retryMappings.map(({ clinicId, locationId }) => ({ clinica_id: clinicId, location_id: locationId }));
+      }
 
       const locations = await ClinicBusinessLocation.findAll({ where });
       report.locations = locations.length;
@@ -2331,6 +2340,11 @@ class MetaSyncJobs {
       }
 
       for (const location of locations) {
+        if (profileUnavailable(location)) {
+          report.errors.push({ locationId: location.location_id, clinicaId: location.clinica_id,
+            section: 'reviews', requiresConnection: true, message: 'Revisa la conexión de esta ficha con Google.' });
+          continue;
+        }
         try {
           const accessToken = await businessProfileBroker.prepare(location,
             id => this._ensureGoogleAccessToken(id), tokenByConnection);
@@ -2416,7 +2430,7 @@ class MetaSyncJobs {
     }
   }
 
-  async executeBusinessProfileBackfillForLocations(locationMappings = []) {
+  async executeBusinessProfileBackfillForLocations(locationMappings = [], retryMappings = null) {
     if (!Array.isArray(locationMappings) || locationMappings.length === 0) {
       throw new Error('locationMappings must contain at least one { clinicId, locationId }');
     }
@@ -2450,8 +2464,10 @@ class MetaSyncJobs {
     };
     const failedMappings = new Map();
     let mustRetry = false;
+    const retryKeys = retryMappings && new Set(retryMappings.map(({ clinicId, locationId }) => `${clinicId}:${locationId}`));
     for (const [clinicId, locationIds] of mappingsByClinic.entries()) {
-      const requestedLocationIds = [...locationIds];
+      const requestedLocationIds = [...locationIds].filter(locationId => !retryKeys || retryKeys.has(`${clinicId}:${locationId}`));
+      if (!requestedLocationIds.length) continue;
       let result;
       try {
         result = await this.executeBusinessProfileBackfill({
@@ -2486,7 +2502,7 @@ class MetaSyncJobs {
         || result?.retryable === true
         || resultErrors.length > 0;
       if (!groupFailed) continue;
-      mustRetry = true;
+      mustRetry ||= result.retryable !== false;
       if (result?.syncLogId) aggregate.report.failedSyncLogIds.push(result.syncLogId);
 
       const explicitFailedIds = new Set(resultErrors
@@ -2505,9 +2521,9 @@ class MetaSyncJobs {
     }
 
     aggregate.report.failedMappings = [...failedMappings.values()];
-    if (mustRetry) {
+    if (failedMappings.size) {
       aggregate.status = 'failed';
-      aggregate.retryable = true;
+      aggregate.retryable = mustRetry;
       aggregate.error_message = `businessProfileBackfillForLocations: ${aggregate.report.failedMappings.length} mappings terminaron con errores`;
       aggregate.syncLogId = aggregate.report.failedSyncLogIds[0]
         || aggregate.report.syncLogIds[0]
@@ -3250,12 +3266,10 @@ class MetaSyncJobs {
           headers: { Authorization: `Bearer ${accessToken}` }
         });
     } catch (error) {
-      const unavailable = managed ? error.code === 'business_profile_location_unavailable'
-        : error.response?.status === 404 && error.response?.data?.error?.status === 'NOT_FOUND';
-      if (unavailable) {
+      if (detailsUnavailable(error, managed)) {
         await businessProfileCache.commit(observation, transaction => this._mergeBusinessProfileLocation(location, {
           clinicaclick_unavailable_profile_binding: profileBinding(location),
-        }, {}, { transaction }));
+        }, { sync_status: 'error' }, { transaction }));
       }
       throw error;
     }
