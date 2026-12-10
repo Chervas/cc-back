@@ -72,6 +72,22 @@ test('six fixed reads preserve projected contracts without caching content or cr
   for (const v of [ACCESS, REFRESH, CLIENT, 'FICTITIOUS_REVIEW_CONTENT', 'FICTITIOUS_BUSINESS']) assert(!saved.includes(v));
   assert.equal(f.store.backlog().pending, 12);
 });
+test('scoped discovery reports a missing location distinctly from an account failure', async t => {
+  const { fail } = require('../src/errors');
+  let missingAccount = false;
+  const f = gbp(t, { http: async request => {
+    if (request.hostname === 'mybusinessaccountmanagement.googleapis.com') {
+      assert.equal(request.businessProfileDetails, undefined);
+      if (missingAccount) fail('provider_failed');
+      return { name: 'accounts/123' };
+    }
+    assert.equal(request.businessProfileDetails, true);
+    fail('business_profile_location_unavailable');
+  } });
+  await assert.rejects(f.execute(f.command('discovery')), { code: 'business_profile_location_unavailable' });
+  missingAccount = true;
+  await assert.rejects(f.execute(f.command('discovery')), { code: 'provider_failed' });
+});
 test('schema, foreign asset and operations are rejected before obtaining any credential', async t => {
   let reads = 0; const f = gbp(t, { secrets: { invalidate() {}, withSecret() { reads++; throw Error(); } } });
   for (const command of [f.command('details', { url: 'https://169.254.169.254' }), f.command('details', {}, { assetRef: 'gbp:123:999' }),

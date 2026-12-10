@@ -12,7 +12,8 @@ function createGoogleBusinessProfileOperations({ http, cursor, oauth }) {
         if (account?.name !== `accounts/${resource.accountId}`) fail('scope_denied');
         if (signal?.aborted) fail('provider_timeout');
         const query = new URLSearchParams({ readMask: contract.READ_MASK });
-        const location = await http({ hostname: 'mybusinessbusinessinformation.googleapis.com', path: `/v1/${resource.location}?${query}`, token: secret, signal });
+        const location = await http({ hostname: 'mybusinessbusinessinformation.googleapis.com',
+          path: `/v1/${resource.location}?${query}`, token: secret, signal, businessProfileDetails: true });
         return contract.project(operation, { account, location }, resource, payload);
       }
       let hostname = 'mybusiness.googleapis.com'; let path; const params = new URLSearchParams();

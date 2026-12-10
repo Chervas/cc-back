@@ -4384,6 +4384,10 @@ exports.getOverview = async (req, res) => {
   } catch (error) {
     const storageFailure = require('../lib/searchConsoleReadSource').storageError(error);
     if (storageFailure) return res.status(storageFailure.status).json({ success: false, error: storageFailure.code, code: storageFailure.code });
+    if (error.code === 'OVERVIEW_CACHE_REFRESH_BUSY') {
+      res.set('Retry-After', '2');
+      return res.status(503).json({ success: false, code: 'report_refresh_in_progress' });
+    }
     const status = error.status || 500;
     if (status >= 500) {
       console.error('❌ marketing reports overview error:', error);
