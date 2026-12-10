@@ -471,13 +471,18 @@ function testScopeAndProvisioningContracts() {
   assert.deepEqual(campaignOnboardingTest.buildClinicaclickManagedMapping([
     { id: 'client-lead', name: 'Formulario de contacto principal' },
     { id: 'cc-lead', name: 'Lead - ClinicaClick' },
-    { id: 'cc-contact', name: 'Contact - ClinicaClick' }
+    { id: 'cc-contact', name: 'Contact - ClinicaClick' },
+    { id: 'cc-attended', name: 'Appointment Attended - ClinicaClick' }
   ]), {
     lead: 'cc-lead',
     contact: 'cc-contact',
     qualified_lead: null,
     schedule: null,
-    purchase: null
+    purchase: null,
+    callback_requested: null,
+    whatsapp_received: null,
+    appointment_attended: 'cc-attended',
+    treatment_completed: null
   });
   assert.deepEqual(campaignOnboardingTest.buildClinicaclickConversionActionCreate('lead', 'eur'), {
     name: 'Lead - ClinicaClick',
