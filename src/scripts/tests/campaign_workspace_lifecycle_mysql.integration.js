@@ -598,7 +598,7 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.deepEqual(await runFirstCheck(metaCheck.payload, { ...metaCheck, attempts: metaCheck.max_attempts }, recheck),
       { status: 'completed', checked: true });
     assert.deepEqual((await models.CampaignWorkspaceSetting.findOne({ where: { scope_type: 'group', scope_id: 6 }, raw: true })).activation,
-      activeGroup.activation);
+      { ...activeGroup.activation, signal_revision: activeGroup.version });
     delete process.env.CAMPAIGN_WORKSPACE_META_CAPI_DESTINATION_CHECK_ENABLED;
     await metaCampaign.update({ destination_detection: null });
     report.checks.push('concurrent setup requests persist one first Meta pixel check; the worker reads the account in its current clinic scope without activating delivery');
@@ -1321,6 +1321,14 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     assert.equal(commonPreparation.campaigns[0].googleFormTestVerified, true);
     assert.deepEqual(commonPreparation.campaigns[0].webPages.map(page => [page.url, page.groupWebsite]), [[groupLanding, true]]);
     await ok(request('PUT', '/activation', { ...activation(commonPreparation), signals: { enabled: true, accounts: [google] } }, groupScope));
+    const groupSettingWhere = { scope_type: 'group', scope_id: 6 };
+    const readSharedMandate = () => models.CampaignWorkspaceSetting.findOne({ where: groupSettingWhere, raw: true });
+    const baseGroup = await readSharedMandate();
+    // Simulate an existing activation and queue written before the conversion policy revision was stored.
+    const { signal_revision, ...legacyActivation } = baseGroup.activation;
+    assert.equal(signal_revision, baseGroup.version);
+    await models.CampaignWorkspaceSetting.update({ activation: legacyActivation }, { where: groupSettingWhere });
+    let queuedBeforeReview;
     for (const clinicId of [81, 82]) {
       const received = await submit({ group_id: 6, source: 'web', channel: 'paid', page_url: groupLanding,
         event_id: `qa-shared-site-${clinicId}`, attribution: { google_ads_customer_id: groupAccount,
@@ -1336,6 +1344,16 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
       assert.ok(await loadSharedGoogleReceipt({ models, lead, recordId: Number(commonInstallation.id) }));
       const job = await models.JobRequest.findOne({ where: { type: WEB_SIGNAL_JOB, 'payload.lead_id': lead.id }, raw: true });
       assert.ok(job);
+      if (clinicId === 81) {
+        queuedBeforeReview = job;
+        await ok(request('PUT', '/preferences', { expected_version: baseGroup.version, preferences: {
+          mode: 'measurement', signals: { enabled: true, events: ['lead', 'schedule'] }, optimization: null,
+        } }, groupScope));
+        const draft = await readSharedMandate();
+        assert.equal(draft.version, baseGroup.version + 1);
+        assert.equal(draft.activation.signal_revision, baseGroup.version);
+        assert.deepEqual(draft.activation.signals.events, ['lead']);
+      }
       const result = await runWebSignalJob(job.payload, job, { models,
         resolveGoogle: options => resolveWorkspaceGoogleWebContext({ ...options, verifyRoute: verify, readConnection: async () => ({
           accessToken: 'offline-fixture', expiresAt: new Date(Date.now() + 600000),
@@ -1351,6 +1369,19 @@ withIsolatedCampaignMysql(async ({ sql, models, report, registerOwnedLoopbackSer
     }
     assert.equal(await models.GoogleAdsConversionUploadAttempt.count(), googleAttemptsBeforeClicks);
     report.checks.push('one group landing presents a single page and signed leads from both recipients reach the isolated Google worker with the correct clinic');
+    const withDraft = await readSharedMandate();
+    const addedCampaign = await ok(request('PUT', '/configuration', { expected_version: withDraft.version, accounts: [
+      { ...google, include_future: false, campaign_ids: [sharedCampaignId, '3000'] },
+    ] }, groupScope));
+    assert.equal((await readSharedMandate()).activation.signal_revision, baseGroup.version);
+    const removed = await ok(request('PUT', '/configuration', { expected_version: addedCampaign.configuration.version, accounts: [] }, groupScope));
+    assert.equal((await readSharedMandate()).activation.signal_revision, removed.configuration.version);
+    await ok(request('PUT', '/configuration', { expected_version: removed.configuration.version, accounts: withDraft.accounts }, groupScope));
+    const revokedQueue = await runWebSignalJob(queuedBeforeReview.payload, queuedBeforeReview, { models,
+      sendGoogle: async () => assert.fail('A withdrawn authorization cannot revive a previous delivery'),
+    });
+    assert.equal(revokedQueue.error_message, 'workspace_web_signal_authorization_changed');
+    report.checks.push('editing measurement preferences and adding a campaign preserve existing Google jobs while removing and restoring a campaign invalidates the old jobs');
   } finally {
     agent.destroy(); await new Promise(resolve => { server.close(resolve); server.closeAllConnections(); });
   }

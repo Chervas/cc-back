@@ -1,5 +1,7 @@
 'use strict';
 
+const { preserveSignalRevision } = require('../src/services/campaignWorkspaceSignalRevision.service');
+
 module.exports = (sequelize, DataTypes) => sequelize.define('CampaignWorkspaceSetting', {
   id: { type: DataTypes.STRING(36), primaryKey: true, allowNull: false },
   scope_type: { type: DataTypes.ENUM('clinic', 'group'), allowNull: false },
@@ -13,4 +15,5 @@ module.exports = (sequelize, DataTypes) => sequelize.define('CampaignWorkspaceSe
 }, {
   tableName: 'CampaignWorkspaceSettings', createdAt: 'created_at', updatedAt: 'updated_at',
   indexes: [{ name: 'uniq_campaign_workspace_scope', unique: true, fields: ['scope_type', 'scope_id'] }],
+  hooks: { beforeUpdate: preserveSignalRevision },
 });

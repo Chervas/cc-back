@@ -35,7 +35,7 @@ async function resolveWorkspaceSignalRoute({ models, provider, accountId, campai
   for (const setting of mandates.sort((a, b) => a.id.localeCompare(b.id))) {
     const decision = workspaceSignalDecision({ setting, provider, accountId, campaignId, eventName, crmEventSource });
     if (!decision.allowed) fail(decision.reason);
-    if (setting.activation.schema_version !== 2 || !Number.isSafeInteger(setting.version) || setting.version < 1) fail('workspace_activation_invalid');
+    if (setting.activation.schema_version !== 2 || !decision.version) fail('workspace_activation_invalid');
     const destinations = setting.activation.signals.authorization?.destinations;
     const account = Array.isArray(destinations) ? destinations.find(row => row?.provider === provider && row.account_id === accountId) : null;
     const target = signalTarget(account, clinicId, eventName, setting.activation.signals.events, campaignId);
@@ -54,7 +54,7 @@ async function resolveWorkspaceSignalRoute({ models, provider, accountId, campai
       || (runtime.loginCustomerId || null) !== (current.loginCustomerId || null)
       || capiRevision !== (target.capiRevision || null))) fail('workspace_signal_routes_conflict');
     runtime = current; destinationId = verified.destinationId; capiRevision = target.capiRevision || null;
-    refs.push({ setting_id: setting.id, scope_type: setting.scope_type, scope_id: setting.scope_id, version: setting.version });
+    refs.push({ setting_id: setting.id, scope_type: setting.scope_type, scope_id: setting.scope_id, version: decision.version });
     grants.push([setting.scope_type, setting.scope_id, current.grantFingerprint]);
   }
   const destinationKey = crypto.createHash('sha256').update(JSON.stringify({ clinic: clinicId, group: clinic.grupoClinicaId || null,

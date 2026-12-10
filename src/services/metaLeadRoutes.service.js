@@ -74,7 +74,8 @@ async function saveRegistry({ models, reader, scope, actorId, expectedVersion, v
         || scope.groupId && Number(clinic.grupoClinicaId) !== scope.groupId) fail('meta_lead_route_invalid');
     }
     const version = expectedVersion + 1;
-    const [changed] = await models.CampaignWorkspaceSetting.update({ version, preferences: {
+    const activation = setting.activation?.schema_version === 2 ? { ...setting.activation, signal_revision: version } : null;
+    const [changed] = await models.CampaignWorkspaceSetting.update({ version, ...(activation ? { activation } : {}), preferences: {
       ...(setting.preferences || {}), meta_lead_routes: normalized }, updated_by_user_id: actorId },
     { where: { id: setting.id, version: expectedVersion }, transaction });
     if (changed !== 1) fail('meta_lead_route_version_conflict');

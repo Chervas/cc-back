@@ -26,9 +26,10 @@ function settingScope(scope) {
 }
 function publicSettings(row, scope) {
   const value = row?.get ? row.get({ plain: true }) : row;
-  const signals = value?.activation?.signals;
+  const { signal_revision: _signalRevision, ...storedActivation } = value?.activation || {};
+  const signals = storedActivation.signals;
   const destinations = signals?.authorization?.destinations;
-  const activation = value?.activation ? { ...value.activation, signals: signals
+  const activation = value?.activation ? { ...storedActivation, signals: signals
     ? { enabled: signals.enabled, events: signals.events, ...(Array.isArray(destinations) ? {
       accounts: destinations.filter(row => ['google_ads', 'meta_ads'].includes(row?.provider) && typeof row.account_id === 'string')
         .map(({ provider, account_id, shared_web_campaigns }) => ({ provider, account_id,
