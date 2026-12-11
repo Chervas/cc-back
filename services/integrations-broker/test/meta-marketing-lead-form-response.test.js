@@ -84,6 +84,27 @@ test('a configured measurement checkbox is read only after the form and paid ide
   assert.ok(!r.state.calls.slice(count).some(call => call.path === '/v24.0/701'));
 });
 
+test('form review fetches only published checkbox metadata without reading any leads', async t => {
+  const r = await ready(t);
+  const request = { adAccountAssetRef: ACCOUNT, formId: '702', includeMeasurementOptions: true };
+  r.state.legalContent = { privacy_policy: { url: 'https://example.invalid' },
+    custom_disclaimer: { body: { text: 'Not returned' }, checkboxes: [
+      { key: 'optional_1', text: 'Medir\n conversiones de Meta', is_required: false, is_checked_by_default: false },
+      { key: 'required_1', text: 'Permiso de contacto', is_required: true },
+    ] } };
+  const data = (await r.execute('form', request)).data;
+  assert.deepEqual(data.measurement_options, [
+    { key: 'optional_1', text: 'Medir conversiones de Meta', required: false, checked_by_default: false },
+    { key: 'required_1', text: 'Permiso de contacto', required: true, checked_by_default: null },
+  ]);
+  assert.ok(!r.state.calls.some(call => call.path.endsWith('/leads') || call.fields?.includes('field_data')));
+  assert.doesNotMatch(JSON.stringify(data), /example.invalid|Not returned/);
+  for (const [value, expected] of [[undefined, null], [{}, []], [{ custom_disclaimer: { checkboxes: [{ key: '..' }] } }, null]]) {
+    r.state.legalContent = value;
+    assert.deepEqual((await r.execute('form', request)).data.measurement_options, expected);
+  }
+});
+
 test('an unchecked, missing or ambiguous measurement answer cannot become a grant', async t => {
   for (const [responses, expected] of [
     [[{ checkbox_key: 'optional_1', is_checked: '' }], 'denied'],

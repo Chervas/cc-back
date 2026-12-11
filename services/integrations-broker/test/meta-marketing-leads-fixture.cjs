@@ -32,7 +32,9 @@ async function ready(t,{optin=true,recipientClinicId=71}={}){
           assert.equal(options.headers.authorization,'Bearer '+PAGE_TOKEN);
           if(options.method==='POST'){const b=new URLSearchParams(body);assert.equal(b.get('appsecret_proof'),createHmac('sha256',APP).update(PAGE_TOKEN).digest('hex'));state.fields=b.get('subscribed_fields').split(',');raw={success:true};}
           else raw={data:[{id:'101',subscribed_fields:[...state.fields]},{id:'999',subscribed_fields:['messages']}]};
-        }else if(url.pathname==='/v24.0/702')raw={id:'702',name:'Formulario ficticio',page_id:state.formPage,status:'ACTIVE',...(url.searchParams.get('fields').includes('questions')?{questions:state.formQuestions}:{})};
+        }else if(url.pathname==='/v24.0/702')raw={id:'702',name:'Formulario ficticio',page_id:state.formPage,status:'ACTIVE',
+          ...(url.searchParams.get('fields').includes('questions')?{questions:state.formQuestions}:{}),
+          ...(url.searchParams.get('fields').includes('legal_content')?{legal_content:state.legalContent}:{})};
         else if(url.pathname==='/v24.0/603')raw={id:'603',account_id:state.adAccount,campaign_id:'601',adset_id:'602'};
         else if(url.pathname==='/v24.0/701'&&url.searchParams.get('fields')==='id,custom_disclaimer_responses'){
           assert.equal(options.headers.authorization,'Bearer '+PAGE_TOKEN);

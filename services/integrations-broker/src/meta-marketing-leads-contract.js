@@ -1,6 +1,6 @@
 'use strict';
 const {schema}=require('./contracts'),{fail}=require('./errors'),M=require('./meta-marketing-contract'),{createHash}=require('node:crypto');
-const {CHECKBOX_KEY_PATTERN}=require('./meta-marketing-lead-consent');
+const {CHECKBOX_KEY_PATTERN,validCheckbox}=require('./meta-marketing-lead-consent');
 const COHORT='meta-marketing-lead-ads-v1';
 const OPERATIONS=Object.freeze({destinations:'meta.marketing.leads.destinations.read.v1',form:'meta.marketing.leads.form.read.v1',pageStatus:'meta.marketing.leads.page.status.v1',pageEnable:'meta.marketing.leads.page.enable.v1',receiptAccept:'meta.marketing.leads.receipt.accept.v1',receiptRead:'meta.marketing.leads.receipt.read.v1',challenge:'meta.marketing.leads.challenge.verify.v1',
  recoveryList:'meta.marketing.leads.recovery.list.v1',recoveryRead:'meta.marketing.leads.recovery.read.v1'});
@@ -14,10 +14,13 @@ const receiptReadV1=schema({adAccountAssetRef:account,receiptRef:uuid});
 const receiptReadV2=schema({adAccountAssetRef:account,receiptRef:uuid,responseVersion:{const:2}});
 const receiptReadWithConsent=schema({adAccountAssetRef:account,receiptRef:uuid,responseVersion:{const:2},
   formId:id,measurementCheckboxKey:{type:'string',pattern:CHECKBOX_KEY_PATTERN}});
+const formMetadata=schema({adAccountAssetRef:account,formId:id});
+const formWithCheckboxes=schema({adAccountAssetRef:account,formId:id,includeMeasurementOptions:{const:true}});
 const opaque={type:'string',pattern:'^[A-Za-z0-9_-]{40,4096}$'},day={type:'string',pattern:'^\\d{4}-\\d{2}-\\d{2}$'};
 const validators={
   destinations:schema({adAccountAssetRef:account,campaignId:id,cursor:{type:['string','null'],pattern:'^[A-Za-z0-9_-]{40,4096}$'}}),
-  form:schema({adAccountAssetRef:account,formId:id}),pageStatus:schema({adAccountAssetRef:account}),
+  form:value=>(Object.hasOwn(value||{},'includeMeasurementOptions')?formWithCheckboxes:formMetadata)(value),
+  pageStatus:schema({adAccountAssetRef:account}),
   pageEnable:schema({adAccountAssetRef:account,expectedSubscriptionRevision:{type:'string',pattern:'^[a-f0-9]{64}$'}}),
   receiptAccept:schema({adAccountAssetRef:account,rawBase64:{type:'string',minLength:4,maxLength:87384,pattern:'^[A-Za-z0-9+/]+={0,2}$'},signature:{type:'string',pattern:'^sha256=[a-f0-9]{64}$'}}),
   receiptRead:value=>(Object.hasOwn(value||{},'measurementCheckboxKey')?receiptReadWithConsent
@@ -62,7 +65,11 @@ function validateResponse(op,data,payload){
     if(!exact(data,'results,nextCursor,usage')||!Array.isArray(data.results)||data.results.length>50||data.nextCursor!==null&&(typeof data.nextCursor!=='string'||!/^[A-Za-z0-9_-]{40,4096}$/.test(data.nextCursor)))bad();
     const seen=new Set();for(const r of data.results){if(!exact(r,'id,account_id,campaign_id,adset_id,effective_status,creative')||!exact(r.creative,'id,page_id,lead_gen_form_id')||r.account_id!==payload.adAccountAssetRef.split(':')[1]||r.campaign_id!==payload.campaignId||seen.has(r.id))bad();seen.add(r.id);for(const k of ['id','account_id','campaign_id','adset_id'])graphId(r[k]);text(r.effective_status,100);graphId(r.creative.id);for(const k of ['page_id','lead_gen_form_id'])if(r.creative[k]!==null)graphId(r.creative[k]);}
   }else if(key==='form'){
-    if(!exact(data,'form,usage')||!exact(data.form,'id,name,page_id,status')||data.form.id!==payload.formId)bad();graphId(data.form.id);graphId(data.form.page_id);text(data.form.name);text(data.form.status,100);
+    if(!exact(data,payload.includeMeasurementOptions?'form,usage,measurement_options':'form,usage')
+      ||!exact(data.form,'id,name,page_id,status')||data.form.id!==payload.formId)bad();graphId(data.form.id);graphId(data.form.page_id);text(data.form.name);text(data.form.status,100);
+    const options=data.measurement_options;
+    if(payload.includeMeasurementOptions&&options!==null&&(!Array.isArray(options)||options.length>50
+      ||!options.every(validCheckbox)||new Set(options.map(option=>option.key)).size!==options.length))bad();
   }else if(['pageStatus','pageEnable'].includes(key)){
     if(!exact(data,'page,subscription,usage')||!exact(data.page,'id,has_lead_access')||typeof data.page.has_lead_access!=='boolean'||!exact(data.subscription,'subscribed,fields,revision')||typeof data.subscription.subscribed!=='boolean'||!Array.isArray(data.subscription.fields)||data.subscription.fields.length>100||data.subscription.fields.some((v,i,a)=>typeof v!=='string'||!/^[a-z][a-z0-9_]{0,63}$/.test(v)||i>0&&v<=a[i-1])||!/^[a-f0-9]{64}$/.test(data.subscription.revision))bad();graphId(data.page.id);
   }else if(key==='recoveryList'){

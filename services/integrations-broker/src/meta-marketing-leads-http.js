@@ -3,7 +3,7 @@ const K=require('./meta-marketing-credential-shape'),R=require('./meta-marketing
 const https=require('node:https'),{createHmac,createHash}=require('node:crypto'),{BrokerError,fail}=require('./errors'),{tokenText}=require('./whatsapp-secrets');
 const L=require('./meta-marketing-leads-contract'),M=require('./meta-marketing-contract'),C=require('./meta-marketing-oauth-contract'),D=require('./meta-marketing-discovery-contract'),F=require('./meta-marketing-lead-form-response'),{usage}=require('./meta-marketing-ads-http');
 const {pageFields,ensureField,subscriptionForm}=require('./meta-page-subscription');
-const {disclaimerDecision}=require('./meta-marketing-lead-consent');
+const {disclaimerDecision,projectCheckboxes}=require('./meta-marketing-lead-consent');
 const AD_FIELDS='id,account_id,campaign_id,adset_id,effective_status,creative{id,call_to_action,object_story_spec}';
 // Only provider-defined standard contact question types authorize projection.
 // Localized keys are matched exactly, never inferred from labels or aliases.
@@ -93,9 +93,12 @@ function createMetaMarketingLeadsHttp({request=https.request,pacer,cursor,now=Da
       if(!d||d.is_valid!==true||d.app_id!==metadata.appId||d.type!=='PAGE'||d.profile_id!=null&&d.profile_id!==asset.id||!Array.isArray(d.scopes)||!d.scopes.includes('leads_retrieval'))fail('scope_denied');
       if([d.expires_at,d.data_access_expires_at].some(v=>!Number.isSafeInteger(v)||v<0||v!==0&&v*1000<=now()))fail('provider_unauthorized');
       diagnostic.phase('page_identity_http');const me=await get('me','id',pageToken);diagnostic.phase('page_identity_validation');if(me.id!==asset.id)fail('scope_denied');};
-    const form=async(id,withQuestions=false,withResponse=false)=>{
-      const f=await get(id,'id,name,page_id,status'+(withQuestions?(withResponse?',questions{key,type,label}':',questions{key,type}') :''),pageToken);
+    const form=async(id,withQuestions=false,withResponse=false,withLegalContent=false)=>{
+      const f=await get(id,'id,name,page_id,status'+(withQuestions?(withResponse?',questions{key,type,label}':',questions{key,type}') :'')
+        +(withLegalContent?',legal_content{custom_disclaimer{checkboxes{key,text,is_required,is_checked_by_default}}}':''),pageToken);
       if(f.id!==id||f.page_id!==asset.id)fail('scope_denied');
+      if(withLegalContent)return {form:{id:f.id,name:f.name,page_id:f.page_id,status:f.status},
+        measurement_options:projectCheckboxes(f.legal_content)};
       if(!withQuestions)return {id:f.id,name:f.name,page_id:f.page_id,status:f.status};
       if(!withResponse)return contactQuestionMap(f.questions);
       if(!contactText(f.name,256))fail('provider_failed');
@@ -157,7 +160,8 @@ function createMetaMarketingLeadsHttp({request=https.request,pacer,cursor,now=Da
             nextCursor=cursor.seal(JSON.stringify({purpose:'meta-lead-recovery-list-v1',...recoveryPin,formId:payload.formId,startDate:payload.startDate,endDate:payload.endDate,after:next,pages:pages+1}),codecScope);
           }
           result={results,nextCursor};
-        }else if(name==='form')result={form:await form(payload.formId)};
+        }else if(name==='form')result=payload.includeMeasurementOptions
+          ? await form(payload.formId,false,false,true) : {form:await form(payload.formId)};
         else if(['pageStatus','pageEnable'].includes(name)){
           result=name==='pageStatus'?await reception():await ensureField({
             appId:metadata.appId,pageId:asset.id,field:'leadgen',read:reception,
