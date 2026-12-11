@@ -66,6 +66,39 @@ test('v2 organic receipt retains explicit route, empty arrays and known Meta pro
   assert.equal(r.state.calls.length, 8);
 });
 
+test('a configured measurement checkbox is read only after the form and paid identity are verified', async t => {
+  const r = await setup(t);
+  r.state.disclaimerAnswers = [
+    { checkbox_key: 'contact_only', is_checked: true },
+    { checkbox_key: 'optional_1', is_checked: '1' },
+  ];
+  const payload = { ...r.payload, formId: '702', measurementCheckboxKey: 'optional_1' };
+  const data = (await r.execute('receiptRead', payload)).data;
+  assert.equal(data.measurement_consent, 'granted');
+  assert.doesNotMatch(JSON.stringify(data), /contact_only|custom_disclaimer_responses|optional_1/);
+  const read = r.state.calls.findIndex(call => call.fields === 'id,custom_disclaimer_responses');
+  assert.ok(read > r.state.calls.findIndex(call => call.path === '/v24.0/603'));
+  assert.ok(read > r.state.calls.findIndex(call => call.fields?.includes('field_data')));
+  const count = r.state.calls.length;
+  await assert.rejects(r.execute('receiptRead', { ...payload, formId: '703' }), { code: 'scope_denied' });
+  assert.ok(!r.state.calls.slice(count).some(call => call.path === '/v24.0/701'));
+});
+
+test('an unchecked, missing or ambiguous measurement answer cannot become a grant', async t => {
+  for (const [responses, expected] of [
+    [[{ checkbox_key: 'optional_1', is_checked: '' }], 'denied'],
+    [[{ checkbox_key: 'contact_only', is_checked: '1' }], null],
+    [undefined, null],
+    [[{ checkbox_key: 'optional_1', is_checked: '1' }, { checkbox_key: 'optional_1', is_checked: '1' }], null],
+  ]) {
+    const r = await setup(t);
+    r.state.disclaimerAnswers = responses;
+    const data = (await r.execute('receiptRead', { ...r.payload, formId: '702', measurementCheckboxKey: 'optional_1' })).data;
+    assert.equal(data.measurement_consent, expected);
+    assert.ok(data.lead.field_data.length);
+  }
+});
+
 test('unknown, malformed or duplicate answer rows fail closed instead of silently dropping v2 form data', async t => {
   for (const fields of [[{ name: 'NOT_A_QUESTION', values: [ANSWER] }],
     [{ name: 'medical_condition', values: [ANSWER] }, { name: 'medical_condition', values: [ANSWER] }],

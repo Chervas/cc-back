@@ -8,7 +8,7 @@ const { brokerPairsForPage, resolveMetaLeadClinic } = require('./metaLeadRecepti
 const { resolveMetaSignalContext } = require('./metaWorkspaceSignalContext.service');
 const { resolveEffectiveTrackingConfig } = require('./effectiveMarketingAssets.service');
 const { resolveLeadIntakeConfig } = require('./googleLeadLifecycleConversion.service');
-const { normalizeGoogleConsent } = require('./googleAdsConversionUpload.service');
+const { metaMeasurementGranted } = require('../lib/metaLeadMeasurementConsent');
 const { sendWorkspaceMetaSignal } = require('./metaWorkspaceSignalDelivery.service');
 const { resolveWorkspaceSignalRoute } = require('./campaignWorkspaceSignalRouting.service');
 const { workspaceSignalWorkerEnabled } = require('../lib/campaignWorkspaceRollout');
@@ -50,9 +50,7 @@ async function resolveLifecycleSignal(input, dependencies = {}) {
     'source', 'external_source', 'external_id', 'consentimiento_canal', 'status_lead', 'archived_at'], ...query });
   if (!lead || Number(lead.clinica_id) !== input.clinic_id || lead.archived_at || lead.status_lead === 'descartado') fail('meta_crm_lead_unavailable');
   if (await require('../lib/lead-request-purpose').isPatientCareRequest(lead, { models, transaction })) fail('meta_crm_patient_care_request');
-  const consent = lead.consentimiento_canal;
-  if (!consent || typeof consent !== 'object' || Array.isArray(consent)
-    || normalizeGoogleConsent(consent) !== 'GRANTED') fail('meta_crm_consent_required');
+  if (!metaMeasurementGranted(lead)) fail('meta_crm_consent_required');
   const identity = await resolveNativeMetaLeadIdentity({ models, lead, transaction });
   const webIdentity = identity ? null : await resolveMetaWebLeadIdentity({ models, lead, transaction });
   if (!identity && !webIdentity) fail('meta_crm_verified_native_lead_required');

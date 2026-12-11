@@ -289,6 +289,25 @@ test('contact, analytics and implicit consent cannot authorize CRM advertising s
   assert.equal((await h.enqueue()).queued, true);
 });
 
+test('a Meta-only form decision sends Schedule without Google permission and honours a later withdrawal', async () => {
+  const h = harness();
+  h.state.lead.consentimiento_canal = { meta_ads_measurement: 'granted' };
+  assert.equal((await h.enqueue({ eventName: 'schedule', eventId: 'appointment-456' })).queued, true);
+  assert.equal((await h.run()).status, 'completed');
+  assert.equal(h.state.posts.length, 1);
+
+  const revoked = harness();
+  revoked.state.lead.consentimiento_canal = { meta_ads_measurement: 'granted' };
+  assert.equal((await revoked.enqueue({ eventName: 'schedule', eventId: 'appointment-456' })).queued, true);
+  revoked.state.lead.consentimiento_canal.marketing = false;
+  assert.equal((await revoked.run()).error_message, 'meta_crm_consent_required');
+  assert.equal(revoked.state.posts.length, 0);
+
+  const denied = harness();
+  denied.state.lead.consentimiento_canal = { meta_ads_measurement: 'denied', ad_user_data: 'granted' };
+  assert.equal((await denied.enqueue()).reason, 'meta_crm_consent_required');
+});
+
 test('native identity must come from matching server audit, not a form or a guessed Meta campaign', async () => {
   for (const change of [s => { s.lead.external_source = 'web'; }, s => { s.lead.external_id = '999'; },
     s => { s.identity.verified_by = 'form'; }, s => { s.identity.clinic_id = 2; },

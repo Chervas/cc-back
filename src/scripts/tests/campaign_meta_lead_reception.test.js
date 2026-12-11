@@ -79,6 +79,7 @@ function harness(patch = {}) {
       state.graph.push({ operation, payload });
       if (state.graphError) throw Object.assign(Error('meta_lead_page_access_required'), { code: 'meta_lead_page_access_required' });
       return { event: state.eventOverride || event, lead: state.providerLead, identity: state.providerLead.is_organic ? null : { ...identity, ...state.providerAd }, recipientClinicId: state.recipientClinicId ?? null,
+        ...(payload.measurementCheckboxKey ? { measurement_consent: state.measurementConsent ?? null } : {}),
         ...(payload.responseVersion === 2 ? { form_response: state.formResponse || { version: 2, formId: '300', name: 'Fictitious form',
           fields: [{ key: 'preferred_time', label: 'Preferred time', type: 'CUSTOM', values: ['afternoon'] }] } } : {}) };
     },
@@ -117,6 +118,35 @@ test('native reception reads only an opaque owner receipt with the fixed Page/ac
   const h = harness(); const result = await retrieveMetaLead({ ...h, event });
   assert.deepEqual(result.identity, identity); assert.equal(result.clinic.id_clinica, 5);
   assert.deepEqual(h.state.graph, [{ operation: 'receiptRead', payload: { receiptRef, responseVersion: 2 } }]);
+});
+test('a configured Meta checkbox preserves the decision and campaign in the same lead transaction', async () => {
+  const { metaMeasurementGranted } = require('../../lib/metaLeadMeasurementConsent');
+  const { normalizeGoogleConsent } = require('../../services/googleAdsConversionUpload.service');
+  const policy = { account_id: '500', page_id: '200', form_id: '300', clinic_id: 5, checkbox_key: 'optional_1' };
+  for (const [decision, policies, expected] of [
+    ['granted', [policy], 'granted'],
+    ['denied', [policy], 'denied'],
+    [null, [policy], undefined],
+    ['granted', [{ ...policy, clinic_id: 6 }], undefined],
+    ['granted', [policy, policy], undefined],
+  ]) {
+    const h = harness({ recipientClinicId: 5, measurementConsent: decision });
+    const env = { META_MARKETING_LEAD_FORM_MEASUREMENT_CONSENT: JSON.stringify(policies) };
+    const retrieved = await retrieveMetaLead({ ...h, event, env });
+    const created = await persistMetaLead({ ...h, event, retrieved, publishCreated: () => {} });
+    assert.equal(created.lead.consentimiento_canal?.meta_ads_measurement, expected);
+    assert.equal(metaMeasurementGranted(created.lead), expected === 'granted');
+    assert.equal(normalizeGoogleConsent(created.lead.consentimiento_canal), null);
+    assert.equal(h.state.audits[0].attribution_steps.advertising_identity.campaign_id, '600');
+    assert.equal(h.state.audits[0].attribution_steps.meta_measurement_consent?.decision, expected);
+    if (expected === 'granted') {
+      created.lead.consentimiento_canal.marketing = false;
+      assert.equal(metaMeasurementGranted(created.lead), false);
+      const replay = await persistMetaLead({ ...h, event, retrieved, publishCreated: () => {} });
+      assert.ok(replay.duplicate);
+      assert.equal(metaMeasurementGranted(replay.lead), false);
+    }
+  }
 });
 test('provider failure produces a retryable safe job result, no empty lead and no notification', async () => {
   const h = harness({ graphError: { response: { data: { error: { code: 190, message: 'secret contact' } } }, config: { access_token: 'secret' } } });

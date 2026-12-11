@@ -224,11 +224,21 @@ async function resolveMetaLeadClinic({ models, event, identity, pageAssetId, con
   return clinic;
 }
 
-async function retrieveMetaLead({ models, event, reader, receiptRef, pageAssetId, accountAssetId, responseVersion = 2 }) {
+async function retrieveMetaLead({ models, event, reader, receiptRef, pageAssetId, accountAssetId, responseVersion = 2, env = process.env }) {
   if (!UUID.test(receiptRef || '')) fail('meta_lead_invalid_notification');
   if (![1, 2].includes(responseVersion)) fail('meta_lead_form_response_invalid');
   const pair = await reader.preparePair(pageAssetId, accountAssetId);
-  const data = await reader.read(pair, 'receiptRead', { receiptRef, ...(responseVersion === 2 ? { responseVersion: 2 } : {}) });
+  let measurementRequest;
+  if (responseVersion === 2 && env.META_MARKETING_LEAD_FORM_MEASUREMENT_CONSENT) {
+    const { configuredConsentCheckbox } = require('../lib/metaLeadMeasurementConsent');
+    const { page, account, route } = await reader.assertPair(pair);
+    const clinicId = route.recipientClinicId ?? Number(/^clinic:(\d+)$/.exec(page.scopeKey)?.[1]);
+    const key = configuredConsentCheckbox({ event, accountId: account.id, clinicId, env });
+    if (key) measurementRequest = { formId: event.form_id, measurementCheckboxKey: key, clinicId };
+  }
+  const data = await reader.read(pair, 'receiptRead', { receiptRef, ...(responseVersion === 2 ? { responseVersion: 2 } : {}),
+    ...(measurementRequest ? { formId: measurementRequest.formId, measurementCheckboxKey: measurementRequest.measurementCheckboxKey } : {}),
+  });
   if (!sameEvent(event, data.event) || graphId(data.lead.id) !== event.lead_id
     || graphId(data.lead.form_id) !== event.form_id || event.ad_id && data.lead.ad_id !== event.ad_id
     || data.identity && (data.identity.ad_id !== data.lead.ad_id || data.lead.campaign_id !== data.identity.campaign_id)) fail('meta_lead_identity_mismatch');
@@ -239,7 +249,11 @@ async function retrieveMetaLead({ models, event, reader, receiptRef, pageAssetId
   const details = { identity: data.identity, pageAssetId: Number(pageAssetId), accountAssetId: Number(accountAssetId),
     connectionId: current.page.connectionId, recipientClinicId: data.recipientClinicId, authority, forReception: true };
   const clinic = await resolveMetaLeadClinic({ models, event, ...details });
-  return { lead: data.lead, clinic, responseVersion, formResponse, ...details };
+  const measurementConsent = measurementRequest?.clinicId === Number(clinic.id_clinica) && data.identity
+    && ['granted', 'denied'].includes(data.measurement_consent)
+    ? { decision: data.measurement_consent, form_id: event.form_id, checkbox_key: measurementRequest.measurementCheckboxKey }
+    : null;
+  return { lead: data.lead, clinic, responseVersion, formResponse, measurementConsent, ...details };
 }
 
 function contactFields(lead) {
@@ -283,6 +297,7 @@ async function persistMetaLead({ models, event, retrieved, now = new Date(), rec
     alertDirector = !historicalRecovery;
     const identity = retrieved.identity && { version: 1, verified_by: 'meta_graph', provider: 'meta_ads',
       clinic_id: Number(clinic.id_clinica), ...retrieved.identity, page_id: event.page_id, form_id: event.form_id };
+    const measurementConsent = retrieved.measurementConsent;
     const lead = await models.LeadIntake.create({ clinica_id: clinic.id_clinica, grupo_clinica_id: clinic.grupoClinicaId || null,
       event_id: `meta_leadgen:${event.lead_id}`, external_source: 'meta_leadgen', external_id: event.lead_id,
       source: identity ? 'meta_ads' : null, channel: identity ? 'paid' : 'organic',
@@ -290,6 +305,7 @@ async function persistMetaLead({ models, event, retrieved, now = new Date(), rec
       clinic_match_source: identity ? 'meta_campaign_assignment' : 'meta_page_id',
       clinic_match_value: identity ? `${identity.account_id}:${identity.campaign_id}` : event.page_id,
       status_lead: 'nuevo', ...contact,
+      ...(measurementConsent ? { consentimiento_canal: { meta_ads_measurement: measurementConsent.decision } } : {}),
       ...(historicalRecovery ? { created_at: new Date(historicalRecovery.provider_created_at) } : {}),
     }, { transaction });
     // The audit is mandatory and commits with the lead. No custom form answers are copied into reporting metadata.
@@ -297,7 +313,9 @@ async function persistMetaLead({ models, event, retrieved, now = new Date(), rec
       raw_payload: { provider: 'meta_leadgen', lead_id: event.lead_id, form_id: event.form_id,
         provider_created_at: retrieved.lead.created_time || null },
       attribution_steps: { meta_page_id: event.page_id, meta_native_received_at: now.toISOString(),
-        advertising_identity: identity, ...(historicalRecovery ? { meta_historical_recovery: historicalRecovery } : {}) },
+        advertising_identity: identity,
+        ...(measurementConsent ? { meta_measurement_consent: measurementConsent } : {}),
+        ...(historicalRecovery ? { meta_historical_recovery: historicalRecovery } : {}) },
     }, { transaction });
     if (retrieved.responseVersion === 2) await require('./metaLeadFormResponse.service').storeMetaLeadFormResponse({
       models, event, lead, clinic, formResponse: retrieved.formResponse,

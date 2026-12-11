@@ -3,6 +3,7 @@ const K=require('./meta-marketing-credential-shape'),R=require('./meta-marketing
 const https=require('node:https'),{createHmac,createHash}=require('node:crypto'),{BrokerError,fail}=require('./errors'),{tokenText}=require('./whatsapp-secrets');
 const L=require('./meta-marketing-leads-contract'),M=require('./meta-marketing-contract'),C=require('./meta-marketing-oauth-contract'),D=require('./meta-marketing-discovery-contract'),F=require('./meta-marketing-lead-form-response'),{usage}=require('./meta-marketing-ads-http');
 const {pageFields,ensureField,subscriptionForm}=require('./meta-page-subscription');
+const {disclaimerDecision}=require('./meta-marketing-lead-consent');
 const AD_FIELDS='id,account_id,campaign_id,adset_id,effective_status,creative{id,call_to_action,object_story_spec}';
 // Only provider-defined standard contact question types authorize projection.
 // Localized keys are matched exactly, never inferred from labels or aliases.
@@ -169,6 +170,8 @@ function createMetaMarketingLeadsHttp({request=https.request,pacer,cursor,now=Da
           });
         }else if(name==='receiptRead'||name==='recoveryRead'){
           const readEvent=name==='recoveryRead'?{lead_id:recoveryProof.leadId,page_id:asset.id,form_id:recoveryProof.formId,ad_id:recoveryProof.adId}:receipt;
+          const consentKey=payload.measurementCheckboxKey;
+          if(consentKey&&payload.formId!==readEvent.form_id)fail('scope_denied');
           const withResponse=payload.responseVersion===2||name==='recoveryRead',definition=await form(readEvent.form_id,true,withResponse);
           const questions=withResponse?definition.contacts:definition;
           // Identity comes before contact fields. HMAC proves the application;
@@ -185,6 +188,18 @@ function createMetaMarketingLeadsHttp({request=https.request,pacer,cursor,now=Da
           result={event:readEvent,recipientClinicId,lead:{id:lead.id,form_id:lead.form_id,ad_id:lead.ad_id??null,campaign_id:lead.campaign_id??null,created_time:lead.created_time,is_organic:lead.is_organic,field_data:projectContactFields(lead.field_data,questions)},identity,
             ...(withResponse?{form_response:F.projectFormResponse({formId:lead.form_id,name:definition.name,definition:definition.definition,rows:lead.field_data})}:{}),
             ...(recoveryProof?{recovery:{proofDigest:createHash('sha256').update(payload.proof).digest('hex'),formId:recoveryProof.formId,startDate:recoveryProof.startDate,endDate:recoveryProof.endDate}}:{})};
+          if(consentKey){
+            result.measurement_consent=null;
+            if(identity){
+              diagnostic.phase('data_http');
+              // An unsupported optional field cannot block ordinary lead reception.
+              const response=await get(readEvent.lead_id,'id,custom_disclaimer_responses',pageToken).catch(error=>{
+                if(!['provider_failed','provider_unauthorized'].includes(error.code))throw error;
+                return null;
+              });
+              if(response?.id===readEvent.lead_id)result.measurement_consent=disclaimerDecision(response.custom_disclaimer_responses,consentKey);
+            }
+          }
         }else fail('operation_denied');
       }
       await verifyUser(true);diagnostic.phase('authorization');check();result.usage=pacer.usage(scope,observed);diagnostic.phase('response_validation');const safe=L.validateResponse(operation,result,payload);diagnostic.phase('reflection');rejectReflections(JSON.stringify(safe));
