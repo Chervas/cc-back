@@ -3133,6 +3133,9 @@ exports.updateCatalog = async (req, res) => {
     if (!item) return res.status(404).json({ error: 'catalog_not_found' });
 
     const { display_name, category, body_text, variables, components, is_generic, is_active, name } = req.body || {};
+    if (require('../lib/whatsapp-configuration-template').required(item)
+      && ((is_active !== undefined && !is_active) || (is_generic !== undefined && !is_generic) || (name && name !== item.name)
+        || !require('../lib/whatsapp-configuration-template').compatible(body_text || item.body_text, variables === undefined ? item.variables : variables, components === undefined ? item.components : components))) return res.status(409).json({ error:'configuration_template_required', message:'La plantilla de prueba de conexión es obligatoria para todas las cuentas de WhatsApp.' });
     const nextBodyText = body_text || item.body_text;
     if (!assertValidCatalogTemplatePayload({ bodyText: nextBodyText }, res)) {
       return;
@@ -3183,6 +3186,7 @@ exports.deleteCatalog = async (req, res) => {
     const item = await WhatsappTemplateCatalog.findByPk(id);
     if (!item) return res.status(404).json({ error: 'catalog_not_found' });
 
+    if (require('../lib/whatsapp-configuration-template').required(item)) return res.status(409).json({ error:'configuration_template_required', message:'La plantilla de prueba de conexión es obligatoria para todas las cuentas de WhatsApp.' });
     // El FK de WhatsappTemplates.catalog_template_id está en SET NULL, por lo que
     // se permite borrar plantillas del catálogo aunque estén referenciadas.
     await WhatsappTemplateCatalog.destroy({ where: { id } });
@@ -3200,6 +3204,7 @@ exports.toggleCatalog = async (req, res) => {
     const item = await WhatsappTemplateCatalog.findByPk(id);
     if (!item) return res.status(404).json({ error: 'catalog_not_found' });
     const newState = req.body?.is_active;
+    if (require('../lib/whatsapp-configuration-template').required(item) && newState !== true) return res.status(409).json({ error:'configuration_template_required', message:'La plantilla de prueba de conexión es obligatoria para todas las cuentas de WhatsApp.' });
     if (newState === undefined) {
       item.is_active = !item.is_active;
     } else {

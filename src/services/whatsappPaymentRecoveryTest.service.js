@@ -5,7 +5,7 @@ const paymentProbe = require('../lib/whatsapp-payment-recovery-probe');
 const { buildWhatsappTemplateVariableContract } = require('../lib/whatsapp-template-contract');
 const UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 const TEST_SENDER = 'Clinicaclick (prueba, ignora este mensaje)';
-const CONFIGURATION_TEMPLATE_FAMILY = 'clinicaclick_prueba_configuracion';
+const { family: CONFIGURATION_TEMPLATE_FAMILY } = require('../lib/whatsapp-configuration-template');
 const fail = (code, status = 409, details = {}) => { throw Object.assign(Error(code), { code, status, statusCode:status, details }); };
 const plain = value => value?.get ? value.get({plain:true}) : value;
 const object = value => value && typeof value === 'object' ? value : {};

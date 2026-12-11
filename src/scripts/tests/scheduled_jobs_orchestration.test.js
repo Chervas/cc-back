@@ -34,7 +34,7 @@ function testCatalogCoversEveryCronAndExecutor() {
   const catalogNames = definitions.map(([name]) => name).sort();
   const types = definitions.map(([, definition]) => definition.type);
 
-  assert.equal(definitions.length, 59, 'the canonical scheduler retains existing jobs and adds explicitly gated first-admission recovery');
+  assert.equal(definitions.length, 60, 'the canonical scheduler includes payment queue recovery');
   assert.equal(SCHEDULED_JOB_DEFINITIONS.searchConsoleRetention.type, 'search_console_retention');
   assert.deepEqual(SCHEDULED_JOB_DEFINITIONS.searchConsoleRetention.runtimeNamespaces, ['staging']);
   assert.deepEqual(SCHEDULED_JOB_DEFINITIONS.infrastructureNotifications.runtimeNamespaces, ['staging']);

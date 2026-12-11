@@ -228,6 +228,11 @@ const SCHEDULED_JOB_DEFINITIONS = Object.freeze({
     priority: 'normal',
     executorMethod: 'executeWhatsappTemplateAccountSync',
   }),
+  whatsappPaymentQueueRecovery: Object.freeze({
+    type: 'whatsapp_payment_queue_recovery',
+    priority: 'normal',
+    executorMethod: 'executeWhatsappPaymentQueueRecovery',
+  }),
   whatsappPhonesSync: Object.freeze({
     type: 'whatsapp_phones_sync',
     priority: 'normal',

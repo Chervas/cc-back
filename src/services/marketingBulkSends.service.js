@@ -1798,7 +1798,9 @@ async function revalidateDispatchExclusions(list, items, scope, template, transa
   const careProtected = Number(list?.criteria?.review_care_version) === 1 || items.some(careSnapshots.hasCareSnapshot);
   let careHeld = new Set();
   if (careProtected) {
-    await guardReviewCare(scope, list, items, { background: true });
+    const validate = rows => guardReviewCare(scope, list, rows, { background:true });
+    if (preview) await validate(items);
+    else items = await require('../lib/whatsapp-recipient-dispatch').validateBatch(items, validate);
     careHeld = await require('./reviewCareContext.service').current().heldPatientIds(items.map(item => Number(item.paciente_id)));
   }
   const reviewRequest = isReviewRequestList(list);
@@ -10740,8 +10742,8 @@ async function pauseCampaignDispatch(scope, campaignId, body = {}, userId = null
   }
   if (
     normalizedStatus === 'pause_requested'
-    || normalizedStatus.startsWith('paused')
-    || String(list.status || '').toLowerCase() === 'paused'
+    || ((normalizedStatus.startsWith('paused') || list.status === 'paused')
+      && !require('./whatsappPaymentQueueRecovery.service').paymentPause(dispatch))
   ) {
     const counters = await refreshListCounters(list.id);
     return {
@@ -10807,9 +10809,11 @@ async function pauseCampaignDispatch(scope, campaignId, body = {}, userId = null
   };
 }
 
-async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null) {
+async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null, paymentRecovery = null) {
   const userId = getActorUserId(actor);
   const canReviewEmailQuality = isActorGlobalAdmin(actor);
+  const recoveryPolicy = paymentRecovery && require('./whatsappPaymentQueueRecovery.service');
+  const recoveryChanged = () => Object.assign(new Error('La pausa de pago o su remitente han cambiado.'), {status:409,code:'payment_pause_changed'});
   const list = await MarketingPatientList.findByPk(campaignId);
   ensureScopeAccess(list, scope);
   await guardReviewCare(scope, list, [], { background: !scope.reviewCareAuthority });
@@ -10818,6 +10822,8 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   const channels = Array.isArray(list.criteria?.channels)
     ? list.criteria.channels
     : normalizeChannels(list.action_mode || list.channel);
+  if (paymentRecovery && (!channels.includes('whatsapp') || !recoveryPolicy.paymentPause(getDispatchConfig(list))
+    || Number(getDispatchConfig(list).job_id) !== paymentRecovery.jobId)) throw recoveryChanged();
   if (body.channel === 'email' && !channels.includes('email')) {
     throw Object.assign(new Error('La campaña no tiene un envío de email.'), { status: 409 });
   }
@@ -10929,6 +10935,8 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
   const clinicConfig = clinicId
     ? await resolveWhatsappClinicConfigForList(list, clinicId, body)
     : null;
+  if (paymentRecovery && (Number(clinicConfig?.originId) !== paymentRecovery.assetId
+    || clinicConfig?.phoneNumberId !== paymentRecovery.phoneId)) throw recoveryChanged();
   if (!template || !isWhatsappRoutingConfigAvailable(clinicConfig)) {
     const err = new Error(clinicConfig?.routingUnavailable === true
       ? 'No se puede reanudar la cola porque el WhatsApp secundario configurado no está disponible.'
@@ -10992,15 +11000,23 @@ async function resumeCampaignDispatch(scope, campaignId, body = {}, actor = null
     if (fresh.status !== list.status || JSON.stringify(fresh.criteria) !== JSON.stringify(list.criteria)) {
       throw Object.assign(new Error('La cola ha cambiado durante la comprobación. Actualiza su estado antes de continuar.'), { status: 409 });
     }
+    if (paymentRecovery) {
+      const asset = await ClinicMetaAsset.findByPk(paymentRecovery.assetId, {
+        attributes: ['id','phoneNumberId','wabaId','whatsappAuthorizationId','isActive','additionalData'], transaction, lock: transaction.LOCK.UPDATE,
+      });
+      if (!recoveryPolicy.confirmedRecovery(asset, current) || Number(current.job_id) !== paymentRecovery.jobId) throw recoveryChanged();
+    }
     const job = await enqueueDispatchJob({ list: fresh, scope, nextRunAt, userId, context, filter, transaction });
     await fresh.update({ status: channelSchedules.campaignStatus(fresh, { whatsapp: baseDispatch.status }, nextRunAt ? 'scheduled' : 'sending'),
       criteria: mergeCriteria(fresh, { dispatch: { ...baseDispatch, job_id: job.id } }),
     }, { transaction });
     await MarketingPatientContactEvent.create({ list_id: list.id, event_type: 'mass_campaign_dispatch_resumed',
-      channel: 'whatsapp', payload: { user_id: userId || null, job_id: job.id, remaining }, occurred_at: new Date(),
+      channel: 'whatsapp', payload: { user_id: userId || null, job_id: job.id, remaining,
+        ...(paymentRecovery && { reason:'payment_recovered', prior_job_id:paymentRecovery.jobId, sender_origin_id:paymentRecovery.assetId }) }, occurred_at: new Date(),
     }, { transaction });
     return { job, list: fresh };
   });
+  if (paymentRecovery) return { success:true, already_running:!!committed.alreadyRunning, job_id:committed.job?.id };
   const primedList = committed.list;
   if (committed.alreadyRunning) {
     if (primedList.criteria?.channel_schedules) await refreshResumedCampaignStatus(primedList);
@@ -11569,16 +11585,23 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
       jobId: jobRequest?.id || dispatch.job_id || null,
     });
   } catch (error) {
-    await list.update({
-      status: 'paused',
-      criteria: mergeCriteria(list, {
-        dispatch: {
-          ...dispatch,
+    await db.sequelize.transaction(async transaction => {
+      const current = await MarketingPatientList.findByPk(list.id, { transaction, lock: transaction.LOCK.UPDATE });
+      if (!current) return;
+      const latest = getDispatchConfig(current);
+      if (latest.stop_action || latest.cancel_requested || !['queued', 'scheduled', 'sending', 'waiting_next_batch'].includes(latest.status)
+        || Number(latest.job_id) !== Number(jobRequest?.id || dispatch.job_id)) return;
+      await current.update({
+        status: 'paused',
+        criteria: mergeCriteria(current, { dispatch: {
+          ...latest,
           status: 'paused_config',
           paused_reason: error?.health?.reason_code || 'whatsapp_sender_health_blocked',
+          payment_pause_origin_id: clinicConfig.originId || null,
+          payment_pause_phone_id: clinicConfig.phoneNumberId || null,
           paused_at: new Date().toISOString(),
-        },
-      }),
+        } }),
+      }, { transaction });
     });
     return {
       status: 'completed',
@@ -11840,16 +11863,10 @@ async function runDispatchJob(payload = {}, jobRequest = null) {
           missing_variables: missingVariables });
       continue;
     }
-    const result = await sendDispatchItem({
-      list,
-      item,
-      template: itemTemplate,
-      clinic: itemClinic,
-      clinicConfig: itemClinicConfig,
-      batchIndex,
-    });
+    const result = await require('../lib/whatsapp-recipient-dispatch').isolateRecipient(item, () =>
+      sendDispatchItem({ list, item, template:itemTemplate, clinic:itemClinic, clinicConfig:itemClinicConfig, batchIndex }));
     if (result.sent) sent += 1;
-    else if (!result.deferred) failed += 1;
+    else if (!result.deferred && !result.skipped) failed += 1;
     if (result.held) {
       heldByMeta = true;
       break;

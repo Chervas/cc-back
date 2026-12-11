@@ -48,7 +48,7 @@ withIsolatedCampaignMysql(async({sql,models,report})=>{
  let blockedPayment=false,heldMeta=false,enqueued=0;
  const sandbox={module:resumed,Date,db:{sequelize:sql},getDispatchScopedCounters:async()=>({sent:77}),DISPATCH_BATCH_SIZE:100,DISPATCH_BATCH_DELAY_MS:600000,MarketingPatientList:List,MarketingPatientContactEvent:Contact,
   getActorUserId:()=>91,ensureScopeAccess:(l,scope)=>{assert(l&&scope.clinicIds.includes(l.clinica_id));},ensureDispatchableCampaignRecord:()=>{},
-  guardReviewCare:async()=>{},reconcileDispatchJobState:async()=>({reconciled:false}),canResumeIdentityConflict:()=>false,
+  guardReviewCare:async()=>{},reconcileDispatchJobState:async()=>({reconciled:false}),canResumeIdentityConflict:()=>false,isManuallyStoppedWhatsapp:d=>d.status==='cancelled'&&d.paused_reason==='cancelled_by_user',
   channelSchedules:require('../../lib/marketing-channel-schedules'),parseDate:value=>value?new Date(value):null,
   normalizeChannels:()=>['whatsapp'],getDispatchConfig:l=>l.criteria.dispatch,normalizeDispatchContext:()=>null,getDispatchItemFilter:()=>null,
   isBlockingQualityPause:()=>false,isActorGlobalAdmin:()=>true,countDispatchRemainingItems:async()=>10,

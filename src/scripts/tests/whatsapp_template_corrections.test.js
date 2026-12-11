@@ -280,7 +280,7 @@ test('account propagation pins ordinary catalog submissions, never repeats an un
     isRetryableMetaError:e=>e.retryable||e.code==='provider_timeout',
     upsertClinicOverrideTemplateForClinic:async()=>({action:'updated',row:{id:100}}),
     mapRemoteStatusToLocalStatus:v=>v,recomposeAutomationsUsingTemplate:async()=>({}),
-    isReviewRequestTemplateFamily:()=>false,
+    requiresAllWhatsappAccounts:()=>false,
     require:name=>{assert.equal(name,'./whatsapp.service');return {getClinicConfig:async()=>({wabaId:'101',authorizedBroker:true})};},
   });
   const input={templateCatalogId:20,clinicIds:[1],wabaIds:['101'],updateCatalogPropagationState:false,enqueueFollowupSync:false,

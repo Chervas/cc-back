@@ -211,6 +211,11 @@ function isReviewPhotoTemplate(template, catalog = null) {
   return searchable.includes('resena') || searchable.includes('review');
 }
 
+function requiresAllWhatsappAccounts(template) {
+  return require('../lib/whatsapp-configuration-template').required(template)
+    || (isReviewRequestTemplateFamily(template) && !isReviewReminderTemplateFamily(template));
+}
+
 function isReviewRequestTemplateFamily(template, catalog = null) {
   const names = [
     template?.name,
@@ -942,9 +947,17 @@ async function prepareTemplateImageHeaderForMeta({ template, accessToken, wabaId
 }
 
 async function selectCatalogTemplatesByDisciplines(disciplinas, clinicGroupId) {
+  const configuration = require('../lib/whatsapp-configuration-template');
   const generic = await WhatsappTemplateCatalog.findAll({
     where: { is_active: true, is_generic: true },
   });
+  if (!generic.some(configuration.required)) {
+    const [template] = await WhatsappTemplateCatalog.findOrCreate({
+      where: { family_key: configuration.family, locale: 'es' },
+      defaults: configuration.definition,
+    });
+    generic.push(template);
+  }
 
   let disciplineTemplates = [];
   if (disciplinas.length) {
@@ -3197,7 +3210,7 @@ async function propagateCatalogTemplateToAllClinics({
 
     // A review may leave through the clinic's secondary or a shared group WABA.
     // Provision these accounts separately without overwriting primary editor references.
-    if (isReviewRequestTemplateFamily(template) && !isReviewReminderTemplateFamily(template)) {
+    if (requiresAllWhatsappAccounts(template)) {
       const broker = require('../lib/whatsappAuthorizedBrokerClient');
       const seen = new Set(syncedWabas);
       for (const candidate of broker.configuration()?.bindings || []) {
@@ -3209,7 +3222,9 @@ async function propagateCatalogTemplateToAllClinics({
           if (!binding) continue;
           const asset = await ClinicMetaAsset.findByPk(binding.assetId);
           if (!asset || require('../lib/whatsappManualDisconnect').current(asset, binding)
-            || asset.additionalData?.whatsappHealth?.can_send === false) continue;
+            || (asset.additionalData?.whatsappHealth?.can_send === false
+              && !(require('../lib/whatsapp-configuration-template').required(template)
+                && asset.additionalData.whatsappHealth.reason_code === 'meta_error_131042_payment_missing'))) continue;
           await enqueueCreateTemplatesJob({ wabaId: candidate.wabaId,
             clinicId: asset.assignmentScope === 'clinic' ? Number(asset.clinicaId) : null,
             groupId: asset.grupoClinicaId || null, assignmentScope: asset.assignmentScope,
@@ -3609,7 +3624,7 @@ function catalogPropagationCoordinator() {
     propagate: propagateCatalogTemplateToAllClinics,
     acquireLease: wabaId => acquireWabaCatalogCreationLease(wabaId, { sequelizeInstance: db.sequelize, waitSeconds: 0 }),
     extraTargets: async (template, payload) => {
-      if (!isReviewRequestTemplateFamily(template) || isReviewReminderTemplateFamily(template)) return [];
+      if (!requiresAllWhatsappAccounts(template)) return [];
       const broker = require('../lib/whatsappAuthorizedBrokerClient'), targets = new Map();
       for (const candidate of broker.configuration()?.bindings || []) {
         if (!candidate.sendEnabled || targets.has(candidate.wabaId)
@@ -3620,7 +3635,9 @@ function catalogPropagationCoordinator() {
           if (!binding) continue;
           const asset = await ClinicMetaAsset.findByPk(binding.assetId);
           if (!asset || require('../lib/whatsappManualDisconnect').current(asset, binding)
-            || asset.additionalData?.whatsappHealth?.can_send === false) continue;
+            || (asset.additionalData?.whatsappHealth?.can_send === false
+              && !(require('../lib/whatsapp-configuration-template').required(template)
+                && asset.additionalData.whatsappHealth.reason_code === 'meta_error_131042_payment_missing'))) continue;
           targets.set(candidate.wabaId, { key: 'waba:' + candidate.wabaId, wabaId: String(candidate.wabaId),
             clinicIds: [candidate.clinicId], provisioning: { clinicId: asset.assignmentScope === 'clinic' ? Number(asset.clinicaId) : null,
               groupId: asset.grupoClinicaId || null, assignmentScope: asset.assignmentScope } });
